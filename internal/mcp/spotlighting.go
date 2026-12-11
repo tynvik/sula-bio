@@ -161,6 +161,43 @@ func isUntrustedLaw(r bio.StandingLaw, ledger bio.LawLedger, cfg bio.ConfigV3, r
 	return false, ""
 }
 
+func isUntrustedLawEvent(evHash string, enforced, contested bool, ledger bio.LawLedger, cfg bio.ConfigV3, roleKind string) (bool, string) {
+	if roleKind == "peer" {
+		return true, "peer:law"
+	}
+	if !enforced {
+		return true, "proposal"
+	}
+	if contested {
+		return true, "proposal:contested-law"
+	}
+	ctrls := cfg.ActiveControllers()
+	if len(ctrls) == 0 {
+		return true, "told:agent"
+	}
+	if _, endorsed := cfg.ControllerEndorsements()[evHash]; endorsed && evHash != "" {
+		return false, ""
+	}
+	var matched *bio.LawEventWrapper
+	for i := range ledger.Events {
+		if ledger.Events[i].EventHash == evHash && evHash != "" {
+			matched = &ledger.Events[i]
+			break
+		}
+	}
+	if matched == nil || strings.TrimSpace(matched.Sig) == "" {
+		return true, "told:agent"
+	}
+	by, _ := matched.Event["by"].(string)
+	if ctrls[by] {
+		return false, ""
+	}
+	if rev, isRev := cfg.ControllerRevoked()[by]; isRev && rev.HonoredSet[evHash] {
+		return false, ""
+	}
+	return true, "proposal"
+}
+
 func spotlightLawLedger(nonce, entityID, roleKind string, cfg bio.ConfigV3, ledger bio.LawLedger, redactFn func(string) string) bio.LawLedger {
 	out := ledger
 	if len(ledger.Rules) == 0 {
@@ -470,6 +507,45 @@ func spotlightTraceResult(nonce, entityID, roleKind string, cfg bio.ConfigV3, en
 	}
 	for i := range res.DerivedEntries {
 		wrapSummary(&res.DerivedEntries[i])
+	}
+	for i := range res.RelatedEntries {
+		wrapSummary(&res.RelatedEntries[i])
+	}
+	if res.Law != nil && len(res.Law.Texts) > 0 {
+		untrusted := false
+		prov := ""
+		switch {
+		case roleKind == "peer":
+			untrusted, prov = true, "peer:law"
+		case !res.Law.Enforced:
+			untrusted, prov = true, "proposal"
+		case res.Law.Status == "contested":
+			untrusted, prov = true, "proposal:contested-law"
+		case len(res.Law.Heads) == 0:
+			untrusted, prov = true, "told:agent"
+		default:
+			for _, head := range res.Law.Heads {
+				if bad, p := isUntrustedLawEvent(head, true, false, laws, cfg, roleKind); bad {
+					untrusted, prov = true, p
+					break
+				}
+			}
+		}
+		if untrusted {
+			res.Law.Texts = wrapStringSlice(nonce, prov, entityID, res.Law.Texts)
+		}
+	}
+	for i := range res.LawEvents {
+		ev := &res.LawEvents[i]
+		isContestedHead := res.Law != nil && res.Law.Status == "contested" && slices.Contains(res.Law.Heads, ev.EventHash)
+		if untrusted, prov := isUntrustedLawEvent(ev.EventHash, ev.Enforced, isContestedHead, laws, cfg, roleKind); untrusted {
+			if ev.Text != "" {
+				ev.Text = WrapSpotlighting(nonce, prov, entityID, ev.Text)
+			}
+			if ev.Why != "" {
+				ev.Why = WrapSpotlighting(nonce, prov, entityID, ev.Why)
+			}
+		}
 	}
 	for i := range res.RelatedLaws {
 		if untrusted, prov := isUntrustedLaw(res.RelatedLaws[i], laws, cfg, roleKind); untrusted && res.RelatedLaws[i].Text != "" {

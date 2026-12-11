@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -786,13 +787,24 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		if err := json.Unmarshal(raw, &filter); err != nil {
 			return nil, err
 		}
+		if filter.Budget < 0 || filter.Budget > 1<<20 {
+			return nil, domainError(bio.ErrBudget, "invalid recall budget")
+		}
+		effectiveBudget := filter.Budget
+		if effectiveBudget == 0 {
+			effectiveBudget = DefaultMCPRecallBudgetBytes
+		}
+		fetchFilter := filter
+		fetchFilter.Budget = 0
 		refresh := "skipped:read-purity"
-		page, err := e.Bio.RecallV3Cached(h, cfg, filter, e.allowCacheWrite(bound))
+		page, err := e.Bio.RecallV3Cached(h, cfg, fetchFilter, e.allowCacheWrite(bound))
 		if err != nil {
 			return nil, err
 		}
+		includeSeal := filter.ID != ""
 		for i := range page.Entries {
 			page.Entries[i].EntityHandle = bound.Handle
+			compactRecallHitForWire(&page.Entries[i], includeSeal)
 		}
 		for i := range page.SessionHints {
 			page.SessionHints[i].EntityHandle = bound.Handle
@@ -805,6 +817,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 			return nil, err
 		}
 		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
+		applyPostSpotlightingRecallBudget(&page, refresh, cfg.EntityID, filter, effectiveBudget)
 		return map[string]any{"page": page, "refresh": refresh}, nil
 	case "bio_session_append":
 		var args bio.SessionAppendInput
@@ -1195,10 +1208,92 @@ func capWorldClaims(snap *bio.WorldSnapshot, limit int) {
 	}
 }
 
+// DefaultMCPRecallBudgetBytes caps default MCP bio_recall wire responses
+// post-Spotlighting at 16 KiB so responses stay safely inside inline MCP
+// client limits without spilling to temp files, while paginating remaining
+// matches via snapshot-consistent cursors.
+const DefaultMCPRecallBudgetBytes = 16 * 1024
+
+// compactRecallHitForWire strips internal disk-plumbing and redundant
+// cryptographic storage fields from MCP bio_recall hits without altering
+// any semantic, provenance, or SPEC-1.0 §9.4 Spotlighting guarantee.
+func compactRecallHitForWire(h *bio.RecallHit, includeSeal bool) {
+	if h == nil {
+		return
+	}
+	if h.Lineage != nil {
+		if h.ActorRole == "" {
+			h.ActorRole = h.Lineage.Role
+		}
+		if h.Model == "" {
+			h.Model = h.Lineage.Model
+		}
+		if h.Harness == "" {
+			h.Harness = h.Lineage.Harness
+		}
+		h.Lineage = nil
+	}
+	h.Format = ""
+	h.KeyNS = ""
+	h.ContentDigest = ""
+	h.OpDigest = ""
+	h.Salt = ""
+	h.Sig = ""
+	if !includeSeal {
+		h.Seal = ""
+	}
+}
+
+func recallWireSize(page bio.RecallPage, refresh string) int {
+	if refresh != "" {
+		return len(bytes.TrimSpace(encode(map[string]any{"page": page, "refresh": refresh})))
+	}
+	return len(bytes.TrimSpace(encode(page)))
+}
+
+// applyPostSpotlightingRecallBudget packs spotlighted RecallPage entries to fit
+// within budget bytes on the actual post-Spotlighting JSON wire payload.
+// It always retains at least 1 entry when entries exist and recomputes a valid
+// snapshot cursor whenever entries are trimmed so callers can paginate cleanly.
+func applyPostSpotlightingRecallBudget(page *bio.RecallPage, refresh, entityID string, filter bio.RecallOptions, budget int) {
+	if page == nil || budget <= 0 {
+		return
+	}
+	if recallWireSize(*page, refresh) <= budget {
+		return
+	}
+	origEntries := page.Entries
+	if len(origEntries) > 1 {
+		best := *page
+		best.Entries = origEntries[:1]
+		if entityID != "" {
+			best.Cursor = bio.EncodeRecallCursor(entityID, filter, page.LedgerHead, page.LawsHead, origEntries[0].ID)
+		}
+		for k := 2; k <= len(origEntries); k++ {
+			cand := *page
+			cand.Entries = origEntries[:k]
+			if k < len(origEntries) && entityID != "" {
+				cand.Cursor = bio.EncodeRecallCursor(entityID, filter, page.LedgerHead, page.LawsHead, origEntries[k-1].ID)
+			}
+			if recallWireSize(cand, refresh) > budget {
+				break
+			}
+			best = cand
+		}
+		*page = best
+	}
+	for len(page.SessionHits) > 1 && recallWireSize(*page, refresh) > budget {
+		page.SessionHits = page.SessionHits[:len(page.SessionHits)-1]
+	}
+}
+
 func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte) (bio.RecallPage, error) {
 	var filter bio.RecallOptions
 	if err := json.Unmarshal(raw, &filter); err != nil {
 		return bio.RecallPage{}, err
+	}
+	if filter.Budget < 0 || filter.Budget > 1<<20 {
+		return bio.RecallPage{}, domainError(bio.ErrBudget, "invalid recall budget")
 	}
 	if filter.Cursor != "" {
 		return bio.RecallPage{}, domainError("E_CURSOR_MISMATCH", "cross-entity queries do not support cursors")
@@ -1206,6 +1301,13 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 	if filter.Limit == 0 {
 		filter.Limit = 20
 	}
+	effectiveBudget := filter.Budget
+	if effectiveBudget == 0 {
+		effectiveBudget = DefaultMCPRecallBudgetBytes
+	}
+	fetchFilter := filter
+	fetchFilter.Budget = 0
+	includeSeal := filter.ID != ""
 	// SPEC-1.0 §9.2: Tenant Firewall — wildcard recall NEVER crosses distinct non-empty tenant boundaries.
 	entities := sess.ListEntities()
 	if callerTenant == "" {
@@ -1245,10 +1347,13 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 			h.Close()
 			continue
 		}
-		page, err := e.Bio.RecallV3Cached(h, cfg, filter, e.allowCacheWrite(bound))
+		page, err := e.Bio.RecallV3Cached(h, cfg, fetchFilter, e.allowCacheWrite(bound))
 		h.Close()
 		if err != nil {
 			return out, err
+		}
+		for i := range page.Entries {
+			compactRecallHitForWire(&page.Entries[i], includeSeal)
 		}
 		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
 		for _, hit := range page.Entries {
@@ -1294,6 +1399,7 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 		slices.SortFunc(out.SessionHits, bio.CompareSessionHits)
 		out.SessionHits = out.SessionHits[:min(len(out.SessionHits), filter.Limit)]
 	}
+	applyPostSpotlightingRecallBudget(&out, "", "", filter, effectiveBudget)
 	return out, nil
 }
 

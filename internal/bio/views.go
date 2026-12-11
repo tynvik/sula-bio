@@ -65,6 +65,34 @@ type pageCursor struct {
 	LastID      string `json:"last_id"`
 }
 
+func newRecallCursor(entityID string, query RecallOptions, ledgerHead, lawsHead string) pageCursor {
+	if query.Axis == "" {
+		query.Axis = "event"
+	}
+	query.Kinds = unique(slices.Clone(query.Kinds))
+	query.SourceTypes = unique(slices.Clone(query.SourceTypes))
+	selection := query
+	selection.Cursor, selection.Limit, selection.Budget = "", 0, 0
+	filter, _ := canonicalJSON(selection)
+	return pageCursor{
+		EntityID:    entityID,
+		Filter:      digest(filter),
+		Axis:        query.Axis,
+		SortVersion: 3,
+		Ledger:      ledgerHead,
+		Laws:        lawsHead,
+	}
+}
+
+// EncodeRecallCursor builds a snapshot-consistent c3.<base64> pagination cursor
+// resuming immediately after lastID for the same entity, query, and ledger/laws heads.
+func EncodeRecallCursor(entityID string, query RecallOptions, ledgerHead, lawsHead, lastID string) string {
+	cursor := newRecallCursor(entityID, query, ledgerHead, lawsHead)
+	cursor.LastID = lastID
+	raw, _ := canonicalJSON(cursor)
+	return "c3." + base64.RawURLEncoding.EncodeToString(raw)
+}
+
 // SupersededEntries returns the set of entry IDs superseded by a successor.
 // Entries under temporal_law=="grain" are exempt from supersession folding
 // except by an explicit kind=="correction" that directly supersedes that ID.
@@ -308,10 +336,7 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 	query.Kinds = unique(slices.Clone(query.Kinds))
 	query.SourceTypes = unique(slices.Clone(query.SourceTypes))
 	encoded := query.Cursor
-	selection := query
-	selection.Cursor, selection.Limit, selection.Budget = "", 0, 0
-	filter, _ := canonicalJSON(selection)
-	cursor := pageCursor{EntityID: cfg.EntityID, Filter: digest(filter), Axis: query.Axis, SortVersion: 3, Ledger: head, Laws: laws.Head}
+	cursor := newRecallCursor(cfg.EntityID, query, head, laws.Head)
 	if encoded != "" {
 		var old pageCursor
 		if len(encoded) > 4096 || !strings.HasPrefix(encoded, "c3.") {

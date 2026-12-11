@@ -321,9 +321,9 @@ func renderSessionHits(b *strings.Builder, hits []bio.SessionSearchHit) {
 
 func (c *cli) cmdTrace(args []string) (any, error) {
 	fs := c.flags("trace")
-	target := fs.String("target", "", "entry ID/prefix or session:<id>[#turn:<seq>[-<end>]]")
+	target := fs.String("target", "", "entry:<id>, k-<id>, law:<id>, L-<id>, or session:<id>[#turn:<seq>[-<end>]]")
 	ctxTurns := fs.Int("context", 1, "context turns around cited session turns (0..5)")
-	suggest := fs.Bool("suggest-sessions", false, "suggest related sessions (auto-enabled when entry has no session: evidence)")
+	suggest := fs.Bool("suggest-sessions", false, "suggest related sessions (auto-enabled when entry or law has no session: evidence)")
 	if err := c.parseFlags(fs, args, true); err != nil {
 		return nil, err
 	}
@@ -342,7 +342,7 @@ func (c *cli) cmdTrace(args []string) (any, error) {
 		return nil, usage("unexpected argument %q", fs.Arg(0))
 	}
 	if strings.TrimSpace(*target) == "" {
-		return nil, usage("usage: sula-bio trace <entry-id|session:id[#turn:n]> [--context N] [--suggest-sessions]")
+		return nil, usage("usage: sula-bio trace <entry:id|k-id|law:id|L-id|session:id[#turn:n]> [--context N] [--suggest-sessions]")
 	}
 	a := map[string]any{"target": *target, "context_turns": *ctxTurns}
 	if suggestSet {
@@ -401,22 +401,7 @@ func renderTrace(res bio.TraceResult) string {
 		}
 	}
 
-	if res.Direction == "entry" && res.Entry != nil {
-		b.WriteString("## Entry\n")
-		renderRecallEntryFull(&b, *res.Entry)
-		writeEntries("Supersedes Chain (Predecessors)", res.Predecessors)
-		writeEntries("Superseded By (Successors)", res.Successors)
-		writeEntries("Additional Parents", res.AdditionalParents)
-		writeEntries("Conflicts With", res.ConflictsWith)
-		writeEntries("Resolves", res.Resolves)
-		writeEntries("Resolved By", res.ResolvedBy)
-		if res.Annotates != nil {
-			writeEntries("Annotates", []bio.TraceEntrySummary{*res.Annotates})
-		}
-		writeEntries("Annotations", res.Annotations)
-		writeEntries("Evidence Entries", res.EvidenceEntries)
-		writeEntries("Referenced By", res.ReferencedBy)
-		writeLaws(res.RelatedLaws)
+	writeSessionEvidence := func() {
 		if len(res.SessionEvidence) > 0 {
 			b.WriteString("\n## Session Evidence\n")
 			for _, ev := range res.SessionEvidence {
@@ -436,6 +421,68 @@ func renderTrace(res bio.TraceResult) string {
 			b.WriteString("\n## Suggested Sessions (unconfirmed candidates, not formal evidence)\n")
 			renderSessionHits(&b, res.SuggestedSessions)
 		}
+	}
+
+	if res.Direction == "entry" && res.Entry != nil {
+		b.WriteString("## Entry\n")
+		renderRecallEntryFull(&b, *res.Entry)
+		writeEntries("Supersedes Chain (Predecessors)", res.Predecessors)
+		writeEntries("Superseded By (Successors)", res.Successors)
+		writeEntries("Additional Parents", res.AdditionalParents)
+		writeEntries("Conflicts With", res.ConflictsWith)
+		writeEntries("Resolves", res.Resolves)
+		writeEntries("Resolved By", res.ResolvedBy)
+		if res.Annotates != nil {
+			writeEntries("Annotates", []bio.TraceEntrySummary{*res.Annotates})
+		}
+		writeEntries("Annotations", res.Annotations)
+		writeEntries("Evidence Entries", res.EvidenceEntries)
+		writeEntries("Referenced By", res.ReferencedBy)
+		writeLaws(res.RelatedLaws)
+		writeSessionEvidence()
+		return b.String()
+	}
+
+	if res.Direction == "law" && res.Law != nil {
+		fmt.Fprintf(&b, "## Law Trace: %s\n", res.Law.LawID)
+		fmt.Fprintf(&b, "status:   %s (scope=%s, enforced=%t)\n", res.Law.Status, res.Law.Scope, res.Law.Enforced)
+		if res.Law.ExpectRev != "" {
+			fmt.Fprintf(&b, "rev:      %s\n", res.Law.ExpectRev)
+		}
+		if len(res.Law.Heads) > 0 {
+			fmt.Fprintf(&b, "heads:    %s\n", strings.Join(res.Law.Heads, ", "))
+		}
+		for _, txt := range res.Law.Texts {
+			fmt.Fprintf(&b, "text:     %s\n", txt)
+		}
+		if len(res.LawEvents) > 0 {
+			fmt.Fprintf(&b, "\n## Law History (%d)\n", len(res.LawEvents))
+			for _, ev := range res.LawEvents {
+				state := "enforced"
+				if !ev.Enforced {
+					state = "proposal"
+				}
+				shortHash := ev.EventHash
+				if len(shortHash) > 19 {
+					shortHash = shortHash[:19]
+				}
+				fmt.Fprintf(&b, "- [%s] %s (%s) at=%s by=%s\n", ev.Op, shortHash, state, ev.At, ev.By)
+				if ev.Text != "" {
+					fmt.Fprintf(&b, "  text: %s\n", ev.Text)
+				}
+				if ev.Why != "" {
+					fmt.Fprintf(&b, "  why:  %s\n", ev.Why)
+				}
+				if len(ev.Parents) > 0 {
+					fmt.Fprintf(&b, "  parents: %s\n", strings.Join(ev.Parents, ", "))
+				}
+				if len(ev.SourceRefs) > 0 {
+					fmt.Fprintf(&b, "  source_refs: %s\n", strings.Join(ev.SourceRefs, ", "))
+				}
+			}
+		}
+		writeEntries("Related Entries", res.RelatedEntries)
+		writeSessionEvidence()
 		return b.String()
 	}
 

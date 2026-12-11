@@ -51,7 +51,7 @@ type LineageV4 struct {
 // EntryV4 represents a parsed Standard 1.0 knowledge record (sula-bio/entry@4)
 // with lossless preservation of unknown envelope and content_meta fields.
 type EntryV4 struct {
-	Format            string         `json:"format"`
+	Format            string         `json:"format,omitempty"`
 	ID                string         `json:"id"`
 	HK                string         `json:"-"`
 	EntityID          string         `json:"entity_id"`
@@ -84,14 +84,14 @@ type EntryV4 struct {
 	Lineage           *LineageV4     `json:"lineage,omitempty"`
 	Normalized        []string       `json:"normalized,omitempty"`
 	Signer            string         `json:"signer,omitempty"`
-	Crit              []string       `json:"crit"`
+	Crit              []string       `json:"crit,omitempty"`
 	Extensions        map[string]any `json:"extensions,omitempty"`
 
 	// Cryptographic commitments and storage metadata.
-	ContentDigest string `json:"content"`
+	ContentDigest string `json:"content,omitempty"`
 	ContentHex    string `json:"-"`
-	OpDigest      string `json:"op_digest"`
-	Seal          string `json:"seal"`
+	OpDigest      string `json:"op_digest,omitempty"`
+	Seal          string `json:"seal,omitempty"`
 	Salt          string `json:"salt,omitempty"`
 	SaltBytes     []byte `json:"-"`
 	Sig           string `json:"sig,omitempty"`

@@ -2,6 +2,16 @@
 
 All notable changes to **Sula Bio** (`sula-bio`) are documented in this file.
 
+## [v1.0.1] (Standard Edition 1.0) — 2026-12-11
+
+- **`trace`**: Bidirectional `law:<id>` / `L-<id>` provenance tracing (causal `laws/events/` DAG history, related entries/laws, session evidence, and controller-aware MCP Spotlighting) plus `entry:<id>` target prefix support matching `associate` refs.
+- **`mcp`**: Post-Spotlighting `16 KiB` wire-size budget accounting with automatic cursor pagination and compact wire projection on `bio_recall`, preserving 100% of `SPEC-1.0` §9.4 Spotlighting envelopes.
+- **`harness`**: Sync Antigravity `plugin.json` manifest version to `1.0.1`.
+
+## [v1.0.0] (Standard Edition 1.0) — 2026-12-10
+
+- Initial Standard Edition 1.0 (`sula-bio/standard@1`) release: `FORMAT` gatekeeper, byte-immutable `entity@1` (`eid2`), `entry@4`, `laws@4` causal DAG, `erasure@1`, `controller-event@1`, two-plane Git-worktree-safe storage (`PrivateRoot`), client-agnostic host spool capture, 349 conformance vectors, independent zero-dependency Python verifier (`sbverify.py`), and OpenSSH `SSHSIG` signed reproducible 10-platform releases with KERI pre-rotation `next_digest`.
+
 ## [v1.2.1] — 2026-12-08
 
 ### Self-Explanatory Guardrails, Compact MCP Schemas & Fast Honest `status`
