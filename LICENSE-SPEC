@@ -1,0 +1,63 @@
+Creative Commons Attribution 4.0 International (CC-BY-4.0)
+Specification & Conformance Vectors License
+
+Scope
+-----
+This license applies to the Sula Bio Standard 1.0 specification and normative
+conformance test artifacts located under:
+
+  - spec/
+  - spec/vectors/
+  - spec/registry/
+
+All software source code in this repository (including cmd/, internal/,
+adapters/, scripts/, and verifiers/) is licensed separately under the
+Apache License, Version 2.0 (see LICENSE).
+
+Summary of Terms (CC-BY-4.0)
+----------------------------
+Copyright (c) 2026 Tynvik Works.
+
+The specification documents, registries, and golden test vectors in the scope
+above are licensed under the Creative Commons Attribution 4.0 International
+Public License ("CC BY 4.0").
+
+You are free to:
+
+  1. Share — copy and redistribute the material in any medium or format for any
+     purpose, even commercially.
+  2. Adapt — remix, transform, and build upon the material for any purpose,
+     even commercially.
+  3. Implement — write independent conforming or partial implementations of
+     Sula Bio Standard 1.0 (`sula-bio/standard@1`) in any language and under
+     any license (open-source or proprietary), using `spec/vectors/` to verify
+     conformance.
+
+Under the following terms:
+
+  - Attribution — You must give appropriate credit to "Tynvik Works — Sula Bio
+    Standard 1.0 (sula-bio/standard@1)", provide a link to this license, and
+    indicate if changes were made. You may do so in any reasonable manner, but
+    not in any way that suggests the licensor endorses you or your use.
+  - No additional restrictions — You may not apply legal terms or technological
+    measures that legally restrict others from doing anything the license
+    permits.
+  - Trademarks — This license does not grant trademark rights. See NOTICE for
+    trademark boundaries.
+
+Full Legal Text
+---------------
+The full legal text of the Creative Commons Attribution 4.0 International
+Public License is available at:
+
+  https://creativecommons.org/licenses/by/4.0/legalcode
+
+DISCLAIMER OF WARRANTIES AND LIMITATION OF LIABILITY
+----------------------------------------------------
+Unless otherwise separately undertaken by the Licensor, to the extent possible,
+the Licensor offers the Licensed Material as-is and as-available, and makes no
+representations or warranties of any kind concerning the Licensed Material,
+whether express, implied, statutory, or other. This includes, without
+limitation, warranties of title, merchantability, fitness for a particular
+purpose, non-infringement, absence of latent or other defects, accuracy, or
+the presence or absence of errors, whether or not known or discoverable.

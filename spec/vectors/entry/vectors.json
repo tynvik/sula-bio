@@ -1,0 +1,1193 @@
+[
+  {
+    "id": "entry-001",
+    "category": "entry",
+    "description": "valid entry@4 kind=fact temporal_law=state",
+    "input": {
+      "raw": "---\ncontent: \"sha256:5d13c69737ba3f38b50912f8bf7f52e5c355992c40f1d1b7fb592e9d67750905\"\ncontent_meta: {\"title\":\"Test fact\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-ba9dbc81adf6270f8a8735544df3fdaadc5171f6747654a40eb7ac1b5924c496\"\nkind: \"fact\"\nop_digest: \"sha256:b4d4caf8cc4d1ad1de272b582f0181c178b66afc6b58d613e02eda63ee2a1d30\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"00000000000000000000000000000001\"\nseal: \"sha256:cc37cc5f1ba2524087e16df838f9be4622e9905d5536af8d4b72fc34b37667a6\"\ntemporal_law: \"state\"\n---\n\nBody for fact.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-ba9dbc81adf6270f8a8735544df3fdaadc5171f6747654a40eb7ac1b5924c496",
+      "seal": "sha256:cc37cc5f1ba2524087e16df838f9be4622e9905d5536af8d4b72fc34b37667a6",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-002",
+    "category": "entry",
+    "description": "valid entry@4 kind=decision temporal_law=state",
+    "input": {
+      "raw": "---\ncontent: \"sha256:17b698fa709fa10bb608974cf60de89f0cda49aaa69e7d08629395eca9b0b891\"\ncontent_meta: {\"title\":\"Test decision\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-dbb48043b78db710082ca8c6813b240e1b6e39a8f2b4aebb4d7d7182cffc649f\"\nkind: \"decision\"\nop_digest: \"sha256:3e2f30935be3a39c3f1ba6161a1200185fb55fc897230e04a90eca4ddd911bfa\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"00000000000000000000000000000002\"\nseal: \"sha256:9f7bbeeb37bb0a01e696a7f8bb03fd772c12d1cb4c03b7deaa9a2d5d8e34cd67\"\ntemporal_law: \"state\"\n---\n\nBody for decision.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-dbb48043b78db710082ca8c6813b240e1b6e39a8f2b4aebb4d7d7182cffc649f",
+      "seal": "sha256:9f7bbeeb37bb0a01e696a7f8bb03fd772c12d1cb4c03b7deaa9a2d5d8e34cd67",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-003",
+    "category": "entry",
+    "description": "valid entry@4 kind=boundary temporal_law=state",
+    "input": {
+      "raw": "---\ncontent: \"sha256:443584f34c8dd6cfad12570058194de7454c6bbe3dcabfb012fc5b7d6df0acb9\"\ncontent_meta: {\"title\":\"Test boundary\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-5f69cfc4d3d64fd6337abbd988fa51976387fc14b6a25d958b96b5f3435ec0d2\"\nkind: \"boundary\"\nop_digest: \"sha256:cc0d4ed55267ae263a963ee45890141fdb58f4cf5cfa846cc243f2a495ae349a\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"00000000000000000000000000000003\"\nseal: \"sha256:5dbed28c545d990b34bf882c903de3d5b548663e77db7696e0c82992a78a7ae3\"\ntemporal_law: \"state\"\n---\n\nBody for boundary.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-5f69cfc4d3d64fd6337abbd988fa51976387fc14b6a25d958b96b5f3435ec0d2",
+      "seal": "sha256:5dbed28c545d990b34bf882c903de3d5b548663e77db7696e0c82992a78a7ae3",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-004",
+    "category": "entry",
+    "description": "valid entry@4 kind=observation temporal_law=state",
+    "input": {
+      "raw": "---\ncontent: \"sha256:96830a32781be6ffb8a5f0ec0e672684eb6d02cfbc56fa597fa19b74e2a1dc35\"\ncontent_meta: {\"title\":\"Test observation\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-694dc19f0d7050343283ca087059cb1b817369119bce0acbfe1929a53587af10\"\nkind: \"observation\"\nop_digest: \"sha256:fbdafd95511331c1f81b9f811ae6ed405694256e4ba65dfade1896ce95ab6703\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"00000000000000000000000000000004\"\nseal: \"sha256:7a1a3776ce2b1bf0ba89cbb26891821070bc6025d662191e325dc4c5812c7cbf\"\ntemporal_law: \"state\"\n---\n\nBody for observation.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-694dc19f0d7050343283ca087059cb1b817369119bce0acbfe1929a53587af10",
+      "seal": "sha256:7a1a3776ce2b1bf0ba89cbb26891821070bc6025d662191e325dc4c5812c7cbf",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-005",
+    "category": "entry",
+    "description": "valid entry@4 kind=event temporal_law=state",
+    "input": {
+      "raw": "---\ncontent: \"sha256:66f75652613cdb59982d6e47eadc95131386c8d12865e53ebc3cc84d995360a1\"\ncontent_meta: {\"title\":\"Test event\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-3d69fab169363863d491e2f0f3039e96ffca9eff112042db794e57b84ab3b2ef\"\nkind: \"event\"\nop_digest: \"sha256:13691207d6d9759060f514589c88009c0ca037e6157589dae61ce06e4b043a71\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"00000000000000000000000000000005\"\nseal: \"sha256:7b55f058e2e404fd65532a23ae249f108a61e150b0fc2b85bd9a4a20a55e2cf7\"\ntemporal_law: \"state\"\n---\n\nBody for event.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-3d69fab169363863d491e2f0f3039e96ffca9eff112042db794e57b84ab3b2ef",
+      "seal": "sha256:7b55f058e2e404fd65532a23ae249f108a61e150b0fc2b85bd9a4a20a55e2cf7",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-006",
+    "category": "entry",
+    "description": "valid entry@4 kind=incident temporal_law=state",
+    "input": {
+      "raw": "---\ncontent: \"sha256:d51b0d40369d518582ce1d2d0abd2297a9ec38b6003768eb5fed0224d0d5052c\"\ncontent_meta: {\"title\":\"Test incident\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-5794557f92929334ce9cbd61a24d3d102941cb24480ad3e10fd8048a68040ac6\"\nkind: \"incident\"\nop_digest: \"sha256:610f45ed0593911bbbb87050dd1adf6ae7a31af1d148e8a9976da1446e7e8941\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"00000000000000000000000000000006\"\nseal: \"sha256:678641cb42f54714ae346e08326740a2480748749ed7379c1e0f70523cc8cadf\"\ntemporal_law: \"state\"\n---\n\nBody for incident.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-5794557f92929334ce9cbd61a24d3d102941cb24480ad3e10fd8048a68040ac6",
+      "seal": "sha256:678641cb42f54714ae346e08326740a2480748749ed7379c1e0f70523cc8cadf",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-007",
+    "category": "entry",
+    "description": "valid entry@4 kind=resolution temporal_law=state",
+    "input": {
+      "raw": "---\ncontent: \"sha256:fad64a7afac5485299d87d7b422d9beec4d2b0fe77f78a3c12fed245e9f2dca8\"\ncontent_meta: {\"title\":\"Test resolution\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-51487f87e9bfa342f3051f0200becf555f2fe38a0c0f550dd578832948a7ecb9\"\nkind: \"resolution\"\nop_digest: \"sha256:b8a56a6dcd03820fd180f6c9f6acaaea688eb73509c9aaf7b1e282368e0d8640\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"00000000000000000000000000000007\"\nseal: \"sha256:650d68ab6e4e596e4ed1294cfde499fe5e08617514e0c92c596acda8b90a0f74\"\ntemporal_law: \"state\"\n---\n\nBody for resolution.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-51487f87e9bfa342f3051f0200becf555f2fe38a0c0f550dd578832948a7ecb9",
+      "seal": "sha256:650d68ab6e4e596e4ed1294cfde499fe5e08617514e0c92c596acda8b90a0f74",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-008",
+    "category": "entry",
+    "description": "valid entry@4 kind=correction temporal_law=state",
+    "input": {
+      "raw": "---\ncontent: \"sha256:e5f37ed6fcdc3c0c033c9dbb584128fd5621d3af88253163f69eb3345f1de85a\"\ncontent_meta: {\"title\":\"Test correction\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-3b8d2c6553078bf3798d724956b6a0ca7b14b4eeb6370d3124bcd9097be40081\"\nkind: \"correction\"\nop_digest: \"sha256:d4249944c21d02d97dfa3ed354687c010472b23e47325da9b3372c63ea4b7df1\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"00000000000000000000000000000008\"\nseal: \"sha256:9236700cd733a63fdf6337e89491348f6a79bfc163e61bb9eec354d7389d4d46\"\ntemporal_law: \"state\"\n---\n\nBody for correction.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-3b8d2c6553078bf3798d724956b6a0ca7b14b4eeb6370d3124bcd9097be40081",
+      "seal": "sha256:9236700cd733a63fdf6337e89491348f6a79bfc163e61bb9eec354d7389d4d46",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-009",
+    "category": "entry",
+    "description": "valid entry@4 kind=ethos temporal_law=grain",
+    "input": {
+      "raw": "---\ncontent: \"sha256:86c160d0b1e1b5987e846cce8d498fecf31903d7125a1f6ca8a1458a0e85f4f8\"\ncontent_meta: {\"title\":\"Test ethos\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-dd9c76136017b47019fed571f7e029121b844003c73e5fc8c6a0a8458f91536f\"\nkind: \"ethos\"\nop_digest: \"sha256:5d3a2845e916a5014fc89a3707f3fe9efa80ec78d0d86e68a230bb5293c15783\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"00000000000000000000000000000009\"\nseal: \"sha256:fcf74ee494eed6bd5d004ea3eb3354bcf35c2fb9f3af8b4b9e2b0dc880ed79b5\"\ntemporal_law: \"grain\"\n---\n\nBody for ethos.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-dd9c76136017b47019fed571f7e029121b844003c73e5fc8c6a0a8458f91536f",
+      "seal": "sha256:fcf74ee494eed6bd5d004ea3eb3354bcf35c2fb9f3af8b4b9e2b0dc880ed79b5",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-010",
+    "category": "entry",
+    "description": "valid entry@4 kind=impression temporal_law=grain",
+    "input": {
+      "raw": "---\ncontent: \"sha256:f79c7ba920ad8d07195f4f08a32e2eb69a7e61f83fe9ced3bd1eb6071a1d76e9\"\ncontent_meta: {\"title\":\"Test impression\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-5e67fc494a028f2dc484ce1abc6349ba401fc589434897775f1e977b0a8e77e9\"\nkind: \"impression\"\nop_digest: \"sha256:da0003682793f5ce196c3df67bc3c37034877ed41661cfa85c83b94333c4a4d6\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"0000000000000000000000000000000a\"\nseal: \"sha256:f65733e68b2a0a1686ee32fd8da9e52db1cad0c5929220de364f4e9e2e1e091f\"\ntemporal_law: \"grain\"\n---\n\nBody for impression.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-5e67fc494a028f2dc484ce1abc6349ba401fc589434897775f1e977b0a8e77e9",
+      "seal": "sha256:f65733e68b2a0a1686ee32fd8da9e52db1cad0c5929220de364f4e9e2e1e091f",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-011",
+    "category": "entry",
+    "description": "valid entry@4 kind=reflection temporal_law=grain",
+    "input": {
+      "raw": "---\ncontent: \"sha256:5698a930bdc937b02da31f13a5f49f9cbd12705dbf64f7ab234f6eba1af7b9c4\"\ncontent_meta: {\"title\":\"Test reflection\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-3ec15ef68e45a874fa432c8e3cb0e56244f702fb9f35157ffba3e0f1393e9484\"\nkind: \"reflection\"\nop_digest: \"sha256:971a3258f5ebd79224090c57c9f098b866af547a75cdad4354e78c95d4d5c9e1\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"0000000000000000000000000000000b\"\nseal: \"sha256:7fe2667996f8d458f8ab24db9f3a59915b74f703bfa558d22b6d55441601b8f9\"\ntemporal_law: \"grain\"\n---\n\nBody for reflection.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-3ec15ef68e45a874fa432c8e3cb0e56244f702fb9f35157ffba3e0f1393e9484",
+      "seal": "sha256:7fe2667996f8d458f8ab24db9f3a59915b74f703bfa558d22b6d55441601b8f9",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-012",
+    "category": "entry",
+    "description": "valid entry@4 kind=question temporal_law=grain",
+    "input": {
+      "raw": "---\ncontent: \"sha256:f637ba421297539df55eacc9c4320dfcf7dc1de377784687faf6446dc089c704\"\ncontent_meta: {\"title\":\"Test question\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-609108635a9b1c4e9f945779b52bbb1e7f9f43a7206d1ed0c5222af36f79016f\"\nkind: \"question\"\nop_digest: \"sha256:623e0fbdb045cc7a681ec7cc9c3b7f627f0ea0a05d88b996b4183e898f5d4a11\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"0000000000000000000000000000000c\"\nseal: \"sha256:7ccbb0e6f1379b60e554070edeadf716db895e467fdb16c86b1ee92c87824c03\"\ntemporal_law: \"grain\"\n---\n\nBody for question.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-609108635a9b1c4e9f945779b52bbb1e7f9f43a7206d1ed0c5222af36f79016f",
+      "seal": "sha256:7ccbb0e6f1379b60e554070edeadf716db895e467fdb16c86b1ee92c87824c03",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-013",
+    "category": "entry",
+    "description": "CRLF body normalized before commitment hash",
+    "input": {
+      "raw": "---\ncontent: \"sha256:225028a8dd0bc4f5322f3f3bcbe59e76902580b2708eaa388210cfb7f86e95d5\"\ncontent_meta: {\"title\":\"CRLF body\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-279d3b0fbee3aae7fc0ef937602e1337e119f6c3df8c023906057f3ad84cd50e\"\nkind: \"fact\"\nop_digest: \"sha256:3618f883c4612b36f8d54c36c8de97a38e15927c1daa0bc99add258177344ec3\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"13131313131313131313131313131313\"\nseal: \"sha256:8a5ebb895dbb6a7c09e6f5bb8994936fc17518bb4d080afd2abf3d3db63cb9fd\"\ntemporal_law: \"state\"\n---\n\nLine 1\r\nLine 2\r\n\r\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-279d3b0fbee3aae7fc0ef937602e1337e119f6c3df8c023906057f3ad84cd50e",
+      "seal": "sha256:8a5ebb895dbb6a7c09e6f5bb8994936fc17518bb4d080afd2abf3d3db63cb9fd",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-014",
+    "category": "entry",
+    "description": "entry@4 with non-ASCII content_meta keys and concepts",
+    "input": {
+      "raw": "---\ncontent: \"sha256:be3108f463080a1fe44cefa09f05ab30625acf883fa8c3c43d4586293a030d02\"\ncontent_meta: {\"concepts\":[\"cryptography\",\"密码学\"],\"tags\":[\"v1\"],\"title\":\"中文标题\",\"中文键\":\"值\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-1f5cdedb10809d7561e1f5290da260145c737cfb3bd797ab2f04bd07b2e05115\"\nkind: \"fact\"\nop_digest: \"sha256:c2ee1cc88ba5230bab4e8586e77b794ca9e658134013c860c9d4d5e8443712d8\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"14141414141414141414141414141414\"\nseal: \"sha256:5a5abff11ff21383ed152af4f9621e8c2cc301c660259e617ce238e9d1b373e3\"\ntemporal_law: \"state\"\n---\n\nContent with UTF-8.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-1f5cdedb10809d7561e1f5290da260145c737cfb3bd797ab2f04bd07b2e05115",
+      "seal": "sha256:5a5abff11ff21383ed152af4f9621e8c2cc301c660259e617ce238e9d1b373e3",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-015",
+    "category": "entry",
+    "description": "entry@4 with valid SSHSIG signature",
+    "input": {
+      "raw": "---\ncontent: \"sha256:590562d34e854d4407ee20abfab9108c392c4cf0bce47c82881cffd275449225\"\ncontent_meta: {\"title\":\"Signed Entry\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-ebec678c95c77fc470fed559ed35f6d4b6bc57ac5c70d8db30fad36549a9aed4\"\nkind: \"fact\"\nop_digest: \"sha256:79eafc8cbc7ee4638b782b7f5c0e9cabf305a1b4be47788216a8fda08a789441\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"15151515151515151515151515151515\"\nseal: \"sha256:3674b26ecdd1411d004e2d24528c2f681e7aae6f4efaeb54ec101786c7bc655a\"\nsig: \"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\\nrO7O/vfWrs30J2KZQAAAAQc3VsYS1iaW8tZW50cnlANAAAAAAAAAAGc2hhNTEyAAAAUwAA\\nAAtzc2gtZWQyNTUxOQAAAEB7GxfKM2uS6jbp7UCsZl2OFV6mByBSXoJeHcpyuw/u1qwJWZ\\n/eWK1jwPeIsFQ4fBZ3ySjWXBC2/hPWkCNqjecC\\n-----END SSH SIGNATURE-----\\n\"\nsigner: \"SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw\"\ntemporal_law: \"state\"\n---\n\nSigned body.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "id": "k-ebec678c95c77fc470fed559ed35f6d4b6bc57ac5c70d8db30fad36549a9aed4",
+      "seal": "sha256:3674b26ecdd1411d004e2d24528c2f681e7aae6f4efaeb54ec101786c7bc655a",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-016",
+    "category": "entry",
+    "description": "entry@4 with subject_key, evidence_refs, normalized",
+    "input": {
+      "raw": "---\ncontent: \"sha256:4b3a6cbc40c39b0b3dc0610e3e74ca9a95e429fd353cf6c450d3d238eef44e66\"\ncontent_meta: {\"title\":\"With lineage\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nevidence_refs: [\"session:s1#turn:1\"]\nformat: \"sula-bio/entry@4\"\nid: \"k-d6c39955ea77403621335295340998ff7cf2c33844c3084e6184664a43144664\"\nkind: \"fact\"\nnormalized: [\"zero-width\"]\nop_digest: \"sha256:7bac825be679f7ec6a82b2185d45ebbe083d8aff36730c64fbd95393e7ae1eaa\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"16161616161616161616161616161616\"\nseal: \"sha256:3c1af445fbe6e6026f0f43218840c6cd38b5705785fd195bbe28855289b8a07d\"\nsubject_key: \"arch:storage\"\ntemporal_law: \"state\"\n---\n\nLineage body.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-d6c39955ea77403621335295340998ff7cf2c33844c3084e6184664a43144664",
+      "seal": "sha256:3c1af445fbe6e6026f0f43218840c6cd38b5705785fd195bbe28855289b8a07d",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-017",
+    "category": "entry",
+    "description": "entry@4 multiline markdown body",
+    "input": {
+      "raw": "---\ncontent: \"sha256:e183c78cf728fa88648aecb9d10b09845cf7c8fe46b5ba4d4420711866c3437d\"\ncontent_meta: {\"title\":\"Multiline\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-d9a4cfc40d5b14c4dfaae5cd991cd6bdf715621a0f853d1278a71def818d875e\"\nkind: \"fact\"\nop_digest: \"sha256:e05ba5f65c8b2ed8a9bd03d96f2b1dea377419b206e050a1fc8214749c8539ec\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"17171717171717171717171717171717\"\nseal: \"sha256:dc828f83cf0ce3edc536b3eb651fd00ff0336b69eabf31e24dc7ce71a155e38c\"\ntemporal_law: \"state\"\n---\n\nPara 1\n\nPara 2\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-d9a4cfc40d5b14c4dfaae5cd991cd6bdf715621a0f853d1278a71def818d875e",
+      "seal": "sha256:dc828f83cf0ce3edc536b3eb651fd00ff0336b69eabf31e24dc7ce71a155e38c",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-018",
+    "category": "entry",
+    "description": "missing frontmatter start delimiter",
+    "input": {
+      "raw": "format: \"sula-bio/entry@4\"\n---\n\nbody\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-019",
+    "category": "entry",
+    "description": "missing frontmatter end delimiter",
+    "input": {
+      "raw": "---\nformat: \"sula-bio/entry@4\"\n\nbody\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-020",
+    "category": "entry",
+    "description": "unsorted frontmatter keys rejected",
+    "input": {
+      "raw": "---\ncontent_meta: {\"title\":\"Multiline\"}\ncontent: \"sha256:e183c78cf728fa88648aecb9d10b09845cf7c8fe46b5ba4d4420711866c3437d\"\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-d9a4cfc40d5b14c4dfaae5cd991cd6bdf715621a0f853d1278a71def818d875e\"\nkind: \"fact\"\nop_digest: \"sha256:e05ba5f65c8b2ed8a9bd03d96f2b1dea377419b206e050a1fc8214749c8539ec\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"17171717171717171717171717171717\"\nseal: \"sha256:dc828f83cf0ce3edc536b3eb651fd00ff0336b69eabf31e24dc7ce71a155e38c\"\ntemporal_law: \"state\"\n---\n\nPara 1\n\nPara 2\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-021",
+    "category": "entry",
+    "description": "duplicate frontmatter key rejected",
+    "input": {
+      "raw": "---\ncontent: \"sha256:e183c78cf728fa88648aecb9d10b09845cf7c8fe46b5ba4d4420711866c3437d\"\ncontent: \"sha256:e183c78cf728fa88648aecb9d10b09845cf7c8fe46b5ba4d4420711866c3437d\"\ncontent_meta: {\"title\":\"Multiline\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-d9a4cfc40d5b14c4dfaae5cd991cd6bdf715621a0f853d1278a71def818d875e\"\nkind: \"fact\"\nop_digest: \"sha256:e05ba5f65c8b2ed8a9bd03d96f2b1dea377419b206e050a1fc8214749c8539ec\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"17171717171717171717171717171717\"\nseal: \"sha256:dc828f83cf0ce3edc536b3eb651fd00ff0336b69eabf31e24dc7ce71a155e38c\"\ntemporal_law: \"state\"\n---\n\nPara 1\n\nPara 2\n"
+    },
+    "expect": {
+      "error": "E_CANON_DUPLICATE_KEY"
+    }
+  },
+  {
+    "id": "entry-022",
+    "category": "entry",
+    "description": "legacy unsalted sha256 frontmatter key rejected",
+    "input": {
+      "raw": "---\ncontent: \"sha256:ef083f0fba9d57a24efc34c0debc06abbfcc282295b951d79da0530302ada2f3\"\ncontent_meta: {\"title\":\"Bad\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-fe8b7cc10c7b1a2b03859a309398f05609b7a6c644989fd56abed5583b18a06f\"\nkind: \"fact\"\nop_digest: \"sha256:c9d14ce4a6f613304be1db3fa2d1263f21da9a6cf14fc0158cb0ee96f9e5f3bb\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"22222222222222222222222222222222\"\nseal: \"sha256:5fe2298bd10cfcf28ad1c3b4ed1c565d8d826c0904ad1bfdf4b9ec02c7d15d83\"\nsha256: \"0000000000000000000000000000000000000000000000000000000000000000\"\ntemporal_law: \"state\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-023",
+    "category": "entry",
+    "description": "wrong entry format version rejected",
+    "input": {
+      "raw": "---\ncontent: \"sha256:54a3c5ed9b3c3215f502940183943d8756e15e2d4427244d164f25bf69cc3f16\"\ncontent_meta: {\"title\":\"Bad\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@3\"\nid: \"k-798c24fa0a791c334f4a63f59c5555c39f7759d0b47103446eff4527d68d773f\"\nkind: \"fact\"\nop_digest: \"sha256:e303993f3f04c5ab9c3b8df7522566534814fce7f5ab5306a43f361602e697af\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"23232323232323232323232323232323\"\nseal: \"sha256:b7aee7ca9f1a5278529a95f2d1d59ff61a485e1e08c77712f02fcafb3cf1d290\"\ntemporal_law: \"state\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-024",
+    "category": "entry",
+    "description": "invalid temporal_law rejected",
+    "input": {
+      "raw": "---\ncontent: \"sha256:16d09641a48a9031c6a957448632e239f8d43f02d8644a45b619c0f65bdf5046\"\ncontent_meta: {\"title\":\"Bad\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-083e6f975b027d76339867e8fd36994919090a4a9dab9cebc9a297523b1cd38e\"\nkind: \"fact\"\nop_digest: \"sha256:24291db03fd56d3fff7c63aba85afef8d25cb32165e859a5de1efdefff285fd7\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"24242424242424242424242424242424\"\nseal: \"sha256:12d0b366c379b2fa396062f6a6b71c60586053ba2a1ad8f818ebf1b0ee390e83\"\ntemporal_law: \"fluid\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-025",
+    "category": "entry",
+    "description": "entity_id mismatch against ledger eid rejected",
+    "input": {
+      "raw": "---\ncontent: \"sha256:e183c78cf728fa88648aecb9d10b09845cf7c8fe46b5ba4d4420711866c3437d\"\ncontent_meta: {\"title\":\"Multiline\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-d9a4cfc40d5b14c4dfaae5cd991cd6bdf715621a0f853d1278a71def818d875e\"\nkind: \"fact\"\nop_digest: \"sha256:e05ba5f65c8b2ed8a9bd03d96f2b1dea377419b206e050a1fc8214749c8539ec\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"17171717171717171717171717171717\"\nseal: \"sha256:dc828f83cf0ce3edc536b3eb651fd00ff0336b69eabf31e24dc7ce71a155e38c\"\ntemporal_law: \"state\"\n---\n\nPara 1\n\nPara 2\n",
+      "eid": "e2ls2ahaoxzppnb6c33qgpmypvaesp5b3u"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-026",
+    "category": "entry",
+    "description": "tampered seal rejected",
+    "input": {
+      "raw": "---\ncontent: \"sha256:906602433ad61619cccad51371e042253dde00f143a25e6159f6085bbe2b1460\"\ncontent_meta: {\"title\":\"Bad\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-424297b706a8849c38060fbb2eae0ecb2af1a74dbd639959223ea9c6a0ca1e7f\"\nkind: \"fact\"\nop_digest: \"sha256:f7fae04e2ded4f03319d6936f7e68c2ef149d7066698778eeab1c5b625405c6f\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"26262626262626262626262626262626\"\nseal: \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\ntemporal_law: \"state\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-027",
+    "category": "entry",
+    "description": "tampered op_digest rejected",
+    "input": {
+      "raw": "---\ncontent: \"sha256:389c01e40a3b87a03bfc52c7cd17601c03191356777ee4ba25554d1ceb632e78\"\ncontent_meta: {\"title\":\"Bad\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-c89095fa4bdbf7dca3ac74d7d64f28aead5956722a32e2561286f648775c2af4\"\nkind: \"fact\"\nop_digest: \"sha256:1111111111111111111111111111111111111111111111111111111111111111\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"27272727272727272727272727272727\"\nseal: \"sha256:677c3192b63944d248a35c9a661b78d213993a1d5a63248ae47b3fa9e1ed442f\"\ntemporal_law: \"state\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-028",
+    "category": "entry",
+    "description": "tampered body breaks salted content commitment",
+    "input": {
+      "raw": "---\ncontent: \"sha256:e183c78cf728fa88648aecb9d10b09845cf7c8fe46b5ba4d4420711866c3437d\"\ncontent_meta: {\"title\":\"Multiline\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-d9a4cfc40d5b14c4dfaae5cd991cd6bdf715621a0f853d1278a71def818d875e\"\nkind: \"fact\"\nop_digest: \"sha256:e05ba5f65c8b2ed8a9bd03d96f2b1dea377419b206e050a1fc8214749c8539ec\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"17171717171717171717171717171717\"\nseal: \"sha256:dc828f83cf0ce3edc536b3eb651fd00ff0336b69eabf31e24dc7ce71a155e38c\"\ntemporal_law: \"state\"\n---\n\nPara 1\n\nPara 2\ninjected\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-029",
+    "category": "entry",
+    "description": "tampered salt breaks salted content commitment",
+    "input": {
+      "raw": "---\ncontent: \"sha256:755536c07a975ec324f6407a868e539ac141292da63a9f47d460e39479ac183c\"\ncontent_meta: {\"title\":\"Bad\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-b310da1758be2691df52fa3ef85aa445794af6703bac10036a8c1bcce8a3f7df\"\nkind: \"fact\"\nop_digest: \"sha256:3d543da99c28477fbcd4013819646dde2048b6378886d8ce8480f7f0b98a02e4\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"ffffffffffffffffffffffffffffffff\"\nseal: \"sha256:38748f87e8e32e9265a7718e0d6bc057b48993b8aafcd3e11beb555ed2f8170b\"\ntemporal_law: \"state\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-030",
+    "category": "entry",
+    "description": "tampered content_meta breaks commitment",
+    "input": {
+      "raw": "---\ncontent: \"sha256:319b2477991f42a5e2bb9dfbad1199758b123c8a1084d52047fc1fc4c9fb1c68\"\ncontent_meta: {\"title\":\"Tampered\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-43ddae887168d6e2fb48d3146e04bfc30f35656d90c4184a10370b17baff7e53\"\nkind: \"fact\"\nop_digest: \"sha256:8f4a84752d04e12dadb87b52921335b87a1efefb1304a45881376e4e341fa86f\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"30303030303030303030303030303030\"\nseal: \"sha256:1b4567a0aa8d3d986338cd0337e6c808796c79f9a344780e89e98894fd60c111\"\ntemporal_law: \"state\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-031",
+    "category": "entry",
+    "description": "body key inside content_meta forbidden",
+    "input": {
+      "raw": "---\ncontent: \"sha256:d0658fc9f6ffb1942806391428d01c96c1ee695fd7c74399d37610057408f7f2\"\ncontent_meta: {\"body\":\"sneaky\",\"title\":\"Bad\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-6fec49b74f9a38693735c98a6b6a9dba045d3189960face12d56fbd32a42bd8c\"\nkind: \"fact\"\nop_digest: \"sha256:e39b1cb4a4bd65e64c0f804252277cd1562af869ccdc22b3f053e3b20a39f114\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"31313131313131313131313131313131\"\nseal: \"sha256:563df1c64df671911354aa8fe078950d152cb771944d76ed650d92248ca6f621\"\ntemporal_law: \"state\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-032",
+    "category": "entry",
+    "description": "missing title in content_meta rejected",
+    "input": {
+      "raw": "---\ncontent: \"sha256:76daefe1ff44365a2fc4eb1d6f4680ea6edf92055c59d508a2a1ec12b89e1f6b\"\ncontent_meta: {\"tags\":[\"a\"]}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-3ad271c2d67251a50cbc7158b842c225d0254d0ca9ba589b64a0198a502137eb\"\nkind: \"fact\"\nop_digest: \"sha256:e330ecb7c7dc5cdb94b5932d78be039b57d94406399be3d72f9b959769d8f96e\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"32323232323232323232323232323232\"\nseal: \"sha256:a2fbd227e25538790d18c6b8e7371d23743fafd2b84cd878dadb0c9cbd51be38\"\ntemporal_law: \"state\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-033",
+    "category": "entry",
+    "description": "unsupported crit extension fails closed",
+    "input": {
+      "raw": "---\ncontent: \"sha256:3b7b5647f7e9b8e20dcada0fbe1d0e4c4f7f30a08f6e05c90338c241deffa73e\"\ncontent_meta: {\"title\":\"Crit\"}\ncrit: [\"sula-bio/v2-only\"]\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-9f441f64273cb7251af8d7542bc0ac1df96a343dcdf565f910496e314414c30d\"\nkind: \"fact\"\nop_digest: \"sha256:ee72033a863d0e190441dcf9ba3a8473891425788e99406180b520a4df684dc1\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"33333333333333333333333333333333\"\nseal: \"sha256:0220e60a4d77f7272a42ab65cb954c3fbb4625377f00c2511a613518e21fe690\"\ntemporal_law: \"state\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_UNSUPPORTED_CRIT"
+    }
+  },
+  {
+    "id": "entry-034",
+    "category": "entry",
+    "description": "invalid SSHSIG (wrong key) rejected E_BAD_SIGNATURE",
+    "input": {
+      "raw": "---\ncontent: \"sha256:590562d34e854d4407ee20abfab9108c392c4cf0bce47c82881cffd275449225\"\ncontent_meta: {\"title\":\"Signed Entry\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-ebec678c95c77fc470fed559ed35f6d4b6bc57ac5c70d8db30fad36549a9aed4\"\nkind: \"fact\"\nop_digest: \"sha256:79eafc8cbc7ee4638b782b7f5c0e9cabf305a1b4be47788216a8fda08a789441\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"15151515151515151515151515151515\"\nseal: \"sha256:3674b26ecdd1411d004e2d24528c2f681e7aae6f4efaeb54ec101786c7bc655a\"\nsig: \"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\\nrO7O/vfWrs30J2KZQAAAAQc3VsYS1iaW8tZW50cnlANAAAAAAAAAAGc2hhNTEyAAAAUwAA\\nAAtzc2gtZWQyNTUxOQAAAEB7GxfKM2uS6jbp7UCsZl2OFV6mByBSXoJeHcpyuw/u1qwJWZ\\n/eWK1jwPeIsFQ4fBZ3ySjWXBC2/hPWkCNqjecC\\n-----END SSH SIGNATURE-----\\n\"\nsigner: \"SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw\"\ntemporal_law: \"state\"\n---\n\nSigned body.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  },
+  {
+    "id": "entry-035",
+    "category": "entry",
+    "description": "bare 64-hex content digest without sha256: prefix rejected",
+    "input": {
+      "raw": "---\ncontent: \"0000000000000000000000000000000000000000000000000000000000000000\"\ncontent_meta: {\"title\":\"Bad\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-7dc01fc21f073240003ee0a51b98e6133749df7ae84cf17047d65f6a9ab7cba0\"\nkind: \"fact\"\nop_digest: \"sha256:7fbacbc6f91e00e6972eb59ad8677b9c6a2356488032ea022ff74a516aac72bf\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"35353535353535353535353535353535\"\nseal: \"sha256:151cf2ab47fdf1d6f701b5edab791ef5f0de2d53617b9a93a4ac5d34a4dcc8f3\"\ntemporal_law: \"state\"\n---\n\nx\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-036",
+    "category": "entry",
+    "description": "float in content_meta rejected E_CANON_FLOAT_FORBIDDEN",
+    "input": {
+      "raw": "---\ncontent: \"sha256:e183c78cf728fa88648aecb9d10b09845cf7c8fe46b5ba4d4420711866c3437d\"\ncontent_meta: {\"title\":\"Multiline\",\"score\":1.5}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-d9a4cfc40d5b14c4dfaae5cd991cd6bdf715621a0f853d1278a71def818d875e\"\nkind: \"fact\"\nop_digest: \"sha256:e05ba5f65c8b2ed8a9bd03d96f2b1dea377419b206e050a1fc8214749c8539ec\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"17171717171717171717171717171717\"\nseal: \"sha256:dc828f83cf0ce3edc536b3eb651fd00ff0336b69eabf31e24dc7ce71a155e38c\"\ntemporal_law: \"state\"\n---\n\nPara 1\n\nPara 2\n"
+    },
+    "expect": {
+      "error": "E_CANON_FLOAT_FORBIDDEN"
+    }
+  },
+  {
+    "id": "entry-037",
+    "category": "entry",
+    "description": "replay state 1: first_write when nothing on disk",
+    "input": {
+      "op": "replay",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "ns": "cli",
+      "K": "idem-001",
+      "E_op": {
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "format": "sula-bio/entry@4",
+        "id": "k-9bfff82b7483f162a2e8a2ed74b0338f6b949ef5bb496218c9d84e545e86c82e",
+        "kind": "fact",
+        "temporal_law": "state"
+      },
+      "C": {
+        "body": "Hello\n",
+        "title": "Replay Test"
+      },
+      "on_disk": null
+    },
+    "expect": {
+      "state": "first_write",
+      "hk": "9bfff82b7483f162a2e8a2ed74b0338f6b949ef5bb496218c9d84e545e86c82e"
+    }
+  },
+  {
+    "id": "entry-038",
+    "category": "entry",
+    "description": "replay state 2: replay_hit reusing disk salt",
+    "input": {
+      "op": "replay",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "ns": "cli",
+      "K": "idem-001",
+      "E_op": {
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "format": "sula-bio/entry@4",
+        "id": "k-9bfff82b7483f162a2e8a2ed74b0338f6b949ef5bb496218c9d84e545e86c82e",
+        "kind": "fact",
+        "temporal_law": "state"
+      },
+      "C": {
+        "body": "Hello\n",
+        "title": "Replay Test"
+      },
+      "on_disk": {
+        "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "op_digest": "sha256:d1e8c1b73785b702b120bbf784fc8e3aa589e6380d05a17af85c5dcf405a6b98",
+        "erased": false
+      }
+    },
+    "expect": {
+      "state": "replay_hit",
+      "hk": "9bfff82b7483f162a2e8a2ed74b0338f6b949ef5bb496218c9d84e545e86c82e"
+    }
+  },
+  {
+    "id": "entry-039",
+    "category": "entry",
+    "description": "replay state 3: conflict on different body",
+    "input": {
+      "op": "replay",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "ns": "cli",
+      "K": "idem-001",
+      "E_op": {
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "format": "sula-bio/entry@4",
+        "id": "k-9bfff82b7483f162a2e8a2ed74b0338f6b949ef5bb496218c9d84e545e86c82e",
+        "kind": "fact",
+        "temporal_law": "state"
+      },
+      "C": {
+        "body": "Different\n",
+        "title": "Replay Test"
+      },
+      "on_disk": {
+        "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "op_digest": "sha256:d1e8c1b73785b702b120bbf784fc8e3aa589e6380d05a17af85c5dcf405a6b98",
+        "erased": false
+      }
+    },
+    "expect": {
+      "error": "E_IDEMPOTENCY_CONFLICT"
+    }
+  },
+  {
+    "id": "entry-040",
+    "category": "entry",
+    "description": "replay state 3: conflict on different E_op kind",
+    "input": {
+      "op": "replay",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "ns": "cli",
+      "K": "idem-001",
+      "E_op": {
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "format": "sula-bio/entry@4",
+        "id": "k-9bfff82b7483f162a2e8a2ed74b0338f6b949ef5bb496218c9d84e545e86c82e",
+        "kind": "decision",
+        "temporal_law": "state"
+      },
+      "C": {
+        "body": "Hello\n",
+        "title": "Replay Test"
+      },
+      "on_disk": {
+        "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "op_digest": "sha256:d1e8c1b73785b702b120bbf784fc8e3aa589e6380d05a17af85c5dcf405a6b98",
+        "erased": false
+      }
+    },
+    "expect": {
+      "error": "E_IDEMPOTENCY_CONFLICT"
+    }
+  },
+  {
+    "id": "entry-041",
+    "category": "entry",
+    "description": "replay state 4: erased entry returns E_ERASED on matching payload",
+    "input": {
+      "op": "replay",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "ns": "cli",
+      "K": "idem-001",
+      "E_op": {
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "format": "sula-bio/entry@4",
+        "id": "k-9bfff82b7483f162a2e8a2ed74b0338f6b949ef5bb496218c9d84e545e86c82e",
+        "kind": "fact",
+        "temporal_law": "state"
+      },
+      "C": {
+        "body": "Hello\n",
+        "title": "Replay Test"
+      },
+      "on_disk": {
+        "erased": true
+      }
+    },
+    "expect": {
+      "error": "E_ERASED"
+    }
+  },
+  {
+    "id": "entry-042",
+    "category": "entry",
+    "description": "replay state 4: erased entry returns E_ERASED on different payload (zero oracle)",
+    "input": {
+      "op": "replay",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "ns": "cli",
+      "K": "idem-001",
+      "E_op": {
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "format": "sula-bio/entry@4",
+        "id": "k-9bfff82b7483f162a2e8a2ed74b0338f6b949ef5bb496218c9d84e545e86c82e",
+        "kind": "fact",
+        "temporal_law": "state"
+      },
+      "C": {
+        "body": "Guess\n",
+        "title": "Wrong"
+      },
+      "on_disk": {
+        "erased": true
+      }
+    },
+    "expect": {
+      "error": "E_ERASED"
+    }
+  },
+  {
+    "id": "entry-043",
+    "category": "entry",
+    "description": "namespace isolation yields distinct hk",
+    "input": {
+      "op": "replay",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "ns": "mcp",
+      "K": "idem-001",
+      "E_op": {
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "format": "sula-bio/entry@4",
+        "id": "k-9bfff82b7483f162a2e8a2ed74b0338f6b949ef5bb496218c9d84e545e86c82e",
+        "kind": "fact",
+        "temporal_law": "state"
+      },
+      "C": {
+        "body": "Hello\n",
+        "title": "Replay Test"
+      },
+      "on_disk": null
+    },
+    "expect": {
+      "state": "first_write",
+      "hk": "28cc87c700c047759e175f548df21efb7799617b4a175a872e5f3b4f6d048cdb"
+    }
+  },
+  {
+    "id": "entry-044",
+    "category": "entry",
+    "description": "entity isolation yields distinct hk",
+    "input": {
+      "op": "replay",
+      "eid": "e2ls2ahaoxzppnb6c33qgpmypvaesp5b3u",
+      "ns": "cli",
+      "K": "idem-001",
+      "E_op": {
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "format": "sula-bio/entry@4",
+        "id": "k-9bfff82b7483f162a2e8a2ed74b0338f6b949ef5bb496218c9d84e545e86c82e",
+        "kind": "fact",
+        "temporal_law": "state"
+      },
+      "C": {
+        "body": "Hello\n",
+        "title": "Replay Test"
+      },
+      "on_disk": null
+    },
+    "expect": {
+      "state": "first_write",
+      "hk": "03b89ecb2c44c77558763f8fb89f14ee165d1c415710d39517a33489c11540e0"
+    }
+  },
+  {
+    "id": "entry-045",
+    "category": "entry",
+    "description": "fold single active state entry",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:4b0b56536cf6842b05c3a7d8a448437f65e7ddb69252ecfab77b4d21580f68f2\"\ncontent_meta: {\"title\":\"A\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19\"\nkind: \"fact\"\nop_digest: \"sha256:d7ca29e6ff4a65b68066a88250cfead5be4b02389f59a70fed1e77d6047b3d46\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"45454545454545454545454545454545\"\nseal: \"sha256:357d71d493c2b7a835479c4f07469cb85375f552a42642851f3c267d710d9e56\"\ntemporal_law: \"state\"\n---\n\nA\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19"
+      ],
+      "superseded": [],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-046",
+    "category": "entry",
+    "description": "fold linear state chain A->B->C",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:4b0b56536cf6842b05c3a7d8a448437f65e7ddb69252ecfab77b4d21580f68f2\"\ncontent_meta: {\"title\":\"A\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19\"\nkind: \"fact\"\nop_digest: \"sha256:d7ca29e6ff4a65b68066a88250cfead5be4b02389f59a70fed1e77d6047b3d46\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"45454545454545454545454545454545\"\nseal: \"sha256:357d71d493c2b7a835479c4f07469cb85375f552a42642851f3c267d710d9e56\"\ntemporal_law: \"state\"\n---\n\nA\n",
+        "---\ncontent: \"sha256:e1bcd58fd8f5caabc1d269da6682cd1c9aa52ba799fb8a2070f845b6d9cb0ce3\"\ncontent_meta: {\"title\":\"B\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-d160ed1fb95b8a4fb6b68b91ab8251a3e596d5d549d596541cbe6a4802658046\"\nkind: \"fact\"\nop_digest: \"sha256:5d1123161a0b9756eeaea23735ea1ea516cf089083512c38c8ef4e45f8acbb5d\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"46464646464646464646464646464646\"\nseal: \"sha256:39fca7ee27e0fcba98e06553b73f04a8363f9060681d90bfd77ac9794bdb4e0e\"\nsupersedes: \"k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19\"\ntemporal_law: \"state\"\n---\n\nB\n",
+        "---\ncontent: \"sha256:ad9ecd78613f8d8177425fc183786924b64f9b4b68e463ea2ca5942d545d9189\"\ncontent_meta: {\"title\":\"C\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-2881378c0e9e18c536267d755d01df2e442739b6b34e9e694c6aab8364389ebe\"\nkind: \"fact\"\nop_digest: \"sha256:9b93dc31962b1a849389353d6b2437b95dc72aaebf3c599e3c93fc5637de9e46\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"47474747474747474747474747474747\"\nseal: \"sha256:ce461930d304919276a989273c0a68496324b21eb78da6cc96908decdfe4a827\"\nsupersedes: \"k-d160ed1fb95b8a4fb6b68b91ab8251a3e596d5d549d596541cbe6a4802658046\"\ntemporal_law: \"state\"\n---\n\nC\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-2881378c0e9e18c536267d755d01df2e442739b6b34e9e694c6aab8364389ebe"
+      ],
+      "superseded": [
+        "k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19",
+        "k-d160ed1fb95b8a4fb6b68b91ab8251a3e596d5d549d596541cbe6a4802658046"
+      ],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-047",
+    "category": "entry",
+    "description": "grain is NOT superseded by non-correction",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:c8ccd37a438943bda612af9bd73ffbe75abf2950015bbf6596b33499230efb4c\"\ncontent_meta: {\"title\":\"Ethos A\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-d97e0de408188d6be7ba73087ef3240b81b363f3a2285cc08b370bc83f16990b\"\nkind: \"ethos\"\nop_digest: \"sha256:3b850262640d5aeca6214ad99c0e750cac4b3095b0cf617857c25cb5466f3af9\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"48484848484848484848484848484848\"\nseal: \"sha256:d480c8a679cf9624f2bf093476cf0c4385cf3a1e9f47f771c9dfd2477e123154\"\ntemporal_law: \"grain\"\n---\n\nValue A\n",
+        "---\ncontent: \"sha256:63346266fb989797f4fe9f0031c81cc9bca1be4652faba5d2f38bb9d483dac1b\"\ncontent_meta: {\"title\":\"Fact B\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-1b46b8fad6659a07c2286327067079ad849ef489bdd790cd97e5e1dc2ac208b0\"\nkind: \"fact\"\nop_digest: \"sha256:108017a9cc2152edb1a4173cd907885483d7f02e99d426b808d31e593cf9d2da\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"49494949494949494949494949494949\"\nseal: \"sha256:f1ab18f95fb0a4af2935ae222ba378e25a77b7b7a64168d0bedd60bef1bf709b\"\nsupersedes: \"k-d97e0de408188d6be7ba73087ef3240b81b363f3a2285cc08b370bc83f16990b\"\ntemporal_law: \"state\"\n---\n\nFact B\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-1b46b8fad6659a07c2286327067079ad849ef489bdd790cd97e5e1dc2ac208b0",
+        "k-d97e0de408188d6be7ba73087ef3240b81b363f3a2285cc08b370bc83f16990b"
+      ],
+      "superseded": [],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-048",
+    "category": "entry",
+    "description": "grain IS superseded by explicit correction",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:c8ccd37a438943bda612af9bd73ffbe75abf2950015bbf6596b33499230efb4c\"\ncontent_meta: {\"title\":\"Ethos A\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-d97e0de408188d6be7ba73087ef3240b81b363f3a2285cc08b370bc83f16990b\"\nkind: \"ethos\"\nop_digest: \"sha256:3b850262640d5aeca6214ad99c0e750cac4b3095b0cf617857c25cb5466f3af9\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"48484848484848484848484848484848\"\nseal: \"sha256:d480c8a679cf9624f2bf093476cf0c4385cf3a1e9f47f771c9dfd2477e123154\"\ntemporal_law: \"grain\"\n---\n\nValue A\n",
+        "---\ncontent: \"sha256:95d7bfb252ae53d2e2991c2dd63b1bd3402341a4bc8f745c14ba890ce7ad215f\"\ncontent_meta: {\"title\":\"Correction\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-9ff202f19e2ba2534b614e03b16f7d81d660f0a1ff9321edc26141c9b0cb3b34\"\nkind: \"correction\"\nop_digest: \"sha256:5155b0d069cb542bc624de3579a0ed9c2569d73bc5c68b493675203f66350c91\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a\"\nseal: \"sha256:9eba8282fa09aeac3266cbed0d6fee8e2e7a004d6f69529464ca373e130031a5\"\nsupersedes: \"k-d97e0de408188d6be7ba73087ef3240b81b363f3a2285cc08b370bc83f16990b\"\ntemporal_law: \"state\"\n---\n\nFixed ethos\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-9ff202f19e2ba2534b614e03b16f7d81d660f0a1ff9321edc26141c9b0cb3b34"
+      ],
+      "superseded": [
+        "k-d97e0de408188d6be7ba73087ef3240b81b363f3a2285cc08b370bc83f16990b"
+      ],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-049",
+    "category": "entry",
+    "description": "cross-branch same hk identical content deduplicated",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:55d83675c77dba645e912f3bc24301b65a0035103444f7f2468a7be6a5e59190\"\ncontent_meta: {\"title\":\"Same\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-5877b42630565f7bd1b8b8ed3f508e3b76c7eb01b0e96355168a06847f41d5fe\"\nkind: \"fact\"\nop_digest: \"sha256:93a660ac453ba193d5df9852e3ba35de87564da9ac854ef2698535188933cc3f\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"51515151515151515151515151515151\"\nseal: \"sha256:34aa5a45604ca4de1eb8b9c01b1aae0e9e57901154115ce1ea4a788a67408a77\"\ntemporal_law: \"state\"\n---\n\nIdentical\n",
+        "---\ncontent: \"sha256:f067da0ab0efb723a81833be8c74a8395e58fee88507656f14c9a88b2fa74e9e\"\ncontent_meta: {\"title\":\"Same\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-5877b42630565f7bd1b8b8ed3f508e3b76c7eb01b0e96355168a06847f41d5fe\"\nkind: \"fact\"\nop_digest: \"sha256:0ea775626f9483a566086034b29306ed053b777d3a72198d3e45c17eff67c4bc\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"52525252525252525252525252525252\"\nseal: \"sha256:ef034d03b669fbf07a6529c3748cf2174812dc7e674436ecc4c13caf214516aa\"\ntemporal_law: \"state\"\n---\n\nIdentical\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-5877b42630565f7bd1b8b8ed3f508e3b76c7eb01b0e96355168a06847f41d5fe"
+      ],
+      "superseded": [],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-050",
+    "category": "entry",
+    "description": "cross-branch same hk different body auto-contested",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:1f3bdc6686ff5eef6dd6f8691a8f2ce7f7e3c11ffa794d0b63237becf6f7bff5\"\ncontent_meta: {\"title\":\"Same\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-60c929b80f6ecee6235c2504a1fbbca43594acdced94112f918c11dd637cc9e0\"\nkind: \"fact\"\nop_digest: \"sha256:522f9196e160630a0f425faf8431c1700ff662767828df82e70484502b7d2ad6\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"53535353535353535353535353535353\"\nseal: \"sha256:091aeb631e083ede5952ca63f4214745a58773cd0ca3b744756e837599533c51\"\ntemporal_law: \"state\"\n---\n\nBranch 1\n",
+        "---\ncontent: \"sha256:e0ab57204fe21d8723dc03ef0d980acdee641a394fe6f03c1b0ad1c7bdb838e0\"\ncontent_meta: {\"title\":\"Same\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-60c929b80f6ecee6235c2504a1fbbca43594acdced94112f918c11dd637cc9e0\"\nkind: \"fact\"\nop_digest: \"sha256:38b3c1836990acc7f3330bebb9311d31c616bebf5940b3ac4582f83f89c2e03b\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"54545454545454545454545454545454\"\nseal: \"sha256:15f82e371abd7b89dfface16279f61128066c93ef69a0ffa52932296b07c605c\"\ntemporal_law: \"state\"\n---\n\nBranch 2\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-60c929b80f6ecee6235c2504a1fbbca43594acdced94112f918c11dd637cc9e0"
+      ],
+      "superseded": [],
+      "contested": [
+        "k-60c929b80f6ecee6235c2504a1fbbca43594acdced94112f918c11dd637cc9e0"
+      ],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-051",
+    "category": "entry",
+    "description": "cross-branch same hk different E_op auto-contested",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:0b84c13873e8242f44245a9948ac838a09cf2648c300c4504cc4a047e571eec4\"\ncontent_meta: {\"title\":\"Same\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-f099ac266e90ba2e0ecbc47e67629486cababf8cbf9fa3103028863af5f586fa\"\nkind: \"fact\"\nop_digest: \"sha256:206b7b86d1a1a4a0692f08794d2e7802b76aba5b4d9cf5e6e456be0fbcb347c8\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"55555555555555555555555555555555\"\nseal: \"sha256:9286991561f89473ef56798eba382bb892b936172c5c1ed54bd026ff48f7a688\"\ntemporal_law: \"state\"\n---\n\nBody\n",
+        "---\ncontent: \"sha256:bc44cfee042691f6de653853381836614c9bc8711b6af896ea5272ddb2805b40\"\ncontent_meta: {\"title\":\"Same\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-f099ac266e90ba2e0ecbc47e67629486cababf8cbf9fa3103028863af5f586fa\"\nkind: \"decision\"\nop_digest: \"sha256:8e7a17bcad34f7ee3f444a11d68370fa107008332fcc3758173ed774532b8dd9\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"56565656565656565656565656565656\"\nseal: \"sha256:50e8eea3d7f885a77d4cfe1192e5e82223a59a3d973cbd859f67acad400b5f88\"\ntemporal_law: \"state\"\n---\n\nBody\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-f099ac266e90ba2e0ecbc47e67629486cababf8cbf9fa3103028863af5f586fa"
+      ],
+      "superseded": [],
+      "contested": [
+        "k-f099ac266e90ba2e0ecbc47e67629486cababf8cbf9fa3103028863af5f586fa"
+      ],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-052",
+    "category": "entry",
+    "description": "concurrent fork superseding same parent auto-contested",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:4b0b56536cf6842b05c3a7d8a448437f65e7ddb69252ecfab77b4d21580f68f2\"\ncontent_meta: {\"title\":\"A\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19\"\nkind: \"fact\"\nop_digest: \"sha256:d7ca29e6ff4a65b68066a88250cfead5be4b02389f59a70fed1e77d6047b3d46\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"45454545454545454545454545454545\"\nseal: \"sha256:357d71d493c2b7a835479c4f07469cb85375f552a42642851f3c267d710d9e56\"\ntemporal_law: \"state\"\n---\n\nA\n",
+        "---\ncontent: \"sha256:8b5a2f35c30949612f26117867ef64b09d831dbc6b4ec6b6d737f5990510d703\"\ncontent_meta: {\"title\":\"Fork 1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-a847622257a43c2f1007c2bf97fc4041adbef4e6d6ae4ef73adcb976419fdd65\"\nkind: \"fact\"\nop_digest: \"sha256:f86d78381c92e1d523d3e9359f14d7399a03dd72b6aaff9628c49c68d938e9a4\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"57575757575757575757575757575757\"\nseal: \"sha256:af4e18af6dab5fe9fb18d4be30a7949efb318f83008bd190a12f254e4618b5ab\"\nsupersedes: \"k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19\"\ntemporal_law: \"state\"\n---\n\nF1\n",
+        "---\ncontent: \"sha256:9a2b5ff7ae81a60268518361b9c0757d92d359808b37b37f22cf5db95d33b2e0\"\ncontent_meta: {\"title\":\"Fork 2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-a8e804508725e8bff39362115cc4f5752467f5c0c631d6270c78823eabbc0b3b\"\nkind: \"fact\"\nop_digest: \"sha256:7b79a67f1d541a92f9aa41d99c882908d2d322a24e244f6e69d6ee638642d532\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"58585858585858585858585858585858\"\nseal: \"sha256:bb44e9adab79ae1ccbab0bda776317d99977a338618b16e927f984fcd90a1d13\"\nsupersedes: \"k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19\"\ntemporal_law: \"state\"\n---\n\nF2\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-a847622257a43c2f1007c2bf97fc4041adbef4e6d6ae4ef73adcb976419fdd65",
+        "k-a8e804508725e8bff39362115cc4f5752467f5c0c631d6270c78823eabbc0b3b"
+      ],
+      "superseded": [
+        "k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19"
+      ],
+      "contested": [
+        "k-a847622257a43c2f1007c2bf97fc4041adbef4e6d6ae4ef73adcb976419fdd65",
+        "k-a8e804508725e8bff39362115cc4f5752467f5c0c631d6270c78823eabbc0b3b"
+      ],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-053",
+    "category": "entry",
+    "description": "resolution clears contested fork",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:4b0b56536cf6842b05c3a7d8a448437f65e7ddb69252ecfab77b4d21580f68f2\"\ncontent_meta: {\"title\":\"A\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19\"\nkind: \"fact\"\nop_digest: \"sha256:d7ca29e6ff4a65b68066a88250cfead5be4b02389f59a70fed1e77d6047b3d46\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"45454545454545454545454545454545\"\nseal: \"sha256:357d71d493c2b7a835479c4f07469cb85375f552a42642851f3c267d710d9e56\"\ntemporal_law: \"state\"\n---\n\nA\n",
+        "---\ncontent: \"sha256:8b5a2f35c30949612f26117867ef64b09d831dbc6b4ec6b6d737f5990510d703\"\ncontent_meta: {\"title\":\"Fork 1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-a847622257a43c2f1007c2bf97fc4041adbef4e6d6ae4ef73adcb976419fdd65\"\nkind: \"fact\"\nop_digest: \"sha256:f86d78381c92e1d523d3e9359f14d7399a03dd72b6aaff9628c49c68d938e9a4\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"57575757575757575757575757575757\"\nseal: \"sha256:af4e18af6dab5fe9fb18d4be30a7949efb318f83008bd190a12f254e4618b5ab\"\nsupersedes: \"k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19\"\ntemporal_law: \"state\"\n---\n\nF1\n",
+        "---\ncontent: \"sha256:9a2b5ff7ae81a60268518361b9c0757d92d359808b37b37f22cf5db95d33b2e0\"\ncontent_meta: {\"title\":\"Fork 2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-a8e804508725e8bff39362115cc4f5752467f5c0c631d6270c78823eabbc0b3b\"\nkind: \"fact\"\nop_digest: \"sha256:7b79a67f1d541a92f9aa41d99c882908d2d322a24e244f6e69d6ee638642d532\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"58585858585858585858585858585858\"\nseal: \"sha256:bb44e9adab79ae1ccbab0bda776317d99977a338618b16e927f984fcd90a1d13\"\nsupersedes: \"k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19\"\ntemporal_law: \"state\"\n---\n\nF2\n",
+        "---\ncontent: \"sha256:c73378f786829dff61ba75af2cde8495e30f8276fed8bc6ac3161b62226ff416\"\ncontent_meta: {\"title\":\"Resolved\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-df6a3c498bfd3b1951ed01a8312ce75b3c775c66a671d699f7658782bd25f6c8\"\nkind: \"resolution\"\nop_digest: \"sha256:d7defbe49f3383e047e3bbb7329a898703464a3d982be175b37188890ce70841\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nresolves: [\"k-a847622257a43c2f1007c2bf97fc4041adbef4e6d6ae4ef73adcb976419fdd65\",\"k-a8e804508725e8bff39362115cc4f5752467f5c0c631d6270c78823eabbc0b3b\"]\nsalt: \"59595959595959595959595959595959\"\nseal: \"sha256:4657bab4c6015455b36aecd26bcf5e54164a4aa565d6c967701591a9746926ef\"\ntemporal_law: \"state\"\n---\n\nMerged\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-df6a3c498bfd3b1951ed01a8312ce75b3c775c66a671d699f7658782bd25f6c8"
+      ],
+      "superseded": [
+        "k-0be529ffadc622fcebc71fd82eac5ae420db542f28a9ede3a074b84b28310f19",
+        "k-a847622257a43c2f1007c2bf97fc4041adbef4e6d6ae4ef73adcb976419fdd65",
+        "k-a8e804508725e8bff39362115cc4f5752467f5c0c631d6270c78823eabbc0b3b"
+      ],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-054",
+    "category": "entry",
+    "description": "two unlinked active state entries with same subject_key auto-contested",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:fdec6daaf39b6fccbdd57bbc6239b946fefd2fbda9beeaa6eb78dba4dfb12690\"\ncontent_meta: {\"title\":\"Port 8080\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-dbe2c18563c55a2ad2f26b489cbd36774983cf9e7ad6dfc1d83dfa6872803894\"\nkind: \"fact\"\nop_digest: \"sha256:f5c4230780f6adb843c0be4d3686edd8ee1578585f06d6d08c8f21e013ba49c6\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\nseal: \"sha256:afc78c6121f472920c943362240e53dc008ed5c0f146d2ad038b10e48b9659d6\"\nsubject_key: \"svc:port\"\ntemporal_law: \"state\"\n---\n\n8080\n",
+        "---\ncontent: \"sha256:79b98b4f69e47d3089977aee81557ef13396783e2f929c74fa9d5cc26a042a0f\"\ncontent_meta: {\"title\":\"Port 9090\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-7951298d90c4a38a8d874c4a030a6dfd2ef683d5352fe20ff26668337d59506b\"\nkind: \"fact\"\nop_digest: \"sha256:ea5077c5fc8c545f613ab1a1cc4ce2d3cee3855aa1b79e169df9d2e4ac197e89\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b\"\nseal: \"sha256:7d4ccfcca7b4dd29eac4a46f2e132c3a9ea252436983555495a8428756e47d35\"\nsubject_key: \"svc:port\"\ntemporal_law: \"state\"\n---\n\n9090\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-7951298d90c4a38a8d874c4a030a6dfd2ef683d5352fe20ff26668337d59506b",
+        "k-dbe2c18563c55a2ad2f26b489cbd36774983cf9e7ad6dfc1d83dfa6872803894"
+      ],
+      "superseded": [],
+      "contested": [
+        "k-7951298d90c4a38a8d874c4a030a6dfd2ef683d5352fe20ff26668337d59506b",
+        "k-dbe2c18563c55a2ad2f26b489cbd36774983cf9e7ad6dfc1d83dfa6872803894"
+      ],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-055",
+    "category": "entry",
+    "description": "two active grain entries with same subject_key coexist uncontested",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:b4d8e84c4f4da1db7e3c370d6978cd1f529d53b707e9474435cbc3946566faeb\"\ncontent_meta: {\"title\":\"G1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-437ab10649c64b281f87c92bab3581d7b784f7a66f253b8fb0fea5ccbfbac122\"\nkind: \"ethos\"\nop_digest: \"sha256:d80d832ad9a6f46dcec664bbd10f0729ec7716458e425c0be4e6d4abab79956b\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c\"\nseal: \"sha256:b14b42d16ee1d043e6fcce7a2ceaf253580bc5497bf8ee0fd67a4d0c2dd55975\"\nsubject_key: \"design:tone\"\ntemporal_law: \"grain\"\n---\n\n1\n",
+        "---\ncontent: \"sha256:4dbae6b04ebafc3d589ba22edc5330d4fad860ce0ff10974454f3313f85f3e40\"\ncontent_meta: {\"title\":\"G2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-8d9e52aec3750de6f021293ef3f975cfe677c34ac23d1c07f930a2b9d6e81185\"\nkind: \"ethos\"\nop_digest: \"sha256:fc98d050cacd5f18d9093ff68b05461167f7b2a02964937eb3ffb2a9fffceb6c\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d\"\nseal: \"sha256:b0f42306634483265f11bcedf577cc44ac1928983eb0423ef2637268881ba91b\"\nsubject_key: \"design:tone\"\ntemporal_law: \"grain\"\n---\n\n2\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-437ab10649c64b281f87c92bab3581d7b784f7a66f253b8fb0fea5ccbfbac122",
+        "k-8d9e52aec3750de6f021293ef3f975cfe677c34ac23d1c07f930a2b9d6e81185"
+      ],
+      "superseded": [],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-056",
+    "category": "entry",
+    "description": "same subject_key linked by supersedes is uncontested",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:fdec6daaf39b6fccbdd57bbc6239b946fefd2fbda9beeaa6eb78dba4dfb12690\"\ncontent_meta: {\"title\":\"Port 8080\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-dbe2c18563c55a2ad2f26b489cbd36774983cf9e7ad6dfc1d83dfa6872803894\"\nkind: \"fact\"\nop_digest: \"sha256:f5c4230780f6adb843c0be4d3686edd8ee1578585f06d6d08c8f21e013ba49c6\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\nseal: \"sha256:afc78c6121f472920c943362240e53dc008ed5c0f146d2ad038b10e48b9659d6\"\nsubject_key: \"svc:port\"\ntemporal_law: \"state\"\n---\n\n8080\n",
+        "---\ncontent: \"sha256:e7d5ea4c36a366a7be3d907c46a084d71f332b19780cdd7239a5bed012eaf77c\"\ncontent_meta: {\"title\":\"Port 9090\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-7e1b3e881f9cbcc40b7ef0630edb99a1a0f412059bc1b520dbecac9a270483f5\"\nkind: \"fact\"\nop_digest: \"sha256:84bcb9ccfb7866214fabc9e22fe98749ee4838962b252f74c0c67e0274e0f295\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"\nseal: \"sha256:8f54ef8e074ac1c7c3f05eaa7cab2b534718ab53d19e0aaad7b8809b712742bb\"\nsubject_key: \"svc:port\"\nsupersedes: \"k-dbe2c18563c55a2ad2f26b489cbd36774983cf9e7ad6dfc1d83dfa6872803894\"\ntemporal_law: \"state\"\n---\n\n9090\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-7e1b3e881f9cbcc40b7ef0630edb99a1a0f412059bc1b520dbecac9a270483f5"
+      ],
+      "superseded": [
+        "k-dbe2c18563c55a2ad2f26b489cbd36774983cf9e7ad6dfc1d83dfa6872803894"
+      ],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-057",
+    "category": "entry",
+    "description": "explicit conflicts_with marks both active entries contested",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:5105978ce5fce10d877a5bd8bd75e74d2b3b7ce382caba0d17f91c5d72218e30\"\ncontent_meta: {\"title\":\"Claim 1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-6b6c89e44fed06ca47341b79d517ed445d6659d840e5237eb85233c41ed8abfe\"\nkind: \"fact\"\nop_digest: \"sha256:15b6279c88fbeac2c94971bb359177a4b104cdb942445409a3c7f385c7476b0a\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f\"\nseal: \"sha256:3396d2fc2765a3f7d88580f7304a424606e395806aef1e84b9e46ee81c5b4dc5\"\ntemporal_law: \"state\"\n---\n\nC1\n",
+        "---\nconflicts_with: [\"k-6b6c89e44fed06ca47341b79d517ed445d6659d840e5237eb85233c41ed8abfe\"]\ncontent: \"sha256:504bcb3a8b78524943ce7b580d7581e841dc39a9dbecb4367b7c9eeba165236f\"\ncontent_meta: {\"title\":\"Claim 2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-1dfe16515f0d4d6a8c1fdd92a87050c5cb6bca1225dd3a2ba830a04926c58dd1\"\nkind: \"fact\"\nop_digest: \"sha256:45f907a03cbcc8d655f107e071239f05343bdf66aa9c366e96edde15b48a5b9b\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"60606060606060606060606060606060\"\nseal: \"sha256:a2466b57ee6acc0b874360a33a107f630413bec70bacbefe911315e00a9175d6\"\ntemporal_law: \"state\"\n---\n\nC2\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-1dfe16515f0d4d6a8c1fdd92a87050c5cb6bca1225dd3a2ba830a04926c58dd1",
+        "k-6b6c89e44fed06ca47341b79d517ed445d6659d840e5237eb85233c41ed8abfe"
+      ],
+      "superseded": [],
+      "contested": [
+        "k-1dfe16515f0d4d6a8c1fdd92a87050c5cb6bca1225dd3a2ba830a04926c58dd1",
+        "k-6b6c89e44fed06ca47341b79d517ed445d6659d840e5237eb85233c41ed8abfe"
+      ],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-058",
+    "category": "entry",
+    "description": "conflicts_with targeting superseded entry does not contest",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:5105978ce5fce10d877a5bd8bd75e74d2b3b7ce382caba0d17f91c5d72218e30\"\ncontent_meta: {\"title\":\"Claim 1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-6b6c89e44fed06ca47341b79d517ed445d6659d840e5237eb85233c41ed8abfe\"\nkind: \"fact\"\nop_digest: \"sha256:15b6279c88fbeac2c94971bb359177a4b104cdb942445409a3c7f385c7476b0a\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f\"\nseal: \"sha256:3396d2fc2765a3f7d88580f7304a424606e395806aef1e84b9e46ee81c5b4dc5\"\ntemporal_law: \"state\"\n---\n\nC1\n",
+        "---\ncontent: \"sha256:4232dcec3ade897ef3bc5ea2aab495731a5828522460cd55c2f4d6f76b584aab\"\ncontent_meta: {\"title\":\"Superseded C1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-9175c968de0dd1e327aa2b9de2b419e4c48d24da9eb27625fc20c24dca4cf3be\"\nkind: \"fact\"\nop_digest: \"sha256:0bac3492f3d261ad4d6adb4025a7de3aca7f4214fdfdf0355b735b31b935e186\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"61616161616161616161616161616161\"\nseal: \"sha256:676cb56b7134a4c7869cf2ef70f76fd970dac3f3a0dd491ec4b630501bb41c14\"\nsupersedes: \"k-6b6c89e44fed06ca47341b79d517ed445d6659d840e5237eb85233c41ed8abfe\"\ntemporal_law: \"state\"\n---\n\nNew\n",
+        "---\nconflicts_with: [\"k-6b6c89e44fed06ca47341b79d517ed445d6659d840e5237eb85233c41ed8abfe\"]\ncontent: \"sha256:504bcb3a8b78524943ce7b580d7581e841dc39a9dbecb4367b7c9eeba165236f\"\ncontent_meta: {\"title\":\"Claim 2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-1dfe16515f0d4d6a8c1fdd92a87050c5cb6bca1225dd3a2ba830a04926c58dd1\"\nkind: \"fact\"\nop_digest: \"sha256:45f907a03cbcc8d655f107e071239f05343bdf66aa9c366e96edde15b48a5b9b\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"60606060606060606060606060606060\"\nseal: \"sha256:a2466b57ee6acc0b874360a33a107f630413bec70bacbefe911315e00a9175d6\"\ntemporal_law: \"state\"\n---\n\nC2\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-1dfe16515f0d4d6a8c1fdd92a87050c5cb6bca1225dd3a2ba830a04926c58dd1",
+        "k-9175c968de0dd1e327aa2b9de2b419e4c48d24da9eb27625fc20c24dca4cf3be"
+      ],
+      "superseded": [
+        "k-6b6c89e44fed06ca47341b79d517ed445d6659d840e5237eb85233c41ed8abfe"
+      ],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-059",
+    "category": "entry",
+    "description": "additional_parents supersedes multiple state entries",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:d0cbaa1df757e7689fe64ebec3e5a8b57c62f846339e9b5f5d9864e148385336\"\ncontent_meta: {\"title\":\"AP1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-f409e3fa59a6d17c23f055784aa1d29dc79094df0989eb03d92814ca39b84c4d\"\nkind: \"fact\"\nop_digest: \"sha256:3771eff8d006c56a6683a538e21ace17da65c6d648e8df7be6b1a64690b6473c\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"62626262626262626262626262626262\"\nseal: \"sha256:8aec642f84cf03d0cedcf9c959cd9489d6d639db1cbaf87b625d884856258919\"\ntemporal_law: \"state\"\n---\n\n1\n",
+        "---\ncontent: \"sha256:acc518813843ea4d8585c8d8d418e511e41a4f1d67f5d68c75085d8e9d5546fe\"\ncontent_meta: {\"title\":\"AP2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-c7ef8e0357bd9c829b2b8a8e4cc4c64e8686bd5c55d726e9bee47dfd5b910876\"\nkind: \"fact\"\nop_digest: \"sha256:fd2cb4c70f0d0f0b893b3b78620f20873be2803f9c1b4a17a90547ce4b06c193\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"63636363636363636363636363636363\"\nseal: \"sha256:e74358ecb44cdf1c19f8d898dbb8f1fceac2a3c48069ba0d7f814d1e81d605eb\"\ntemporal_law: \"state\"\n---\n\n2\n",
+        "---\nadditional_parents: [\"k-c7ef8e0357bd9c829b2b8a8e4cc4c64e8686bd5c55d726e9bee47dfd5b910876\",\"k-f409e3fa59a6d17c23f055784aa1d29dc79094df0989eb03d92814ca39b84c4d\"]\ncontent: \"sha256:50f430dcfdcfed5877c26d5d4dc16f1a3d8bd3dd6a47e4f88459cf8674eccd02\"\ncontent_meta: {\"title\":\"Merge\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-e89aedf2ef0397b95aad5e521a71844471f317f005998de02698c881f0a51ea1\"\nkind: \"fact\"\nop_digest: \"sha256:43227ff04fffc0cb0ea67bd8f138a61cb660f658777a87cf96b637f95cd92a1d\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"64646464646464646464646464646464\"\nseal: \"sha256:d36a0e0f4268fd6f12be4a3833e0fcace56d1ebba0f38fb70e6ce6e9b25e2b9d\"\ntemporal_law: \"state\"\n---\n\nM\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-e89aedf2ef0397b95aad5e521a71844471f317f005998de02698c881f0a51ea1"
+      ],
+      "superseded": [
+        "k-c7ef8e0357bd9c829b2b8a8e4cc4c64e8686bd5c55d726e9bee47dfd5b910876",
+        "k-f409e3fa59a6d17c23f055784aa1d29dc79094df0989eb03d92814ca39b84c4d"
+      ],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-060",
+    "category": "entry",
+    "description": "dangling supersedes emits W_DANGLING_REF",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:319f61e520672c7066634129b729e06d2522106ce86eb3083d72b35144667089\"\ncontent_meta: {\"title\":\"Dang1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-58739a3cd17b137b6b87f3624875bb250f10ffc26a963882d4c75d328c44d7f8\"\nkind: \"fact\"\nop_digest: \"sha256:59980044c2d6145398dc318afb550ec6e246b94b01deffdef687b3dadaa1b321\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"65656565656565656565656565656565\"\nseal: \"sha256:9384870bfa5b22718d1092d4b272b77eaa1badd9515faeeb9c53a4c0ca7e1258\"\nsupersedes: \"k-9999999999999999999999999999999999999999999999999999999999999999\"\ntemporal_law: \"state\"\n---\n\nD\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-58739a3cd17b137b6b87f3624875bb250f10ffc26a963882d4c75d328c44d7f8"
+      ],
+      "superseded": [],
+      "contested": [],
+      "warnings": [
+        "W_DANGLING_REF"
+      ]
+    }
+  },
+  {
+    "id": "entry-061",
+    "category": "entry",
+    "description": "dangling entry: evidence_ref emits W_DANGLING_REF",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:58420e403e423fa38629724a43af1d8094ffe6d518873bf6dd75ed81769191ac\"\ncontent_meta: {\"title\":\"Dang2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nevidence_refs: [\"entry:k-9999999999999999999999999999999999999999999999999999999999999999\"]\nformat: \"sula-bio/entry@4\"\nid: \"k-29ca6d2506c3f10851c7808ed7f833efce50087b43d075f76acead7e4ad9db5b\"\nkind: \"fact\"\nop_digest: \"sha256:c518106a4759653d7d05787858485db631234e798e2cc52ee1f2235145aaf971\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"66666666666666666666666666666666\"\nseal: \"sha256:f1debca80590c29d111afb010622b8fce1863068156da0546fd7e987564f33f9\"\ntemporal_law: \"state\"\n---\n\nD\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-29ca6d2506c3f10851c7808ed7f833efce50087b43d075f76acead7e4ad9db5b"
+      ],
+      "superseded": [],
+      "contested": [],
+      "warnings": [
+        "W_DANGLING_REF"
+      ]
+    }
+  },
+  {
+    "id": "entry-062",
+    "category": "entry",
+    "description": "erased entry excluded from active set without dangling ref warning",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:34d20fffdd8bef8c33661171e28446f4ba9bf5674ca3d442d2339105dd42e65d\"\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nerased: true\nformat: \"sula-bio/entry@4\"\nid: \"k-a3a16be2f24ddf96dc2f0c5a1743b882a063fce6bfade2ca19bb2033b1d9d0fb\"\nkind: \"fact\"\nop_digest: \"sha256:f25039a8edb10d067da6309fd8ebacacb256cb6e968c0625d381d7749c50620e\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nseal: \"sha256:ff3964e6b11efa100ecf547d84616c68021bfa186030566848bd09ffa9ff91c4\"\ntemporal_law: \"state\"\n---\n\n[ERASED]\n",
+        "---\ncontent: \"sha256:9eb1aefac9be203a0163ab6b20641f6b466ada450ae93e031435c04319726fec\"\ncontent_meta: {\"title\":\"After\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-e3643a6ae343cc72b7b929196c19c8a6723a4e3d7df6f2ed60acd8fec2fe12dd\"\nkind: \"fact\"\nop_digest: \"sha256:1b7f38c4a62d94c532ab4ee3ce2efd6c8bc6b312ce3524b62753b50dec459aae\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"68686868686868686868686868686868\"\nseal: \"sha256:2b774616c70c1f0604565b574e06b7d5da005075eeb8216241b9aab3ed495456\"\nsupersedes: \"k-a3a16be2f24ddf96dc2f0c5a1743b882a063fce6bfade2ca19bb2033b1d9d0fb\"\ntemporal_law: \"state\"\n---\n\nafter\n"
+      ],
+      "tombstones": [
+        {
+          "by": "actor:local",
+          "crit": [],
+          "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+          "erased_at": "2026-12-09T01:00:00Z",
+          "erases": [
+            "k-a3a16be2f24ddf96dc2f0c5a1743b882a063fce6bfade2ca19bb2033b1d9d0fb"
+          ],
+          "format": "sula-bio/erasure@1",
+          "reason_class": "secret_leak",
+          "seal": "sha256:04566a5a6db0ce5b1ffaa85bd572b3b951c1df0667ed8186693bec9f4c8d38ce"
+        }
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-e3643a6ae343cc72b7b929196c19c8a6723a4e3d7df6f2ed60acd8fec2fe12dd"
+      ],
+      "superseded": [],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "entry-063",
+    "category": "entry",
+    "description": "entry with unescaped UTF-8 U+2028 and U+2029 in title and body verifies identically",
+    "input": {
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "raw": "---\ncontent: \"sha256:ff2950f9bd6f18449d2699602afc040ccc9fc93a64f28608d79159d5f915d504\"\ncontent_meta: {\"title\":\"Unicode Line Separators\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-0f8baf0d752f1eeec773fd247e410889bd4e95fb26e37d39b3645f7b55a3204c\"\nkind: \"fact\"\nop_digest: \"sha256:7165cae689d089a2e961cca5e95aaf4ec976c4ad0b01ed20dcbe76cd93840982\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"77777777777777777777777777777777\"\nseal: \"sha256:7061bbe5034f5b61d4b131ff7156368cbd17cdd7ace8bfcc030bdcd148e36545\"\ntemporal_law: \"state\"\n---\n\nBody with U+2028 and U+2029.\n"
+    },
+    "expect": {
+      "id": "k-0f8baf0d752f1eeec773fd247e410889bd4e95fb26e37d39b3645f7b55a3204c",
+      "seal": "sha256:7061bbe5034f5b61d4b131ff7156368cbd17cdd7ace8bfcc030bdcd148e36545",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-064",
+    "category": "entry",
+    "description": "non-array crit string rejected with E_CORRUPT_ENTRY",
+    "input": {
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "raw": "---\ncontent: \"sha256:8a2e9eeac5cf994433fc57c10ed2233a0c203d4768fa455bc7037cdee24560dd\"\ncontent_meta: {\"title\":\"NonArrayCrit\"}\ncrit: \"\"\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-15f20a813fa2bd72c3bf4a211915b8ce0b2a1ff0bf93fba5839b907c516ed9ab\"\nkind: \"fact\"\nop_digest: \"sha256:929dbb10a90620e9ae552f39274b7b23ae77757fc4536d3681a84ed99011faa1\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"78787878787878787878787878787878\"\nseal: \"sha256:d15a9419a9d97622958ca7fc942c3f6b6ea1fb0f1ceeebc87d932f3afe97e067\"\ntemporal_law: \"state\"\n---\n\nBody\n"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "entry-065",
+    "category": "entry",
+    "description": "unsigned told:human✓ provenance without sig/signer rejected with E_BAD_SIGNATURE",
+    "input": {
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "raw": "---\ncontent: \"sha256:8f44368643ac1ce479ae2bf0c5673712a0b0e69fe828bb2cffc7784ffdc4e6e8\"\ncontent_meta: {\"title\":\"UnsignedCheck\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-9412bf06f53885d40abd81a110de8144ae4226857d6c4e8630afd69afbefb3e1\"\nkind: \"fact\"\nop_digest: \"sha256:5aa03dc6dcf02b844d977bcc3345edf38cf7171d489b59cfd7e3e3ead5ede589\"\nprovenance: \"told:human✓\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"79797979797979797979797979797979\"\nseal: \"sha256:02d6a48a2221aac41f5e30ecca1186ba978e74a13d570e2cdc3210ea935cd7a7\"\ntemporal_law: \"state\"\n---\n\nBody\n"
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  },
+  {
+    "id": "entry-066",
+    "category": "entry",
+    "description": "resolution entry supersedes and clears contested grain-law entries",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:ebfb54bf743385281c90bb2274c3560d69e56995d78ee6ec1acee8cb7d4bc9bd\"\ncontent_meta: {\"title\":\"Grain 1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-ca75ea529d16ddb954a58660fc8ee847136f58c75a8e952d2e97512881216953\"\nkind: \"ethos\"\nop_digest: \"sha256:38f89223da5df1ace6c6caa8a7d246697491a85cfe132c7349036e5114f5e34c\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\"\nseal: \"sha256:d44e6e57f5e6fbbea164ad400dc12722ad3bf082b0a209fee583ff603f6943fb\"\ntemporal_law: \"grain\"\n---\n\nEthos A\n",
+        "---\nconflicts_with: [\"k-ca75ea529d16ddb954a58660fc8ee847136f58c75a8e952d2e97512881216953\"]\ncontent: \"sha256:380a806e9c6d2a83ce7593ad862795785fe260c29c5beb8091aef06942c53f45\"\ncontent_meta: {\"title\":\"Grain 2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-b259d7f8fbff31f43c38908c42cb1535dd0ea0da74008d5e5dfb8eed69a09b83\"\nkind: \"ethos\"\nop_digest: \"sha256:39b9ada551504310d8b58b60fb6e990c5a54ac9d646052c58bc11f472e955a32\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b\"\nseal: \"sha256:fcd79a44f2af357d6e8b37cfad1497478db78eba3d4675864c146c0acb799da4\"\ntemporal_law: \"grain\"\n---\n\nEthos B\n",
+        "---\ncontent: \"sha256:2a84006808292dbcf0be6f54a9d2e35b9d98192ac26a48fd15e2fc7367d2def9\"\ncontent_meta: {\"title\":\"Resolved Grain\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-5b2c40e082f2d42fe4564b8df1cd9b871745265f489ad497ad9b6bcdf2b2b49f\"\nkind: \"resolution\"\nop_digest: \"sha256:a4e82fc1e2795df925bbaab506c4984b0bc4bbee850e58fb9a6cd3416fa5e56a\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nresolves: [\"k-b259d7f8fbff31f43c38908c42cb1535dd0ea0da74008d5e5dfb8eed69a09b83\",\"k-ca75ea529d16ddb954a58660fc8ee847136f58c75a8e952d2e97512881216953\"]\nsalt: \"7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c\"\nseal: \"sha256:b5e2a8cd3300ca2c09d2b41620a4b2591480cf96193be97cc437ae214e7326af\"\ntemporal_law: \"grain\"\n---\n\nUnified Ethos\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-5b2c40e082f2d42fe4564b8df1cd9b871745265f489ad497ad9b6bcdf2b2b49f"
+      ],
+      "superseded": [
+        "k-b259d7f8fbff31f43c38908c42cb1535dd0ea0da74008d5e5dfb8eed69a09b83",
+        "k-ca75ea529d16ddb954a58660fc8ee847136f58c75a8e952d2e97512881216953"
+      ],
+      "contested": [],
+      "warnings": []
+    }
+  }
+]

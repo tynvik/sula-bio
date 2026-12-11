@@ -1,0 +1,6 @@
+# Exclude Sula Bio ledger shards from standard code search tools (rg, fd)
+entries/
+laws/
+signals/
+erasures/
+proposals/

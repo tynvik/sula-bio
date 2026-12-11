@@ -1,0 +1,912 @@
+package bio
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	// splatMaxHops bounds damped graph diffusion depth (1 = direct hit, 2..3 = multi-hop).
+	splatMaxHops = 3
+	// splatDamping is the per-hop energy attenuation factor alpha.
+	splatDamping = 0.62
+	// splatChannelEpsilon is the minimum per-channel energy required to count as
+	// an independent converging wavefront channel.
+	splatChannelEpsilon = 1.5
+	// splatMinPropagateEnergy prunes negligible wave tails early.
+	splatMinPropagateEnergy = 1.2
+	// splatSuperpositionStep is the per-extra-channel coherent wave boost (0.20).
+	splatSuperpositionStep = 0.20
+	// splatSuperpositionMaxExtra caps coherent wave boost at 1 + 0.20*3 = 1.60x.
+	splatSuperpositionMaxExtra = 3
+)
+
+// HubPenalty computes inverse-degree hub attenuation:
+//
+//	1 / (log2(2 + d) * sqrt(1 + 0.5 * d))
+//
+// Rare high-signal anchors transmit strongly across hops while high-degree
+// generic hubs (e.g. a topic with 50 unrelated records) are strongly suppressed.
+func HubPenalty(degree int) float64 {
+	if degree < 1 {
+		degree = 1
+	}
+	d := float64(degree)
+	return 1.0 / (math.Log2(2.0+d) * math.Sqrt(1.0+0.5*d))
+}
+
+var hubPenaltyRef2 = HubPenalty(2)
+
+// NormalizedHubFactor scales HubPenalty(degree) relative to a degree-2 bridge
+// so a 2-node precise anchor passes at 1.0 while a 50-node hub drops to ~0.097.
+func NormalizedHubFactor(degree int) float64 {
+	if degree <= 2 {
+		return 1.0
+	}
+	return min(1.0, HubPenalty(degree)/hubPenaltyRef2)
+}
+
+// directAnchorHubScale scales direct cue-to-anchor injection weights to prevent
+// high-degree generic topics or ubiquitous filenames from acting as black holes
+// while preserving direct lookups on specific symbols/files/errors/terms even
+// in 50k+ turn ledgers where active concepts recur across dozens of sessions.
+func directAnchorHubScale(anchor string, degree int) float64 {
+	if degree <= 2 {
+		return 1.0
+	}
+	if strings.HasPrefix(anchor, "topic:") || strings.HasPrefix(anchor, "tag:") {
+		return NormalizedHubFactor(degree)
+	}
+	if pval, ok := strings.CutPrefix(anchor, "path:"); ok {
+		lowBase := strings.ToLower(pval)
+		if idx := strings.LastIndex(lowBase, "/"); idx >= 0 {
+			lowBase = lowBase[idx+1:]
+		}
+		if genericFileNames[lowBase] {
+			return NormalizedHubFactor(degree)
+		}
+	}
+	if strings.HasPrefix(anchor, "term:") {
+		if degree <= 4 {
+			return 1.0
+		}
+		if degree <= 200 {
+			// Strictly decreasing IDF curve across 5..200 so rarer concepts
+			// (e.g. deg=48) consistently outrank broader ones (e.g. deg=93).
+			return 0.50 + 0.50*math.Sqrt(NormalizedHubFactor(degree))
+		}
+		if degree <= 650 {
+			return 0.36 + 0.20*math.Sqrt(NormalizedHubFactor(degree))
+		}
+		// Ultra-high-degree generic hub (>650 nodes): allow true inverse-degree
+		// attenuation so corpus-wide black holes fall below MinAssociationScore.
+		return min(0.36, NormalizedHubFactor(degree)*6.0)
+	}
+	if strings.HasPrefix(anchor, "error:") || strings.HasPrefix(anchor, "path:") {
+		if degree <= 4 {
+			return 1.0
+		}
+		if degree <= 200 {
+			return max(0.75, math.Sqrt(NormalizedHubFactor(degree)))
+		}
+		return max(0.50, math.Sqrt(NormalizedHubFactor(degree)))
+	}
+	// Specific symbol: and subject: anchors explicitly queried by the caller.
+	if degree <= 4 {
+		return 1.0
+	}
+	if degree <= 200 {
+		return 0.62 + 0.38*math.Sqrt(NormalizedHubFactor(degree))
+	}
+	if degree <= 650 {
+		return 0.40 + 0.25*math.Sqrt(NormalizedHubFactor(degree))
+	}
+	// Corpus-wide ultra-high-degree generic symbols (e.g. macOS at deg>=1000)
+	// smoothly attenuate below MinAssociationScore so hub noise stays quiet.
+	return min(0.40, NormalizedHubFactor(degree)*6.0)
+}
+
+type splatEdgeKind uint8
+
+const (
+	edgeCausalSource splatEdgeKind = iota + 1
+	edgeCausalEvidence
+	edgeCausalSupersedes
+	edgeCausalConflict
+	edgeSessionAdjacent
+)
+
+type splatDirectEdge struct {
+	to    int32
+	kind  splatEdgeKind
+	label string
+}
+
+type splatNodeMeta struct {
+	kind        uint8 // NodeKindLaw | NodeKindEntry | NodeKindSession
+	entryKind   string
+	temporalLaw string
+	superseded  bool
+	canRelay    bool
+	timestamp   time.Time
+	label       string
+}
+
+type sessionNodeSpan struct {
+	startID int32
+	count   int
+}
+
+type splatGraph struct {
+	idx            WorldIndex
+	nodes          []splatNodeMeta
+	curatedID      map[string]int32 // "law:..." or "entry:..." -> nodeID
+	sessionSpans   map[string]sessionNodeSpan
+	extraSessionID map[string]int32
+	direct         map[int32][]splatDirectEdge
+}
+
+type splatSeed struct {
+	channelKey string
+	nodeID     int32
+	energy     float64
+	cueRaw     string
+	rootAnchor string
+	isLexical  bool
+}
+
+type splatChannelHit struct {
+	channelKey string
+	energy     float64
+	hop        int
+	path       string
+	cueRaw     string
+	rootAnchor string
+	isLexical  bool
+}
+
+type splatFieldEntry struct {
+	nodeID         int32
+	ref            string
+	kind           string // "law" | "entry" | "session"
+	id             string
+	directEnergy   float64
+	diffusedEnergy float64
+	totalEnergy    float64
+	hop            int
+	channels       int
+	viaPaths       []string
+	viaTags        []string
+	matchedAnchors []string
+	matchedCues    []string
+	causalLinks    int
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= maxRunes-1 {
+			b.WriteRune('…')
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
+}
+
+func formatNodeLabel(kind, id, title string) string {
+	switch kind {
+	case "law":
+		return id
+	case "entry":
+		short := id[:min(len(id), 12)]
+		t := truncateRunes(title, 28)
+		if t != "" {
+			return fmt.Sprintf("%s(%s)", short, t)
+		}
+		return short
+	case "session":
+		return id
+	default:
+		return id
+	}
+}
+
+func parseTimestampUTC(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC()
+	}
+	return time.Time{}
+}
+
+// freshnessWeight applies gentle time decay (floor 0.88, 180-day decay scale)
+// to decision/fact nodes while keeping laws strictly decay-free.
+func freshnessWeight(ts, now time.Time) float64 {
+	if ts.IsZero() || now.IsZero() {
+		return 1.0
+	}
+	ageDays := now.Sub(ts).Hours() / 24.0
+	if ageDays <= 0 {
+		return 1.0
+	}
+	return 0.88 + 0.12*math.Exp(-ageDays/180.0)
+}
+
+func isBroadAnchor(anchor string) bool {
+	return strings.HasPrefix(anchor, "topic:") || strings.HasPrefix(anchor, "tag:")
+}
+
+func isTermAnchor(anchor string) bool {
+	return strings.HasPrefix(anchor, "term:")
+}
+
+// anchorConductivity returns the anisotropic kernel conductivity Sigma_kind
+// when node src radiates across the given anchor type.
+func anchorConductivity(src *splatNodeMeta, anchor string, now time.Time) float64 {
+	if !src.canRelay {
+		return 0.0
+	}
+	broad := isBroadAnchor(anchor)
+	term := isTermAnchor(anchor)
+	var base float64
+	switch src.kind {
+	case NodeKindLaw:
+		if broad {
+			base = 0.45
+		} else if term {
+			base = 0.84
+		} else {
+			base = 0.92
+		}
+	case NodeKindSession:
+		if broad {
+			base = 0.15
+		} else if term {
+			base = 0.62
+		} else {
+			base = 0.70
+		}
+	case NodeKindEntry:
+		switch src.entryKind {
+		case "observation":
+			return 0.0
+		case "incident", "correction", "boundary":
+			if broad {
+				base = 0.20
+			} else if term {
+				base = 0.78
+			} else {
+				base = 0.85
+			}
+		case "ethos":
+			// Long-axis constant core: strictly decay-free like standing laws.
+			if broad {
+				base = 0.40
+			} else if term {
+				base = 0.82
+			} else {
+				base = 0.88
+			}
+		case "impression", "reflection", "question":
+			if broad {
+				base = 0.28
+			} else if term {
+				base = 0.76
+			} else {
+				base = 0.72
+			}
+		default: // decision, fact, resolution, annotation, ...
+			if broad {
+				base = 0.25
+			} else if term {
+				base = 0.72 * freshnessWeight(src.timestamp, now)
+			} else {
+				base = 0.75 * freshnessWeight(src.timestamp, now)
+			}
+		}
+		if src.superseded {
+			base *= 0.55
+		}
+	}
+	return base
+}
+
+// directEdgeConductivity returns the anisotropic kernel conductivity Sigma_kind
+// along a direct causal/relational edge between two memory nodes.
+func directEdgeConductivity(src *splatNodeMeta, kind splatEdgeKind, now time.Time) float64 {
+	if !src.canRelay {
+		return 0.0
+	}
+	if kind == edgeCausalSupersedes {
+		if src.superseded {
+			return 0.90
+		}
+		if src.entryKind == "incident" || src.entryKind == "correction" || src.entryKind == "boundary" {
+			return 0.85
+		}
+		return 0.75
+	}
+	switch src.kind {
+	case NodeKindLaw:
+		return 0.92
+	case NodeKindSession:
+		switch kind {
+		case edgeCausalEvidence, edgeCausalSource:
+			return 0.88
+		case edgeSessionAdjacent:
+			return 0.50
+		default:
+			return 0.70
+		}
+	case NodeKindEntry:
+		if src.entryKind == "observation" {
+			return 0.0
+		}
+		var base float64
+		switch src.entryKind {
+		case "incident", "correction", "boundary":
+			base = 0.85
+		case "ethos":
+			base = 0.88
+		case "impression", "reflection", "question":
+			base = 0.76
+		default:
+			base = 0.75 * freshnessWeight(src.timestamp, now)
+		}
+		if src.superseded {
+			base *= 0.65
+		}
+		return base
+	}
+	return 0.0
+}
+
+func nodeKindString(k uint8) string {
+	switch k {
+	case NodeKindLaw:
+		return "law"
+	case NodeKindEntry:
+		return "entry"
+	default:
+		return "session"
+	}
+}
+
+func (g *splatGraph) nodeLabel(nid int32) string {
+	lbl := g.nodes[nid].label
+	if lbl != "" {
+		return lbl
+	}
+	return g.idx.Nodes[nid].Ref
+}
+
+func (g *splatGraph) lookupNodeID(ref string) (int32, bool) {
+	if id, ok := g.curatedID[ref]; ok {
+		return id, true
+	}
+	if sr, ok := ParseSessionRef(ref); ok && sr.StartTurn > 0 {
+		if sp, exists := g.sessionSpans[sr.SessionID]; exists && sr.StartTurn <= sp.count {
+			cand := sp.startID + int32(sr.StartTurn-1)
+			if int(cand) < len(g.idx.Nodes) && g.idx.Nodes[cand].Ref == ref {
+				return cand, true
+			}
+		}
+	}
+	if g.extraSessionID != nil {
+		if id, ok := g.extraSessionID[ref]; ok {
+			return id, true
+		}
+	}
+	return -1, false
+}
+
+func buildSplatGraph(
+	idx WorldIndex,
+	entries []EntryV3,
+	superseded map[string]bool,
+	laws LawLedger,
+	redactFn func(string) string,
+) *splatGraph {
+	entryByID := make(map[string]EntryV3, len(entries))
+	for _, e := range entries {
+		entryByID[e.ID] = e
+	}
+	lawByID := make(map[string]StandingLaw, len(laws.Rules))
+	for _, r := range laws.Rules {
+		lawByID[r.ID] = r
+	}
+
+	g := &splatGraph{
+		idx:          idx,
+		nodes:        make([]splatNodeMeta, len(idx.Nodes)),
+		curatedID:    make(map[string]int32, len(entries)+len(laws.Rules)),
+		sessionSpans: make(map[string]sessionNodeSpan, idx.Stats.IndexedSessions+1),
+		direct:       map[int32][]splatDirectEdge{},
+	}
+
+	// Single linear pass over compact interned Nodes — zero per-session heap allocs.
+	for i, n := range idx.Nodes {
+		nid := int32(i)
+		switch n.Kind {
+		case NodeKindLaw:
+			r, ok := lawByID[n.Ref]
+			if !ok {
+				continue
+			}
+			g.curatedID["law:"+n.Ref] = nid
+			g.nodes[nid] = splatNodeMeta{
+				kind:      NodeKindLaw,
+				canRelay:  true,
+				timestamp: parseTimestampUTC(r.UpdatedAt),
+				label:     formatNodeLabel("law", r.ID, ""),
+			}
+		case NodeKindEntry:
+			e, ok := entryByID[n.Ref]
+			if !ok {
+				continue
+			}
+			ts := e.EventTime.Time
+			if ts == "" {
+				ts = e.RecordedAt
+			}
+			title := e.Title
+			if redactFn != nil {
+				title = redactFn(title)
+			}
+			g.curatedID["entry:"+n.Ref] = nid
+			g.nodes[nid] = splatNodeMeta{
+				kind:        NodeKindEntry,
+				entryKind:   e.Kind,
+				temporalLaw: e.EffectiveTemporalLaw(),
+				superseded:  superseded[e.ID],
+				canRelay:    e.Kind != "observation",
+				timestamp:   parseTimestampUTC(ts),
+				label:       formatNodeLabel("entry", e.ID, title),
+			}
+		case NodeKindSession:
+			g.nodes[nid] = splatNodeMeta{
+				kind:     NodeKindSession,
+				canRelay: true,
+			}
+			// Track contiguous turn spans per session for O(1) lookup & turn±1 traversal.
+			if sr, ok := ParseSessionRef(n.Ref); ok && sr.StartTurn > 0 {
+				sp, exists := g.sessionSpans[sr.SessionID]
+				if !exists && sr.StartTurn == 1 {
+					g.sessionSpans[sr.SessionID] = sessionNodeSpan{startID: nid, count: 1}
+				} else if exists && sr.StartTurn == sp.count+1 && nid == sp.startID+int32(sp.count) {
+					sp.count++
+					g.sessionSpans[sr.SessionID] = sp
+				} else {
+					if g.extraSessionID == nil {
+						g.extraSessionID = map[string]int32{}
+					}
+					g.extraSessionID[n.Ref] = nid
+				}
+			}
+		}
+	}
+
+	// Wire direct causal edges from laws and entries only (~1,000 items max).
+	for _, r := range laws.Rules {
+		lID, ok := g.curatedID["law:"+r.ID]
+		if !ok {
+			continue
+		}
+		for _, sref := range r.SourceRefs {
+			if eid, ok := strings.CutPrefix(sref, "entry:"); ok {
+				if eID, exists := g.curatedID["entry:"+eid]; exists {
+					g.addDirectEdge(lID, eID, edgeCausalSource, "source_ref")
+					g.addDirectEdge(eID, lID, edgeCausalSource, "source_ref")
+				}
+			} else if sr, ok := ParseSessionRef(sref); ok {
+				g.wireSessionRefEdges(lID, sr, edgeCausalSource, "source_ref")
+			}
+		}
+	}
+
+	for _, e := range entries {
+		eID, ok := g.curatedID["entry:"+e.ID]
+		if !ok {
+			continue
+		}
+		for _, eref := range e.EvidenceRefs {
+			if eid, ok := strings.CutPrefix(eref, "entry:"); ok {
+				if tID, exists := g.curatedID["entry:"+eid]; exists {
+					g.addDirectEdge(eID, tID, edgeCausalEvidence, "evidence")
+					g.addDirectEdge(tID, eID, edgeCausalEvidence, "evidence")
+				}
+			} else if sr, ok := ParseSessionRef(eref); ok {
+				g.wireSessionRefEdges(eID, sr, edgeCausalEvidence, "evidence")
+			}
+		}
+		for _, p := range e.parents() {
+			if pID, exists := g.curatedID["entry:"+p]; exists {
+				g.addDirectEdge(eID, pID, edgeCausalSupersedes, "supersedes")
+				g.addDirectEdge(pID, eID, edgeCausalSupersedes, "superseded_by")
+			}
+		}
+		for _, c := range e.ConflictsWith {
+			if cID, exists := g.curatedID["entry:"+c]; exists {
+				g.addDirectEdge(eID, cID, edgeCausalConflict, "conflicts")
+				g.addDirectEdge(cID, eID, edgeCausalConflict, "conflicts")
+			}
+		}
+	}
+
+	for nid := range g.direct {
+		edges := g.direct[nid]
+		if len(edges) > 1 {
+			slices.SortFunc(edges, func(a, b splatDirectEdge) int {
+				if a.to != b.to {
+					return int(a.to - b.to)
+				}
+				return int(a.kind) - int(b.kind)
+			})
+			g.direct[nid] = edges
+		}
+	}
+
+	return g
+}
+
+func (g *splatGraph) addDirectEdge(from, to int32, kind splatEdgeKind, label string) {
+	if from == to {
+		return
+	}
+	for _, existing := range g.direct[from] {
+		if existing.to == to && existing.kind == kind {
+			return
+		}
+	}
+	g.direct[from] = append(g.direct[from], splatDirectEdge{to: to, kind: kind, label: label})
+}
+
+func (g *splatGraph) wireSessionRefEdges(nodeID int32, sr SessionRef, kind splatEdgeKind, label string) {
+	if sr.StartTurn > 0 {
+		limit := min(sr.EndTurn, sr.StartTurn+2)
+		for seq := sr.StartTurn; seq <= limit; seq++ {
+			tRef := formatSessionTurnRef(sr.SessionID, seq)
+			if tID, exists := g.lookupNodeID(tRef); exists {
+				g.addDirectEdge(nodeID, tID, kind, label)
+				g.addDirectEdge(tID, nodeID, kind, label)
+			}
+		}
+		return
+	}
+	if sp, exists := g.sessionSpans[sr.SessionID]; exists {
+		limit := min(sp.count, 2)
+		for i := 0; i < limit; i++ {
+			tID := sp.startID + int32(i)
+			g.addDirectEdge(nodeID, tID, kind, label)
+			g.addDirectEdge(tID, nodeID, kind, label)
+		}
+	}
+}
+
+// adjacentSessionTurns yields turn±1 neighbors of a session node on demand
+// without pre-materializing 100k+ edges across 50k session turns.
+func (g *splatGraph) adjacentSessionTurns(nid int32) [2]int32 {
+	out := [2]int32{-1, -1}
+	if g.nodes[nid].kind != NodeKindSession {
+		return out
+	}
+	sr, ok := ParseSessionRef(g.idx.Nodes[nid].Ref)
+	if !ok || sr.StartTurn <= 0 {
+		return out
+	}
+	if sr.StartTurn > 1 {
+		if prevID, ok := g.lookupNodeID(formatSessionTurnRef(sr.SessionID, sr.StartTurn-1)); ok {
+			out[0] = prevID
+		}
+	}
+	if nextID, ok := g.lookupNodeID(formatSessionTurnRef(sr.SessionID, sr.StartTurn+1)); ok {
+		out[1] = nextID
+	}
+	return out
+}
+
+// runSplatDiffusion executes anisotropic multi-hop damped diffusion across the
+// compact integer-indexed memory-anchor graph and superimposes independent
+// channel wavefronts.
+func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int32]*splatFieldEntry {
+	if len(seeds) == 0 {
+		return nil
+	}
+
+	byChannel := map[string]map[int32]splatSeed{}
+	for _, sd := range seeds {
+		if sd.energy <= 0 || sd.nodeID < 0 || int(sd.nodeID) >= len(g.nodes) {
+			continue
+		}
+		m, ok := byChannel[sd.channelKey]
+		if !ok {
+			m = map[int32]splatSeed{}
+			byChannel[sd.channelKey] = m
+		}
+		if prev, exists := m[sd.nodeID]; !exists || sd.energy > prev.energy {
+			m[sd.nodeID] = sd
+		}
+	}
+	if len(byChannel) == 0 {
+		return nil
+	}
+
+	channelKeys := make([]string, 0, len(byChannel))
+	for ck := range byChannel {
+		channelKeys = append(channelKeys, ck)
+	}
+	slices.Sort(channelKeys)
+
+	type waveState struct {
+		energy  float64
+		hop     int
+		path    string
+		visited []int32
+	}
+
+	hitsByNode := map[int32][]splatChannelHit{}
+	directByNode := map[int32]float64{}
+	causalLinksByNode := map[int32]int{}
+	anchorsByNode := map[int32]map[string]bool{}
+	cuesByNode := map[int32]map[string]bool{}
+	viaTagsByNode := map[int32]map[string]bool{}
+
+	recordMeta := func(nid int32, cueRaw, anchor, viaTag string, causal bool) {
+		if cueRaw != "" {
+			if cuesByNode[nid] == nil {
+				cuesByNode[nid] = map[string]bool{}
+			}
+			cuesByNode[nid][cueRaw] = true
+		}
+		if anchor != "" {
+			if anchorsByNode[nid] == nil {
+				anchorsByNode[nid] = map[string]bool{}
+			}
+			anchorsByNode[nid][anchor] = true
+		}
+		if viaTag != "" {
+			if viaTagsByNode[nid] == nil {
+				viaTagsByNode[nid] = map[string]bool{}
+			}
+			viaTagsByNode[nid][viaTag] = true
+		}
+		if causal {
+			causalLinksByNode[nid]++
+		}
+	}
+
+	for _, ck := range channelKeys {
+		seedMap := byChannel[ck]
+		best := make(map[int32]waveState, len(seedMap)*4)
+		frontier := make(map[int32]waveState, len(seedMap))
+
+		seedIDs := make([]int32, 0, len(seedMap))
+		for nid := range seedMap {
+			seedIDs = append(seedIDs, nid)
+		}
+		slices.Sort(seedIDs)
+
+		var repSeed splatSeed
+		for _, nid := range seedIDs {
+			sd := seedMap[nid]
+			repSeed = sd
+			cueLabel := truncateRunes(sd.cueRaw, 24)
+			var p string
+			if sd.rootAnchor != "" {
+				p = fmt.Sprintf("cue:%s -[%s]-> %s", cueLabel, sd.rootAnchor, g.nodeLabel(nid))
+				recordMeta(nid, sd.cueRaw, sd.rootAnchor, "anchor:"+sd.rootAnchor, false)
+			} else {
+				p = fmt.Sprintf("cue:%s -> %s", cueLabel, g.nodeLabel(nid))
+				recordMeta(nid, sd.cueRaw, "", "lexical", false)
+			}
+			ws := waveState{
+				energy:  sd.energy,
+				hop:     1,
+				path:    p,
+				visited: []int32{nid},
+			}
+			best[nid] = ws
+			frontier[nid] = ws
+			directByNode[nid] += sd.energy
+		}
+
+		for hop := 2; hop <= splatMaxHops && len(frontier) > 0; hop++ {
+			nextFrontier := map[int32]waveState{}
+			fIDs := make([]int32, 0, len(frontier))
+			for nid := range frontier {
+				fIDs = append(fIDs, nid)
+			}
+			slices.Sort(fIDs)
+
+			for _, uID := range fIDs {
+				uState := frontier[uID]
+				if uState.energy < splatMinPropagateEnergy {
+					continue
+				}
+				uNode := &g.nodes[uID]
+				if !uNode.canRelay {
+					continue
+				}
+
+				// 1. Direct causal / lineage edges.
+				for _, edge := range g.direct[uID] {
+					if slices.Contains(uState.visited, edge.to) {
+						continue
+					}
+					cond := directEdgeConductivity(uNode, edge.kind, now)
+					if cond <= 0 {
+						continue
+					}
+					nextE := uState.energy * splatDamping * cond
+					if nextE < splatMinPropagateEnergy {
+						continue
+					}
+					if prev, exists := best[edge.to]; !exists || nextE > prev.energy {
+						nextPath := uState.path + " -> " + g.nodeLabel(edge.to)
+						vis := append(slices.Clone(uState.visited), edge.to)
+						ws := waveState{energy: nextE, hop: hop, path: nextPath, visited: vis}
+						best[edge.to] = ws
+						nextFrontier[edge.to] = ws
+						recordMeta(edge.to, repSeed.cueRaw, "", "causal:"+edge.label, true)
+					}
+				}
+
+				// 1b. Lazy adjacent turn±1 edges for session nodes.
+				if uNode.kind == NodeKindSession {
+					cond := directEdgeConductivity(uNode, edgeSessionAdjacent, now)
+					nextE := uState.energy * splatDamping * cond
+					if nextE >= splatMinPropagateEnergy {
+						for _, adjID := range g.adjacentSessionTurns(uID) {
+							if adjID < 0 || slices.Contains(uState.visited, adjID) {
+								continue
+							}
+							if prev, exists := best[adjID]; !exists || nextE > prev.energy {
+								nextPath := uState.path + " -> " + g.nodeLabel(adjID)
+								vis := append(slices.Clone(uState.visited), adjID)
+								ws := waveState{energy: nextE, hop: hop, path: nextPath, visited: vis}
+								best[adjID] = ws
+								nextFrontier[adjID] = ws
+								recordMeta(adjID, repSeed.cueRaw, "", "causal:turn±1", true)
+							}
+						}
+					}
+				}
+
+				// 2. Anchor-mediated 2-step bridges (u -> anchor -> v) with O(1) hub pruning.
+				for _, aID := range g.idx.NodeAnchors[uID] {
+					anchor := g.idx.Anchors[aID]
+					cond := anchorConductivity(uNode, anchor, now)
+					if cond <= 0 {
+						continue
+					}
+					members := g.idx.AnchorNodes[aID]
+					hub := NormalizedHubFactor(len(members))
+					nextE := uState.energy * splatDamping * cond * hub
+					if nextE < splatMinPropagateEnergy {
+						continue
+					}
+					for _, vID := range members {
+						if vID == uID || slices.Contains(uState.visited, vID) {
+							continue
+						}
+						if prev, exists := best[vID]; !exists || nextE > prev.energy {
+							nextPath := fmt.Sprintf("%s -[%s]-> %s", uState.path, anchor, g.nodeLabel(vID))
+							vis := append(slices.Clone(uState.visited), vID)
+							ws := waveState{energy: nextE, hop: hop, path: nextPath, visited: vis}
+							best[vID] = ws
+							nextFrontier[vID] = ws
+							recordMeta(vID, repSeed.cueRaw, anchor, "splat:"+anchor, false)
+						}
+					}
+				}
+			}
+
+			frontier = nextFrontier
+		}
+
+		for nid, ws := range best {
+			hitsByNode[nid] = append(hitsByNode[nid], splatChannelHit{
+				channelKey: ck,
+				energy:     ws.energy,
+				hop:        ws.hop,
+				path:       ws.path,
+				cueRaw:     repSeed.cueRaw,
+				rootAnchor: repSeed.rootAnchor,
+				isLexical:  repSeed.isLexical,
+			})
+		}
+	}
+
+	out := make(map[int32]*splatFieldEntry, len(hitsByNode))
+	for nid, hits := range hitsByNode {
+		node := g.idx.Nodes[nid]
+		slices.SortFunc(hits, func(a, b splatChannelHit) int {
+			if a.energy != b.energy {
+				if a.energy > b.energy {
+					return -1
+				}
+				return 1
+			}
+			if a.hop != b.hop {
+				return a.hop - b.hop
+			}
+			return strings.Compare(a.path, b.path)
+		})
+
+		sumEnergy := 0.0
+		sigChannels := 0
+		minSigHop := splatMaxHops + 1
+		minAnyHop := splatMaxHops + 1
+		viaPaths := make([]string, 0, min(3, len(hits)))
+		seenPaths := map[string]bool{}
+
+		for _, h := range hits {
+			sumEnergy += h.energy
+			if h.hop < minAnyHop {
+				minAnyHop = h.hop
+			}
+			if h.energy >= splatChannelEpsilon {
+				sigChannels++
+				if h.hop < minSigHop {
+					minSigHop = h.hop
+				}
+			}
+			if len(viaPaths) < 3 && !seenPaths[h.path] {
+				seenPaths[h.path] = true
+				viaPaths = append(viaPaths, h.path)
+			}
+		}
+
+		hop := minSigHop
+		if hop > splatMaxHops {
+			hop = minAnyHop
+		}
+		channels := sigChannels
+		if channels == 0 && len(hits) > 0 {
+			channels = 1
+		}
+
+		if sigChannels >= 2 {
+			extra := min(sigChannels-1, splatSuperpositionMaxExtra)
+			sumEnergy *= 1.0 + splatSuperpositionStep*float64(extra)
+		}
+
+		directE := directByNode[nid]
+		diffusedE := max(0.0, sumEnergy-directE)
+
+		out[nid] = &splatFieldEntry{
+			nodeID:         nid,
+			ref:            node.CanonicalRef(),
+			kind:           nodeKindString(node.Kind),
+			id:             node.Ref,
+			directEnergy:   directE,
+			diffusedEnergy: diffusedE,
+			totalEnergy:    sumEnergy,
+			hop:            hop,
+			channels:       channels,
+			viaPaths:       viaPaths,
+			viaTags:        sortedSetKeys(viaTagsByNode[nid]),
+			matchedAnchors: sortedSetKeys(anchorsByNode[nid]),
+			matchedCues:    sortedSetKeys(cuesByNode[nid]),
+			causalLinks:    causalLinksByNode[nid],
+		}
+	}
+
+	return out
+}

@@ -1,0 +1,16 @@
+# Sula Vector project memory transcripts stay on this machine
+fragments/*--transcript-*
+__pycache__/
+
+# Go build outputs & local test artifacts
+/bin/
+/dist/
+/sula-bio
+*.test
+*.out
+coverage.txt
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

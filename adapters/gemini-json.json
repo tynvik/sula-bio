@@ -1,0 +1,38 @@
+{
+  "format": "sula-bio/adapter@1",
+  "name": "gemini-json",
+  "client": "gemini",
+  "description": "Declarative descriptor for structured JSON chat session files.",
+  "file_format": "json",
+  "records_pointer": "/messages",
+  "paths": [
+    "~/.gemini/tmp/**/chats/session-*.json"
+  ],
+  "retention_days": 30,
+  "requires": [],
+  "root_fields": {
+    "conversation_id": ["/sessionId", "/session_id", "/id"],
+    "cwd": ["/cwd", "/workspace", "/projectRoot"],
+    "workspace_from": ["/workspace_uris/*", "/workspaceUris/*", "/workspaces/*"],
+    "model": ["/model"],
+    "title": ["/title", "/summary"]
+  },
+  "turn_selector": {
+    "role_map": {
+      "gemini": "assistant",
+      "model": "assistant",
+      "info": "system"
+    }
+  },
+  "fields": {
+    "role": ["/type", "/role"],
+    "content": ["/content", "/parts", "/text"],
+    "ts": ["/timestamp", "/ts"],
+    "model": ["/model"],
+    "cwd": ["/cwd"],
+    "workspace_from": ["/workspace_uris/*", "/workspaceUris/*"],
+    "paths_touched_from": ["/paths_touched/*"],
+    "tool_calls_from": ["/toolCalls/*", "/tool_calls/*"],
+    "turn_id": ["/id"]
+  }
+}

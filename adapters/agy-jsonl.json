@@ -1,0 +1,71 @@
+{
+  "format": "sula-bio/adapter@1",
+  "name": "agy-jsonl",
+  "client": "agy",
+  "description": "Declarative descriptor for multi-workspace IDE agent JSONL transcripts with optional SQLite metadata degradation.",
+  "file_format": "jsonl",
+  "paths": [
+    "~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl",
+    "~/.gemini/antigravity/conversations/**/*.jsonl"
+  ],
+  "retention_days": 30,
+  "requires": ["sqlite3"],
+  "context_selectors": [
+    {
+      "field_exists": ["/workspace_uris", "/workspaceUris", "/workspaces"],
+      "conversation_id": ["/conversation_id", "/conversationId", "/session_id"],
+      "cwd": ["/cwd", "/workspace"],
+      "workspace_from": [
+        "/workspace_uris/*",
+        "/workspaceUris/*",
+        "/workspaces/*",
+        "/metadata/workspace_uris/*"
+      ],
+      "title": ["/title"]
+    }
+  ],
+  "metadata_sidecar": {
+    "relative_paths": ["metadata.json", "../metadata.json", "../../metadata.json"],
+    "conversation_id": ["/conversation_id", "/conversationId", "/id"],
+    "cwd": ["/cwd", "/workspace"],
+    "workspace_from": [
+      "/workspace_uris/*",
+      "/workspaceUris/*",
+      "/workspaces/*",
+      "/metadata/workspace_uris/*"
+    ],
+    "title": ["/title"]
+  },
+  "turn_selector": {
+    "role_map": {
+      "model": "assistant",
+      "agent": "assistant",
+      "human": "user"
+    }
+  },
+  "fields": {
+    "conversation_id": ["/conversation_id", "/conversationId", "/session_id"],
+    "role": ["/role", "/author", "/type"],
+    "content": ["/content_parts", "/content", "/parts", "/text", "/message/content"],
+    "ts": ["/ts", "/timestamp", "/created_at"],
+    "model": ["/model", "/metadata/model"],
+    "cwd": ["/cwd", "/workspace", "/metadata/cwd"],
+    "workspace_from": [
+      "/workspace_uris/*",
+      "/workspaceUris/*",
+      "/workspaces/*",
+      "/metadata/workspace_uris/*",
+      "/metadata/workspaceUris/*"
+    ],
+    "paths_touched_from": [
+      "/paths_touched/*",
+      "/files_touched/*",
+      "/tool_calls/*/args/Path",
+      "/tool_calls/*/args/path",
+      "/tool_calls/*/arguments/path"
+    ],
+    "tool_calls_from": ["/tool_calls/*", "/toolCalls/*"],
+    "turn_id": ["/turn_id", "/id", "/uuid"],
+    "title": ["/title"]
+  }
+}

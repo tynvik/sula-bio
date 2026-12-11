@@ -1,0 +1,291 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/capture"
+	"github.com/tynvik/sula-bio/internal/route"
+	"github.com/tynvik/sula-bio/internal/store"
+)
+
+type repeatFlag []string
+
+func (r *repeatFlag) String() string { return strings.Join(*r, ",") }
+func (r *repeatFlag) Set(v string) error {
+	if strings.TrimSpace(v) != "" {
+		*r = append(*r, v)
+	}
+	return nil
+}
+
+func (c *cli) collectCaptureLedgers() ([]string, []string, string, string, error) {
+	s, err := c.session(route.Full)
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+	// If the caller explicitly targeted an entity (e.g. a readonly peer), verify write access.
+	if c.g.entity != "" || c.g.here || c.g.home != "" {
+		target, err := s.CliWriteTarget(c.g.entity)
+		if err != nil {
+			return nil, nil, "", "", err
+		}
+		h, _, err := s.BindWrite(target)
+		if err != nil {
+			return nil, nil, "", "", err
+		}
+		h.Close()
+	}
+	var ledgers []string
+	for _, e := range s.ListEntities() {
+		if e.Online && e.RootPath != "" && e.Writable {
+			ledgers = append(ledgers, e.RootPath)
+		}
+	}
+	var workspaces []string
+	if wd, wdErr := os.Getwd(); wdErr == nil && wd != "" {
+		workspaces = append(workspaces, wd)
+	}
+	opts := s.Options()
+	return ledgers, workspaces, opts.UserHome, opts.UserConfig, nil
+}
+
+func collectLedgerTrustPaths(ledgers []string, userHome, cfgDir, dataDir string) []string {
+	var trustPaths []string
+	seen := make(map[string]bool)
+	for _, lp := range ledgers {
+		h, err := store.OpenHomeWithOptions(lp, store.OpenHomeOptions{
+			ForWrite:      false,
+			UserHome:      userHome,
+			HostConfigDir: cfgDir,
+			HostDataDir:   dataDir,
+		})
+		if err != nil {
+			continue
+		}
+		priv := h.PrivatePath()
+		h.Close()
+		if priv == "" {
+			continue
+		}
+		tp := filepath.Join(priv, "trust.json")
+		if seen[tp] {
+			continue
+		}
+		if st, err := os.Lstat(tp); err == nil && st.Mode().IsRegular() && st.Mode()&os.ModeSymlink == 0 {
+			seen[tp] = true
+			trustPaths = append(trustPaths, tp)
+		}
+	}
+	return trustPaths
+}
+
+func (c *cli) cmdHarvest(args []string) (any, error) {
+	fs := c.flags("harvest")
+	dryRun := fs.Bool("dry-run", false, "preview captured and projected turns without writing")
+	dueOnly := fs.Bool("due", false, "skip adapter files unchanged since last cursor (for OS timers)")
+	backfill := fs.Bool("backfill", false, "re-scan adapter files from byte 0 (idempotent)")
+	source := fs.String("source", "all", "all or declarative adapter/client name")
+	useStdin := fs.Bool("stdin", false, "read turn@1 JSON/JSONL or OTLP-JSON stream from stdin")
+	dataDir := fs.String("data-dir", "", "override $SULA_BIO_DATA host spool root")
+	configDir := fs.String("config-dir", "", "override $SULA_BIO_CONFIG directory")
+	if err := c.parse(fs, args); err != nil {
+		return nil, err
+	}
+	ledgers, workspaces, userHome, userConfig, err := c.collectCaptureLedgers()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := c.timeoutCtx()
+	defer cancel()
+
+	cfgDir := strings.TrimSpace(*configDir)
+	if cfgDir == "" {
+		cfgDir = strings.TrimSpace(os.Getenv("SULA_BIO_CONFIG"))
+	}
+	dDir := strings.TrimSpace(*dataDir)
+	if dDir == "" {
+		dDir = strings.TrimSpace(os.Getenv("SULA_BIO_DATA"))
+	}
+	hOpts := capture.HarvestOptions{
+		UserHome:       userHome,
+		UserConfig:     userConfig,
+		HostConfigDir:  cfgDir,
+		HostDataDir:    dDir,
+		Source:         *source,
+		DueOnly:        *dueOnly,
+		Backfill:       *backfill,
+		DryRun:         *dryRun,
+		ExtraLedgers:   ledgers,
+		ExtraWorkspace: workspaces,
+		ExtraTrust:     collectLedgerTrustPaths(ledgers, userHome, cfgDir, dDir),
+	}
+
+	var rep capture.HarvestReport
+	if *useStdin {
+		rep, err = capture.IngestStream(ctx, c.svc, c.stdin, hOpts)
+	} else {
+		rep, err = capture.Harvest(ctx, c.svc, hOpts)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return humanText{formatHarvestReport(rep), rep}, nil
+}
+
+func formatHarvestReport(rep capture.HarvestReport) string {
+	var b strings.Builder
+	mode := "harvested"
+	if rep.DryRun {
+		mode = "dry-run"
+	}
+	fmt.Fprintf(&b, "%s (%s, status=%s): %d appended, %d replayed, %d redactions (files: %d scanned, %d matched, %d skipped, unattributed=%d, tenant_conflicts=%d)\n",
+		mode, rep.Source, rep.Status, rep.TurnsAppended, rep.TurnsReplayed, rep.Redactions,
+		rep.FilesScanned, rep.FilesMatched, rep.FilesSkipped, rep.Attribution.Unattributed, rep.Attribution.TenantConflicts)
+	if len(rep.Sessions) > 0 {
+		fmt.Fprintf(&b, "sessions: %s\n", strings.Join(rep.Sessions, ", "))
+	}
+	for _, n := range rep.TrustNotices {
+		fmt.Fprintf(&b, "notice: %s: %s\n", n.Code, n.Message)
+	}
+	return b.String()
+}
+
+func (c *cli) cmdWorld(args []string) (any, error) {
+	fs := c.flags("world")
+	topic := fs.String("topic", "", "filter active claims and laws by topic")
+	subject := fs.String("subject", "", "filter active claims by subject_key or anchor")
+	layer := fs.String("layer", "", "all|state|grain")
+	scope := fs.String("scope", "", "scope filter (self|ops|project:<slug>)")
+	model := fs.String("model", "", "model substring filter")
+	role := fs.String("role", "", "actor role filter")
+	budget := fs.Int("budget", 0, "byte budget for rendered output (default 4096)")
+	cursor := fs.String("cursor", "", "opaque pagination cursor from truncated world output")
+	if err := c.parse(fs, args); err != nil {
+		return nil, err
+	}
+	a := map[string]any{}
+	if *topic != "" {
+		a["topic"] = *topic
+	}
+	if *subject != "" {
+		a["subject"] = *subject
+	}
+	if *layer != "" {
+		a["layer"] = *layer
+	}
+	if *scope != "" {
+		a["scope"] = *scope
+	}
+	if *model != "" {
+		a["model"] = *model
+	}
+	if *role != "" {
+		a["role"] = *role
+	}
+	if *budget > 0 {
+		a["budget_bytes"] = *budget
+	}
+	if *cursor != "" {
+		a["cursor"] = *cursor
+	}
+	a["format"] = "json"
+	out, err := c.call(route.Full, "bio_world", a)
+	if err != nil {
+		return nil, err
+	}
+	snap := out.(bio.WorldSnapshot)
+	return humanText{snap.Text, snap}, nil
+}
+
+func (c *cli) cmdAssociate(args []string) (any, error) {
+	fs := c.flags("associate")
+	var cueFlags repeatFlag
+	var expandFlags repeatFlag
+	fs.Var(&cueFlags, "cue", "file path, error code, symbol, or topic cue (repeatable)")
+	fs.Var(&expandFlags, "expand", "additional bilingual/synonym query expansion term (repeatable)")
+	layer := fs.String("layer", "", "all|state|grain")
+	scope := fs.String("scope", "", "scope filter (self|ops|project:<slug>)")
+	model := fs.String("model", "", "model substring filter")
+	role := fs.String("role", "", "actor role filter")
+	limit := fs.Int("limit", bio.DefaultAssocLimit, "maximum associations (1..20)")
+	budget := fs.Int("budget", bio.DefaultAssocBudget, "byte budget (256..16384)")
+	if err := c.parseFlags(fs, args, true); err != nil {
+		return nil, err
+	}
+	cues := append(slices.Clone([]string(cueFlags)), fs.Args()...)
+	if len(cues) == 0 {
+		return nil, usage("usage: sula-bio associate <cue...> [--cue C]... [--expand E]... [--layer L] [--scope S] [--limit N] [--budget B]")
+	}
+	a := map[string]any{
+		"cues":              cues,
+		"limit":             *limit,
+		"budget_bytes":      *budget,
+		"include_low_trust": true,
+	}
+	if len(expandFlags) > 0 {
+		a["expand"] = []string(expandFlags)
+	}
+	if *layer != "" {
+		a["layer"] = *layer
+	}
+	if *scope != "" {
+		a["scope"] = *scope
+	}
+	if *model != "" {
+		a["model"] = *model
+	}
+	if *role != "" {
+		a["role"] = *role
+	}
+	out, err := c.call(route.Full, "bio_associate", a)
+	if err != nil {
+		return nil, err
+	}
+	res := out.(bio.AssociateResult)
+	return humanText{res.Text, res}, nil
+}
+
+func (c *cli) cmdIndex(args []string) (any, error) {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		if args[0] == "help" && len(args) > 1 {
+			return c.cmdIndex(append(slices.Clone(args[1:]), "--help"))
+		}
+		return c.printGroupHelp("Usage: sula-bio index rebuild [--entity H]\n\nSubcommands:\n  rebuild  deterministically rebuild <local>/world_index.json from plain-text truth\n")
+	}
+	if len(args) == 0 || args[0] != "rebuild" {
+		return nil, usage("usage: sula-bio index rebuild [--entity H]")
+	}
+	fs := c.flags("index rebuild")
+	if err := c.parse(fs, args[1:]); err != nil {
+		return nil, err
+	}
+	h, bound, _, err := c.bindRead()
+	if err != nil {
+		return nil, err
+	}
+	defer h.Close()
+	if bound.RoleKind == "peer" && !bound.Writable {
+		return nil, &bio.Error{Code: "E_PEER_READONLY", Message: "peer is mounted read-only; index rebuild forbidden"}
+	}
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return nil, err
+	}
+	if err := bio.CheckFormatWrite(cfg.FormatAccess); err != nil {
+		return nil, err
+	}
+	idx, err := c.svc.RebuildWorldIndex(h, cfg)
+	if err != nil {
+		return nil, err
+	}
+	st := idx.Stats
+	text := fmt.Sprintf("rebuilt index %s: %d anchors (paths=%d errors=%d symbols=%d terms=%d subjects=%d topics=%d tags=%d) from %d entries, %d laws, %d sessions (%d turns)\n",
+		idx.IndexVersion, st.TotalAnchors, st.PathAnchors, st.ErrorAnchors, st.SymbolAnchors, st.TermAnchors, st.SubjectAnchors, st.TopicAnchors, st.TagAnchors,
+		st.IndexedEntries, st.IndexedLaws, st.IndexedSessions, st.IndexedTurns)
+	return humanText{text, idx}, nil
+}

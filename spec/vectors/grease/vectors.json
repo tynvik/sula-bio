@@ -1,0 +1,373 @@
+[
+  {
+    "id": "grease-001",
+    "category": "grease",
+    "description": "x-grease string in envelope",
+    "input": {
+      "raw": "---\ncontent: \"sha256:e638f21ba4f40950d189f6c17637270b579f1e0852d1e86eca4e518be495754e\"\ncontent_meta: {\"title\":\"G1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-b4c72582d4a41e753fc352c592e9563ef18568577597166b21a33340c4f1545d\"\nkind: \"fact\"\nop_digest: \"sha256:459eaf93dd1f33d6c7b1bfbc9124a71e7c30b037c69e2e8d1be8109b36e8a15d\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a0000000000000000000000000000001\"\nseal: \"sha256:7910f468170cf618eeb62e0d25df742bde80b78e83b5f2ca24ba2fb3d87ff119\"\ntemporal_law: \"state\"\nx-grease-str: \"hello\"\n---\n\nBody grease-001\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-b4c72582d4a41e753fc352c592e9563ef18568577597166b21a33340c4f1545d",
+      "seal": "sha256:7910f468170cf618eeb62e0d25df742bde80b78e83b5f2ca24ba2fb3d87ff119",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-002",
+    "category": "grease",
+    "description": "x-grease int in envelope",
+    "input": {
+      "raw": "---\ncontent: \"sha256:865de3ca296bc4f59fd21e9ee6b07ca206e713ced0a89604cde3b2e0d0e4cb04\"\ncontent_meta: {\"title\":\"G2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-787286ad7daf26282745fb352289758ba7950cc74732335ad3cd734bde3f9064\"\nkind: \"fact\"\nop_digest: \"sha256:b23fd1b39f204a0fc750de0008b44d443bfe38c1be6c7e453927ae730fbe5c9c\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a0000000000000000000000000000002\"\nseal: \"sha256:878827fe5967707d73d1639601ea1e19a14c55993092c64447ae1df3ac28260a\"\ntemporal_law: \"state\"\nx-grease-int: 42\n---\n\nBody grease-002\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-787286ad7daf26282745fb352289758ba7950cc74732335ad3cd734bde3f9064",
+      "seal": "sha256:878827fe5967707d73d1639601ea1e19a14c55993092c64447ae1df3ac28260a",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-003",
+    "category": "grease",
+    "description": "x-grease bool and null in envelope",
+    "input": {
+      "raw": "---\ncontent: \"sha256:8a5c1fc4fea2610f9d0856ec5dadf2b08ff90a0229c7b46ec2d9ad0f044f1e41\"\ncontent_meta: {\"title\":\"G3\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-70b30edd21189adc199a8690d013ef6c9b13c85425fd7073ac16ff58a2822224\"\nkind: \"fact\"\nop_digest: \"sha256:40ad08943887d4db16b533018ec01367e4c025f4cba6ec99de090484a5ba2c8b\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a0000000000000000000000000000003\"\nseal: \"sha256:c924f83f4a401e406306ea6f1b618e973b62a841cb503351f903123d47c212e3\"\ntemporal_law: \"state\"\nx-grease-bool: true\nx-grease-null: null\n---\n\nBody grease-003\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-70b30edd21189adc199a8690d013ef6c9b13c85425fd7073ac16ff58a2822224",
+      "seal": "sha256:c924f83f4a401e406306ea6f1b618e973b62a841cb503351f903123d47c212e3",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-004",
+    "category": "grease",
+    "description": "x-grease nested object and array in envelope",
+    "input": {
+      "raw": "---\ncontent: \"sha256:90944836ad45cc4d8e88d6dc253e84701bdd2cec5d6c428f318cc1791191aa24\"\ncontent_meta: {\"title\":\"G4\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-77ad8510b934d81e31f0b039cf92f2ffc3dd7ccfe1b151bb1c260c64c3fc450c\"\nkind: \"fact\"\nop_digest: \"sha256:f3f36037663800f7ad563ffe317f1cdb1b2cda279719002b02c9b28a3bd0193e\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a0000000000000000000000000000004\"\nseal: \"sha256:2f0f717e32a3c67e70f9622b4f342e6e5367cd2c14aa9f4878706de1ed3c068d\"\ntemporal_law: \"state\"\nx-grease-obj: {\"a\":[1,2],\"b\":\"x\"}\n---\n\nBody grease-004\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-77ad8510b934d81e31f0b039cf92f2ffc3dd7ccfe1b151bb1c260c64c3fc450c",
+      "seal": "sha256:2f0f717e32a3c67e70f9622b4f342e6e5367cd2c14aa9f4878706de1ed3c068d",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-005",
+    "category": "grease",
+    "description": "x-grease multiple unknown keys interleaved alphabetically",
+    "input": {
+      "raw": "---\na-grease: 1\ncontent: \"sha256:ff2350125dfa70efe0edf6f097dea4181e195077014051aecc87bc82b682abb5\"\ncontent_meta: {\"title\":\"G5\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-add68431a6b6a8c1a2a350405df1115115361b7ad0727491bcdf3f2a713f834a\"\nkind: \"fact\"\nm-grease: 2\nop_digest: \"sha256:0ad5cc72b35c9f6ddc68f2a975dc54f695a5d1eeb29b4274088de2cf1d341d80\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a0000000000000000000000000000005\"\nseal: \"sha256:3d9cc71c9e1dcc0653babc832af8cf58986d45089b7b97a9b88b7a9747c87539\"\ntemporal_law: \"state\"\nz-grease: 3\n---\n\nBody grease-005\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-add68431a6b6a8c1a2a350405df1115115361b7ad0727491bcdf3f2a713f834a",
+      "seal": "sha256:3d9cc71c9e1dcc0653babc832af8cf58986d45089b7b97a9b88b7a9747c87539",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-006",
+    "category": "grease",
+    "description": "x-grease string in content_meta",
+    "input": {
+      "raw": "---\ncontent: \"sha256:418bfc08d64562ba26326b28bdd055095bf003214392ef79f573124adfa78a06\"\ncontent_meta: {\"title\":\"G6\",\"x-grease-cm\":\"val\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-31e1244d7c18288f0051fa363fa24b6ac3bd581b92e745184b5f96ef5b306c96\"\nkind: \"fact\"\nop_digest: \"sha256:1d433c7522c846d1bfd73ccb83c6fd8e082a2b7a5a30f65f1d3fbaf4896ab519\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a0000000000000000000000000000006\"\nseal: \"sha256:4bfee6d93f1ce1e3981ae6b8a40efb4a3c933afd32c238ad68c18825af0859e3\"\ntemporal_law: \"state\"\n---\n\nBody grease-006\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-31e1244d7c18288f0051fa363fa24b6ac3bd581b92e745184b5f96ef5b306c96",
+      "seal": "sha256:4bfee6d93f1ce1e3981ae6b8a40efb4a3c933afd32c238ad68c18825af0859e3",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-007",
+    "category": "grease",
+    "description": "x-grease nested object in content_meta",
+    "input": {
+      "raw": "---\ncontent: \"sha256:f4c756ff10d2e80b6b59042727a2f055dd915ce3c06617f78248ad974127b7eb\"\ncontent_meta: {\"title\":\"G7\",\"x-grease-cm\":{\"nested\":[1,true,null]}}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-86ec95d948b55a00d07e6817015c59122f142b4f1a657520bdea42791e1e01d9\"\nkind: \"fact\"\nop_digest: \"sha256:7ff2153634d3d8656ca0287ab1ba7ea8bb186838a3f069791f4fa858efd74a2d\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a0000000000000000000000000000007\"\nseal: \"sha256:dec9bcfdcb8d5988542958bd9b9cfcbbe44a1b005c1a7ef3dfd548248d4c1e27\"\ntemporal_law: \"state\"\n---\n\nBody grease-007\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-86ec95d948b55a00d07e6817015c59122f142b4f1a657520bdea42791e1e01d9",
+      "seal": "sha256:dec9bcfdcb8d5988542958bd9b9cfcbbe44a1b005c1a7ef3dfd548248d4c1e27",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-008",
+    "category": "grease",
+    "description": "x-grease non-ASCII key in content_meta allowed",
+    "input": {
+      "raw": "---\ncontent: \"sha256:10ece3714cd2ac220bbfac2fca7b13a95381fc84b01b93796174a2bb9630820b\"\ncontent_meta: {\"title\":\"G8\",\"扩展字段\":\"有效\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-c9b05d7885db0418dafaef7d5e0d84930ebe8e990a85963a0430d851dc306c2f\"\nkind: \"fact\"\nop_digest: \"sha256:0f7040555715d7ad33cf7326976942e70c53f55a41131a47bc253780038f93a2\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a0000000000000000000000000000008\"\nseal: \"sha256:366c5a8c8e6d60eaae22af45f014f74644ae22a2af449f8747fa5f0297bf1ff8\"\ntemporal_law: \"state\"\n---\n\nBody grease-008\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-c9b05d7885db0418dafaef7d5e0d84930ebe8e990a85963a0430d851dc306c2f",
+      "seal": "sha256:366c5a8c8e6d60eaae22af45f014f74644ae22a2af449f8747fa5f0297bf1ff8",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-009",
+    "category": "grease",
+    "description": "x-grease in both envelope and content_meta",
+    "input": {
+      "raw": "---\ncontent: \"sha256:196544ef869ecba08079ee4e0ef932d36daaea59c0a12b550a239d336b39771f\"\ncontent_meta: {\"title\":\"G9\",\"x-grease-cm\":\"c\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-e3c86210105b17ecbe975360a0e7ecf356b43fe995f611af722ca172970b93f2\"\nkind: \"fact\"\nop_digest: \"sha256:82c1c68edd14101daf37f0719af81ec50d50db301550d0aa35b4588d5bf3dd64\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a0000000000000000000000000000009\"\nseal: \"sha256:8c4bfe3f06f7af365b3ef65f79fade6c039530734c958ed94b76c8619f76d9e4\"\ntemporal_law: \"state\"\nx-grease-env: \"e\"\n---\n\nBody grease-009\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-e3c86210105b17ecbe975360a0e7ecf356b43fe995f611af722ca172970b93f2",
+      "seal": "sha256:8c4bfe3f06f7af365b3ef65f79fade6c039530734c958ed94b76c8619f76d9e4",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-010",
+    "category": "grease",
+    "description": "unknown kind with temporal_law=state",
+    "input": {
+      "raw": "---\ncontent: \"sha256:d13bf9d9d835c5c05b6ad54ece06d2af4d3997ff2e374775bc604882fe623126\"\ncontent_meta: {\"title\":\"G10\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-b726e7759a93345247ceb281e967038e0f1640331c17c77892c33fe1125c6b17\"\nkind: \"x-experimental-hypothesis\"\nop_digest: \"sha256:8319b19ea8701d1b45dd5549bb22e7cce5c8a912ce4627d18d7b75554864ec6b\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a000000000000000000000000000000a\"\nseal: \"sha256:3f15c09e61e1abf80c4a22239d89c5bc7b9b7332c1821ba6eac94d788712e2c0\"\ntemporal_law: \"state\"\n---\n\nBody grease-010\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-b726e7759a93345247ceb281e967038e0f1640331c17c77892c33fe1125c6b17",
+      "seal": "sha256:3f15c09e61e1abf80c4a22239d89c5bc7b9b7332c1821ba6eac94d788712e2c0",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-011",
+    "category": "grease",
+    "description": "unknown reverse-dns kind with temporal_law=grain",
+    "input": {
+      "raw": "---\ncontent: \"sha256:997881372b1991be60da04c10ce4f30f1ae586207fb2c6821c4a683919212538\"\ncontent_meta: {\"title\":\"G11\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-dbb1fd1aa89ce4135a33c17ee984c434f87a1e8f21c1e96d0cf0d61862d5f3e6\"\nkind: \"com.example:widget\"\nop_digest: \"sha256:5650106eef864e63c6a51f8dbb99cc55c5c4e5eaed3efc8a77eafab5b3985f81\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"a000000000000000000000000000000b\"\nseal: \"sha256:0321ab5d51cc7245b75595b248a1248aa2c96e4f78f858e2968d775e1ae9f570\"\ntemporal_law: \"grain\"\n---\n\nBody grease-011\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-dbb1fd1aa89ce4135a33c17ee984c434f87a1e8f21c1e96d0cf0d61862d5f3e6",
+      "seal": "sha256:0321ab5d51cc7245b75595b248a1248aa2c96e4f78f858e2968d775e1ae9f570",
+      "erased": false
+    }
+  },
+  {
+    "id": "grease-012",
+    "category": "grease",
+    "description": "unknown kind with temporal_law=state folds via supersedes",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:5754b745c5bc829f198ce2cdcaf1bc183e8641c932f6ad8942e76841205e9b7e\"\ncontent_meta: {\"title\":\"S1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-c7d138c542c4209947d52387a8734be781f4f174acee2397f38f8183eb204071\"\nkind: \"com.example:state-kind\"\nop_digest: \"sha256:eedbdfec2869224072d61506c610dc6922937f822e2863617843385dd696ddce\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1\"\nseal: \"sha256:6f73330accb8202136b831b252b6dc55c07e2ca489a668dcdd84922b91cf7fbb\"\ntemporal_law: \"state\"\nx-grease-1: \"a\"\n---\n\n1\n",
+        "---\ncontent: \"sha256:f5d9cdea9062acb16e3bfa92db2d2c3379507d04a513b07e07b67f7c4fcc3a4d\"\ncontent_meta: {\"title\":\"S2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-496c376b0ec0acf2665f52dc9c225cef1839b7ba1b4649443952f3195a510317\"\nkind: \"com.example:state-kind\"\nop_digest: \"sha256:5798522b166036a4e305b322df87f65e30f150a91ea4467febb2d6b0838cd032\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\"\nseal: \"sha256:3adfb8dd6dc6af8e72912b4aa8528620eaf3a5dc73bfc86372a3cf0a19a96d3d\"\nsupersedes: \"k-c7d138c542c4209947d52387a8734be781f4f174acee2397f38f8183eb204071\"\ntemporal_law: \"state\"\nx-grease-2: \"b\"\n---\n\n2\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-496c376b0ec0acf2665f52dc9c225cef1839b7ba1b4649443952f3195a510317"
+      ],
+      "superseded": [
+        "k-c7d138c542c4209947d52387a8734be781f4f174acee2397f38f8183eb204071"
+      ],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "grease-013",
+    "category": "grease",
+    "description": "unknown kind with temporal_law=grain NOT superseded by non-correction",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:2a992adc0e296f67ba8bc209389d9e8b839c7ddfb723997383b6108abfbe63ad\"\ncontent_meta: {\"title\":\"G1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-7a87e89e2d860519f7def48019c5f4422e851053a11bfc79b71c9847e0502817\"\nkind: \"com.example:grain-kind\"\nop_digest: \"sha256:94bcdfe0fa8f7fd4e3f844291080f2d06251c367983bcaae7df57dc4c6569040\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3\"\nseal: \"sha256:4a885323a88405a9437d5f031ff7ae62caf3255722c896fe3070c7bfae1d152f\"\ntemporal_law: \"grain\"\nx-grease-g: 9\n---\n\n1\n",
+        "---\ncontent: \"sha256:dc418908591aff05209615cf1dc1d4ed5a999b33d2e72aaac202e4698280ffd0\"\ncontent_meta: {\"title\":\"G2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-731542a5496b99938c2f542d7a734a9cad742f337fe5e79001e0601d34915c54\"\nkind: \"com.example:grain-kind\"\nop_digest: \"sha256:7f3a6c6689fed2387eee293973ff6969a0cd10001f03ff2aea9ec436e8aa2190\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4\"\nseal: \"sha256:0881f99c60abc168095ce4ffd3f49ad412350b532df4832d769c40c6878fad30\"\nsupersedes: \"k-7a87e89e2d860519f7def48019c5f4422e851053a11bfc79b71c9847e0502817\"\ntemporal_law: \"grain\"\n---\n\n2\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-731542a5496b99938c2f542d7a734a9cad742f337fe5e79001e0601d34915c54",
+        "k-7a87e89e2d860519f7def48019c5f4422e851053a11bfc79b71c9847e0502817"
+      ],
+      "superseded": [],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "grease-014",
+    "category": "grease",
+    "description": "unknown kind with temporal_law=grain IS superseded by correction",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:2a992adc0e296f67ba8bc209389d9e8b839c7ddfb723997383b6108abfbe63ad\"\ncontent_meta: {\"title\":\"G1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-7a87e89e2d860519f7def48019c5f4422e851053a11bfc79b71c9847e0502817\"\nkind: \"com.example:grain-kind\"\nop_digest: \"sha256:94bcdfe0fa8f7fd4e3f844291080f2d06251c367983bcaae7df57dc4c6569040\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3\"\nseal: \"sha256:4a885323a88405a9437d5f031ff7ae62caf3255722c896fe3070c7bfae1d152f\"\ntemporal_law: \"grain\"\nx-grease-g: 9\n---\n\n1\n",
+        "---\ncontent: \"sha256:ee275c464c554182b49b092fcf9944126d334043fd8f82613ca247217d3fc8a5\"\ncontent_meta: {\"title\":\"GC\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-381681ffd51cfb24073d26ae94f4a69b98a6ce165c2739f57cde9238c94dfa9c\"\nkind: \"correction\"\nop_digest: \"sha256:6e840daf0f72b5e08f2cc8cae15d4a93c422165b2a01191779c2885aca91f841\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5\"\nseal: \"sha256:2a2778ef4017d80380a820360e64ac1fd252e438aefac51715c3729c409f6d92\"\nsupersedes: \"k-7a87e89e2d860519f7def48019c5f4422e851053a11bfc79b71c9847e0502817\"\ntemporal_law: \"state\"\n---\n\nfix\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-381681ffd51cfb24073d26ae94f4a69b98a6ce165c2739f57cde9238c94dfa9c"
+      ],
+      "superseded": [
+        "k-7a87e89e2d860519f7def48019c5f4422e851053a11bfc79b71c9847e0502817"
+      ],
+      "contested": [],
+      "warnings": []
+    }
+  },
+  {
+    "id": "grease-015",
+    "category": "grease",
+    "description": "unknown state kind participates in subject_key auto-contested",
+    "input": {
+      "op": "fold",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "entries": [
+        "---\ncontent: \"sha256:14862347bb819b29b33e2eb8efc5dd494e2dd0372122451db95f17a6be6f7bb8\"\ncontent_meta: {\"title\":\"SK1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-ba4aa80241c939b128cbb12b47ca52dc551c6fc4831111a14fbb0ee7512a1b33\"\nkind: \"com.example:cfg\"\nop_digest: \"sha256:8a56959b891d850b00a9f056264dfd9be22691dda94af466a73f3225e8a6f5ce\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6\"\nseal: \"sha256:5d51827609807fc45a4cf62f465fa44404b8462f99bb476d40d3f80a89534a91\"\nsubject_key: \"cfg:x\"\ntemporal_law: \"state\"\n---\n\n1\n",
+        "---\ncontent: \"sha256:8321e3361005cd1f46ac305b46f70134d47cc536ab783fddd0a9baa83e7c344b\"\ncontent_meta: {\"title\":\"SK2\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-ffe7049a04caa74d190588af0132d37ed04053c725d7d840b7b48a442652748c\"\nkind: \"com.example:cfg\"\nop_digest: \"sha256:6b1d11a7fbef18a81964f29a299f10754bb93c3bce1a9b8fc3df7a5267d8c334\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7\"\nseal: \"sha256:50b05660c0de9684ae11b92a93cc77017ac5163a292e04b3977308da37adc36e\"\nsubject_key: \"cfg:x\"\ntemporal_law: \"state\"\n---\n\n2\n"
+      ]
+    },
+    "expect": {
+      "active": [
+        "k-ba4aa80241c939b128cbb12b47ca52dc551c6fc4831111a14fbb0ee7512a1b33",
+        "k-ffe7049a04caa74d190588af0132d37ed04053c725d7d840b7b48a442652748c"
+      ],
+      "superseded": [],
+      "contested": [
+        "k-ba4aa80241c939b128cbb12b47ca52dc551c6fc4831111a14fbb0ee7512a1b33",
+        "k-ffe7049a04caa74d190588af0132d37ed04053c725d7d840b7b48a442652748c"
+      ],
+      "warnings": []
+    }
+  },
+  {
+    "id": "grease-016",
+    "category": "grease",
+    "description": "erasure@1 preserves x-grease field in seal",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-c7d138c542c4209947d52387a8734be781f4f174acee2397f38f8183eb204071"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "policy",
+        "x-grease-erasure": "preserved",
+        "seal": "sha256:dcd076f3f42bb15a0429ee01687dffbe5cf3b9e723e0ceb83ec2997285fefc9f"
+      }
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "grease-017",
+    "category": "grease",
+    "description": "tampering x-grease envelope field breaks seal",
+    "input": {
+      "raw": "---\ncontent: \"sha256:e38a74fa98fe6a3a416f817527798a201f06ad4443304ec9c907e13942f38569\"\ncontent_meta: {\"title\":\"GT1\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-911ab2501ed2220e7a5133be9036a59d8ec775c9ac7e8ef367d76af70728c6e8\"\nkind: \"fact\"\nop_digest: \"sha256:0252ef5fad77ea552cab65394617f224d54cb4717f2030712324a38795c4b51a\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8\"\nseal: \"sha256:686689e77f7054357b42f2f9a49a0e2297b7b96fa6e77bfd24009d3312e99ab7\"\ntemporal_law: \"state\"\nx-grease-a: \"hack\"\n---\n\nx\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "grease-018",
+    "category": "grease",
+    "description": "tampering x-grease content_meta field breaks content commitment",
+    "input": {
+      "raw": "---\ncontent: \"sha256:fa2324c3f348c5d405609a71d124210bb1cb835c3bd758df063bb3e8dce91f1b\"\ncontent_meta: {\"title\":\"GT2\",\"x-grease-cm\":\"hack\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-efe65dbee499ee4353003ce6a89f7f0017425896dc1afd2fe67956030ac778cd\"\nkind: \"fact\"\nop_digest: \"sha256:98c1e17d4736b3939c73890abb4694e04608f4ee80e00e721fd664c887633e97\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9\"\nseal: \"sha256:5a170daca2271b188e6d3012721fbef2ca5dccfcdb11d5da4396f128c0535ccf\"\ntemporal_law: \"state\"\n---\n\nx\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "grease-019",
+    "category": "grease",
+    "description": "x-grease listed in crit fails closed E_UNSUPPORTED_CRIT",
+    "input": {
+      "raw": "---\ncontent: \"sha256:ee8cadbf03e5ba1f16015f0421ff2f1aaa0bc5c165de20ed972d960defb118ac\"\ncontent_meta: {\"title\":\"GCrit\"}\ncrit: [\"x-grease-a\"]\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-4c7ee317cff3c1160f3e608203b6c65db3c05ee1e5c05fe0341800f2cd14f43a\"\nkind: \"fact\"\nop_digest: \"sha256:36ba06730356d1b6a8ce21eb866418c6371da283c3e4c05f697c8858520ad616\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"babababababababababababababababa\"\nseal: \"sha256:45623ffca8e3ca9365d2a890d24b9ea581ff1e01d9c41504d703c7c743e8fe1b\"\ntemporal_law: \"state\"\nx-grease-a: 1\n---\n\nx\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "error": "E_UNSUPPORTED_CRIT"
+    }
+  },
+  {
+    "id": "grease-020",
+    "category": "grease",
+    "description": "non-ASCII key in envelope x-grease rejected",
+    "input": {
+      "raw": "---\ncontent: \"sha256:2a4420e840c2f97ca2aebd477e2fedb2fd4fc87c041df8e2f1e47ef8d8f04094\"\ncontent_meta: {\"title\":\"GNA\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-394d194cb3b5926e528e5ad7c36aab5a9091987896fbf10e0e72c776c89774b9\"\nkind: \"fact\"\nop_digest: \"sha256:f898aeca70ab1281062058046a0369292ab940eeef280dc1da43fb8342e097ac\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\nseal: \"sha256:052fd3795e732385f67797630b46afb384b38a969573dc0d10fffb8654091328\"\ntemporal_law: \"state\"\nx-grease-中文: 1\n---\n\nx\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "error": "E_CANON_NONCANONICAL"
+    }
+  },
+  {
+    "id": "grease-021",
+    "category": "grease",
+    "description": "tampering x-grease field in erasure@1 breaks seal",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-c7d138c542c4209947d52387a8734be781f4f174acee2397f38f8183eb204071"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "policy",
+        "x-grease-erasure": "tampered",
+        "seal": "sha256:dcd076f3f42bb15a0429ee01687dffbe5cf3b9e723e0ceb83ec2997285fefc9f"
+      }
+    },
+    "expect": {
+      "error": "E_UNAUTHORIZED_PURGE"
+    }
+  },
+  {
+    "id": "grease-022",
+    "category": "grease",
+    "description": "erased entry@4 with x-grease envelope field retains valid seal",
+    "input": {
+      "raw": "---\ncontent: \"sha256:9ce523c334096991b62a6c3cdfb5571b179de1d27fa0b9b6529523eb054a9807\"\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nerased: true\nformat: \"sula-bio/entry@4\"\nid: \"k-5d66d6590fd322bc3a712a20dcbf9187c990934244efb1162c7650574eaf925e\"\nkind: \"fact\"\nop_digest: \"sha256:55598d56fc86e4dc9100b6ebe6f48ec60105c559d109bb02fbcb7b9a9579a668\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nseal: \"sha256:c0330de93a630049452774686f623d19d486ffa30aae01d8e259dc6af5310dfc\"\ntemporal_law: \"state\"\nx-grease-stay: \"kept\"\n---\n\n[ERASED]\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "tombstones": [
+        {
+          "by": "actor:local",
+          "crit": [],
+          "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+          "erased_at": "2026-12-09T01:00:00Z",
+          "erases": [
+            "k-5d66d6590fd322bc3a712a20dcbf9187c990934244efb1162c7650574eaf925e"
+          ],
+          "format": "sula-bio/erasure@1",
+          "reason_class": "user_request",
+          "seal": "sha256:a3582c2af0201debfed83d8352c7658b17f37013fc29fdf3444eca8b2f854382"
+        }
+      ]
+    },
+    "expect": {
+      "id": "k-5d66d6590fd322bc3a712a20dcbf9187c990934244efb1162c7650574eaf925e",
+      "seal": "sha256:c0330de93a630049452774686f623d19d486ffa30aae01d8e259dc6af5310dfc",
+      "erased": true
+    }
+  }
+]

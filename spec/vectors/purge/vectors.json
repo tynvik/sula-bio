@@ -1,0 +1,698 @@
+[
+  {
+    "id": "purge-001",
+    "category": "purge",
+    "description": "valid erasure@1 reason_class=secret_leak",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "secret_leak",
+        "seal": "sha256:aaa2bb8424549ea7af8be31a84a629ede520d3ade7460b30db011e2227fbd565"
+      }
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "purge-002",
+    "category": "purge",
+    "description": "valid erasure@1 reason_class=pii_gdpr",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "pii_gdpr",
+        "seal": "sha256:98af2bc2397ded63dfde261e0fadf8c24b7e07960de7a39c24e2db64d2947e69"
+      }
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "purge-003",
+    "category": "purge",
+    "description": "valid erasure@1 reason_class=reattribution",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "reattribution",
+        "seal": "sha256:1cb30c7a063fcdf62cd01600c8f2593ed99f2c8876eb4b366fb775a8ad0ca2c6"
+      }
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "purge-004",
+    "category": "purge",
+    "description": "valid erasure@1 reason_class=policy",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "policy",
+        "seal": "sha256:bee9990dd97b9c3a557df3492e5a051351259d1005135627584a1facb6fff9ee"
+      }
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "purge-005",
+    "category": "purge",
+    "description": "valid erasure@1 reason_class=user_request",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "user_request",
+        "seal": "sha256:62f39afebdf3c888ed834caccd035873bc1515ac8e8e7f8f438e4b461163172a"
+      }
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "purge-006",
+    "category": "purge",
+    "description": "valid erasure@1 with salted note commitment",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "secret_leak",
+        "note": "sha256:124787b1a2459162f7fb91f2063e2d171deaa3ced65352ee3dba7abae61cd1b1",
+        "seal": "sha256:004f34b4e8d8b95803a658cbad13392fcc6ff93dd71c60a0e2675c015862f8aa",
+        "note_salt": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+        "note_obj": {
+          "reason": "leaked token in turn 4"
+        }
+      }
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "purge-007",
+    "category": "purge",
+    "description": "valid controller-signed erasure@1 SSHSIG",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "secret_leak",
+        "seal": "sha256:210f37d48faaadfbe52e80ccaf87208c335114e5e0a576b62fc509eb389b8afb",
+        "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAASc3VsYS1iaW8tZXJhc3VyZUAxAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQD2RPqV3011iaucb4LaD9IE1YtnJWR+EBrGZdJCjm6vSFe\nfGKB+QZOyj3kF+FmdChmZH9tuPRlgTmQKLXUQ/kg8=\n-----END SSH SIGNATURE-----\n"
+      },
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "purge-008",
+    "category": "purge",
+    "description": "erased entry@4 preserves valid seal and op_digest with tombstone",
+    "input": {
+      "raw": "---\ncontent: \"sha256:f813b46990ec33f8d751cf54819e327112038470d91bc06fbd438fc3277aec8f\"\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nerased: true\nformat: \"sula-bio/entry@4\"\nid: \"k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4\"\nkind: \"fact\"\nop_digest: \"sha256:ea831b3be4056e1d55c2b2d716318a35918eff8936e26c1209233f1f579b5890\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nseal: \"sha256:bc41496eebd46f3bf07603399a86cd89aec39c17cc9fd82382588d373b07beec\"\ntemporal_law: \"state\"\n---\n\n[ERASED]\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "tombstones": [
+        {
+          "by": "actor:local",
+          "crit": [],
+          "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+          "erased_at": "2026-12-09T01:00:00Z",
+          "erases": [
+            "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+          ],
+          "format": "sula-bio/erasure@1",
+          "reason_class": "user_request",
+          "seal": "sha256:62f39afebdf3c888ed834caccd035873bc1515ac8e8e7f8f438e4b461163172a"
+        }
+      ]
+    },
+    "expect": {
+      "id": "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4",
+      "seal": "sha256:bc41496eebd46f3bf07603399a86cd89aec39c17cc9fd82382588d373b07beec",
+      "erased": true
+    }
+  },
+  {
+    "id": "purge-009",
+    "category": "purge",
+    "description": "erased entry@4 verified with controller-signed tombstone",
+    "input": {
+      "raw": "---\ncontent: \"sha256:f813b46990ec33f8d751cf54819e327112038470d91bc06fbd438fc3277aec8f\"\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nerased: true\nformat: \"sula-bio/entry@4\"\nid: \"k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4\"\nkind: \"fact\"\nop_digest: \"sha256:ea831b3be4056e1d55c2b2d716318a35918eff8936e26c1209233f1f579b5890\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nseal: \"sha256:bc41496eebd46f3bf07603399a86cd89aec39c17cc9fd82382588d373b07beec\"\ntemporal_law: \"state\"\n---\n\n[ERASED]\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "tombstones": [
+        {
+          "by": "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+          "crit": [],
+          "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+          "erased_at": "2026-12-09T01:00:00Z",
+          "erases": [
+            "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+          ],
+          "format": "sula-bio/erasure@1",
+          "reason_class": "secret_leak",
+          "seal": "sha256:210f37d48faaadfbe52e80ccaf87208c335114e5e0a576b62fc509eb389b8afb",
+          "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAASc3VsYS1iaW8tZXJhc3VyZUAxAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQD2RPqV3011iaucb4LaD9IE1YtnJWR+EBrGZdJCjm6vSFe\nfGKB+QZOyj3kF+FmdChmZH9tuPRlgTmQKLXUQ/kg8=\n-----END SSH SIGNATURE-----\n"
+        }
+      ],
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "id": "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4",
+      "seal": "sha256:bc41496eebd46f3bf07603399a86cd89aec39c17cc9fd82382588d373b07beec",
+      "erased": true
+    }
+  },
+  {
+    "id": "purge-010",
+    "category": "purge",
+    "description": "mid-chain session-turn@2 purge preserves exact chain head",
+    "input": {
+      "op": "session_purge",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "sid": "sess-purge-1",
+      "lines": [
+        "{\"chain_hash\":\"sha256:05f36f56bf983f2f8d39764bda38a10ed778f3389d8039e2c578521b2f289b89\",\"content_obj\":{\"attrib_evidence\":{\"cwd\":\"repo\",\"rule\":\"attrib@1\"},\"content_parts\":[{\"text\":\"turn 1\",\"type\":\"text\"}]},\"env\":{\"client\":\"generic-agent\",\"content\":\"sha256:53c6826c1b646b35654c6a31943317a51f7bbe5d57926f40a9c96b7ab4b46df5\",\"conversation_id\":\"sess-purge-1\",\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"format\":\"sula-bio/session-turn@2\",\"recorded_at\":\"2026-12-09T00:00:01Z\",\"role\":\"user\",\"turn_id\":\"sk-3c2e58a9b7c5bb87012d761537edb219a3f915a0bc74ead6acf584836aa4f317\",\"turn_index\":1,\"turn_seq\":1},\"salt\":\"00000000000000000000000000000001\"}",
+        "{\"chain_hash\":\"sha256:aba37ecb9d594f246deb110d36c94207e61c21c419ff2bbda36fac5b8fceb3e3\",\"env\":{\"client\":\"generic-agent\",\"content\":\"sha256:ea1253592172eb5758fd773bb30c44bbf27796ad863fdddbedb17f45d4373947\",\"conversation_id\":\"sess-purge-1\",\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"format\":\"sula-bio/session-turn@2\",\"recorded_at\":\"2026-12-09T00:00:02Z\",\"role\":\"assistant\",\"turn_id\":\"sk-22cdb253ecef4c66dca15d6951ab87618bd59d02a1f0cda9e9f572990d284b68\",\"turn_index\":2,\"turn_seq\":2},\"erased\":true}",
+        "{\"chain_hash\":\"sha256:b28e98ef1888739e021cce978c26e995f337e5b505aad8d78a15d905c08037b6\",\"content_obj\":{\"attrib_evidence\":{\"cwd\":\"repo\",\"rule\":\"attrib@1\"},\"content_parts\":[{\"text\":\"turn 3\",\"type\":\"text\"}]},\"env\":{\"client\":\"generic-agent\",\"content\":\"sha256:5ab83d494ce084f6e90ed79026902668465733b168d53655897ddcd734a7b248\",\"conversation_id\":\"sess-purge-1\",\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"format\":\"sula-bio/session-turn@2\",\"recorded_at\":\"2026-12-09T00:00:03Z\",\"role\":\"user\",\"turn_id\":\"sk-fb11e310bcfcf0a823b99a593e1963026a615ff7a67b41117aad49235f41b624\",\"turn_index\":3,\"turn_seq\":3},\"salt\":\"00000000000000000000000000000003\"}"
+      ],
+      "tombstones": [
+        {
+          "by": "actor:local",
+          "crit": [],
+          "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+          "erased_at": "2026-12-09T01:00:00Z",
+          "erases": [
+            "sk-22cdb253ecef4c66dca15d6951ab87618bd59d02a1f0cda9e9f572990d284b68"
+          ],
+          "format": "sula-bio/erasure@1",
+          "reason_class": "pii_gdpr",
+          "seal": "sha256:0052afa6b8a442d7296cb48ad0c9450f3e4b13afb80c41b67509aeb01c16d427"
+        }
+      ]
+    },
+    "expect": {
+      "head": "sha256:b28e98ef1888739e021cce978c26e995f337e5b505aad8d78a15d905c08037b6",
+      "turns": 3
+    }
+  },
+  {
+    "id": "purge-011",
+    "category": "purge",
+    "description": "controller-signed session-turn@2 purge verified",
+    "input": {
+      "op": "session_purge",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "sid": "sess-purge-1",
+      "lines": [
+        "{\"chain_hash\":\"sha256:05f36f56bf983f2f8d39764bda38a10ed778f3389d8039e2c578521b2f289b89\",\"content_obj\":{\"attrib_evidence\":{\"cwd\":\"repo\",\"rule\":\"attrib@1\"},\"content_parts\":[{\"text\":\"turn 1\",\"type\":\"text\"}]},\"env\":{\"client\":\"generic-agent\",\"content\":\"sha256:53c6826c1b646b35654c6a31943317a51f7bbe5d57926f40a9c96b7ab4b46df5\",\"conversation_id\":\"sess-purge-1\",\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"format\":\"sula-bio/session-turn@2\",\"recorded_at\":\"2026-12-09T00:00:01Z\",\"role\":\"user\",\"turn_id\":\"sk-3c2e58a9b7c5bb87012d761537edb219a3f915a0bc74ead6acf584836aa4f317\",\"turn_index\":1,\"turn_seq\":1},\"salt\":\"00000000000000000000000000000001\"}",
+        "{\"chain_hash\":\"sha256:aba37ecb9d594f246deb110d36c94207e61c21c419ff2bbda36fac5b8fceb3e3\",\"env\":{\"client\":\"generic-agent\",\"content\":\"sha256:ea1253592172eb5758fd773bb30c44bbf27796ad863fdddbedb17f45d4373947\",\"conversation_id\":\"sess-purge-1\",\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"format\":\"sula-bio/session-turn@2\",\"recorded_at\":\"2026-12-09T00:00:02Z\",\"role\":\"assistant\",\"turn_id\":\"sk-22cdb253ecef4c66dca15d6951ab87618bd59d02a1f0cda9e9f572990d284b68\",\"turn_index\":2,\"turn_seq\":2},\"erased\":true}",
+        "{\"chain_hash\":\"sha256:b28e98ef1888739e021cce978c26e995f337e5b505aad8d78a15d905c08037b6\",\"content_obj\":{\"attrib_evidence\":{\"cwd\":\"repo\",\"rule\":\"attrib@1\"},\"content_parts\":[{\"text\":\"turn 3\",\"type\":\"text\"}]},\"env\":{\"client\":\"generic-agent\",\"content\":\"sha256:5ab83d494ce084f6e90ed79026902668465733b168d53655897ddcd734a7b248\",\"conversation_id\":\"sess-purge-1\",\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"format\":\"sula-bio/session-turn@2\",\"recorded_at\":\"2026-12-09T00:00:03Z\",\"role\":\"user\",\"turn_id\":\"sk-fb11e310bcfcf0a823b99a593e1963026a615ff7a67b41117aad49235f41b624\",\"turn_index\":3,\"turn_seq\":3},\"salt\":\"00000000000000000000000000000003\"}"
+      ],
+      "tombstones": [
+        {
+          "by": "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+          "crit": [],
+          "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+          "erased_at": "2026-12-09T01:00:00Z",
+          "erases": [
+            "sk-22cdb253ecef4c66dca15d6951ab87618bd59d02a1f0cda9e9f572990d284b68"
+          ],
+          "format": "sula-bio/erasure@1",
+          "reason_class": "secret_leak",
+          "seal": "sha256:422626011a49a2c32c1b5d3ffec97554bfd149d4a81ceb8dbaddfa326f6eb8b1",
+          "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAASc3VsYS1iaW8tZXJhc3VyZUAxAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQPvdgw3T8tZy4l5lWAuQdagkbz43UZldDCpss7lZ6fRPH/\nDGdFVhJub1TURk9uLS889CTIinUbz3ak3IgT5U6wU=\n-----END SSH SIGNATURE-----\n"
+        }
+      ],
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "head": "sha256:b28e98ef1888739e021cce978c26e995f337e5b505aad8d78a15d905c08037b6",
+      "turns": 3
+    }
+  },
+  {
+    "id": "purge-012",
+    "category": "purge",
+    "description": "erased low-entropy PIN true guess returns E_ERASED",
+    "input": {
+      "op": "replay",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "ns": "pin",
+      "K": "vault-pin",
+      "E_op": {
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "format": "sula-bio/entry@4",
+        "id": "k-cdc21649d3028659cfcf36ad81214e623a0ee9ec631185da70000dc46c755af7",
+        "kind": "fact",
+        "temporal_law": "state"
+      },
+      "C": {
+        "body": "4821\n",
+        "title": "PIN"
+      },
+      "on_disk": {
+        "erased": true
+      }
+    },
+    "expect": {
+      "error": "E_ERASED"
+    }
+  },
+  {
+    "id": "purge-013",
+    "category": "purge",
+    "description": "erased low-entropy PIN false guess returns identical E_ERASED",
+    "input": {
+      "op": "replay",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "ns": "pin",
+      "K": "vault-pin",
+      "E_op": {
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "format": "sula-bio/entry@4",
+        "id": "k-cdc21649d3028659cfcf36ad81214e623a0ee9ec631185da70000dc46c755af7",
+        "kind": "fact",
+        "temporal_law": "state"
+      },
+      "C": {
+        "body": "0000\n",
+        "title": "PIN"
+      },
+      "on_disk": {
+        "erased": true
+      }
+    },
+    "expect": {
+      "error": "E_ERASED"
+    }
+  },
+  {
+    "id": "purge-014",
+    "category": "purge",
+    "description": "erased entry retaining salt rejected E_CORRUPT_ENTRY",
+    "input": {
+      "raw": "---\ncontent: \"sha256:f813b46990ec33f8d751cf54819e327112038470d91bc06fbd438fc3277aec8f\"\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nerased: true\nformat: \"sula-bio/entry@4\"\nid: \"k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4\"\nkind: \"fact\"\nop_digest: \"sha256:ea831b3be4056e1d55c2b2d716318a35918eff8936e26c1209233f1f579b5890\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nsalt: \"c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1\"\nseal: \"sha256:bc41496eebd46f3bf07603399a86cd89aec39c17cc9fd82382588d373b07beec\"\ntemporal_law: \"state\"\n---\n\n[ERASED]\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "tombstones": [
+        {
+          "by": "actor:local",
+          "crit": [],
+          "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+          "erased_at": "2026-12-09T01:00:00Z",
+          "erases": [
+            "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+          ],
+          "format": "sula-bio/erasure@1",
+          "reason_class": "user_request",
+          "seal": "sha256:62f39afebdf3c888ed834caccd035873bc1515ac8e8e7f8f438e4b461163172a"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "purge-015",
+    "category": "purge",
+    "description": "erased entry retaining content_meta rejected E_CORRUPT_ENTRY",
+    "input": {
+      "raw": "---\ncontent: \"sha256:f813b46990ec33f8d751cf54819e327112038470d91bc06fbd438fc3277aec8f\"\ncontent_meta: {\"title\":\"API Key\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nerased: true\nformat: \"sula-bio/entry@4\"\nid: \"k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4\"\nkind: \"fact\"\nop_digest: \"sha256:ea831b3be4056e1d55c2b2d716318a35918eff8936e26c1209233f1f579b5890\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nseal: \"sha256:bc41496eebd46f3bf07603399a86cd89aec39c17cc9fd82382588d373b07beec\"\ntemporal_law: \"state\"\n---\n\n[ERASED]\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "tombstones": [
+        {
+          "by": "actor:local",
+          "crit": [],
+          "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+          "erased_at": "2026-12-09T01:00:00Z",
+          "erases": [
+            "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+          ],
+          "format": "sula-bio/erasure@1",
+          "reason_class": "user_request",
+          "seal": "sha256:62f39afebdf3c888ed834caccd035873bc1515ac8e8e7f8f438e4b461163172a"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "purge-016",
+    "category": "purge",
+    "description": "erased entry retaining plaintext body rejected E_CORRUPT_ENTRY",
+    "input": {
+      "raw": "---\ncontent: \"sha256:f813b46990ec33f8d751cf54819e327112038470d91bc06fbd438fc3277aec8f\"\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nerased: true\nformat: \"sula-bio/entry@4\"\nid: \"k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4\"\nkind: \"fact\"\nop_digest: \"sha256:ea831b3be4056e1d55c2b2d716318a35918eff8936e26c1209233f1f579b5890\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nseal: \"sha256:bc41496eebd46f3bf07603399a86cd89aec39c17cc9fd82382588d373b07beec\"\ntemporal_law: \"state\"\n---\n\nPIN=4821\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "tombstones": [
+        {
+          "by": "actor:local",
+          "crit": [],
+          "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+          "erased_at": "2026-12-09T01:00:00Z",
+          "erases": [
+            "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+          ],
+          "format": "sula-bio/erasure@1",
+          "reason_class": "user_request",
+          "seal": "sha256:62f39afebdf3c888ed834caccd035873bc1515ac8e8e7f8f438e4b461163172a"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "purge-017",
+    "category": "purge",
+    "description": "erased entry missing tombstone rejected E_UNAUTHORIZED_PURGE",
+    "input": {
+      "raw": "---\ncontent: \"sha256:f813b46990ec33f8d751cf54819e327112038470d91bc06fbd438fc3277aec8f\"\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nerased: true\nformat: \"sula-bio/entry@4\"\nid: \"k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4\"\nkind: \"fact\"\nop_digest: \"sha256:ea831b3be4056e1d55c2b2d716318a35918eff8936e26c1209233f1f579b5890\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nseal: \"sha256:bc41496eebd46f3bf07603399a86cd89aec39c17cc9fd82382588d373b07beec\"\ntemporal_law: \"state\"\n---\n\n[ERASED]\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "tombstones": []
+    },
+    "expect": {
+      "error": "E_UNAUTHORIZED_PURGE"
+    }
+  },
+  {
+    "id": "purge-018",
+    "category": "purge",
+    "description": "erased entry with non-matching tombstone rejected E_UNAUTHORIZED_PURGE",
+    "input": {
+      "raw": "---\ncontent: \"sha256:f813b46990ec33f8d751cf54819e327112038470d91bc06fbd438fc3277aec8f\"\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nerased: true\nformat: \"sula-bio/entry@4\"\nid: \"k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4\"\nkind: \"fact\"\nop_digest: \"sha256:ea831b3be4056e1d55c2b2d716318a35918eff8936e26c1209233f1f579b5890\"\nrecorded_at: \"2026-12-09T00:00:00Z\"\nseal: \"sha256:bc41496eebd46f3bf07603399a86cd89aec39c17cc9fd82382588d373b07beec\"\ntemporal_law: \"state\"\n---\n\n[ERASED]\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "tombstones": [
+        {
+          "by": "actor:local",
+          "crit": [],
+          "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+          "erased_at": "2026-12-09T01:00:00Z",
+          "erases": [
+            "k-0000000000000000000000000000000000000000000000000000000000000000"
+          ],
+          "format": "sula-bio/erasure@1",
+          "reason_class": "secret_leak",
+          "seal": "sha256:f8e274233d99a3a570139e0e29b6b244f766ec657766ddef851c6a95f94dbbd8"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_UNAUTHORIZED_PURGE"
+    }
+  },
+  {
+    "id": "purge-019",
+    "category": "purge",
+    "description": "controller-gated ledger rejects unsigned tombstone E_UNAUTHORIZED_PURGE",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "user_request",
+        "seal": "sha256:62f39afebdf3c888ed834caccd035873bc1515ac8e8e7f8f438e4b461163172a"
+      },
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "error": "E_UNAUTHORIZED_PURGE"
+    }
+  },
+  {
+    "id": "purge-020",
+    "category": "purge",
+    "description": "tombstone signed by non-controller rejected E_UNAUTHORIZED_PURGE",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "secret_leak",
+        "seal": "sha256:1aefcfb370e71d4636b08c6d623b94ad0038d753896e597d5dda4ffe75a3a867",
+        "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgtcGDy49gz7Xr9YNgaJ9+DVxnB8\nZ1+NR/8FH2qNf7hkgAAAASc3VsYS1iaW8tZXJhc3VyZUAxAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQOuPsXOgQuoTxDhd37J8/ATnKdPbfdJnQL3ooltl5xUsWh\nFLEhvHPFzmWe+TY4k3yHzSmxQUOnnHPAS4uC0r3A8=\n-----END SSH SIGNATURE-----\n"
+      },
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "error": "E_UNAUTHORIZED_PURGE"
+    }
+  },
+  {
+    "id": "purge-021",
+    "category": "purge",
+    "description": "tombstone with invalid SSHSIG rejected E_BAD_SIGNATURE",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "secret_leak",
+        "seal": "sha256:210f37d48faaadfbe52e80ccaf87208c335114e5e0a576b62fc509eb389b8afb",
+        "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAASc3VsYS1iaW8tZXJhc3VyZUAxAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQD2RPqV3011iaucb4LaD9IE1YtnJWR+EBrGZdJCjm6vSFe\nfGKB+QZOyj3kF+FmdChmZH9tuPRlgTmQKLXUQ/kg8=\n-----END SSH SIGNATURE-----\n"
+      },
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  },
+  {
+    "id": "purge-022",
+    "category": "purge",
+    "description": "erasure@1 invalid reason_class rejected E_INVALID_REQUEST",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "oops",
+        "seal": "sha256:62f39afebdf3c888ed834caccd035873bc1515ac8e8e7f8f438e4b461163172a"
+      }
+    },
+    "expect": {
+      "error": "E_INVALID_REQUEST"
+    }
+  },
+  {
+    "id": "purge-023",
+    "category": "purge",
+    "description": "erasure@1 tampered seal rejected E_UNAUTHORIZED_PURGE",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "user_request",
+        "seal": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "expect": {
+      "error": "E_UNAUTHORIZED_PURGE"
+    }
+  },
+  {
+    "id": "purge-024",
+    "category": "purge",
+    "description": "erasure@1 tampered note_obj rejected E_CORRUPT_ENTRY",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "secret_leak",
+        "note": "sha256:124787b1a2459162f7fb91f2063e2d171deaa3ced65352ee3dba7abae61cd1b1",
+        "seal": "sha256:004f34b4e8d8b95803a658cbad13392fcc6ff93dd71c60a0e2675c015862f8aa",
+        "note_salt": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+        "note_obj": {
+          "reason": "tampered"
+        }
+      }
+    },
+    "expect": {
+      "error": "E_CORRUPT_ENTRY"
+    }
+  },
+  {
+    "id": "purge-025",
+    "category": "purge",
+    "description": "erasure@1 unsupported crit rejected E_UNSUPPORTED_CRIT",
+    "input": {
+      "op": "erasure",
+      "tombstone": {
+        "by": "actor:local",
+        "crit": [
+          "sula-bio/v2"
+        ],
+        "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+        "erased_at": "2026-12-09T01:00:00Z",
+        "erases": [
+          "k-211b3cf2e19c21627561b74884bff9d8f6d252ef362a1d784e0f1cf2feea1ec4"
+        ],
+        "format": "sula-bio/erasure@1",
+        "reason_class": "policy",
+        "seal": "sha256:c893719764993e8d8094e513d9d23fdadc947d47a6a9c42cda9b57ecfb53243b"
+      }
+    },
+    "expect": {
+      "error": "E_UNSUPPORTED_CRIT"
+    }
+  },
+  {
+    "id": "purge-026",
+    "category": "purge",
+    "description": "erased session-turn@2 without tombstone rejected E_UNAUTHORIZED_PURGE",
+    "input": {
+      "op": "session_purge",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "sid": "sess-purge-1",
+      "lines": [
+        "{\"chain_hash\":\"sha256:05f36f56bf983f2f8d39764bda38a10ed778f3389d8039e2c578521b2f289b89\",\"content_obj\":{\"attrib_evidence\":{\"cwd\":\"repo\",\"rule\":\"attrib@1\"},\"content_parts\":[{\"text\":\"turn 1\",\"type\":\"text\"}]},\"env\":{\"client\":\"generic-agent\",\"content\":\"sha256:53c6826c1b646b35654c6a31943317a51f7bbe5d57926f40a9c96b7ab4b46df5\",\"conversation_id\":\"sess-purge-1\",\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"format\":\"sula-bio/session-turn@2\",\"recorded_at\":\"2026-12-09T00:00:01Z\",\"role\":\"user\",\"turn_id\":\"sk-3c2e58a9b7c5bb87012d761537edb219a3f915a0bc74ead6acf584836aa4f317\",\"turn_index\":1,\"turn_seq\":1},\"salt\":\"00000000000000000000000000000001\"}",
+        "{\"chain_hash\":\"sha256:aba37ecb9d594f246deb110d36c94207e61c21c419ff2bbda36fac5b8fceb3e3\",\"env\":{\"client\":\"generic-agent\",\"content\":\"sha256:ea1253592172eb5758fd773bb30c44bbf27796ad863fdddbedb17f45d4373947\",\"conversation_id\":\"sess-purge-1\",\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"format\":\"sula-bio/session-turn@2\",\"recorded_at\":\"2026-12-09T00:00:02Z\",\"role\":\"assistant\",\"turn_id\":\"sk-22cdb253ecef4c66dca15d6951ab87618bd59d02a1f0cda9e9f572990d284b68\",\"turn_index\":2,\"turn_seq\":2},\"erased\":true}",
+        "{\"chain_hash\":\"sha256:b28e98ef1888739e021cce978c26e995f337e5b505aad8d78a15d905c08037b6\",\"content_obj\":{\"attrib_evidence\":{\"cwd\":\"repo\",\"rule\":\"attrib@1\"},\"content_parts\":[{\"text\":\"turn 3\",\"type\":\"text\"}]},\"env\":{\"client\":\"generic-agent\",\"content\":\"sha256:5ab83d494ce084f6e90ed79026902668465733b168d53655897ddcd734a7b248\",\"conversation_id\":\"sess-purge-1\",\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"format\":\"sula-bio/session-turn@2\",\"recorded_at\":\"2026-12-09T00:00:03Z\",\"role\":\"user\",\"turn_id\":\"sk-fb11e310bcfcf0a823b99a593e1963026a615ff7a67b41117aad49235f41b624\",\"turn_index\":3,\"turn_seq\":3},\"salt\":\"00000000000000000000000000000003\"}"
+      ],
+      "tombstones": []
+    },
+    "expect": {
+      "error": "E_UNAUTHORIZED_PURGE"
+    }
+  }
+]

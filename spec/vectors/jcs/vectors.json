@@ -1,0 +1,412 @@
+[
+  {
+    "id": "jcs-001",
+    "category": "jcs",
+    "description": "empty object",
+    "input": {
+      "raw": "{}"
+    },
+    "expect": {
+      "canonical": "{}"
+    }
+  },
+  {
+    "id": "jcs-002",
+    "category": "jcs",
+    "description": "empty array",
+    "input": {
+      "raw": "[]"
+    },
+    "expect": {
+      "canonical": "[]"
+    }
+  },
+  {
+    "id": "jcs-003",
+    "category": "jcs",
+    "description": "null literal",
+    "input": {
+      "raw": "null"
+    },
+    "expect": {
+      "canonical": "null"
+    }
+  },
+  {
+    "id": "jcs-004",
+    "category": "jcs",
+    "description": "boolean true and false",
+    "input": {
+      "raw": "[true, false]"
+    },
+    "expect": {
+      "canonical": "[true,false]"
+    }
+  },
+  {
+    "id": "jcs-005",
+    "category": "jcs",
+    "description": "zero and negative integers",
+    "input": {
+      "raw": "[0, -1, 42, -999]"
+    },
+    "expect": {
+      "canonical": "[0,-1,42,-999]"
+    }
+  },
+  {
+    "id": "jcs-006",
+    "category": "jcs",
+    "description": "max safe int 2^53-1",
+    "input": {
+      "raw": "9007199254740991"
+    },
+    "expect": {
+      "canonical": "9007199254740991"
+    }
+  },
+  {
+    "id": "jcs-007",
+    "category": "jcs",
+    "description": "min safe int -(2^53-1)",
+    "input": {
+      "raw": "-9007199254740991"
+    },
+    "expect": {
+      "canonical": "-9007199254740991"
+    }
+  },
+  {
+    "id": "jcs-008",
+    "category": "jcs",
+    "description": "ASCII key sort order",
+    "input": {
+      "raw": "{\"z\":1,\"A\":2,\"a\":3,\"0\":4,\"_\":5,\"-\":6}"
+    },
+    "expect": {
+      "canonical": "{\"-\":6,\"0\":4,\"A\":2,\"_\":5,\"a\":3,\"z\":1}"
+    }
+  },
+  {
+    "id": "jcs-009",
+    "category": "jcs",
+    "description": "nested whitespace stripping and sorting",
+    "input": {
+      "raw": "{\n  \"b\": [ 3 , 2 , { \"y\": true, \"x\": null } ],\n  \"a\": \"ok\"\n}"
+    },
+    "expect": {
+      "canonical": "{\"a\":\"ok\",\"b\":[3,2,{\"x\":null,\"y\":true}]}"
+    }
+  },
+  {
+    "id": "jcs-010",
+    "category": "jcs",
+    "description": "raw UTF-8 CJK and emoji without unicode escaping",
+    "input": {
+      "raw": "{\"msg\":\"中文 日本語 한국어 🚀\"}"
+    },
+    "expect": {
+      "canonical": "{\"msg\":\"中文 日本語 한국어 🚀\"}"
+    }
+  },
+  {
+    "id": "jcs-011",
+    "category": "jcs",
+    "description": "no HTML escaping for angle brackets and ampersand",
+    "input": {
+      "raw": "{\"html\":\"<script>&</script>\"}"
+    },
+    "expect": {
+      "canonical": "{\"html\":\"<script>&</script>\"}"
+    }
+  },
+  {
+    "id": "jcs-012",
+    "category": "jcs",
+    "description": "solidus not escaped",
+    "input": {
+      "raw": "{\"url\":\"https:\\/\\/example.com\\/a\\/b\"}"
+    },
+    "expect": {
+      "canonical": "{\"url\":\"https://example.com/a/b\"}"
+    }
+  },
+  {
+    "id": "jcs-013",
+    "category": "jcs",
+    "description": "RFC 8785 minimal string escaping",
+    "input": {
+      "raw": "{\"s\":\"\\b\\f\\n\\r\\t\\\"\\\\\\u0000\\u001F\"}"
+    },
+    "expect": {
+      "canonical": "{\"s\":\"\\b\\f\\n\\r\\t\\\"\\\\\\u0000\\u001f\"}"
+    }
+  },
+  {
+    "id": "jcs-014",
+    "category": "jcs",
+    "description": "unescaped ASCII unicode escape normalized",
+    "input": {
+      "raw": "{\"k\":\"\\u0041\\u007a\"}"
+    },
+    "expect": {
+      "canonical": "{\"k\":\"Az\"}"
+    }
+  },
+  {
+    "id": "jcs-015",
+    "category": "jcs",
+    "description": "UTF-16 surrogate pair decoded to raw UTF-8 emoji",
+    "input": {
+      "raw": "{\"e\":\"\\uD83D\\uDE80\"}"
+    },
+    "expect": {
+      "canonical": "{\"e\":\"🚀\"}"
+    }
+  },
+  {
+    "id": "jcs-016",
+    "category": "jcs",
+    "description": "content mode allows non-ASCII keys",
+    "input": {
+      "raw": "{\"中文\":1,\"café\":2,\"a\":3}",
+      "envelope": false
+    },
+    "expect": {
+      "canonical": "{\"a\":3,\"café\":2,\"中文\":1}"
+    }
+  },
+  {
+    "id": "jcs-017",
+    "category": "jcs",
+    "description": "content mode UTF-16 code-unit sort: U+10000 (0xD800) before U+FF01 (0xFF01)",
+    "input": {
+      "raw": "{\"！\":1,\"𐀀\":2,\"a\":3}",
+      "envelope": false
+    },
+    "expect": {
+      "canonical": "{\"a\":3,\"𐀀\":2,\"！\":1}"
+    }
+  },
+  {
+    "id": "jcs-018",
+    "category": "jcs",
+    "description": "verify_canonical succeeds on canonical input",
+    "input": {
+      "raw": "{\"a\":1,\"b\":2}",
+      "verify_canonical": true
+    },
+    "expect": {
+      "canonical": "{\"a\":1,\"b\":2}"
+    }
+  },
+  {
+    "id": "jcs-019",
+    "category": "jcs",
+    "description": "verify_canonical rejects unsorted keys",
+    "input": {
+      "raw": "{\"b\":2,\"a\":1}",
+      "verify_canonical": true
+    },
+    "expect": {
+      "error": "E_CANON_NONCANONICAL"
+    }
+  },
+  {
+    "id": "jcs-020",
+    "category": "jcs",
+    "description": "verify_canonical rejects extra whitespace",
+    "input": {
+      "raw": "{\"a\": 1}",
+      "verify_canonical": true
+    },
+    "expect": {
+      "error": "E_CANON_NONCANONICAL"
+    }
+  },
+  {
+    "id": "jcs-021",
+    "category": "jcs",
+    "description": "float 1.0 rejected",
+    "input": {
+      "raw": "{\"n\":1.0}"
+    },
+    "expect": {
+      "error": "E_CANON_FLOAT_FORBIDDEN"
+    }
+  },
+  {
+    "id": "jcs-022",
+    "category": "jcs",
+    "description": "float 0.5 rejected",
+    "input": {
+      "raw": "{\"n\":0.5}"
+    },
+    "expect": {
+      "error": "E_CANON_FLOAT_FORBIDDEN"
+    }
+  },
+  {
+    "id": "jcs-023",
+    "category": "jcs",
+    "description": "negative float -3.14 rejected",
+    "input": {
+      "raw": "{\"n\":-3.14}"
+    },
+    "expect": {
+      "error": "E_CANON_FLOAT_FORBIDDEN"
+    }
+  },
+  {
+    "id": "jcs-024",
+    "category": "jcs",
+    "description": "exponent 1e3 rejected",
+    "input": {
+      "raw": "{\"n\":1e3}"
+    },
+    "expect": {
+      "error": "E_CANON_FLOAT_FORBIDDEN"
+    }
+  },
+  {
+    "id": "jcs-025",
+    "category": "jcs",
+    "description": "exponent 1E0 rejected",
+    "input": {
+      "raw": "{\"n\":1E0}"
+    },
+    "expect": {
+      "error": "E_CANON_FLOAT_FORBIDDEN"
+    }
+  },
+  {
+    "id": "jcs-026",
+    "category": "jcs",
+    "description": "negative zero -0 rejected",
+    "input": {
+      "raw": "{\"n\":-0}"
+    },
+    "expect": {
+      "error": "E_CANON_FLOAT_FORBIDDEN"
+    }
+  },
+  {
+    "id": "jcs-027",
+    "category": "jcs",
+    "description": "integer > 2^53-1 rejected",
+    "input": {
+      "raw": "{\"n\":9007199254740992}"
+    },
+    "expect": {
+      "error": "E_CANON_FLOAT_FORBIDDEN"
+    }
+  },
+  {
+    "id": "jcs-028",
+    "category": "jcs",
+    "description": "integer < -(2^53-1) rejected",
+    "input": {
+      "raw": "{\"n\":-9007199254740992}"
+    },
+    "expect": {
+      "error": "E_CANON_FLOAT_FORBIDDEN"
+    }
+  },
+  {
+    "id": "jcs-029",
+    "category": "jcs",
+    "description": "top-level duplicate key rejected",
+    "input": {
+      "raw": "{\"a\":1,\"a\":2}"
+    },
+    "expect": {
+      "error": "E_CANON_DUPLICATE_KEY"
+    }
+  },
+  {
+    "id": "jcs-030",
+    "category": "jcs",
+    "description": "nested duplicate key rejected",
+    "input": {
+      "raw": "{\"x\":{\"k\":1,\"k\":2}}"
+    },
+    "expect": {
+      "error": "E_CANON_DUPLICATE_KEY"
+    }
+  },
+  {
+    "id": "jcs-031",
+    "category": "jcs",
+    "description": "envelope mode rejects non-ASCII key",
+    "input": {
+      "raw": "{\"中文\":1}",
+      "envelope": true
+    },
+    "expect": {
+      "error": "E_CANON_NONCANONICAL"
+    }
+  },
+  {
+    "id": "jcs-032",
+    "category": "jcs",
+    "description": "UTF-8 BOM rejected",
+    "input": {
+      "raw_hex": "efbbbf7b2261223a317d"
+    },
+    "expect": {
+      "error": "E_CANON_NONCANONICAL"
+    }
+  },
+  {
+    "id": "jcs-033",
+    "category": "jcs",
+    "description": "invalid UTF-8 bytes rejected",
+    "input": {
+      "raw_hex": "7b2261223a22ff227d"
+    },
+    "expect": {
+      "error": "E_CANON_NONCANONICAL"
+    }
+  },
+  {
+    "id": "jcs-034",
+    "category": "jcs",
+    "description": "unpaired high surrogate rejected",
+    "input": {
+      "raw": "{\"s\":\"\\uD800\"}"
+    },
+    "expect": {
+      "error": "E_CANON_NONCANONICAL"
+    }
+  },
+  {
+    "id": "jcs-035",
+    "category": "jcs",
+    "description": "FrameTuple disambiguates (ab, c) vs (a, bc)",
+    "input": {
+      "op": "frame_tuple",
+      "parts_hex": [
+        "6162",
+        "63"
+      ]
+    },
+    "expect": {
+      "hex": "00000000000000026162000000000000000163"
+    }
+  },
+  {
+    "id": "jcs-036",
+    "category": "jcs",
+    "description": "FrameTuple domain tag with empty payload",
+    "input": {
+      "op": "frame_tuple",
+      "parts_hex": [
+        "73756c612d62696f2f67656e657369734031",
+        ""
+      ]
+    },
+    "expect": {
+      "hex": "000000000000001273756c612d62696f2f67656e6573697340310000000000000000"
+    }
+  }
+]

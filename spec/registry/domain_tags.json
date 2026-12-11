@@ -1,0 +1,36 @@
+{
+  "format": "sula-bio/registry-domain-tags@1",
+  "spec": "sula-bio/standard@1",
+  "hash_algorithm": "sha256",
+  "framing": "u64be-length-prefixed FrameTuple",
+  "domain_tags": [
+    {"tag": "sula-bio/genesis@1", "inputs": ["JCS(genesis)"], "section": "4.2", "purpose": "Self-certifying eid2 derivation"},
+    {"tag": "sula-bio/idem-key@4", "inputs": ["UTF8(eid)", "UTF8(ns)", "UTF8(K)"], "section": "5.2", "purpose": "Entry logical key hash hk"},
+    {"tag": "sula-bio/content@4", "inputs": ["salt16", "JCS(C)"], "section": "5.2", "purpose": "Salted entry content commitment c"},
+    {"tag": "sula-bio/op@4", "inputs": ["UTF8(hk)", "JCS(E_op)", "UTF8(\"sha256:\"||c)"], "section": "5.2", "purpose": "Entry operation digest od for replay"},
+    {"tag": "sula-bio/entry@4", "inputs": ["env"], "section": "5.2", "purpose": "Entry outer seal"},
+    {"tag": "sula-bio/erasure@1", "inputs": ["JCS(tombstone_env)"], "section": "5.5", "purpose": "Erasure tombstone seal"},
+    {"tag": "sula-bio/erasure-note@1", "inputs": ["salt16", "JCS(note_obj)"], "section": "5.5", "purpose": "Optional salted erasure note commitment"},
+    {"tag": "sula-bio/law-event@4", "inputs": ["JCS(event)"], "section": "6.2", "purpose": "Standing law event hash and add law_id derivation"},
+    {"tag": "sula-bio/law-rev@4", "inputs": ["UTF8(eh_1)", "...", "UTF8(eh_m)"], "section": "6.4", "purpose": "Per-law CAS token expect_rev over sorted Fr(L)"},
+    {"tag": "sula-bio/turn-key@2", "inputs": ["UTF8(eid)", "UTF8(client)", "UTF8(conv_id)", "UTF8(dec(turn_index))"], "section": "7.1", "purpose": "Session turn deterministic key tk"},
+    {"tag": "sula-bio/turn-content@2", "inputs": ["salt16", "JCS(content_obj)"], "section": "7.1", "purpose": "Salted session turn content commitment c_i"},
+    {"tag": "sula-bio/session-genesis@2", "inputs": ["UTF8(eid)", "UTF8(sid)"], "section": "7.1", "purpose": "Session chain genesis h_0"},
+    {"tag": "sula-bio/session-turn@2", "inputs": ["UTF8(\"sha256:\"||hex(h_{i-1}))", "env_i"], "section": "7.1", "purpose": "Session turn chain hash h_i"},
+    {"tag": "sula-bio/controller-event@1", "inputs": ["JCS(ctrl_event)"], "section": "8.2", "purpose": "Controller DAG event hash"},
+    {"tag": "sula-bio/next-keys@1", "inputs": ["JCS(next_keys_obj)"], "section": "8.2", "purpose": "Pre-rotation next_digest commitment"},
+    {"tag": "sula-bio/honored-set@1", "inputs": ["raw_honored_txt_bytes"], "section": "8.3", "purpose": "Revocation honor_root commitment"},
+    {"tag": "sula-bio/bundle@1", "inputs": ["JCS(bundle_manifest_env)"], "section": "8.6", "purpose": "Offline bundle manifest digest"},
+    {"tag": "sula-bio/release@1", "inputs": ["JCS(release_manifest_env)"], "section": "9.5", "purpose": "Release manifest digest"},
+    {"tag": "sula-bio/trust-item@1", "inputs": ["UTF8(kind)", "raw_artifact_bytes"], "section": "8.4", "purpose": "Workspace trust approval hash"}
+  ],
+  "sshsig_namespaces": [
+    {"namespace": "sula-bio-entry@4", "payload": "UTF8(\"sha256:\"||seal)", "section": "5.2", "purpose": "Knowledge entry seal signature"},
+    {"namespace": "sula-bio-erasure@1", "payload": "UTF8(\"sha256:\"||seal)", "section": "5.5", "purpose": "Erasure tombstone seal signature"},
+    {"namespace": "sula-bio-law-event@4", "payload": "UTF8(\"sha256:\"||event_hash)", "section": "6.5", "purpose": "Standing law event signature"},
+    {"namespace": "sula-bio-session@2", "payload": "UTF8(\"sha256:\"||hex(h_k))", "section": "7.1", "purpose": "Session chain checkpoint signature"},
+    {"namespace": "sula-bio-controller@1", "payload": "UTF8(\"sha256:\"||event_hash)", "section": "8.2", "purpose": "Controller DAG event signature"},
+    {"namespace": "sula-bio-bundle@1", "payload": "UTF8(\"sha256:\"||manifest_digest)", "section": "8.6", "purpose": "Offline federation bundle signature"},
+    {"namespace": "sula-bio-release@1", "payload": "UTF8(\"sha256:\"||release_digest)", "section": "9.5", "purpose": "Official binary release manifest signature"}
+  ]
+}

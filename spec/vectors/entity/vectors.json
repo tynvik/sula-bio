@@ -1,0 +1,322 @@
+[
+  {
+    "id": "entity-001",
+    "category": "entity",
+    "description": "minimal valid project entity@1",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}}\n"
+    },
+    "expect": {
+      "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-002",
+    "category": "entity",
+    "description": "valid machine entity@1",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2ha6yqh42ykhk6wkhex3qruuop6iodozb\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"sample-machine\",\"kind\":\"machine\",\"nonce\":\"0202020202020202020202020202020202020202020202020202020202020202\"}}\n"
+    },
+    "expect": {
+      "entity_id": "e2ha6yqh42ykhk6wkhex3qruuop6iodozb",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-003",
+    "category": "entity",
+    "description": "valid person entity@1",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2rqwbxez3eckoialch6rxcm2nv2ijscpt\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"sample-person\",\"kind\":\"person\",\"nonce\":\"0303030303030303030303030303030303030303030303030303030303030303\"}}\n"
+    },
+    "expect": {
+      "entity_id": "e2rqwbxez3eckoialch6rxcm2nv2ijscpt",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-004",
+    "category": "entity",
+    "description": "valid volume entity@1",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2mpxftxrpcjk5htnfapa7eavre7u5lzlp\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"sample-volume\",\"kind\":\"volume\",\"nonce\":\"0404040404040404040404040404040404040404040404040404040404040404\"}}\n"
+    },
+    "expect": {
+      "entity_id": "e2mpxftxrpcjk5htnfapa7eavre7u5lzlp",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-005",
+    "category": "entity",
+    "description": "valid device entity@1",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e26b3zgr37g6sruq2krc4326ygteene6uo\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"sample-device\",\"kind\":\"device\",\"nonce\":\"0505050505050505050505050505050505050505050505050505050505050505\"}}\n"
+    },
+    "expect": {
+      "entity_id": "e26b3zgr37g6sruq2krc4326ygteene6uo",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-006",
+    "category": "entity",
+    "description": "valid custom entity@1",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2cjbiwyfwjql2mbluspbnsz7rx5tnkjpb\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"sample-custom\",\"kind\":\"custom\",\"nonce\":\"0606060606060606060606060606060606060606060606060606060606060606\"}}\n"
+    },
+    "expect": {
+      "entity_id": "e2cjbiwyfwjql2mbluspbnsz7rx5tnkjpb",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-007",
+    "category": "entity",
+    "description": "valid entity@1 with single-key inception",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2nq5pk3qurd2s7nigm2rbatsbtbenuaro\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"inception\":{\"keys\":[\"SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw\"],\"next_digest\":\"sha256:272bdb96a01f9ec74584ebb8bde348bfdc8ea6b5d19aad6640ffde27d1389921\",\"require_fido_for_laws\":false,\"threshold\":1},\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0707070707070707070707070707070707070707070707070707070707070707\"}}\n"
+    },
+    "expect": {
+      "entity_id": "e2nq5pk3qurd2s7nigm2rbatsbtbenuaro",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-008",
+    "category": "entity",
+    "description": "valid entity@1 with 2-of-2 FIDO inception",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e23lm3h33wq73lxm63ajucs7hpy2ulw332\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"inception\":{\"keys\":[\"SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw\",\"SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY\"],\"next_digest\":\"sha256:272bdb96a01f9ec74584ebb8bde348bfdc8ea6b5d19aad6640ffde27d1389921\",\"require_fido_for_laws\":true,\"threshold\":2},\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0808080808080808080808080808080808080808080808080808080808080808\"}}\n"
+    },
+    "expect": {
+      "entity_id": "e23lm3h33wq73lxm63ajucs7hpy2ulw332",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-009",
+    "category": "entity",
+    "description": "entity@1 with matching git_root_commits anchor",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2srmuuszif2tkgd6wu6nighlsxwqr6aln\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"anchors\":{\"git_root_commits\":[\"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\"],\"hardware_serial\":\"SN-001\",\"volume_uuid\":\"VOL-001\"},\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0909090909090909090909090909090909090909090909090909090909090909\"}}\n",
+      "live_anchors": {
+        "git_root_commits": [
+          "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+        ]
+      }
+    },
+    "expect": {
+      "entity_id": "e2srmuuszif2tkgd6wu6nighlsxwqr6aln",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-010",
+    "category": "entity",
+    "description": "entity@1 with matching volume_uuid anchor",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2srmuuszif2tkgd6wu6nighlsxwqr6aln\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"anchors\":{\"git_root_commits\":[\"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\"],\"hardware_serial\":\"SN-001\",\"volume_uuid\":\"VOL-001\"},\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0909090909090909090909090909090909090909090909090909090909090909\"}}\n",
+      "live_anchors": {
+        "volume_uuid": "VOL-001"
+      }
+    },
+    "expect": {
+      "entity_id": "e2srmuuszif2tkgd6wu6nighlsxwqr6aln",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-011",
+    "category": "entity",
+    "description": "entity@1 with empty live_anchors skips copy check",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2srmuuszif2tkgd6wu6nighlsxwqr6aln\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"anchors\":{\"git_root_commits\":[\"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\"],\"hardware_serial\":\"SN-001\",\"volume_uuid\":\"VOL-001\"},\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0909090909090909090909090909090909090909090909090909090909090909\"}}\n",
+      "live_anchors": {}
+    },
+    "expect": {
+      "entity_id": "e2srmuuszif2tkgd6wu6nighlsxwqr6aln",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-012",
+    "category": "entity",
+    "description": "entity@1 with forked_from lineage",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2dq23h3dsr3e4e4epnq4yrjibebkn56h3\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"forked_from\":{\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"forked_at\":\"2026-12-09T02:00:00Z\",\"why\":\"template fork\"},\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\"}}\n"
+    },
+    "expect": {
+      "entity_id": "e2dq23h3dsr3e4e4epnq4yrjibebkn56h3",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-013",
+    "category": "entity",
+    "description": "entity@1 with reverse-dns migrated_from",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e26ozm53bfqdklwraxifjl5n3vbjkikay6\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"migrated_from\":\"page.sula.legacy-v3:ent_01\",\"nonce\":\"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\"}}\n"
+    },
+    "expect": {
+      "entity_id": "e26ozm53bfqdklwraxifjl5n3vbjkikay6",
+      "extra_keys": []
+    }
+  },
+  {
+    "id": "entity-014",
+    "category": "entity",
+    "description": "entity@1 preserves unknown top-level and genesis fields",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2fdknnle5jmlhtqtdn7u4lemdnue5t2je\",\"extensions\":{\"com.example:flag\":true},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"中文实体\",\"kind\":\"project\",\"nonce\":\"0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\",\"x_gen_ext\":{\"v\":1}},\"x_future\":\"ok\",\"z_extra\":7}\n"
+    },
+    "expect": {
+      "entity_id": "e2fdknnle5jmlhtqtdn7u4lemdnue5t2je",
+      "extra_keys": [
+        "x_future",
+        "z_extra"
+      ]
+    }
+  },
+  {
+    "id": "entity-015",
+    "category": "entity",
+    "description": "missing trailing LF rejected",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}}"
+    },
+    "expect": {
+      "error": "E_ENTITY_IDENTITY_INVALID"
+    }
+  },
+  {
+    "id": "entity-016",
+    "category": "entity",
+    "description": "CRLF ending rejected",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}}\r\n"
+    },
+    "expect": {
+      "error": "E_ENTITY_IDENTITY_INVALID"
+    }
+  },
+  {
+    "id": "entity-017",
+    "category": "entity",
+    "description": "pretty-printed multi-line bio.json rejected",
+    "input": {
+      "raw": "{\n  \"crit\": [],\n  \"entity_id\": \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\n  \"extensions\": {},\n  \"format\": \"sula-bio/entity@1\",\n  \"genesis\": {\n    \"created_at\": \"2026-12-09T00:00:00Z\",\n    \"initial_name\": \"alpha-project\",\n    \"kind\": \"project\",\n    \"nonce\": \"0101010101010101010101010101010101010101010101010101010101010101\"\n  }\n}\n"
+    },
+    "expect": {
+      "error": "E_ENTITY_IDENTITY_INVALID"
+    }
+  },
+  {
+    "id": "entity-018",
+    "category": "entity",
+    "description": "non-canonical key order rejected",
+    "input": {
+      "raw": "{\"format\":\"sula-bio/entity@1\",\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"extensions\":{},\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}}\n"
+    },
+    "expect": {
+      "error": "E_ENTITY_IDENTITY_INVALID"
+    }
+  },
+  {
+    "id": "entity-019",
+    "category": "entity",
+    "description": "tampered entity_id mismatching genesis rejected",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2ls2ahaoxzppnb6c33qgpmypvaesp5b3u\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}}\n"
+    },
+    "expect": {
+      "error": "E_ENTITY_IDENTITY_INVALID"
+    }
+  },
+  {
+    "id": "entity-020",
+    "category": "entity",
+    "description": "unsupported crit extension fails closed E_UNSUPPORTED_CRIT",
+    "input": {
+      "raw": "{\"crit\":[\"sula-bio/future@2\"],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}}\n"
+    },
+    "expect": {
+      "error": "E_UNSUPPORTED_CRIT"
+    }
+  },
+  {
+    "id": "entity-021",
+    "category": "entity",
+    "description": "non-UTC created_at timestamp rejected E_INVALID_TIME",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2re2lci3tuwyqwjhqg42t4f36tkk6d2wh\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00+00:00\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}}\n"
+    },
+    "expect": {
+      "error": "E_INVALID_TIME"
+    }
+  },
+  {
+    "id": "entity-022",
+    "category": "entity",
+    "description": "unknown genesis.kind rejected",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2msza5ad4pei4w6lt7rujmvawzocm2qo4\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"spaceship\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}}\n"
+    },
+    "expect": {
+      "error": "E_ENTITY_IDENTITY_INVALID"
+    }
+  },
+  {
+    "id": "entity-023",
+    "category": "entity",
+    "description": "inception threshold > len(keys) rejected",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2jfpo5awqzbltfqwirkty2y5qxggfetcd\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"inception\":{\"keys\":[\"SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw\"],\"next_digest\":\"sha256:272bdb96a01f9ec74584ebb8bde348bfdc8ea6b5d19aad6640ffde27d1389921\",\"require_fido_for_laws\":false,\"threshold\":2},\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"1717171717171717171717171717171717171717171717171717171717171717\"}}\n"
+    },
+    "expect": {
+      "error": "E_ENTITY_IDENTITY_INVALID"
+    }
+  },
+  {
+    "id": "entity-024",
+    "category": "entity",
+    "description": "disjoint git_root_commits triggers E_IDENTITY_COPIED",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2srmuuszif2tkgd6wu6nighlsxwqr6aln\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"anchors\":{\"git_root_commits\":[\"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\"],\"hardware_serial\":\"SN-001\",\"volume_uuid\":\"VOL-001\"},\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0909090909090909090909090909090909090909090909090909090909090909\"}}\n",
+      "live_anchors": {
+        "git_root_commits": [
+          "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+        ]
+      }
+    },
+    "expect": {
+      "error": "E_IDENTITY_COPIED"
+    }
+  },
+  {
+    "id": "entity-025",
+    "category": "entity",
+    "description": "disjoint volume_uuid triggers E_IDENTITY_COPIED",
+    "input": {
+      "raw": "{\"crit\":[],\"entity_id\":\"e2srmuuszif2tkgd6wu6nighlsxwqr6aln\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"anchors\":{\"git_root_commits\":[\"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\"],\"hardware_serial\":\"SN-001\",\"volume_uuid\":\"VOL-001\"},\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0909090909090909090909090909090909090909090909090909090909090909\"}}\n",
+      "live_anchors": {
+        "volume_uuid": "VOL-OTHER"
+      }
+    },
+    "expect": {
+      "error": "E_IDENTITY_COPIED"
+    }
+  },
+  {
+    "id": "entity-026",
+    "category": "entity",
+    "description": "duplicate key inside bio.json triggers E_CANON_DUPLICATE_KEY",
+    "input": {
+      "raw": "{\"crit\":[],\"crit\":[],\"entity_id\":\"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\",\"extensions\":{},\"format\":\"sula-bio/entity@1\",\"genesis\":{\"created_at\":\"2026-12-09T00:00:00Z\",\"initial_name\":\"alpha-project\",\"kind\":\"project\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}}\n"
+    },
+    "expect": {
+      "error": "E_CANON_DUPLICATE_KEY"
+    }
+  }
+]

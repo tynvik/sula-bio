@@ -1,0 +1,1581 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/capture"
+	"github.com/tynvik/sula-bio/internal/doctor"
+	"github.com/tynvik/sula-bio/internal/guard"
+	"github.com/tynvik/sula-bio/internal/observe"
+	"github.com/tynvik/sula-bio/internal/route"
+	"github.com/tynvik/sula-bio/internal/store"
+)
+
+// Engine serves one MCP connection. Its active route.Session may be refreshed
+// concurrently when the client supplies workspace roots (unless WorkspaceLocked
+// is set via --workspace).
+type Engine struct {
+	Session         *route.Session
+	Bio             *bio.Service
+	Guard           *guard.Engine
+	NoRefresh       bool
+	Version         string
+	WorkspaceLocked bool
+	RootsTimeout    time.Duration
+	HostConfigDir   string
+	HostDataDir     string
+	TraceWriter     *capture.TraceWriter
+
+	sessionMu          sync.RWMutex
+	multiRootAmbiguous bool
+	rootCandidates     []RootCandidate
+}
+
+func (e *Engine) session() *route.Session {
+	e.sessionMu.RLock()
+	s := e.Session
+	e.sessionMu.RUnlock()
+	return s
+}
+
+func (e *Engine) rootsState() (*route.Session, bool, []RootCandidate) {
+	e.sessionMu.RLock()
+	s := e.Session
+	amb := e.multiRootAmbiguous
+	cands := slices.Clone(e.rootCandidates)
+	e.sessionMu.RUnlock()
+	return s, amb, cands
+}
+
+func (e *Engine) setSession(s *route.Session) {
+	e.sessionMu.Lock()
+	e.Session = s
+	e.sessionMu.Unlock()
+}
+
+func (e *Engine) rootsTimeout() time.Duration {
+	if e.RootsTimeout > 0 {
+		return e.RootsTimeout
+	}
+	return DefaultRootsTimeout
+}
+
+func (e *Engine) rebindWorkspace(dir string) error {
+	cur := e.session()
+	if cur == nil {
+		return nil
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	opts := cur.Options()
+	opts.WorkspaceCWD = absDir
+	opts.DisableImplicitHere = false
+	next, err := route.OpenSession(opts)
+	if err != nil {
+		return err
+	}
+	e.sessionMu.Lock()
+	e.Session = next
+	e.multiRootAmbiguous = false
+	e.rootCandidates = nil
+	e.sessionMu.Unlock()
+	return nil
+}
+
+// applyClientRoots updates the MCP session from a client's roots/list response
+// per SPEC-1.0 §9.2:
+//   - <= 1 distinct ledger across roots: implicit @here binding is allowed.
+//   - >= 2 distinct ledgers across roots: NEVER silently bind @here to roots[0];
+//     register every root ledger as @root:<n> (+ @id:<eid>) and require per-call
+//     cwd/workspace or explicit handle disambiguation.
+func (e *Engine) applyClientRoots(roots []mcpRoot, initialWorkspace string) error {
+	cur := e.session()
+	if cur == nil {
+		return nil
+	}
+	opts := cur.Options()
+	analysis := analyzeRoots(roots, opts.UserHome)
+
+	bindings := make([]route.RootHandleSpec, 0, len(analysis.Candidates))
+	for _, c := range analysis.Candidates {
+		bindings = append(bindings, route.RootHandleSpec{
+			Handle:     c.Handle,
+			LedgerPath: c.LedgerPath,
+			ExpectedID: c.EntityID,
+		})
+	}
+	opts.RootBindings = bindings
+
+	if analysis.DistinctLedgers >= 2 {
+		if initialWorkspace != "" {
+			opts.WorkspaceCWD = initialWorkspace
+		}
+		opts.DisableImplicitHere = true
+		next, err := route.OpenSession(opts)
+		if err != nil {
+			return err
+		}
+		e.sessionMu.Lock()
+		e.Session = next
+		e.multiRootAmbiguous = true
+		e.rootCandidates = analysis.Candidates
+		e.sessionMu.Unlock()
+		return nil
+	}
+
+	target := analysis.SingleLedgerDir
+	if target == "" {
+		target = analysis.FirstValidDir
+	}
+	if target == "" {
+		target = initialWorkspace
+	}
+	if target != "" {
+		if absDir, err := filepath.Abs(target); err == nil {
+			opts.WorkspaceCWD = absDir
+		}
+	}
+	opts.DisableImplicitHere = false
+	next, err := route.OpenSession(opts)
+	if err != nil {
+		return err
+	}
+	e.sessionMu.Lock()
+	e.Session = next
+	e.multiRootAmbiguous = false
+	e.rootCandidates = analysis.Candidates
+	e.sessionMu.Unlock()
+	return nil
+}
+
+func (e *Engine) resolveCallSession(cwdArg, workspaceArg string) (*route.Session, bool, []RootCandidate, string, error) {
+	sess, amb, cands := e.rootsState()
+	wsArg := strings.TrimSpace(cwdArg)
+	if wsArg == "" {
+		wsArg = strings.TrimSpace(workspaceArg)
+	}
+	if wsArg != "" {
+		dir, err := parseWorkspaceParam(wsArg)
+		if err != nil {
+			return nil, false, cands, "", err
+		}
+		// Enforce --workspace lock: never allow per-call cwd/workspace to escape locked workspace.
+		if e.WorkspaceLocked {
+			lockedDir := store.CanonicalPath(sess.Options().WorkspaceCWD)
+			reqDir := store.CanonicalPath(dir)
+			if lockedDir != "" && !store.IsSameOrDescendant(lockedDir, reqDir) {
+				return nil, false, cands, "", domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); per-call cwd/workspace outside locked workspace is forbidden")
+			}
+		}
+		opts := sess.Options()
+		opts.WorkspaceCWD = dir
+		opts.DisableImplicitHere = false
+		perCall, err := route.OpenSession(opts)
+		if err != nil {
+			return nil, false, cands, "", err
+		}
+		callerTenant := sessionHereTenant(perCall)
+		if !amb {
+			if pinnedTenant := sessionHereTenant(sess); pinnedTenant != "" && callerTenant != "" && callerTenant != pinnedTenant {
+				return nil, false, cands, "", domainError(bio.ErrTenantIsolation, fmt.Sprintf("cross-tenant cwd/workspace switch from %q to %q is forbidden", pinnedTenant, callerTenant))
+			}
+		}
+		return perCall, false, cands, callerTenant, nil
+	}
+	callerTenant := ""
+	if !amb {
+		callerTenant = sessionHereTenant(sess)
+	}
+	return sess, amb, cands, callerTenant, nil
+}
+
+func sessionHereTenant(sess *route.Session) string {
+	if sess == nil {
+		return ""
+	}
+	for _, b := range sess.ListEntities() {
+		if b.Handle == "@here" || slices.Contains(b.Aliases, "@here") {
+			return strings.TrimSpace(b.Tenant)
+		}
+	}
+	return ""
+}
+
+func domainError(code, message string) *bio.Error { return &bio.Error{Code: code, Message: message} }
+
+// ParseEntityURI decodes sula-bio://entity/<handle>/<path>[/<arg>] exactly once
+// and rejects retired bio:// URIs, traversal, nested separators, whitespace,
+// query and fragments (SPEC-1.0 §9.1).
+func ParseEntityURI(raw string) (handle, path, argument string, err error) {
+	invalid := domainError("E_INVALID_URI", "invalid entity resource URI (Standard 1.0 requires sula-bio:// scheme)")
+	suffix, ok := strings.CutPrefix(raw, "sula-bio://entity/")
+	if !ok || len(suffix) > 512 || strings.ContainsAny(suffix, "?#") {
+		return "", "", "", invalid
+	}
+	parts := strings.Split(suffix, "/")
+	if len(parts) < 2 || len(parts) > 3 {
+		return "", "", "", invalid
+	}
+	for i, part := range parts {
+		decoded, err := url.PathUnescape(part)
+		if err != nil || decoded == "" || strings.ContainsAny(decoded, "/%?#\\") || strings.Contains(decoded, "..") ||
+			strings.IndexFunc(decoded, func(r rune) bool { return r > 127 || unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			return "", "", "", invalid
+		}
+		parts[i] = decoded
+	}
+	if !route.ValidHandle(parts[0]) {
+		return "", "", "", invalid
+	}
+	if len(parts) == 3 {
+		switch parts[1] {
+		case "laws":
+			if !bio.IsTopic(parts[2]) {
+				return "", "", "", invalid
+			}
+		case "entries":
+			if !bio.IsEntryID(parts[2]) {
+				return "", "", "", invalid
+			}
+		default:
+			return "", "", "", invalid
+		}
+		return parts[0], parts[1], parts[2], nil
+	}
+	if !slices.Contains([]string{"describe", "live", "laws", "brief", "topics", "status", "sessions", "world"}, parts[1]) {
+		return "", "", "", invalid
+	}
+	return parts[0], parts[1], "", nil
+}
+
+func (e *Engine) Profile() route.Profile { return e.session().Options().Profile }
+
+// Read Purity (SPEC-1.0 §7.3): MCP read handlers MUST NEVER mutate ledger files
+// or trigger harvesting; cache writes and background refreshes are disabled on reads.
+func (e *Engine) allowCacheWrite(_ route.BoundEntity) bool {
+	return false
+}
+
+func (e *Engine) now() time.Time {
+	if e.Bio != nil && e.Bio.Clock != nil {
+		return e.Bio.Clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (e *Engine) emitTrace(tool, entity, status, summary string) {
+	if e.TraceWriter != nil {
+		e.TraceWriter.Emit(tool, entity, status, summary)
+	}
+}
+
+func (e *Engine) evaluateCaptureHealth() capture.CaptureHealthReport {
+	sess := e.session()
+	userHome := ""
+	if sess != nil {
+		userHome = sess.Options().UserHome
+	}
+	cfgDir := e.HostConfigDir
+	if cfgDir == "" {
+		cfgDir = store.DefaultConfigDir(userHome)
+	}
+	dataDir := e.HostDataDir
+	if dataDir == "" {
+		dataDir = store.DefaultDataDir(userHome)
+	}
+	return capture.EvaluateCaptureHealth(cfgDir, dataDir, userHome, e.now())
+}
+
+func formatContextText(entities []route.BoundEntity, health capture.CaptureHealthReport) string {
+	var b strings.Builder
+	if !health.Healthy && health.Line != "" {
+		b.WriteString(health.Line)
+		b.WriteByte('\n')
+	}
+	if len(entities) == 0 {
+		b.WriteString("no entities bound\n")
+		return b.String()
+	}
+	for _, ent := range entities {
+		state := "offline"
+		if ent.Online {
+			state = "online"
+		}
+		fmt.Fprintf(&b, "%s %s (%s, %s, writable=%t)\n", ent.Handle, ent.EntityID, ent.EntityKind, state, ent.Writable)
+	}
+	return b.String()
+}
+
+// Describe renders the compact six-block portrait; host constraints are appended
+// when the target is not @host so a project never hides the machine.
+func (e *Engine) Describe(ctx context.Context, h *store.Home, bound route.BoundEntity, cfg bio.ConfigV3, budget int) (map[string]any, error) {
+	return e.DescribeWithMode(ctx, h, bound, cfg, "compact", budget)
+}
+
+// DescribeWithMode renders either the compact portrait or the expanded full
+// portrait (including resolved attachment, up to 20 recent entries, all law
+// scopes, uncatalogued topics, and incomplete/open observation state).
+func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound route.BoundEntity, cfg bio.ConfigV3, mode string, budget int) (map[string]any, error) {
+	if mode == "" {
+		mode = "compact"
+	}
+	if mode != "compact" && mode != "full" {
+		return nil, domainError("E_INVALID_REQUEST", "describe mode must be compact or full")
+	}
+	if budget != 0 && (budget < 512 || budget > 16384) {
+		return nil, domainError("E_BUDGET", "describe budget must be 512..16384")
+	}
+	refresh := "skipped:read-purity"
+	entries, err := bio.EnumerateEntries(h.Root(), cfg)
+	if err != nil {
+		return nil, err
+	}
+	laws, lawErr := bio.ReadLawsTolerant(h, cfg)
+	live := ""
+	var incomplete []string
+	if sample, err := observe.SampleSubjectAt(ctx, cfg, h.Path()); err == nil {
+		live = observe.SummarizeSample(sample)
+		for gName, g := range sample.Groups {
+			if !g.Complete {
+				incomplete = append(incomplete, gName+":"+g.Reason)
+			}
+		}
+		slices.Sort(incomplete)
+	}
+	hostNote := ""
+	if bound.Handle != "@host" && !slices.Contains(bound.Aliases, "@host") {
+		if host, hb, err := e.session().BindRead("@host"); err == nil {
+			if hb.EntityID != bound.EntityID {
+				if hostCfg, err := bio.LoadConfigV3(host.Root()); err == nil {
+					if hl, err := bio.ReadLawsTolerant(host, hostCfg); err == nil {
+						hostNote = bio.HostNote(hostCfg, hl)
+					}
+				}
+			}
+			host.Close()
+		}
+	}
+	p, err := e.Bio.PolicyFor(h)
+	if err != nil {
+		return nil, err
+	}
+	pending := 0
+	if list, err := bio.EnumerateProposals(h.Root(), cfg); err == nil {
+		for _, pr := range list {
+			if pr.Status == "pending" {
+				pending++
+			}
+		}
+	}
+	recentSess := 3
+	if mode == "full" {
+		recentSess = 5
+	}
+	sessOverview, _ := bio.ListSessionsCached(h, cfg, entries, p, recentSess, e.allowCacheWrite(bound))
+	var sessPtr *bio.SessionOverview
+	if sessOverview.TotalSessions > 0 {
+		sessPtr = &sessOverview
+	}
+	now := time.Now().UTC()
+	if e.Bio.Clock != nil {
+		now = e.Bio.Clock().UTC()
+	}
+	redactFn := func(s string) string { return p.Redact(s).Text }
+	nonce, err := GenerateSpotlightingNonce()
+	if err != nil {
+		return nil, err
+	}
+	var text string
+	if bound.RoleKind == "peer" {
+		if mode == "full" {
+			openArch := readOpenArchaeology(h)
+			text = bio.DescribeFull(cfg, entries, laws, live, hostNote, pending, budget, bio.DescribeExtra{
+				LedgerRoot:       h.Path(),
+				IncompleteGroups: incomplete,
+				OpenArchaeology:  openArch,
+				Sessions:         sessPtr,
+				Now:              now,
+			})
+		} else {
+			text = bio.DescribeWithNow(cfg, entries, laws, live, hostNote, pending, budget, sessPtr, now)
+		}
+		gitBanner := h.GitState().Banner()
+		if gitBanner != "" {
+			text = gitBanner + "\n" + text
+		}
+		redText := WrapSpotlighting(nonce, "peer:told:agent", cfg.EntityID, redactFn(text))
+		if sessPtr != nil {
+			for i := range sessOverview.Recent {
+				if sessOverview.Recent[i].Title != "" {
+					sessOverview.Recent[i].Title = WrapSpotlighting(nonce, "peer:sessions/", cfg.EntityID, sessOverview.Recent[i].Title)
+				}
+			}
+		}
+		out := map[string]any{"text": redText, "refresh": refresh, "entity": bound, "ledger_head": bio.LedgerHead(entries), "laws_head": laws.Head}
+		if gitBanner != "" {
+			out["git_banner"] = gitBanner
+		}
+		if sessPtr != nil {
+			out["sessions_summary"] = sessOverview
+		}
+		if lawErr != nil {
+			out["warning"] = bio.ErrorPayload(lawErr).Code
+		}
+		return out, nil
+	}
+
+	// Non-peer entity: spotlight each untrusted item/segment individually with its
+	// true provenance so trusted told:human✓ lines remain outside untrusted envelopes
+	// and untrusted entries can never spoof trusted sections inside a shared block.
+	spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, entries, redactFn)
+	spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, laws, redactFn)
+	spotLive := ""
+	if live != "" {
+		spotLive = WrapSpotlighting(nonce, "observed", cfg.EntityID, redactFn(live)) + "\n"
+	}
+	// Pass an unwrapped copy of sessOverview into Describe so LimitUTF8(64) does
+	// not chop delimiters, then wrap the ## Sessions lines individually.
+	var renderSessPtr *bio.SessionOverview
+	if sessPtr != nil {
+		cp := sessOverview
+		cp.Recent = slices.Clone(sessOverview.Recent)
+		renderSessPtr = &cp
+	}
+	renderBudget := budget
+	if renderBudget == 0 {
+		if mode == "full" {
+			renderBudget = 16384
+		} else {
+			renderBudget = 3072
+		}
+	}
+	// Allow headroom for per-item spotlighting delimiter framing when untrusted items exist.
+	effectiveBudget := renderBudget + 2048
+	if mode == "full" {
+		openArch := readOpenArchaeology(h)
+		text = bio.DescribeFull(cfg, spotEntries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, bio.DescribeExtra{
+			LedgerRoot:       h.Path(),
+			IncompleteGroups: incomplete,
+			OpenArchaeology:  openArch,
+			Sessions:         renderSessPtr,
+			Now:              now,
+		})
+	} else {
+		text = bio.DescribeWithNow(cfg, spotEntries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, renderSessPtr, now)
+	}
+	text = spotlightSessionsSectionInText(text, nonce, cfg.EntityID, bound.RoleKind)
+	text = ensureClosedEnvelopes(text, nonce)
+	gitBanner := h.GitState().Banner()
+	if gitBanner != "" {
+		text = gitBanner + "\n" + text
+	}
+	redText := p.Redact(text).Text
+	if sessPtr != nil {
+		for i := range sessOverview.Recent {
+			if sessOverview.Recent[i].Title != "" {
+				sessOverview.Recent[i].Title = WrapSpotlighting(nonce, "sessions/", cfg.EntityID, sessOverview.Recent[i].Title)
+			}
+		}
+	}
+	out := map[string]any{"text": redText, "refresh": refresh, "entity": bound, "ledger_head": bio.LedgerHead(entries), "laws_head": laws.Head}
+	if gitBanner != "" {
+		out["git_banner"] = gitBanner
+	}
+	if sessPtr != nil {
+		out["sessions_summary"] = sessOverview
+	}
+	if lawErr != nil {
+		out["warning"] = bio.ErrorPayload(lawErr).Code
+	}
+	return out, nil
+}
+
+func readOpenArchaeology(h *store.Home) []string {
+	if h.CachePath() == "" {
+		return nil
+	}
+	root, err := store.OpenDirPinned(h.CachePath())
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	raw, err := store.ReadRegularBounded(root, "cursors.json", 1<<20)
+	if err != nil {
+		return nil
+	}
+	var cursors map[string]struct {
+		Completed bool `json:"completed"`
+	}
+	if json.Unmarshal(raw, &cursors) != nil {
+		return nil
+	}
+	var open []string
+	for name, c := range cursors {
+		if !c.Completed {
+			open = append(open, name)
+		}
+	}
+	slices.Sort(open)
+	return open
+}
+
+// Call executes one tool after the profile registry admits it.
+func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (any, error) {
+	if len(raw) == 0 {
+		raw = json.RawMessage("{}")
+	}
+	spec, ok := profileTool(e.Profile(), name)
+	if !ok {
+		if e.Profile() == route.Guard {
+			return nil, domainError("E_GUARD_FORBIDDEN", "tool unavailable in guard profile")
+		}
+		return nil, domainError("E_PROFILE_FORBIDDEN", "tool unavailable in this profile")
+	}
+	if e.Profile() == route.Guard {
+		return e.callGuard(ctx, spec, raw)
+	}
+	if name == "bio_law_propose" {
+		var args map[string]json.RawMessage
+		if json.Unmarshal(raw, &args) != nil || args == nil {
+			return nil, domainError("E_INVALID_REQUEST", "invalid arguments")
+		}
+		if !checkFields(raw, spec.Fields) {
+			return nil, domainError("E_INVALID_REQUEST", "invalid tool arguments")
+		}
+		args["action"] = json.RawMessage(`"add"`)
+		raw, _ = json.Marshal(args)
+		spec, _ = profileTool(e.Profile(), "bio_law_update")
+	}
+	var common struct {
+		Entity    string `json:"entity"`
+		CWD       string `json:"cwd"`
+		Workspace string `json:"workspace"`
+		Op        string `json:"op"`
+		Apply     bool   `json:"apply"`
+	}
+	if err := json.Unmarshal(raw, &common); err != nil {
+		return nil, domainError("E_INVALID_REQUEST", err.Error())
+	}
+	write := spec.Write && !(spec.Name == "bio_observe" || spec.Name == "bio_archaeology") || common.Apply ||
+		spec.Name == "bio_proposals" && slices.Contains([]string{"accept", "reject"}, common.Op)
+	if write && e.Profile() == route.Readonly {
+		return nil, domainError("E_PROFILE_FORBIDDEN", "profile is read-only")
+	}
+	if !checkFields(raw, spec.Fields) {
+		return nil, domainError("E_INVALID_REQUEST", "invalid tool arguments")
+	}
+	sess, ambiguousHere, candidates, callerTenant, err := e.resolveCallSession(common.CWD, common.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	if spec.Name == "bio_context" {
+		entities := sess.ListEntities()
+		health := e.evaluateCaptureHealth()
+		defRead := sess.DefaultRead()
+		if ambiguousHere {
+			defRead = ""
+		}
+		out := map[string]any{
+			"entities":     entities,
+			"default_read": defRead,
+			"profile":      sess.Options().Profile,
+			"text":         formatContextText(entities, health),
+		}
+		if ambiguousHere {
+			out["ambiguous_here"] = true
+			out["candidates"] = candidates
+		}
+		if !health.Healthy {
+			out["capture_health"] = health
+		}
+		e.emitTrace("bio_context", "", "ok", fmt.Sprintf("entities=%d healthy=%t", len(entities), health.Healthy))
+		return out, nil
+	}
+	if spec.Name == "bio_proposals" && !slices.Contains([]string{"list", "show", "accept", "reject"}, common.Op) {
+		return nil, domainError("E_INVALID_REQUEST", "op must be list|show|accept|reject")
+	}
+	if (spec.Write || write) && common.Entity == "" {
+		return nil, domainError("E_ENTITY_REQUIRED", "entity is required for writes")
+	}
+	if name == "bio_probe" {
+		common.Entity = "@host"
+	}
+	// SPEC-1.0 §9.2: Per-call multi-root @here disambiguation (Fixes Anomaly A).
+	if ambiguousHere && (common.Entity == "" || common.Entity == "@here") {
+		if write || spec.Write {
+			return nil, &bio.Error{
+				Code:    bio.ErrHereAmbiguous,
+				Message: "multiple workspace roots contain ledgers; pass cwd, workspace, or an explicit @root:<n> / @id:<eid> handle",
+				Detail:  map[string]any{"candidates": candidates},
+			}
+		}
+		return map[string]any{
+			"ambiguous":  true,
+			"code":       bio.ErrHereAmbiguous,
+			"message":    "multiple workspace roots contain ledgers; pass cwd, workspace, or an explicit @root:<n> / @id:<eid> handle",
+			"candidates": candidates,
+		}, nil
+	}
+	if common.Entity == "*" {
+		if spec.Name == "bio_recall" {
+			return e.recallAll(sess, callerTenant, raw)
+		}
+		if spec.Name == "bio_session_search" {
+			return e.sessionSearchAll(sess, callerTenant, raw)
+		}
+		return nil, domainError("E_ENTITY_NOT_FOUND", "\"*\" is only valid for bio_recall and bio_session_search")
+	}
+	bind := sess.BindRead
+	if write {
+		bind = sess.BindWrite
+	}
+	h, bound, err := bind(common.Entity)
+	if err != nil {
+		return nil, err
+	}
+	defer h.Close()
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return nil, err
+	}
+	bio.HydrateConfig(h, &cfg)
+	// SPEC-1.0 §9.2: Tenant Firewall — block explicit cross-tenant access across ALL entity tools.
+	if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+		return nil, &bio.Error{
+			Code:    bio.ErrTenantIsolation,
+			Message: fmt.Sprintf("cross-tenant %s from %q to %q is forbidden", spec.Name, callerTenant, cfg.Tenant),
+			Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+		}
+	}
+	switch spec.Name {
+	case "bio_describe":
+		var args struct {
+			Mode   string `json:"mode"`
+			Budget int    `json:"budget_bytes"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		if args.Mode == "full" && args.Budget == 0 {
+			args.Budget = 16384
+		}
+		return e.DescribeWithMode(ctx, h, bound, cfg, args.Mode, args.Budget)
+	case "bio_live":
+		sample, err := observe.SampleSubjectAt(ctx, cfg, h.Path())
+		if err != nil {
+			return nil, err
+		}
+		red, err := observe.RedactSample(e.Bio, h, sample)
+		if err != nil {
+			return nil, err
+		}
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return nil, err
+		}
+		return spotlightLiveSample(nonce, cfg.EntityID, bound.RoleKind, red), nil
+	case "bio_laws":
+		var args struct {
+			Scopes []string `json:"scopes"`
+			Budget int      `json:"budget_bytes"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		laws, err := bio.ReadLawLedger(h, cfg)
+		if err != nil {
+			return nil, err
+		}
+		p, err := e.Bio.PolicyFor(h)
+		if err != nil {
+			return nil, err
+		}
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return nil, err
+		}
+		spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, laws, func(s string) string { return p.Redact(s).Text })
+		text, fallback := bio.RenderLawsV4(spotLaws, args.Scopes, args.Budget)
+		text = ensureClosedEnvelopes(text, nonce)
+		out := map[string]any{"text": p.Redact(text).Text, "laws_head": laws.Head, "rules": len(laws.Rules)}
+		if fallback != "" {
+			out["fallback"] = fallback
+		}
+		return out, nil
+	case "bio_world":
+		var args struct {
+			bio.WorldOptions
+			Format string `json:"format"`
+			Limit  int    `json:"limit"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		format := strings.TrimSpace(args.Format)
+		if format == "" {
+			format = "text"
+		}
+		if format != "text" && format != "json" {
+			return nil, domainError(bio.ErrInvalidRequest, "bio_world format must be \"text\" or \"json\"")
+		}
+		if format == "json" {
+			if args.Limit < 0 {
+				return nil, domainError(bio.ErrInvalidRequest, "bio_world limit must be >= 0")
+			}
+			if args.Limit > 200 {
+				return nil, domainError(bio.ErrBudget, "bio_world format=json enforces limit <= 200 claims per call")
+			}
+		}
+		snap, err := e.Bio.World(h, cfg, args.WorldOptions, e.allowCacheWrite(bound))
+		if err != nil {
+			return nil, err
+		}
+		entries, _ := bio.EnumerateEntries(h.Root(), cfg)
+		laws, _ := bio.ReadLawsTolerant(h, cfg)
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return nil, err
+		}
+		if format == "json" {
+			limit := args.Limit
+			if limit == 0 {
+				limit = 200
+			}
+			capWorldClaims(&snap, limit)
+			spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, &snap)
+			e.emitTrace("bio_world", bound.EntityID, "ok", "json")
+			return snap, nil
+		}
+		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, &snap)
+		e.emitTrace("bio_world", bound.EntityID, "ok", "text")
+		return snap.Text, nil
+	case "bio_associate":
+		var opts bio.AssociateOptions
+		if err := json.Unmarshal(raw, &opts); err != nil {
+			return nil, err
+		}
+		// SPEC-1.0 §9.4: Down-rank and exclude low-trust (inferred:*, signal:*, unverified sessions)
+		// from automatic bio_associate injection unless explicitly requested via include_low_trust.
+		opts.ExcludeLowTrust = !opts.IncludeLowTrust
+		res, err := e.Bio.Associate(ctx, h, cfg, opts, e.allowCacheWrite(bound))
+		if err != nil {
+			return nil, err
+		}
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return nil, err
+		}
+		spotlightAssociateResult(nonce, cfg.EntityID, bound.RoleKind, &res)
+		e.emitTrace("bio_associate", bound.EntityID, "ok", "")
+		return res, nil
+	case "bio_recall":
+		var filter bio.RecallOptions
+		if err := json.Unmarshal(raw, &filter); err != nil {
+			return nil, err
+		}
+		refresh := "skipped:read-purity"
+		page, err := e.Bio.RecallV3Cached(h, cfg, filter, e.allowCacheWrite(bound))
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Entries {
+			page.Entries[i].EntityHandle = bound.Handle
+		}
+		for i := range page.SessionHints {
+			page.SessionHints[i].EntityHandle = bound.Handle
+		}
+		for i := range page.SessionHits {
+			page.SessionHits[i].EntityHandle = bound.Handle
+		}
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return nil, err
+		}
+		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
+		return map[string]any{"page": page, "refresh": refresh}, nil
+	case "bio_session_append":
+		var args bio.SessionAppendInput
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		args.Channel = "mcp"
+		res, err := e.Bio.SessionAppend(ctx, h, cfg.EntityID, args)
+		if err == nil {
+			e.emitTrace("bio_session_append", cfg.EntityID, "ok", res.Ref)
+		}
+		return res, err
+	case "bio_checkpoint":
+		var args struct {
+			SessionID      string   `json:"session_id"`
+			Summary        string   `json:"summary"`
+			Content        string   `json:"content"`
+			Role           string   `json:"role"`
+			IdempotencyKey string   `json:"idempotency_key"`
+			Timestamp      string   `json:"timestamp"`
+			Topic          string   `json:"topic"`
+			Tags           []string `json:"tags"`
+			EvidenceRefs   []string `json:"evidence_refs"`
+			Completeness   string   `json:"completeness"`
+			ActorRole      string   `json:"actor_role"`
+			Model          string   `json:"model"`
+			Harness        string   `json:"harness"`
+			Scope          string   `json:"scope"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(args.Summary) == "" {
+			return nil, domainError("E_INVALID_REQUEST", "summary is required for bio_checkpoint")
+		}
+		content := strings.TrimSpace(args.Content)
+		if content == "" {
+			content = strings.TrimSpace(args.Summary)
+		}
+		role := strings.TrimSpace(args.Role)
+		if role == "" {
+			role = "note"
+		}
+		completeness := strings.TrimSpace(args.Completeness)
+		if completeness == "" {
+			completeness = "complete"
+		}
+		res, err := e.Bio.SessionAppend(ctx, h, cfg.EntityID, bio.SessionAppendInput{
+			SessionID:      args.SessionID,
+			Role:           role,
+			Content:        content,
+			Summary:        args.Summary,
+			IdempotencyKey: args.IdempotencyKey,
+			Timestamp:      args.Timestamp,
+			Client:         "mcp-checkpoint",
+			Completeness:   completeness,
+			Provenance:     "told:agent",
+			Topic:          args.Topic,
+			Tags:           args.Tags,
+			EvidenceRefs:   args.EvidenceRefs,
+			ActorRole:      args.ActorRole,
+			Model:          args.Model,
+			Harness:        args.Harness,
+			Scope:          args.Scope,
+			Channel:        "mcp",
+		})
+		if err == nil {
+			e.emitTrace("bio_checkpoint", cfg.EntityID, "ok", res.Ref)
+		}
+		return res, err
+	case "bio_session_show":
+		var args bio.SessionShowOptions
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		res, err := e.Bio.SessionShowCached(h, cfg, args, e.allowCacheWrite(bound))
+		if err != nil {
+			return nil, err
+		}
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return nil, err
+		}
+		spotlightSessionShow(nonce, cfg.EntityID, bound.RoleKind, &res)
+		return res, nil
+	case "bio_session_search":
+		var args bio.SessionSearchOptions
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		page, err := e.Bio.SessionSearchCached(h, cfg, args, e.allowCacheWrite(bound))
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Hits {
+			page.Hits[i].EntityHandle = bound.Handle
+		}
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return nil, err
+		}
+		spotlightSessionSearch(nonce, cfg.EntityID, bound.RoleKind, &page)
+		return page, nil
+	case "bio_trace":
+		var args bio.TraceOptions
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		res, err := e.Bio.TraceCached(h, cfg, args, e.allowCacheWrite(bound))
+		if err != nil {
+			return nil, err
+		}
+		entries, _ := bio.EnumerateEntries(h.Root(), cfg)
+		laws, _ := bio.ReadLawsTolerant(h, cfg)
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return nil, err
+		}
+		spotlightTraceResult(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, &res)
+		return res, nil
+	case "bio_record":
+		var args bio.RecordInput
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(args.SubjectKey)), "entity.") {
+			return nil, domainError(bio.ErrProvenance, fmt.Sprintf("MCP channel cannot write reserved entity attribute %q", strings.TrimSpace(args.SubjectKey)))
+		}
+		args.Channel = "mcp"
+		return e.Bio.Record(ctx, h, cfg.EntityID, args)
+	case "bio_signal_ingest":
+		var args struct {
+			Signals []bio.SignalInput `json:"signals"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		return e.Bio.IngestSignals(ctx, h, cfg.EntityID, args.Signals)
+	case "bio_law_update":
+		var args bio.LawOp
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		return e.Bio.ApplyLaw(ctx, h, cfg.EntityID, args)
+	case "bio_observe":
+		var args struct {
+			Flush bool `json:"flush_volatile"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		return observe.ObserveSubject(ctx, e.Bio, h, cfg, common.Apply, args.Flush, false)
+	case "bio_archaeology":
+		var args struct {
+			Max int `json:"max"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		if args.Max == 0 {
+			args.Max = 200
+		}
+		return observe.RunArchaeology(ctx, e.Bio, h, cfg, common.Apply, false, args.Max)
+	case "bio_status":
+		return doctor.BuildStatus(ctx, doctor.Options{
+			Path:         h.Path(),
+			WorkspaceDir: sess.Options().WorkspaceCWD,
+			UserHome:     sess.Options().UserHome,
+			Service:      e.Bio,
+		})
+	case "bio_doctor":
+		return doctor.Run(ctx, doctor.Options{Path: h.Path(), WorkspaceDir: sess.Options().WorkspaceCWD, UserHome: sess.Options().UserHome, Service: e.Bio}), nil
+	case "bio_proposals":
+		var args struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+			Why    string `json:"why"`
+			Limit  int    `json:"limit"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		switch common.Op {
+		case "list":
+			list, err := bio.ListProposals(h.Root(), cfg, args.Status, args.Limit)
+			if err != nil {
+				return nil, err
+			}
+			nonce, err := GenerateSpotlightingNonce()
+			if err != nil {
+				return nil, err
+			}
+			propProv := "proposals/"
+			if bound.RoleKind == "peer" {
+				propProv = "peer:proposals/"
+			}
+			for i := range list {
+				if list[i].ProposedTitle != "" {
+					list[i].ProposedTitle = WrapSpotlighting(nonce, propProv, cfg.EntityID, list[i].ProposedTitle)
+				}
+				if list[i].Decision != nil && list[i].Decision.Why != "" {
+					cp := *list[i].Decision
+					cp.Why = WrapSpotlighting(nonce, propProv, cfg.EntityID, cp.Why)
+					list[i].Decision = &cp
+				}
+			}
+			return list, nil
+		case "show":
+			prop, err := bio.ShowProposal(h.Root(), cfg, args.ID)
+			if err != nil {
+				return nil, err
+			}
+			nonce, err := GenerateSpotlightingNonce()
+			if err != nil {
+				return nil, err
+			}
+			propProv := "proposals/"
+			if bound.RoleKind == "peer" {
+				propProv = "peer:proposals/"
+			}
+			for _, field := range []string{"body", "text", "title", "proposed_title", "why", "summary"} {
+				if val, ok := prop[field].(string); ok && val != "" {
+					prop[field] = WrapSpotlighting(nonce, propProv, cfg.EntityID, val)
+				}
+			}
+			if dec, ok := prop["decision"].(map[string]any); ok {
+				if val, ok := dec["why"].(string); ok && val != "" {
+					dec["why"] = WrapSpotlighting(nonce, propProv, cfg.EntityID, val)
+				}
+			}
+			return prop, nil
+		default:
+			return e.Bio.AdjudicateProposal(ctx, h, cfg.EntityID, bio.AdjudicateInput{ID: args.ID, Action: common.Op, Why: args.Why, Reviewer: "mcp-l1"})
+		}
+	}
+	return nil, domainError("E_PROFILE_FORBIDDEN", "tool action unavailable")
+}
+
+func (e *Engine) callGuard(ctx context.Context, spec toolSpec, raw json.RawMessage) (any, error) {
+	if e.Guard == nil {
+		e.Guard = &guard.Engine{Bio: e.Bio}
+	}
+	sess, ambiguousHere, candidates := e.rootsState()
+	callerTenant := ""
+	if !ambiguousHere {
+		callerTenant = sessionHereTenant(sess)
+	}
+	guardCandidates := make([]RootCandidate, len(candidates))
+	for i, c := range candidates {
+		// Guard profile never leaks host filesystem paths or URIs.
+		c.RootURI = ""
+		guardCandidates[i] = c
+	}
+	checkGuardEntity := func(entity string) error {
+		if entity == "" {
+			return domainError("E_ENTITY_REQUIRED", "entity is required")
+		}
+		if entity == "*" {
+			return domainError("E_GUARD_FORBIDDEN", "guard cannot address all entities")
+		}
+		if ambiguousHere && entity == "@here" {
+			return &bio.Error{
+				Code:    bio.ErrHereAmbiguous,
+				Message: "multiple workspace roots contain ledgers; pass an explicit @root:<n> or @id:<eid> handle",
+				Detail:  map[string]any{"candidates": guardCandidates},
+			}
+		}
+		return nil
+	}
+	checkGuardTenant := func(h *store.Home) (bio.ConfigV3, error) {
+		cfg, err := bio.OpenConfig(h)
+		if err != nil {
+			return bio.ConfigV3{}, err
+		}
+		bio.HydrateConfig(h, &cfg)
+		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			return bio.ConfigV3{}, &bio.Error{
+				Code:    bio.ErrTenantIsolation,
+				Message: fmt.Sprintf("cross-tenant %s from %q to %q is forbidden", spec.Name, callerTenant, cfg.Tenant),
+				Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+			}
+		}
+		return cfg, nil
+	}
+	switch spec.Name {
+	case "guard_brief", "guard_recall", "guard_next":
+		var args struct {
+			Entity string `json:"entity"`
+			Topic  string `json:"topic"`
+			Query  string `json:"query"`
+			Task   string `json:"task"`
+		}
+		if err := guard.DecodeSimple(raw, spec.Fields, &args); err != nil {
+			return nil, err
+		}
+		if err := checkGuardEntity(args.Entity); err != nil {
+			return nil, err
+		}
+		h, _, err := sess.BindRead(args.Entity)
+		if err != nil {
+			return nil, err
+		}
+		defer h.Close()
+		if _, err := checkGuardTenant(h); err != nil {
+			return nil, err
+		}
+		switch spec.Name {
+		case "guard_brief":
+			return e.Guard.Brief(h)
+		case "guard_recall":
+			return e.Guard.Recall(h, "connection", args.Topic, args.Query)
+		default:
+			return e.Guard.Next(h, args.Task)
+		}
+	case "guard_answer":
+		a, err := guard.DecodeAnswer(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkGuardEntity(a.Entity); err != nil {
+			return nil, err
+		}
+		h, bound, err := sess.BindWrite(a.Entity)
+		if err != nil {
+			return nil, err
+		}
+		defer h.Close()
+		if _, err := checkGuardTenant(h); err != nil {
+			return nil, err
+		}
+		return e.Guard.Answer(ctx, h, bound.EntityID, a)
+	case "guard_tell":
+		t, err := guard.DecodeTell(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkGuardEntity(t.Entity); err != nil {
+			return nil, err
+		}
+		h, bound, err := sess.BindWrite(t.Entity)
+		if err != nil {
+			return nil, err
+		}
+		defer h.Close()
+		if _, err := checkGuardTenant(h); err != nil {
+			return nil, err
+		}
+		return e.Guard.Tell(ctx, h, bound.EntityID, t)
+	}
+	return nil, domainError("E_GUARD_FORBIDDEN", "unknown guard tool")
+}
+
+func capWorldClaims(snap *bio.WorldSnapshot, limit int) {
+	if snap == nil || limit <= 0 {
+		return
+	}
+	remaining := limit
+	keptTopics := make([]bio.WorldTopicState, 0, len(snap.Topics))
+	droppedState := 0
+	for _, ts := range snap.Topics {
+		if remaining <= 0 {
+			droppedState += len(ts.Claims)
+			continue
+		}
+		if len(ts.Claims) > remaining {
+			droppedState += len(ts.Claims) - remaining
+			ts.Claims = ts.Claims[:remaining]
+		}
+		remaining -= len(ts.Claims)
+		keptTopics = append(keptTopics, ts)
+	}
+	snap.Topics = keptTopics
+	droppedGrain := 0
+	if len(snap.Grain) > remaining {
+		droppedGrain = len(snap.Grain) - remaining
+		snap.Grain = snap.Grain[:remaining]
+	}
+	if droppedState > 0 || droppedGrain > 0 {
+		if snap.Truncated == nil {
+			snap.Truncated = map[string]int{}
+		}
+		if droppedState > 0 {
+			snap.Truncated["state"] += droppedState
+		}
+		if droppedGrain > 0 {
+			snap.Truncated["grain"] += droppedGrain
+		}
+	}
+}
+
+func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte) (bio.RecallPage, error) {
+	var filter bio.RecallOptions
+	if err := json.Unmarshal(raw, &filter); err != nil {
+		return bio.RecallPage{}, err
+	}
+	if filter.Cursor != "" {
+		return bio.RecallPage{}, domainError("E_CURSOR_MISMATCH", "cross-entity queries do not support cursors")
+	}
+	if filter.Limit == 0 {
+		filter.Limit = 20
+	}
+	// SPEC-1.0 §9.2: Tenant Firewall — wildcard recall NEVER crosses distinct non-empty tenant boundaries.
+	entities := sess.ListEntities()
+	if callerTenant == "" {
+		seenTenants := map[string]bool{}
+		for _, b := range entities {
+			if b.Online && strings.TrimSpace(b.Tenant) != "" {
+				seenTenants[strings.TrimSpace(b.Tenant)] = true
+			}
+		}
+		if len(seenTenants) >= 2 {
+			return bio.RecallPage{}, domainError(bio.ErrTenantIsolation, "wildcard recall across multiple distinct non-empty tenants is forbidden; pass cwd, workspace, or an explicit entity handle")
+		}
+	}
+	nonce, err := GenerateSpotlightingNonce()
+	if err != nil {
+		return bio.RecallPage{}, err
+	}
+	out := bio.RecallPage{Entries: []bio.RecallHit{}}
+	for _, bound := range entities {
+		if !bound.Online {
+			continue
+		}
+		if callerTenant != "" && bound.Tenant != "" && bound.Tenant != callerTenant {
+			continue
+		}
+		h, _, err := sess.BindRead(bound.Handle)
+		if err != nil {
+			continue
+		}
+		cfg, err := bio.OpenConfig(h)
+		if err != nil {
+			h.Close()
+			continue
+		}
+		bio.HydrateConfig(h, &cfg)
+		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			h.Close()
+			continue
+		}
+		page, err := e.Bio.RecallV3Cached(h, cfg, filter, e.allowCacheWrite(bound))
+		h.Close()
+		if err != nil {
+			return out, err
+		}
+		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
+		for _, hit := range page.Entries {
+			hit.EntityHandle = bound.Handle
+			out.Entries = append(out.Entries, hit)
+		}
+		out.SessionHitsCount += page.SessionHitsCount
+		for _, sh := range page.SessionHints {
+			sh.EntityHandle = bound.Handle
+			out.SessionHints = append(out.SessionHints, sh)
+		}
+		for _, sh := range page.SessionHits {
+			sh.EntityHandle = bound.Handle
+			out.SessionHits = append(out.SessionHits, sh)
+		}
+	}
+	slices.SortFunc(out.Entries, func(a, b bio.RecallHit) int {
+		if filter.Query != "" && a.Score != b.Score {
+			if a.Score > b.Score {
+				return -1
+			}
+			return 1
+		}
+		if n := bio.CompareEntries(a.EntryV3, b.EntryV3, filter.Axis); n != 0 {
+			return n
+		}
+		return strings.Compare(a.EntityHandle, b.EntityHandle)
+	})
+	out.Entries = out.Entries[:min(len(out.Entries), filter.Limit)]
+	if len(out.SessionHints) > 0 {
+		slices.SortFunc(out.SessionHints, func(a, b bio.SessionHint) int {
+			if a.Score != b.Score {
+				if a.Score > b.Score {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Ref, b.Ref)
+		})
+		out.SessionHints = out.SessionHints[:min(len(out.SessionHints), 3)]
+	}
+	if len(out.SessionHits) > 0 {
+		slices.SortFunc(out.SessionHits, bio.CompareSessionHits)
+		out.SessionHits = out.SessionHits[:min(len(out.SessionHits), filter.Limit)]
+	}
+	return out, nil
+}
+
+func (e *Engine) sessionSearchAll(sess *route.Session, callerTenant string, raw []byte) (bio.SessionSearchPage, error) {
+	var opts bio.SessionSearchOptions
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		return bio.SessionSearchPage{}, err
+	}
+	if strings.TrimSpace(opts.Query) == "" {
+		return bio.SessionSearchPage{}, domainError("E_INVALID_REQUEST", "query is required for session search")
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	entities := sess.ListEntities()
+	if callerTenant == "" {
+		seenTenants := map[string]bool{}
+		for _, b := range entities {
+			if b.Online && strings.TrimSpace(b.Tenant) != "" {
+				seenTenants[strings.TrimSpace(b.Tenant)] = true
+			}
+		}
+		if len(seenTenants) >= 2 {
+			return bio.SessionSearchPage{}, domainError(bio.ErrTenantIsolation, "wildcard session search across multiple distinct non-empty tenants is forbidden")
+		}
+	}
+	nonce, err := GenerateSpotlightingNonce()
+	if err != nil {
+		return bio.SessionSearchPage{}, err
+	}
+	out := bio.SessionSearchPage{Query: opts.Query, Hits: []bio.SessionSearchHit{}}
+	for _, bound := range entities {
+		if !bound.Online {
+			continue
+		}
+		if callerTenant != "" && bound.Tenant != "" && bound.Tenant != callerTenant {
+			continue
+		}
+		h, _, err := sess.BindRead(bound.Handle)
+		if err != nil {
+			continue
+		}
+		cfg, err := bio.OpenConfig(h)
+		if err != nil {
+			h.Close()
+			continue
+		}
+		bio.HydrateConfig(h, &cfg)
+		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			h.Close()
+			continue
+		}
+		page, err := e.Bio.SessionSearchCached(h, cfg, opts, e.allowCacheWrite(bound))
+		h.Close()
+		if err != nil {
+			return out, err
+		}
+		spotlightSessionSearch(nonce, cfg.EntityID, bound.RoleKind, &page)
+		out.TotalHits += page.TotalHits
+		for _, hit := range page.Hits {
+			hit.EntityHandle = bound.Handle
+			out.Hits = append(out.Hits, hit)
+		}
+	}
+	slices.SortFunc(out.Hits, bio.CompareSessionHits)
+	out.Hits = out.Hits[:min(len(out.Hits), limit)]
+	return out, nil
+}
+
+// Resource reads one sula-bio:// resource; guard sessions have none.
+func (e *Engine) Resource(ctx context.Context, uri string) (string, string, error) {
+	sess, ambiguousHere, candidates := e.rootsState()
+	if sess.Options().Profile == route.Guard {
+		return "", "", domainError("E_GUARD_FORBIDDEN", "resources are unavailable in guard profile")
+	}
+	const md, js = "text/markdown", "application/json"
+	if uri == "sula-bio://context" {
+		raw, err := json.Marshal(sess.ListEntities())
+		return string(raw), js, err
+	}
+	var handle, path, arg string
+	switch uri {
+	case "sula-bio://describe":
+		path = "describe"
+	case "sula-bio://laws":
+		path = "laws"
+	case "sula-bio://probe":
+		handle, path = "@host", "live"
+	default:
+		var err error
+		if handle, path, arg, err = ParseEntityURI(uri); err != nil {
+			return "", "", err
+		}
+	}
+	if ambiguousHere && (handle == "" || handle == "@here") {
+		raw, _ := json.Marshal(map[string]any{
+			"ambiguous":  true,
+			"code":       bio.ErrHereAmbiguous,
+			"candidates": candidates,
+		})
+		return string(raw), js, nil
+	}
+	h, bound, err := sess.BindRead(handle)
+	if err != nil {
+		return "", "", err
+	}
+	defer h.Close()
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return "", "", err
+	}
+	bio.HydrateConfig(h, &cfg)
+	if !ambiguousHere {
+		if callerTenant := sessionHereTenant(sess); callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			return "", "", &bio.Error{
+				Code:    bio.ErrTenantIsolation,
+				Message: fmt.Sprintf("cross-tenant resource read from %q to %q is forbidden", callerTenant, cfg.Tenant),
+				Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+			}
+		}
+	}
+	p, err := e.Bio.PolicyFor(h)
+	if err != nil {
+		return "", "", err
+	}
+	switch path {
+	case "describe":
+		result, err := e.Describe(ctx, h, bound, cfg, 3072)
+		if err != nil {
+			return "", "", err
+		}
+		return result["text"].(string), md, nil
+	case "live":
+		sample, err := observe.SampleSubjectAt(ctx, cfg, h.Path())
+		if err != nil {
+			return "", "", err
+		}
+		red, err := observe.RedactSample(e.Bio, h, sample)
+		if err != nil {
+			return "", "", err
+		}
+		nonce, nErr := GenerateSpotlightingNonce()
+		if nErr != nil {
+			return "", "", nErr
+		}
+		spot := spotlightLiveSample(nonce, cfg.EntityID, bound.RoleKind, red)
+		return strings.TrimSpace(string(encode(spot))), js, nil
+	case "entries":
+		item, err := bio.ReadEntry(h.Root(), cfg, arg)
+		if err != nil {
+			return "", "", domainError("E_ENTITY_NOT_FOUND", "entry not found")
+		}
+		out := p.Redact(bio.EntryMarkdown(item)).Text
+		if IsUntrustedProvenance(item.Provenance, item.SourceType, bound.RoleKind) {
+			nonce, nErr := GenerateSpotlightingNonce()
+			if nErr != nil {
+				return "", "", nErr
+			}
+			out = WrapSpotlighting(nonce, effectiveEntryProvenance(item, bound.RoleKind), cfg.EntityID, out)
+		}
+		return out, md, nil
+	case "laws":
+		ledger, err := bio.ReadLawsTolerant(h, cfg)
+		if err != nil && ledger.Head == "" {
+			return "", "", err
+		}
+		var scopes []string
+		if arg != "" {
+			scopes = []string{arg}
+		}
+		nonce, nErr := GenerateSpotlightingNonce()
+		if nErr != nil {
+			return "", "", nErr
+		}
+		spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, ledger, func(s string) string { return p.Redact(s).Text })
+		text, _ := bio.RenderLawsV3(spotLaws, scopes, 0)
+		return p.Redact(text).Text, md, nil
+	case "world":
+		snap, err := e.Bio.World(h, cfg, bio.WorldOptions{BudgetBytes: 4096}, e.allowCacheWrite(bound))
+		if err != nil {
+			return "", "", err
+		}
+		entries, _ := bio.EnumerateEntries(h.Root(), cfg)
+		laws, _ := bio.ReadLawsTolerant(h, cfg)
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return "", "", err
+		}
+		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, 4096, &snap)
+		return snap.Text, md, nil
+	case "sessions":
+		entries, _ := bio.EnumerateEntries(h.Root(), cfg)
+		overview, list := bio.ListSessionsCached(h, cfg, entries, p, 20, e.allowCacheWrite(bound))
+		if len(list) > 0 {
+			nonce, nErr := GenerateSpotlightingNonce()
+			if nErr != nil {
+				return "", "", nErr
+			}
+			sessProv := sessionProvenance(bound.RoleKind)
+			for i := range list {
+				if list[i].Title != "" {
+					list[i].Title = WrapSpotlighting(nonce, sessProv, cfg.EntityID, list[i].Title)
+				}
+			}
+		}
+		raw := encode(map[string]any{
+			"entity_id":      cfg.EntityID,
+			"total_sessions": overview.TotalSessions,
+			"total_turns":    overview.TotalTurns,
+			"sessions":       list,
+		})
+		return strings.TrimSpace(string(raw)), js, nil
+	case "status":
+		st, err := doctor.BuildStatus(ctx, doctor.Options{
+			Path:         h.Path(),
+			WorkspaceDir: sess.Options().WorkspaceCWD,
+			UserHome:     sess.Options().UserHome,
+			Service:      e.Bio,
+		})
+		if err != nil {
+			return "", "", err
+		}
+		raw, err := json.Marshal(st)
+		return string(raw), js, err
+	case "topics", "brief":
+		entries, err := bio.EnumerateEntries(h.Root(), cfg)
+		if err != nil {
+			return "", "", err
+		}
+		nonce, nErr := GenerateSpotlightingNonce()
+		if nErr != nil {
+			return "", "", nErr
+		}
+		if path == "topics" {
+			topicsText := p.Redact(bio.RenderTopics(entries)).Text
+			if bound.RoleKind == "peer" {
+				return WrapSpotlighting(nonce, "peer:topics", cfg.EntityID, topicsText), md, nil
+			}
+			// Wrap any topic line backed exclusively by untrusted entries.
+			trustedTopic := map[string]bool{}
+			untrustedTopicProv := map[string]string{}
+			superseded := bio.SupersededEntries(entries)
+			for _, ent := range entries {
+				if superseded[ent.ID] {
+					continue
+				}
+				if IsUntrustedProvenance(ent.Provenance, ent.SourceType, bound.RoleKind) {
+					if _, exists := untrustedTopicProv[ent.Topic]; !exists {
+						untrustedTopicProv[ent.Topic] = effectiveEntryProvenance(ent, bound.RoleKind)
+					}
+				} else {
+					trustedTopic[ent.Topic] = true
+				}
+			}
+			lines := strings.Split(topicsText, "\n")
+			for i, line := range lines {
+				if rest, ok := strings.CutPrefix(line, "- "); ok {
+					topicName, _, _ := strings.Cut(rest, " ")
+					if !trustedTopic[topicName] {
+						if prov, ok := untrustedTopicProv[topicName]; ok {
+							lines[i] = "- " + WrapSpotlighting(nonce, prov, cfg.EntityID, rest)
+						}
+					}
+				}
+			}
+			return strings.Join(lines, "\n"), md, nil
+		}
+		ledger, _ := bio.ReadLawsTolerant(h, cfg)
+		redactFn := func(s string) string { return p.Redact(s).Text }
+		if bound.RoleKind == "peer" {
+			briefText := redactFn(bio.RenderBrief(cfg, entries, ledger))
+			return WrapSpotlighting(nonce, "peer:told:agent", cfg.EntityID, briefText), md, nil
+		}
+		spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, entries, redactFn)
+		spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, ledger, redactFn)
+		briefText := bio.DescribeWithNow(cfg, spotEntries, spotLaws, "", "", -1, 5500, nil, e.now())
+		briefText = ensureClosedEnvelopes(briefText, nonce)
+		return redactFn(briefText), md, nil
+	}
+	return "", "", errors.New("unknown resource")
+}

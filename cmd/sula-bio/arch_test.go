@@ -1,0 +1,198 @@
+package main
+
+import (
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestArchitecture(t *testing.T) {
+	_, testPath, _, _ := runtime.Caller(0)
+	root := filepath.Join(filepath.Dir(testPath), "..", "..")
+
+	// 1. Enforce zero external dependencies in go.mod (pure Go stdlib).
+	mod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(mod), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && (fields[0] == "require" || fields[0] == "replace" || fields[0] == "exclude") {
+			t.Errorf("go.mod contains a dependency directive: %s", fields[0])
+		}
+	}
+
+	// 2. Enforce public tree subtraction (site/ and legacy docs/ must be absent).
+	for _, removedDir := range []string{"site", "docs"} {
+		if _, err := os.Stat(filepath.Join(root, removedDir)); !os.IsNotExist(err) {
+			t.Errorf("public tree must not contain removed directory %q", removedDir)
+		}
+	}
+
+	// 3. Verify independent Python Reader-L1 verifier stays <= 300 lines.
+	sbverifyRaw, err := os.ReadFile(filepath.Join(root, "verifiers", "python", "sbverify.py"))
+	if err != nil {
+		t.Errorf("missing verifiers/python/sbverify.py: %v", err)
+	} else {
+		lines := strings.Count(string(sbverifyRaw), "\n")
+		if lines > 300 {
+			t.Errorf("verifiers/python/sbverify.py has %d lines (must be <= 300)", lines)
+		}
+	}
+
+	// 4. Verify Go imports across the entire tree (pure stdlib, no CGO, os/exec only in internal/safeexec).
+	std := filepath.Join(runtime.GOROOT(), "src")
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() && path != root && (strings.HasPrefix(d.Name(), ".") || d.Name() == "dist" || d.Name() == "bin") {
+			return filepath.SkipDir
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		source, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
+		if err != nil {
+			return err
+		}
+		for _, spec := range source.Imports {
+			name, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return err
+			}
+			switch {
+			case name == "os/exec" && !strings.HasPrefix(relSlash, "internal/safeexec/"):
+				t.Errorf("%s: route process execution through internal/safeexec", relSlash)
+			case strings.Contains(name, "tools/sula"+"_vector") || strings.Contains(name, "/frag"+"ments"):
+				t.Errorf("%s: development memory is not a Go dependency", relSlash)
+			case strings.Contains(name, "internal/"+"men"+"ext") || strings.Contains(name, "internal/"+"vec"+"tor"):
+				t.Errorf("%s: legacy personal importer package %q is forbidden", relSlash, name)
+			case strings.HasPrefix(name, "github.com/tynvik/sula-bio/"):
+			case name == "C":
+				t.Errorf("%s: CGO is unsupported", relSlash)
+			default:
+				if st, err := os.Stat(filepath.Join(std, name)); err != nil || !st.IsDir() {
+					t.Errorf("%s: non-standard import %q", relSlash, name)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Public release leak & hygiene gate across ALL tracked/public files outside .sula-bio/.
+	// Banned terms are constructed via concatenation so source scans stay at 0 hits.
+	bannedCaseInsensitive := []string{
+		"men" + "ext",
+		"me" + "-next",
+		"sula" + "-vector",
+		"sula" + "_vector",
+		"isOr" + "caDispatch",
+		"/var/lib/" + "sula-bio",
+		"+08" + ":00",
+		"/Users/" + "j",
+		"j" + "mac",
+		"gffi" + "nano",
+		"x2" + "30",
+		"seoul" + "-ts",
+		"ali" + "-ts",
+		"vps" + "-sea",
+		"gz" + "-ts",
+		"irihi" + "yahnj",
+	}
+	bannedWordRegexes := []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\b` + "or" + "ca" + `\b`),
+	}
+	bannedCaseSensitive := []string{
+		"sula" + "bio",
+	}
+
+	scanFile := func(fullPath, relSlash string) {
+		raw, readErr := os.ReadFile(fullPath)
+		if readErr != nil {
+			t.Errorf("read %s: %v", relSlash, readErr)
+			return
+		}
+		rawStr := string(raw)
+		low := strings.ToLower(rawStr)
+		for _, term := range bannedCaseInsensitive {
+			if strings.Contains(low, strings.ToLower(term)) {
+				t.Errorf("%s: contains banned legacy/private token %q", relSlash, term)
+			}
+		}
+		for _, re := range bannedWordRegexes {
+			if re.MatchString(rawStr) {
+				t.Errorf("%s: contains banned internal tool token matching %s", relSlash, re.String())
+			}
+		}
+		for _, term := range bannedCaseSensitive {
+			if strings.Contains(rawStr, term) {
+				t.Errorf("%s: contains banned lowercase token %q", relSlash, term)
+			}
+		}
+	}
+
+	// Required top-level public directories and release files must exist.
+	for _, dir := range []string{"cmd", "internal", "adapters", "scripts", "verifiers", ".github", "spec"} {
+		if _, err := os.Stat(filepath.Join(root, dir)); os.IsNotExist(err) {
+			t.Errorf("expected public directory %q to exist", dir)
+		}
+	}
+	for _, rel := range []string{
+		"spec/SPEC-1.0.md",
+		"Makefile",
+		"README.md",
+		"README.zh-CN.md",
+		"SECURITY.md",
+		"CONTRIBUTING.md",
+		"GOVERNANCE.md",
+		"LICENSE",
+		"LICENSE-SPEC",
+		"NOTICE",
+	} {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("required public release file %q missing: %v", rel, err)
+		}
+	}
+
+	// Walk every file outside .git/, .sula-bio/, dist/, bin/, and testdata/.
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if path != root && (name == ".git" || name == ".sula-bio" || name == "dist" || name == "bin" || name == "testdata") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == ".git" || d.Name() == ".DS_Store" || d.Name() == ".sula-bio-link" {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		scanFile(path, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

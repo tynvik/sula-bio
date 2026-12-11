@@ -1,0 +1,33 @@
+{
+  "format": "sula-bio/adapter@1",
+  "name": "turn-v1-jsonl",
+  "client": "generic",
+  "description": "Native sula-bio/turn@1 JSONL stream adapter.",
+  "file_format": "jsonl",
+  "paths": [],
+  "retention_days": 90,
+  "requires": [],
+  "fields": {
+    "client": ["/client"],
+    "conversation_id": ["/conversation_id", "/session_id"],
+    "turn_index": ["/turn_index"],
+    "role": ["/role"],
+    "content": ["/content_parts", "/content", "/text"],
+    "ts": ["/ts", "/timestamp"],
+    "completeness": ["/completeness"],
+    "model": ["/model"],
+    "cwd": ["/cwd"],
+    "workspace_from": ["/workspace_uris/*"],
+    "paths_touched_from": ["/paths_touched/*"],
+    "tool_calls_from": ["/tool_calls/*"],
+    "env_entity": ["/env_entity"],
+    "title": ["/title"],
+    "topic": ["/topic"],
+    "summary": ["/summary"],
+    "actor": ["/actor"],
+    "actor_role": ["/actor_role"],
+    "harness": ["/harness"],
+    "scope": ["/scope"],
+    "turn_id": ["/id", "/idempotency_key"]
+  }
+}

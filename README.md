@@ -1,0 +1,161 @@
+# Sula Bio
+
+[中文文档](README.zh-CN.md) · [Standard 1.0 Specification](spec/SPEC-1.0.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md)
+
+**Sula Bio** (`sula-bio`, `sula-bio/standard@1`) is a portable, plain-text, cryptographically verifiable, local-first memory ledger and Model Context Protocol (MCP) server for software repositories, machines, volumes, and long-lived projects.
+
+It ships as a single static binary (`CGO_ENABLED=0`, zero external Go dependencies, zero background daemon, zero cloud lock-in).
+
+---
+
+## Architectural Invariants
+
+1. **Universal Self-Certifying Identity (`eid2`)**: Every entity begins with a fail-closed `.sula-bio/FORMAT` gatekeeper (`sula-bio/format read=1 write=1`) and a byte-immutable `.sula-bio/bio.json` (`sula-bio/entity@1`). Its `entity_id` (`eid2`) is cryptographically derived from `genesis` and independent of host paths, VCS branches, or OS usernames.
+2. **Plain-Text Source of Truth, Disposable Caches**: Canonical truth is stored strictly as uncompressed UTF-8 plain text (`.md`, `.json`, `.jsonl`, `.txt`). Binary indexes (`SBEC01`) and rendered views (`views/`) are disposable caches that can be deleted and deterministically rebuilt.
+3. **One Fact, One Immutable File**: Every shared-plane mutation (`entry@4`, `law-event@4`, `erasure@1`, `controller-event@1`) writes a new content-addressed file. Git merges require no custom merge driver and no linear sequence lock.
+4. **Dual Temporal Law (`Bone × Heart`)**: Every `entry@4` carries an explicit `temporal_law`:
+   - `state` (**Bone**): mutable operational assertions (`fact`, `decision`, `boundary`, `observation`, `event`, `incident`, `resolution`) where superseding entries fold older claims out of the active view.
+   - `grain` (**Heart**): enduring qualitative records (`ethos`, `impression`, `reflection`, `question`) that coexist across time and are superseded only by explicit `correction` entries.
+5. **Client-Agnostic Capture & Read Purity**: Read operations perform zero ledger writes and never scrape transcripts. Capture is decoupled from attribution through a host spool (`$SULA_BIO_DATA/spool/`).
+6. **Zero-Daemon, Zero-Clock-Trust Verification**: Verification depends neither on trusted wall clocks nor on external timestamp authorities or cloud services.
+
+---
+
+## Installation
+
+### POSIX (macOS, Linux, FreeBSD, OpenBSD, NetBSD)
+
+`scripts/install.sh` pins the official release root SSH Ed25519 public key, verifies the `sula-bio/release@1` manifest via `ssh-keygen -Y verify -n sula-bio-release@1`, checks expiry and SHA-256, and installs atomically:
+
+```sh
+./scripts/install.sh --bindir "$HOME/.local/bin"
+```
+
+### Windows (PowerShell)
+
+`scripts/install.ps1` pins the same root SSH Ed25519 public key, verifies `sula-bio/release@1` via Windows OpenSSH `ssh-keygen -Y verify`, checks `Get-FileHash -Algorithm SHA256`, and performs safe `.exe.old` atomic installation:
+
+```powershell
+.\scripts\install.ps1
+```
+
+### Build from Source (Pure Go Standard Library)
+
+```sh
+CGO_ENABLED=0 go build -trimpath -buildvcs=true \
+  -ldflags="-s -w -X main.version=1.0.0 -X main.releaseSeq=1" \
+  -o bin/sula-bio ./cmd/sula-bio
+```
+
+Check version and embedded zero-dependency SBOM:
+
+```sh
+./bin/sula-bio version --json
+go version -m ./bin/sula-bio
+```
+
+---
+
+## Quickstart
+
+```sh
+# 1. Initialize a Standard 1.0 ledger in the current repository or directory
+sula-bio --here init --name "my-project" --kind project
+
+# 2. Record a durable decision (state) and a standing law (laws@4 DAG)
+sula-bio --entity @here tell \
+  --source human --kind decision --topic architecture \
+  --title "Keep runtime zero-dependency" \
+  --text "All production builds compile with CGO_ENABLED=0 and pure Go stdlib." \
+  --idempotency-key "2026-arch-zero-deps"
+
+sula-bio --entity @here laws add \
+  --op-id "law-no-cgo" \
+  --text "Never introduce CGO or external module dependencies in go.mod." \
+  --why "Reproducible cross-OS builds across 10 targets"
+
+# 3. Inspect active world state, associations, and verify integrity
+sula-bio --entity @here describe
+sula-bio --entity @here world
+sula-bio --entity @here associate "go.mod CGO"
+sula-bio --entity @here doctor
+```
+
+---
+
+## Core Capabilities
+
+### Two-Plane Storage & `git worktree` Safety
+
+- **Shared Plane (`.sula-bio/`)**: Tracked in Git (`FORMAT`, `bio.json`, `entries/`, `laws/events/`, `erasures/`, `controllers/events/`, `signals/`).
+- **Private Plane (`PrivateRoot(eid)`)**:
+  - **Git repositories (Mode i)**: Stored at `<git-common-dir>/sula-bio/e/<eid2>/` so `sessions/`, `local/`, `locks/`, `cursors/`, `journal/`, `peers.json`, and `trust.json` are shared safely across sibling `git worktree` checkouts and survive `git clean -fdx` and `git worktree remove`.
+  - **Non-Git directories (Mode ii)**: Stored under `.sula-bio/private/` (gitignored).
+  - **Sandbox/explicit placement (Mode iii)**: Overridden via `$SULA_BIO_CONFIG/placement.json`.
+- **Write-Ahead Journal (`journal/`)**: Every shared-plane write records to `PrivateRoot/journal/` first. Writes during detached `HEAD` / rebase / bisect stage safely as `pending` (`E_DETACHED_HEAD`) and can be replayed with `sula-bio journal apply` or recovered with `sula-bio recover`.
+
+### Knowledge Folding, Automatic `contested` Detection & `SBEC01`
+
+- Concurrent unlinked active `state` records sharing a `subject_key`, concurrent `supersedes` forks from the same parent, same-key divergent bodies, and explicit `conflicts_with` edges are surfaced automatically in `Contested`.
+- `sula-bio world` allocates output bytes in strict priority waterfall order:
+  `Contested → Standing Laws → Due Reviews → Active Focus → Active State → Grain`, backed by the disposable `SBEC01` sharded incremental entry catalog (`PrivateRoot/local/entry_catalog.bin`).
+- High-frequency telemetry writes to `signals/<source>/<YYYY-MM>.jsonl` and promotes debounced state transitions to `entry@4`.
+
+### Merge-Free Standing Laws DAG (`laws@4`)
+
+- Law mutations write content-addressed events to `laws/events/<2hex>/<event_hash>.json` with content-derived `law_id` (`L-<base32[:10]>`).
+- Concurrent `add`/`edit`/`retract` operations across branches merge cleanly under fail-safe **OR-Set Add-Wins** semantics: a concurrent retraction never suppresses a concurrent addition or edit, and multi-variant frontiers surface at the top of `world` until unified via `resolve` with full per-law `expect_rev`.
+
+### Salted Commitments & Cryptographic Erasure (`purge`)
+
+- `entry@4` and `session-turn@2` commit plaintext with a per-record 128-bit OS CSPRNG `salt`.
+- `sula-bio purge` strips `content_meta`/`salt`, writes `[ERASED]\n` and an immutable `erasure@1` tombstone, cascades cleanup across `PrivateRoot/local/`, spool, cursors, and `journal/`, enforces zero-oracle constant `E_ERASED` on replay, and warns `W_PURGE_IN_GIT_HISTORY` if the file remains reachable in Git history.
+
+### 4-Tier Client-Agnostic Capture & `attrib@1`
+
+- **Tier A**: Drop `sula-bio/turn@1` JSONL or OTLP-JSON payloads atomically into `$SULA_BIO_DATA/spool/inbox/`.
+- **Tier B**: Pipe generic client hooks into `sula-bio ingest --hook <adapter>`.
+- **Tier C**: Declarative `sula-bio/adapter@1` JSON descriptors (`adapters/*.json` built-in, plus `trust.json`-approved external descriptors) driven by non-daemon OS timers (`sula-bio setup --timer`).
+- **Tier D**: `sula-bio run -- <cmd>` (zero-MITM env injection), `bio_checkpoint`, and `session append`.
+- Per-turn multi-projection (`attrib@1`) evaluates all `workspace_uris`, isolates distinct non-empty `tenant` boundaries automatically, supports `sula-bio reattribute`, and surfaces capture lag via the `capture_health` dead-man's switch (`W_CAPTURE_HEALTH`).
+
+### MCP Server (`mcp-profile@1`)
+
+- Strictly stdio **NDJSON** (`Content-Length` rejected), dedicated `sula-bio://` resource URIs, `readOnlyHint: true` and zero ledger writes on all read tools.
+- **Per-call multi-root disambiguation**: Multi-root sessions register `@root:<n>` handles; ambiguous `@here` reads return a candidate menu and ambiguous `@here` writes fail closed with `E_HERE_AMBIGUOUS`.
+- **Tenant firewall & Spotlighting**: Cross-tenant `associate` / wildcard `recall` is blocked; untrusted historical outputs are wrapped in CSPRNG-nonce `<<<SULA-BIO-DATA ...>>>` Spotlighting envelopes; MCP writes are channel-capped at `told:agent`.
+
+### Unified `SSHSIG`, Controllers, Workspace Trust, Bundles & Upgrade
+
+- `sula-bio controllers`: Threshold controller DAG with KERI `next_digest` pre-rotation, optional FIDO2 `sk-ssh-ed25519@openssh.com` gating, and clockless `honored` set revocation (`controllers/honored/<fp>.txt`).
+- `sula-bio trust`: Hash-locked local approvals (`PrivateRoot/trust.json`) for external adapters, peer grants, observers, and extra directories.
+- `sula-bio bundle export|import`: Self-verifying `sula-bio/bundle@1` `ustar` (optional `.tar.gz`) archives for unidirectional cross-machine transfer.
+- `sula-bio upgrade`: Fail-closed `SSHSIG`-verified `release@1` upgrades with `release_seq` rollback protection, `expires` freeze protection, and zero-execution static `debug/buildinfo` + ELF/Mach-O/PE verification.
+
+---
+
+## Conformance & Verification
+
+Sula Bio Standard 1.0 ships with **334 golden test vectors** across 11 categories (`spec/vectors/`) and an independent, zero-dependency Python `Reader-L1` verifier (`verifiers/python/sbverify.py`, <= 300 lines):
+
+```sh
+# Run dual-verifier golden vector suite (Python sbverify.py + Go)
+make vectors
+
+# Verify any ledger independently with sbverify.py
+python3 verifiers/python/sbverify.py --ledger /path/to/repo/.sula-bio
+
+# Run full race-detected test suite, cross-OS vet, fuzz smoke, and reproducible build check
+make test
+make vet
+make fuzz-smoke FUZZTIME=10s
+make repro-check
+```
+
+---
+
+## Licensing
+
+- **Code** (`cmd/`, `internal/`, `adapters/`, `scripts/`, `verifiers/`): [Apache License 2.0](LICENSE)
+- **Specification & Conformance Vectors** (`spec/`, `spec/vectors/`, `spec/registry/`): [CC-BY-4.0](LICENSE-SPEC)
+- **Attribution & Trademark Notice**: [NOTICE](NOTICE)

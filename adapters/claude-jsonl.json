@@ -1,0 +1,40 @@
+{
+  "format": "sula-bio/adapter@1",
+  "name": "claude-jsonl",
+  "client": "claude",
+  "description": "Declarative descriptor for JSONL conversation logs with message role/content envelopes.",
+  "file_format": "jsonl",
+  "paths": [
+    "~/.claude/projects/**/*.jsonl",
+    "~/.claude/sessions/**/*.jsonl"
+  ],
+  "retention_days": 30,
+  "requires": [],
+  "turn_selector": {
+    "field_in": {
+      "/type": ["user", "assistant", "system", "tool"]
+    },
+    "skip_if_true": ["/isSidechain", "/isMeta"]
+  },
+  "fields": {
+    "conversation_id": ["/sessionId", "/session_id"],
+    "role": ["/message/role", "/role", "/type"],
+    "content": ["/message/content", "/content", "/text"],
+    "ts": ["/timestamp", "/ts"],
+    "model": ["/message/model", "/model"],
+    "cwd": ["/cwd", "/workspace"],
+    "workspace_from": ["/workspace_uris/*", "/workspaceUris/*", "/workspaces/*"],
+    "paths_touched_from": [
+      "/paths_touched/*",
+      "/message/content/*/input/file_path",
+      "/message/content/*/input/path",
+      "/message/content/*/input/target_file"
+    ],
+    "tool_calls_from": [
+      "/tool_calls/*",
+      "/message/content/*[type=tool_use]"
+    ],
+    "turn_id": ["/uuid", "/id"],
+    "title": ["/title", "/summary"]
+  }
+}

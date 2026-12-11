@@ -1,0 +1,52 @@
+{
+  "format": "sula-bio/adapter@1",
+  "name": "codex-jsonl",
+  "client": "codex",
+  "description": "Declarative descriptor for session-meta and response-item JSONL logs.",
+  "file_format": "jsonl",
+  "paths": [
+    "~/.codex/sessions/**/*.jsonl"
+  ],
+  "retention_days": 30,
+  "requires": [],
+  "context_selectors": [
+    {
+      "field_equals": {
+        "/type": "session_meta"
+      },
+      "conversation_id": ["/payload/id", "/id"],
+      "cwd": ["/payload/cwd", "/cwd"],
+      "workspace_from": ["/payload/workspace_uris/*", "/workspace_uris/*"],
+      "model": ["/payload/model", "/model"],
+      "title": ["/payload/title", "/title"]
+    },
+    {
+      "field_equals": {
+        "/type": "turn_context"
+      },
+      "cwd": ["/payload/cwd", "/cwd"],
+      "model": ["/payload/model", "/model"]
+    }
+  ],
+  "turn_selector": {
+    "field_in": {
+      "/type": ["response_item", "event_msg", "message"]
+    },
+    "role_map": {
+      "user_message": "user",
+      "agent_message": "assistant"
+    }
+  },
+  "fields": {
+    "conversation_id": ["/payload/session_id", "/session_id"],
+    "role": ["/payload/role", "/payload/type", "/role"],
+    "content": ["/payload/content", "/payload/message", "/content"],
+    "ts": ["/timestamp", "/ts"],
+    "model": ["/payload/model", "/model"],
+    "cwd": ["/payload/cwd", "/cwd"],
+    "workspace_from": ["/payload/workspace_uris/*", "/workspace_uris/*"],
+    "paths_touched_from": ["/payload/paths_touched/*", "/paths_touched/*"],
+    "tool_calls_from": ["/payload/tool_calls/*", "/tool_calls/*"],
+    "turn_id": ["/payload/id", "/id"]
+  }
+}

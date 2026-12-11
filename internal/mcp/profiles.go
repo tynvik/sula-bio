@@ -1,0 +1,285 @@
+package mcp
+
+import (
+	"encoding/json"
+	"slices"
+
+	"github.com/tynvik/sula-bio/internal/route"
+)
+
+type toolSpec struct {
+	Name        string
+	Write       bool
+	Required    []string
+	Fields      []string
+	Description string
+}
+
+// fullTools is the single capability registry for full and readonly.
+var fullTools = []toolSpec{
+	{"bio_context", false, nil, []string{"cwd", "workspace"}, "List authorized entities, handles, roots, tiers and writability."},
+	{"bio_describe", false, nil, []string{"entity", "cwd", "workspace", "mode", "budget_bytes"}, "Compact entity portrait (identity, live state, recent events, core laws)."},
+	{"bio_live", false, nil, []string{"entity", "cwd", "workspace"}, "Live observer sample including transient fields; never writes."},
+	{"bio_laws", false, nil, []string{"entity", "cwd", "workspace", "scopes", "budget_bytes"}, "Standing laws (core always included) and the exact laws_head."},
+	{"bio_world", false, nil, []string{"entity", "cwd", "workspace", "format", "limit", "topic", "subject", "layer", "scope", "model", "role", "budget_bytes", "cursor"}, "Folded current world state of an entity (default format=text; format=json enforces limit<=200)."},
+	{"bio_associate", false, []string{"cues"}, []string{"entity", "cwd", "workspace", "cues", "expand", "layer", "scope", "model", "role", "limit", "budget_bytes", "include_low_trust"}, "Anchor-triggered precision association for file paths, symbols, error codes, or topics (quiet when no strong signal)."},
+	{"bio_recall", false, nil, []string{"entity", "cwd", "workspace", "id", "query", "topic", "kinds", "source_types", "layer", "scope", "model", "role", "since", "until", "axis", "via_laws", "include_superseded", "include_observations", "include_sessions", "session_limit", "limit", "cursor", "budget_bytes"}, "Search the ledger with snapshot cursors and session hints; entity \"*\" merges same-tenant entities."},
+	{"bio_session_show", false, nil, []string{"entity", "cwd", "workspace", "session_id", "from_turn", "to_turn", "limit"}, "List sessions or read turns from a session log."},
+	{"bio_session_search", false, []string{"query"}, []string{"entity", "cwd", "workspace", "query", "session_id", "role", "actor_role", "model", "scope", "topic", "since", "until", "limit", "context_turns"}, "Search session transcripts with bilingual precision ranking and bounded context windows; entity \"*\" searches same-tenant entities."},
+	{"bio_trace", false, []string{"target"}, []string{"entity", "cwd", "workspace", "target", "context_turns", "suggest_sessions"}, "Trace provenance bidirectionally between entries, session turns, and standing laws."},
+	{"bio_status", false, nil, []string{"entity", "cwd", "workspace"}, "Structure, maintenance and persistence report."},
+	{"bio_doctor", false, nil, []string{"entity", "cwd", "workspace"}, "Read-only structure checks."},
+	{"bio_proposals", false, []string{"op"}, []string{"entity", "cwd", "workspace", "op", "id", "status", "why", "limit"}, "List, show, accept or reject guard proposals."},
+	{"bio_observe", true, []string{"entity"}, []string{"entity", "cwd", "workspace", "apply", "flush_volatile", "idempotency_key"}, "Preview or commit observed changes."},
+	{"bio_archaeology", true, []string{"entity"}, []string{"entity", "cwd", "workspace", "apply", "max"}, "Preview or commit bounded history traces."},
+	{"bio_record", true, []string{"entity", "idempotency_key", "source_type", "title", "body"}, []string{"entity", "cwd", "workspace", "kind", "source_type", "topic", "title", "body", "tags", "concepts", "event_time", "event_time_precision", "event_time_end", "event_time_basis", "subject_key", "supersedes", "additional_parents", "evidence_refs", "conflicts_with", "annotates", "resolves", "actor", "relayed_by", "confidence", "temporal_law", "review_at", "actor_role", "model", "harness", "machine", "voice", "scope", "signer", "sig", "idempotency_key"}, "Record told:agent or inferred knowledge with channel-stamped provenance and model/role lineage."},
+	{"bio_session_append", true, []string{"entity", "session_id", "role", "content", "idempotency_key"}, []string{"entity", "cwd", "workspace", "session_id", "role", "content", "idempotency_key", "timestamp", "actor", "agent", "actor_role", "model", "harness", "machine", "voice", "scope", "title", "topic", "tags", "summary", "evidence_refs"}, "Append one redacted, hash-chained turn to an entity session log with an idempotency key."},
+	{"bio_checkpoint", true, []string{"entity", "session_id", "summary", "idempotency_key"}, []string{"entity", "cwd", "workspace", "session_id", "summary", "content", "role", "idempotency_key", "timestamp", "topic", "tags", "evidence_refs", "completeness", "actor_role", "model", "harness", "scope"}, "Write an explicit structured checkpoint summary/turn into an entity session log (Tier D capture)."},
+	{"bio_signal_ingest", true, []string{"entity", "signals"}, []string{"entity", "cwd", "workspace", "signals"}, "Ingest 1..100 typed external signals idempotently by (source, seq)."},
+	{"bio_law_update", true, []string{"entity", "action", "why"}, []string{"entity", "cwd", "workspace", "action", "expect_rev", "expect_head", "op_id", "scope", "law_id", "match", "text", "why", "outcome", "parents", "source_refs", "actor", "signer", "sig"}, "Add, edit, retract, or resolve a standing law in the content-addressed DAG."},
+	{"bio_law_propose", true, []string{"entity", "text", "why"}, []string{"entity", "cwd", "workspace", "expect_rev", "expect_head", "op_id", "scope", "text", "why", "source_refs", "actor"}, "Deprecated alias of bio_law_update action=add."},
+}
+
+var guardTools = []toolSpec{
+	{"guard_brief", false, []string{"entity"}, []string{"entity"}, "Identity, up to five core laws, topics and pending proposal count (<= 1024 bytes)."},
+	{"guard_recall", false, []string{"entity"}, []string{"entity", "topic", "query"}, "Up to five reviewed entries (<= 1024 bytes)."},
+	{"guard_next", true, []string{"entity"}, []string{"entity", "task"}, "Issue one work item with numbered choices; 0 always means skip (<= 900 bytes)."},
+	{"guard_answer", true, []string{"entity", "wi"}, []string{"entity", "wi", "t", "k", "span", "rel", "scope"}, "Answer a work item with choice numbers only (<= 200 bytes). Answers become proposals."},
+	{"guard_tell", true, []string{"entity", "idempotency_key", "text"}, []string{"entity", "idempotency_key", "text", "claims_human_origin"}, "Submit a tell candidate for human review (text <= 1000 bytes)."},
+}
+
+func profileTool(profile route.Profile, name string) (toolSpec, bool) {
+	if profile == route.Guard {
+		for _, t := range guardTools {
+			if t.Name == name {
+				return t, true
+			}
+		}
+		return toolSpec{}, false
+	}
+	if name == "bio_probe" {
+		name = "bio_live"
+	}
+	for _, t := range fullTools {
+		if t.Name == name && (profile != route.Readonly || !t.Write) {
+			if profile == route.Readonly && t.Name == "bio_proposals" {
+				t.Fields = []string{"entity", "cwd", "workspace", "op", "id", "status", "limit"}
+				t.Description = "List or show guard proposals (read-only)."
+			}
+			return t, true
+		}
+	}
+	return toolSpec{}, false
+}
+
+var (
+	enumLayer        = []string{"all", "state", "grain"}
+	enumTemporalLaw  = []string{"state", "grain"}
+	enumActorRole    = []string{"owner", "coordinator", "executor", "reviewer", "observer", "guard", "imported"}
+	enumSessionRole  = []string{"user", "assistant", "tool", "system", "note"}
+	enumVoice        = []string{"owner-direct", "likely-owner", "written", "voice-confirmed", "dispatched"}
+	enumAxis         = []string{"event", "recorded"}
+	enumDescribeMode = []string{"compact", "full"}
+	enumProposalStat = []string{"pending", "accepted", "rejected", "stale"}
+	enumLawAction    = []string{"add", "edit", "retract", "resolve", "remove", "verify"}
+	enumRecordSource = []string{"told:agent", "inferred"}
+	enumWorldFormat  = []string{"text", "json"}
+	enumAllSources   = []string{"observed", "signal", "imported", "told:human", "told:agent", "inferred", "unspecified"}
+	enumConfidence   = []string{"reported", "likely", "speculative"}
+	enumAllKinds     = []string{"fact", "observation", "event", "decision", "boundary", "incident", "correction", "annotation", "resolution", "ethos", "impression", "reflection", "question"}
+	enumRecordKinds  = []string{"fact", "event", "decision", "boundary", "incident", "correction", "annotation", "resolution", "ethos", "impression", "reflection", "question"}
+	enumPrecision    = []string{"exact", "second", "minute", "hour", "day", "month", "year", "range", "unknown"}
+	enumEventBasis   = []string{"exact", "date", "approximate", "told", "unknown", "git-committer-date", "git-tagger-date", "file-mtime", "file-birthtime", "signal-observed-at"}
+)
+
+const (
+	descEntity         = "@here, @host, @root:<n>, @id:<eid>, or alias"
+	descEntityWildcard = "@here, @host, @root:<n>, @id:<eid>, alias, or * (* merges same-tenant entities)"
+	descRFC3339        = "RFC 3339 UTC timestamp (e.g. 2026-12-09T00:00:00Z); bare YYYY-MM-DD rejected"
+	descScope          = "self | ops | project:<slug>"
+	descLawScope       = "core or topic slug (default core)"
+	descClientKey      = "Unique key, 8..128 chars [A-Za-z0-9._:-]"
+	descSessionKey     = "Unique key, 4..256 chars [A-Za-z0-9._:/-]"
+	descEvidenceRefs   = "entry:<id>, law:<id>, session:<id>#turn:<n>, git-commit:<oid>, ext:<v>"
+)
+
+func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
+	properties := map[string]any{}
+	isGuard := profile == route.Guard
+	for _, field := range spec.Fields {
+		kind := "string"
+		switch field {
+		case "budget_bytes", "limit", "max", "from_turn", "to_turn", "context_turns", "session_limit", "t", "k", "span", "rel":
+			kind = "integer"
+		case "scope":
+			if spec.Name == "guard_answer" {
+				kind = "integer"
+			}
+		case "tags", "concepts", "expand", "parents", "evidence_refs", "scopes", "kinds", "source_types", "signals", "additional_parents", "conflicts_with", "resolves", "source_refs", "cues":
+			kind = "array"
+		case "via_laws", "include_superseded", "include_observations", "include_sessions", "include_low_trust", "suggest_sessions", "apply", "flush_volatile", "claims_human_origin":
+			kind = "boolean"
+		}
+		shape := map[string]any{"type": kind}
+		if kind == "array" {
+			shape["items"] = map[string]any{"type": "string"}
+		}
+		if field == "signals" {
+			shape["items"] = map[string]any{"type": "object"}
+		}
+		if kind == "integer" && len(field) <= 5 && spec.Name == "guard_answer" {
+			shape["minimum"], shape["maximum"] = 0, 8
+		}
+		if !isGuard {
+			applyBioFieldSchema(spec.Name, field, profile, shape)
+		}
+		properties[field] = shape
+	}
+	required := spec.Required
+	if required == nil {
+		required = []string{}
+	}
+	out := map[string]any{"name": spec.Name, "description": spec.Description,
+		"inputSchema": map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false}}
+	if !spec.Write && (spec.Name != "bio_proposals" || profile == route.Readonly) {
+		out["annotations"] = map[string]any{"readOnlyHint": true}
+	} else if spec.Name == "guard_next" {
+		out["annotations"] = map[string]any{"readOnlyHint": false}
+	}
+	return out
+}
+
+func applyBioFieldSchema(toolName, field string, profile route.Profile, shape map[string]any) {
+	switch field {
+	case "entity":
+		if toolName == "bio_recall" || toolName == "bio_session_search" {
+			shape["description"] = descEntityWildcard
+		} else {
+			shape["description"] = descEntity
+		}
+	case "mode":
+		if toolName == "bio_describe" {
+			shape["enum"] = enumDescribeMode
+		}
+	case "layer":
+		shape["enum"] = enumLayer
+	case "temporal_law":
+		shape["enum"] = enumTemporalLaw
+	case "voice":
+		shape["enum"] = enumVoice
+	case "axis":
+		shape["enum"] = enumAxis
+	case "actor_role":
+		shape["enum"] = enumActorRole
+	case "role":
+		if toolName == "bio_session_search" || toolName == "bio_session_append" || toolName == "bio_checkpoint" {
+			shape["enum"] = enumSessionRole
+		} else {
+			shape["enum"] = enumActorRole
+		}
+	case "scope":
+		if toolName == "bio_law_update" || toolName == "bio_law_propose" {
+			shape["description"] = descLawScope
+		} else {
+			shape["description"] = descScope
+		}
+	case "since", "until", "event_time", "event_time_end", "timestamp":
+		shape["description"] = descRFC3339
+	case "review_at":
+		shape["description"] = "YYYY-MM-DD or RFC 3339"
+	case "idempotency_key":
+		if toolName == "bio_session_append" || toolName == "bio_checkpoint" {
+			shape["description"] = descSessionKey
+		} else {
+			shape["description"] = descClientKey
+		}
+	case "completeness":
+		shape["enum"] = []string{"complete", "partial"}
+	case "cwd", "workspace":
+		// Self-explanatory per-call disambiguation parameter (omit verbose description to keep tools/list compact).
+	case "format":
+		if toolName == "bio_world" {
+			shape["enum"] = enumWorldFormat
+			shape["description"] = "text (default) or json (limit <= 200)"
+		}
+	case "limit":
+		if toolName == "bio_world" {
+			shape["maximum"] = 200
+		}
+	case "source_type":
+		shape["enum"] = enumRecordSource
+		shape["description"] = "MCP ceiling: told:agent or inferred (told:human rejected E_PROVENANCE)"
+	case "relayed_by":
+		shape["description"] = "Required when source_type=told:human over MCP (relaying agent/model id)"
+	case "confidence":
+		shape["enum"] = enumConfidence
+		shape["description"] = "reported for told:*; likely|speculative required for inferred"
+	case "kind":
+		if toolName == "bio_record" {
+			shape["enum"] = enumRecordKinds
+		}
+	case "kinds":
+		shape["items"] = map[string]any{"type": "string", "enum": enumAllKinds}
+	case "source_types":
+		shape["items"] = map[string]any{"type": "string", "enum": enumAllSources}
+	case "event_time_precision":
+		shape["enum"] = enumPrecision
+	case "event_time_basis":
+		shape["enum"] = enumEventBasis
+	case "evidence_refs":
+		shape["description"] = descEvidenceRefs
+	case "target":
+		if toolName == "bio_trace" {
+			shape["description"] = "entry:<id>, law:<id>, or session:<id>#turn:<n>"
+		}
+	case "op":
+		if toolName == "bio_proposals" {
+			if profile == route.Readonly {
+				shape["enum"] = []string{"list", "show"}
+			} else {
+				shape["enum"] = []string{"list", "show", "accept", "reject"}
+			}
+		}
+	case "status":
+		if toolName == "bio_proposals" {
+			shape["enum"] = enumProposalStat
+		}
+	case "action":
+		if toolName == "bio_law_update" {
+			shape["enum"] = enumLawAction
+		}
+	case "expect_head":
+		shape["description"] = "Current head from bio_laws"
+	case "op_id":
+		shape["description"] = "Unique CAS op key, 8..128 chars [A-Za-z0-9._:-]"
+	case "signals":
+		shape["description"] = "1..100 items: {source, key, value, observed_at (RFC 3339), seq, unit?, is_measured?}"
+	}
+}
+
+func registryDefinitions(profile route.Profile) []map[string]any {
+	defs := []map[string]any{}
+	list := fullTools
+	if profile == route.Guard {
+		list = guardTools
+	}
+	for _, spec := range list {
+		if adapted, ok := profileTool(profile, spec.Name); ok {
+			defs = append(defs, toolSchema(adapted, profile))
+		}
+	}
+	return defs
+}
+
+func checkFields(raw json.RawMessage, fields []string) bool {
+	var provided map[string]json.RawMessage
+	if json.Unmarshal(raw, &provided) != nil || provided == nil {
+		return false
+	}
+	for key := range provided {
+		if !slices.Contains(fields, key) {
+			return false
+		}
+	}
+	return true
+}

@@ -1,0 +1,454 @@
+[
+  {
+    "id": "paths-001",
+    "category": "paths",
+    "description": "POSIX file URI basic",
+    "input": {
+      "op": "file_uri",
+      "os": "posix",
+      "uri": "file:///Users/alice/repo"
+    },
+    "expect": {
+      "result": "/Users/alice/repo"
+    }
+  },
+  {
+    "id": "paths-002",
+    "category": "paths",
+    "description": "POSIX file URI with localhost",
+    "input": {
+      "op": "file_uri",
+      "os": "posix",
+      "uri": "file://localhost/home/bob/proj"
+    },
+    "expect": {
+      "result": "/home/bob/proj"
+    }
+  },
+  {
+    "id": "paths-003",
+    "category": "paths",
+    "description": "POSIX file URI percent-encoded spaces",
+    "input": {
+      "op": "file_uri",
+      "os": "posix",
+      "uri": "file:///home/bob/my%20repo"
+    },
+    "expect": {
+      "result": "/home/bob/my repo"
+    }
+  },
+  {
+    "id": "paths-004",
+    "category": "paths",
+    "description": "POSIX file URI percent-encoded CJK",
+    "input": {
+      "op": "file_uri",
+      "os": "posix",
+      "uri": "file:///home/bob/%E4%B8%AD%E6%96%87"
+    },
+    "expect": {
+      "result": "/home/bob/中文"
+    }
+  },
+  {
+    "id": "paths-005",
+    "category": "paths",
+    "description": "Windows file:///C:/ drive path",
+    "input": {
+      "op": "file_uri",
+      "os": "windows",
+      "uri": "file:///C:/Users/alice/repo"
+    },
+    "expect": {
+      "result": "C:\\Users\\alice\\repo"
+    }
+  },
+  {
+    "id": "paths-006",
+    "category": "paths",
+    "description": "Windows lowercase drive letter",
+    "input": {
+      "op": "file_uri",
+      "os": "windows",
+      "uri": "file:///d:/work/proj"
+    },
+    "expect": {
+      "result": "d:\\work\\proj"
+    }
+  },
+  {
+    "id": "paths-007",
+    "category": "paths",
+    "description": "Windows UNC file://server/share/repo",
+    "input": {
+      "op": "file_uri",
+      "os": "windows",
+      "uri": "file://fileserver/share/repo"
+    },
+    "expect": {
+      "result": "\\\\fileserver\\share\\repo"
+    }
+  },
+  {
+    "id": "paths-008",
+    "category": "paths",
+    "description": "non-file URI scheme rejected E_INVALID_URI",
+    "input": {
+      "op": "file_uri",
+      "os": "posix",
+      "uri": "https://example.com/repo"
+    },
+    "expect": {
+      "error": "E_INVALID_URI"
+    }
+  },
+  {
+    "id": "paths-009",
+    "category": "paths",
+    "description": "POSIX rejects remote authority E_INVALID_URI",
+    "input": {
+      "op": "file_uri",
+      "os": "posix",
+      "uri": "file://remote/share/repo"
+    },
+    "expect": {
+      "error": "E_INVALID_URI"
+    }
+  },
+  {
+    "id": "paths-010",
+    "category": "paths",
+    "description": "Windows rejects drive-less local file URI E_INVALID_URI",
+    "input": {
+      "op": "file_uri",
+      "os": "windows",
+      "uri": "file:///Users/alice/repo"
+    },
+    "expect": {
+      "error": "E_INVALID_URI"
+    }
+  },
+  {
+    "id": "paths-011",
+    "category": "paths",
+    "description": "rel_anchor clean POSIX path",
+    "input": {
+      "op": "rel_anchor",
+      "path": "src/main.go"
+    },
+    "expect": {
+      "result": "src/main.go"
+    }
+  },
+  {
+    "id": "paths-012",
+    "category": "paths",
+    "description": "rel_anchor strips leading dot and redundant slashes",
+    "input": {
+      "op": "rel_anchor",
+      "path": "./src//pkg/./a.go"
+    },
+    "expect": {
+      "result": "src/pkg/a.go"
+    }
+  },
+  {
+    "id": "paths-013",
+    "category": "paths",
+    "description": "rel_anchor normalizes Windows backslash in input mode",
+    "input": {
+      "op": "rel_anchor",
+      "path": "src\\pkg\\file.go",
+      "mode": "input"
+    },
+    "expect": {
+      "result": "src/pkg/file.go"
+    }
+  },
+  {
+    "id": "paths-014",
+    "category": "paths",
+    "description": "rel_anchor canonical mode rejects backslash E_FS_UNSAFE",
+    "input": {
+      "op": "rel_anchor",
+      "path": "src\\pkg\\file.go",
+      "mode": "canonical"
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-015",
+    "category": "paths",
+    "description": "rel_anchor rejects absolute POSIX path E_FS_UNSAFE",
+    "input": {
+      "op": "rel_anchor",
+      "path": "/etc/passwd"
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-016",
+    "category": "paths",
+    "description": "rel_anchor rejects Windows drive path E_FS_UNSAFE",
+    "input": {
+      "op": "rel_anchor",
+      "path": "C:\\Windows\\System32"
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-017",
+    "category": "paths",
+    "description": "rel_anchor rejects parent traversal .. E_FS_UNSAFE",
+    "input": {
+      "op": "rel_anchor",
+      "path": "../secret.txt"
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-018",
+    "category": "paths",
+    "description": "rel_anchor rejects embedded .. traversal E_FS_UNSAFE",
+    "input": {
+      "op": "rel_anchor",
+      "path": "a/b/../../secret"
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-019",
+    "category": "paths",
+    "description": "rel_anchor rejects NUL byte E_FS_UNSAFE",
+    "input": {
+      "op": "rel_anchor",
+      "path": "a\u0000b"
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-020",
+    "category": "paths",
+    "description": "fs_safety regular file allowed",
+    "input": {
+      "op": "fs_safety",
+      "is_symlink": false,
+      "nlink": 1,
+      "escapes_root": false
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "paths-021",
+    "category": "paths",
+    "description": "fs_safety symlink rejected E_FS_UNSAFE",
+    "input": {
+      "op": "fs_safety",
+      "is_symlink": true,
+      "nlink": 1,
+      "escapes_root": false
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-022",
+    "category": "paths",
+    "description": "fs_safety hardlink nlink=2 rejected E_FS_UNSAFE",
+    "input": {
+      "op": "fs_safety",
+      "is_symlink": false,
+      "nlink": 2,
+      "escapes_root": false
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-023",
+    "category": "paths",
+    "description": "racy_clean outside 3s window uses cache",
+    "input": {
+      "op": "racy_clean",
+      "mtime": 1700000000,
+      "cache_built_at": 1700000004,
+      "window_sec": 3
+    },
+    "expect": {
+      "result": "cached"
+    }
+  },
+  {
+    "id": "paths-024",
+    "category": "paths",
+    "description": "racy_clean at exact 3s exFAT safety boundary forces reverify",
+    "input": {
+      "op": "racy_clean",
+      "mtime": 1700000001,
+      "cache_built_at": 1700000004,
+      "window_sec": 3
+    },
+    "expect": {
+      "result": "reverify"
+    }
+  },
+  {
+    "id": "paths-025",
+    "category": "paths",
+    "description": "FAT/exFAT unsupported perms personal mode writable with W_FS_NO_POSIX_PERMS",
+    "input": {
+      "op": "posix_perms",
+      "perm_class": "unsupported",
+      "mode": "personal"
+    },
+    "expect": {
+      "result": {
+        "writable": true,
+        "warning": "W_FS_NO_POSIX_PERMS"
+      }
+    }
+  },
+  {
+    "id": "paths-026",
+    "category": "paths",
+    "description": "FAT/exFAT unsupported perms system mode rejected E_FS_NO_POSIX_PERMS",
+    "input": {
+      "op": "posix_perms",
+      "perm_class": "unsupported",
+      "mode": "system"
+    },
+    "expect": {
+      "error": "E_FS_NO_POSIX_PERMS"
+    }
+  },
+  {
+    "id": "paths-027",
+    "category": "paths",
+    "description": "rel_anchor rejects dot-prefixed Windows drive segment ./C:/Windows E_FS_UNSAFE",
+    "input": {
+      "op": "rel_anchor",
+      "path": "./C:/Windows"
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-028",
+    "category": "paths",
+    "description": "file_uri rejects query string E_INVALID_URI",
+    "input": {
+      "op": "file_uri",
+      "os": "unix",
+      "uri": "file:///tmp/x?q=1"
+    },
+    "expect": {
+      "error": "E_INVALID_URI"
+    }
+  },
+  {
+    "id": "paths-029",
+    "category": "paths",
+    "description": "file_uri rejects userinfo in authority E_INVALID_URI",
+    "input": {
+      "op": "file_uri",
+      "os": "unix",
+      "uri": "file://user@localhost/tmp/x"
+    },
+    "expect": {
+      "error": "E_INVALID_URI"
+    }
+  },
+  {
+    "id": "paths-030",
+    "category": "paths",
+    "description": "Windows file_uri rejects Win32 device namespace file://./pipe/evil E_INVALID_URI",
+    "input": {
+      "op": "file_uri",
+      "os": "windows",
+      "uri": "file://./pipe/evil"
+    },
+    "expect": {
+      "error": "E_INVALID_URI"
+    }
+  },
+  {
+    "id": "paths-031",
+    "category": "paths",
+    "description": "Windows file_uri rejects NT device namespace file://?/GLOBALROOT/evil E_INVALID_URI",
+    "input": {
+      "op": "file_uri",
+      "os": "windows",
+      "uri": "file://?/GLOBALROOT/evil"
+    },
+    "expect": {
+      "error": "E_INVALID_URI"
+    }
+  },
+  {
+    "id": "paths-032",
+    "category": "paths",
+    "description": "Windows file_uri rejects port in UNC authority E_INVALID_URI",
+    "input": {
+      "op": "file_uri",
+      "os": "windows",
+      "uri": "file://fileserver:80/share/repo"
+    },
+    "expect": {
+      "error": "E_INVALID_URI"
+    }
+  },
+  {
+    "id": "paths-033",
+    "category": "paths",
+    "description": "rel_anchor rejects NTFS alternate data stream colon E_FS_UNSAFE",
+    "input": {
+      "op": "rel_anchor",
+      "path": "entries/aa/file.md:$DATA"
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-034",
+    "category": "paths",
+    "description": "rel_anchor rejects Win32 reserved device stem with trailing space before extension E_FS_UNSAFE",
+    "input": {
+      "op": "rel_anchor",
+      "path": "dir/CON .txt"
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  },
+  {
+    "id": "paths-035",
+    "category": "paths",
+    "description": "rel_anchor rejects segment trailing dot E_FS_UNSAFE",
+    "input": {
+      "op": "rel_anchor",
+      "path": "dir/foo."
+    },
+    "expect": {
+      "error": "E_FS_UNSAFE"
+    }
+  }
+]

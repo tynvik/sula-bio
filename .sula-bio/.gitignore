@@ -1,0 +1,15 @@
+# Sula Bio private, rebuildable, transient, and OS parasite files (never commit)
+private/
+views/
+local/
+locks/
+sessions/
+probe-cache.json
+*.tmp
+*.corrupt-*
+._*
+.DS_Store
+Thumbs.db
+.nfs*
+.smbdelete*
+*.sync-conflict-*

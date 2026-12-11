@@ -1,0 +1,266 @@
+[
+  {
+    "id": "format-001",
+    "category": "format",
+    "description": "valid read=1 write=1 read mode",
+    "input": {
+      "raw": "sula-bio/format read=1 write=1\n"
+    },
+    "expect": {
+      "read": 1,
+      "write": 1,
+      "read_only": false
+    }
+  },
+  {
+    "id": "format-002",
+    "category": "format",
+    "description": "valid read=1 write=1 write mode",
+    "input": {
+      "raw": "sula-bio/format read=1 write=1\n",
+      "write": true
+    },
+    "expect": {
+      "read": 1,
+      "write": 1,
+      "read_only": false
+    }
+  },
+  {
+    "id": "format-003",
+    "category": "format",
+    "description": "read=1 write=2 read-only downgrade allowed on read",
+    "input": {
+      "raw": "sula-bio/format read=1 write=2\n",
+      "write": false
+    },
+    "expect": {
+      "read": 1,
+      "write": 2,
+      "read_only": true
+    }
+  },
+  {
+    "id": "format-004",
+    "category": "format",
+    "description": "read=1 write=2 write denied E_FORMAT_READONLY_DOWNGRADE",
+    "input": {
+      "raw": "sula-bio/format read=1 write=2\n",
+      "write": true
+    },
+    "expect": {
+      "error": "E_FORMAT_READONLY_DOWNGRADE"
+    }
+  },
+  {
+    "id": "format-005",
+    "category": "format",
+    "description": "read=1 write=2 allowed when supported_write=2",
+    "input": {
+      "raw": "sula-bio/format read=1 write=2\n",
+      "supported_read": 1,
+      "supported_write": 2,
+      "write": true
+    },
+    "expect": {
+      "read": 1,
+      "write": 2,
+      "read_only": false
+    }
+  },
+  {
+    "id": "format-006",
+    "category": "format",
+    "description": "read=2 write=2 allowed when supported_read=2 supported_write=2",
+    "input": {
+      "raw": "sula-bio/format read=2 write=2\n",
+      "supported_read": 2,
+      "supported_write": 2,
+      "write": true
+    },
+    "expect": {
+      "read": 2,
+      "write": 2,
+      "read_only": false
+    }
+  },
+  {
+    "id": "format-007",
+    "category": "format",
+    "description": "read=1 write=10 multi-digit read-only",
+    "input": {
+      "raw": "sula-bio/format read=1 write=10\n",
+      "write": false
+    },
+    "expect": {
+      "read": 1,
+      "write": 10,
+      "read_only": true
+    }
+  },
+  {
+    "id": "format-008",
+    "category": "format",
+    "description": "missing FORMAT file fails closed E_FORMAT_TOO_OLD",
+    "input": {
+      "raw": null
+    },
+    "expect": {
+      "error": "E_FORMAT_TOO_OLD"
+    }
+  },
+  {
+    "id": "format-009",
+    "category": "format",
+    "description": "read=0 write=1 E_FORMAT_TOO_OLD",
+    "input": {
+      "raw": "sula-bio/format read=0 write=1\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_TOO_OLD"
+    }
+  },
+  {
+    "id": "format-010",
+    "category": "format",
+    "description": "read=1 write=0 E_FORMAT_TOO_OLD",
+    "input": {
+      "raw": "sula-bio/format read=1 write=0\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_TOO_OLD"
+    }
+  },
+  {
+    "id": "format-011",
+    "category": "format",
+    "description": "read=0 write=0 E_FORMAT_TOO_OLD",
+    "input": {
+      "raw": "sula-bio/format read=0 write=0\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_TOO_OLD"
+    }
+  },
+  {
+    "id": "format-012",
+    "category": "format",
+    "description": "read=2 write=2 exceeds supported_read=1 E_FORMAT_TOO_NEW",
+    "input": {
+      "raw": "sula-bio/format read=2 write=2\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_TOO_NEW"
+    }
+  },
+  {
+    "id": "format-013",
+    "category": "format",
+    "description": "read=99 write=99 exceeds supported_read=1 E_FORMAT_TOO_NEW",
+    "input": {
+      "raw": "sula-bio/format read=99 write=99\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_TOO_NEW"
+    }
+  },
+  {
+    "id": "format-014",
+    "category": "format",
+    "description": "CRLF line ending rejected",
+    "input": {
+      "raw": "sula-bio/format read=1 write=1\r\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_INVALID"
+    }
+  },
+  {
+    "id": "format-015",
+    "category": "format",
+    "description": "missing trailing LF rejected",
+    "input": {
+      "raw": "sula-bio/format read=1 write=1"
+    },
+    "expect": {
+      "error": "E_FORMAT_INVALID"
+    }
+  },
+  {
+    "id": "format-016",
+    "category": "format",
+    "description": "extra trailing blank line rejected",
+    "input": {
+      "raw": "sula-bio/format read=1 write=1\n\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_INVALID"
+    }
+  },
+  {
+    "id": "format-017",
+    "category": "format",
+    "description": "trailing space before LF rejected",
+    "input": {
+      "raw": "sula-bio/format read=1 write=1 \n"
+    },
+    "expect": {
+      "error": "E_FORMAT_INVALID"
+    }
+  },
+  {
+    "id": "format-018",
+    "category": "format",
+    "description": "leading space rejected",
+    "input": {
+      "raw": " sula-bio/format read=1 write=1\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_INVALID"
+    }
+  },
+  {
+    "id": "format-019",
+    "category": "format",
+    "description": "double space between fields rejected",
+    "input": {
+      "raw": "sula-bio/format read=1  write=1\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_INVALID"
+    }
+  },
+  {
+    "id": "format-020",
+    "category": "format",
+    "description": "leading zero on read rejected",
+    "input": {
+      "raw": "sula-bio/format read=01 write=1\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_INVALID"
+    }
+  },
+  {
+    "id": "format-021",
+    "category": "format",
+    "description": "leading zero on write rejected",
+    "input": {
+      "raw": "sula-bio/format read=1 write=01\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_INVALID"
+    }
+  },
+  {
+    "id": "format-022",
+    "category": "format",
+    "description": "swapped key order rejected",
+    "input": {
+      "raw": "sula-bio/format write=1 read=1\n"
+    },
+    "expect": {
+      "error": "E_FORMAT_INVALID"
+    }
+  }
+]

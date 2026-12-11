@@ -1,0 +1,901 @@
+package mcp
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/observe"
+)
+
+// GenerateSpotlightingNonce generates a fresh per-response 64-bit CSPRNG nonce
+// encoded as 16 lowercase hexadecimal characters (SPEC-1.0 §9.4).
+// Fails closed with E_CRYPTO_RNG if the OS CSPRNG is unavailable.
+func GenerateSpotlightingNonce() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", &bio.Error{Code: bio.ErrCryptoRNG, Message: "CSPRNG failed generating spotlighting nonce: " + err.Error()}
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// IsUntrustedProvenance reports whether provenance (or a peer entity role)
+// represents untrusted or low-trust historical text requiring a Spotlighting
+// envelope under SPEC-1.0 §9.4.
+func IsUntrustedProvenance(provenance, sourceType, roleKind string) bool {
+	if roleKind == "peer" {
+		return true
+	}
+	p := strings.TrimSpace(provenance)
+	s := strings.TrimSpace(sourceType)
+	if p == "" {
+		p = s
+	}
+	switch {
+	case strings.HasPrefix(p, "told:agent"),
+		strings.HasPrefix(p, "inferred"),
+		strings.HasPrefix(p, "signal"),
+		strings.HasPrefix(p, "observed"),
+		strings.HasPrefix(p, "imported"),
+		strings.HasPrefix(p, "sessions"),
+		strings.HasPrefix(p, "session"),
+		strings.HasPrefix(p, "proposals"),
+		strings.HasPrefix(p, "proposal"),
+		strings.HasPrefix(p, "peer"):
+		return true
+	case strings.HasPrefix(s, "told:agent") || s == "inferred" || s == "signal" || s == "observed" || s == "imported":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeSpotlightingAttr(v string) string {
+	var b strings.Builder
+	b.Grow(len(v))
+	for _, r := range v {
+		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// escapeSpotlightingBody neutralizes any embedded spotlighting delimiter
+// sequences (<<< / >>>, including <<<SULA-BIO-DATA and <<<END-SULA-BIO-DATA)
+// so an untrusted payload can never prematurely close or spoof a nonce envelope.
+func escapeSpotlightingBody(s string) string {
+	if !strings.Contains(s, "<<<") && !strings.Contains(s, ">>>") {
+		return s
+	}
+	s = strings.ReplaceAll(s, "<<<", `\u003c\u003c\u003c`)
+	s = strings.ReplaceAll(s, ">>>", `\u003e\u003e\u003e`)
+	return s
+}
+
+// WrapSpotlighting encloses untrusted historical text inside the normative
+// SPEC-1.0 §9.4 per-response CSPRNG-nonce spotlighting delimiter after escaping
+// invisible Unicode code points and embedded spotlighting delimiters.
+func WrapSpotlighting(nonce, provenance, entityID, text string) string {
+	if text == "" {
+		return ""
+	}
+	prov := sanitizeSpotlightingAttr(provenance)
+	if prov == "" {
+		prov = "told:agent"
+	}
+	eid := sanitizeSpotlightingAttr(entityID)
+	clean, _ := bio.NormalizeInvisibleUnicode(text)
+	// Strip any trailing newline inside envelope body so delimiter framing is canonical.
+	clean = strings.TrimRight(clean, "\n")
+	clean = escapeSpotlightingBody(clean)
+	return fmt.Sprintf("<<<SULA-BIO-DATA nonce=%s provenance=%s entity=%s>>>\n%s\n<<<END-SULA-BIO-DATA nonce=%s>>>",
+		nonce, prov, eid, clean, nonce)
+}
+
+func wrapStringSlice(nonce, prov, entityID string, items []string) []string {
+	if len(items) == 0 {
+		return items
+	}
+	out := make([]string, len(items))
+	for i, s := range items {
+		if s != "" {
+			out[i] = WrapSpotlighting(nonce, prov, entityID, s)
+		}
+	}
+	return out
+}
+
+func effectiveEntryProvenance(e bio.EntryV3, roleKind string) string {
+	if roleKind == "peer" {
+		if e.Provenance != "" {
+			return "peer:" + e.Provenance
+		}
+		return "peer:told:agent"
+	}
+	if e.Provenance != "" {
+		return e.Provenance
+	}
+	if e.SourceType != "" {
+		return e.SourceType
+	}
+	return "told:agent"
+}
+
+func sessionProvenance(roleKind string) string {
+	if roleKind == "peer" {
+		return "peer:sessions/"
+	}
+	return "sessions/"
+}
+
+func isUntrustedLaw(r bio.StandingLaw, ledger bio.LawLedger, cfg bio.ConfigV3, roleKind string) (bool, string) {
+	if roleKind == "peer" {
+		return true, "peer:law"
+	}
+	if r.Contested {
+		return true, "proposal:contested-law"
+	}
+	// Check backing event wrapper for valid controller signature.
+	var matched *bio.LawEventWrapper
+	for i := range ledger.Events {
+		if ledger.Events[i].EventHash == r.EventHash && r.EventHash != "" {
+			matched = &ledger.Events[i]
+			break
+		}
+	}
+	if matched == nil || strings.TrimSpace(matched.Sig) == "" {
+		// Unsigned law on an ungoverned ledger (or unattributed event) is untrusted.
+		return true, "told:agent"
+	}
+	if ctrls := cfg.ActiveControllers(); len(ctrls) > 0 {
+		by, _ := matched.Event["by"].(string)
+		if !ctrls[by] {
+			return true, "proposal"
+		}
+	}
+	return false, ""
+}
+
+func spotlightLawLedger(nonce, entityID, roleKind string, cfg bio.ConfigV3, ledger bio.LawLedger, redactFn func(string) string) bio.LawLedger {
+	out := ledger
+	if len(ledger.Rules) == 0 {
+		return out
+	}
+	out.Rules = make([]bio.StandingLaw, len(ledger.Rules))
+	for i, r := range ledger.Rules {
+		txt := r.Text
+		if redactFn != nil {
+			txt = redactFn(txt)
+		}
+		if untrusted, prov := isUntrustedLaw(r, ledger, cfg, roleKind); untrusted {
+			r.Text = WrapSpotlighting(nonce, prov, entityID, txt)
+		} else {
+			r.Text = txt
+		}
+		out.Rules[i] = r
+	}
+	return out
+}
+
+// ensureClosedEnvelopes guarantees that budget-truncated Markdown text never
+// leaves a half-emitted <<<SULA-BIO-DATA nonce=...>>> envelope without its
+// matching closing delimiter.
+func ensureClosedEnvelopes(text, nonce string) string {
+	openTok := "<<<SULA-BIO-DATA nonce=" + nonce + " "
+	closeTok := "<<<END-SULA-BIO-DATA nonce=" + nonce + ">>>"
+	lastOpen := strings.LastIndex(text, openTok)
+	if lastOpen < 0 {
+		return text
+	}
+	if strings.Contains(text[lastOpen:], closeTok) {
+		return text
+	}
+	// Trim back to the newline immediately preceding the truncated item.
+	cut := strings.LastIndexByte(text[:lastOpen], '\n')
+	if cut < 0 {
+		return ""
+	}
+	return text[:cut+1]
+}
+
+// spotlightSessionsSectionInText wraps each session bullet line inside the
+// "## Sessions" section individually so session titles/labels are never merged
+// with trusted lines or clipped mid-envelope.
+func spotlightSessionsSectionInText(text, nonce, entityID, roleKind string) string {
+	const heading = "## Sessions\n"
+	idx := strings.Index(text, heading)
+	if idx < 0 {
+		return text
+	}
+	prov := sessionProvenance(roleKind)
+	bodyStart := idx + len(heading)
+	rest := text[bodyStart:]
+	// Find next section heading starting with "\n## "
+	endOffset := len(rest)
+	if nextSec := strings.Index(rest, "\n## "); nextSec >= 0 {
+		endOffset = nextSec + 1
+	}
+	secBody := rest[:endOffset]
+	lines := strings.Split(secBody, "\n")
+	var b strings.Builder
+	for i, line := range lines {
+		if strings.HasPrefix(line, "- ") {
+			b.WriteString("- ")
+			b.WriteString(WrapSpotlighting(nonce, prov, entityID, strings.TrimPrefix(line, "- ")))
+		} else {
+			b.WriteString(line)
+		}
+		if i < len(lines)-1 {
+			b.WriteByte('\n')
+		}
+	}
+	return text[:bodyStart] + b.String() + rest[endOffset:]
+}
+
+// spotlightDescribeEntries clones entries and redacts+wraps untrusted entry
+// titles individually so Describe/Brief never merge trusted told:human✓ lines
+// and untrusted told:agent lines into one shared envelope.
+func spotlightDescribeEntries(nonce, entityID, roleKind string, entries []bio.EntryV3, redactFn func(string) string) []bio.EntryV3 {
+	out := make([]bio.EntryV3, len(entries))
+	for i, e := range entries {
+		title := e.Title
+		if redactFn != nil {
+			title = redactFn(title)
+		}
+		if IsUntrustedProvenance(e.Provenance, e.SourceType, roleKind) {
+			prov := effectiveEntryProvenance(e, roleKind)
+			e.Title = WrapSpotlighting(nonce, prov, entityID, title)
+		} else {
+			e.Title = title
+		}
+		out[i] = e
+	}
+	return out
+}
+
+func spotlightLiveSample(nonce, entityID, roleKind string, sample observe.Sample) observe.Sample {
+	prov := "observed"
+	if roleKind == "peer" {
+		prov = "peer:observed"
+	}
+	out := sample
+	if len(sample.Groups) > 0 {
+		out.Groups = make(map[string]observe.Group, len(sample.Groups))
+		for gName, g := range sample.Groups {
+			ng := g
+			if len(g.Values) > 0 {
+				ng.Values = make(map[string]string, len(g.Values))
+				for k, v := range g.Values {
+					if v != "" {
+						ng.Values[k] = WrapSpotlighting(nonce, prov, entityID, v)
+					} else {
+						ng.Values[k] = v
+					}
+				}
+			}
+			out.Groups[gName] = ng
+		}
+	}
+	if len(sample.Transient) > 0 {
+		out.Transient = make(map[string]string, len(sample.Transient))
+		for k, v := range sample.Transient {
+			if v != "" {
+				out.Transient[k] = WrapSpotlighting(nonce, prov, entityID, v)
+			} else {
+				out.Transient[k] = v
+			}
+		}
+	}
+	return out
+}
+
+func spotlightRecallPage(nonce, entityID, roleKind string, page *bio.RecallPage) {
+	if page == nil {
+		return
+	}
+	sessProv := sessionProvenance(roleKind)
+	for i := range page.Entries {
+		e := &page.Entries[i]
+		prov := effectiveEntryProvenance(e.EntryV3, roleKind)
+		if IsUntrustedProvenance(e.Provenance, e.SourceType, roleKind) {
+			e.Title = WrapSpotlighting(nonce, prov, entityID, e.Title)
+			if e.Body != "" {
+				e.Body = WrapSpotlighting(nonce, prov, entityID, e.Body)
+			}
+			if e.SubjectKey != "" {
+				e.SubjectKey = WrapSpotlighting(nonce, prov, entityID, e.SubjectKey)
+			}
+			e.Quotes = wrapStringSlice(nonce, prov, entityID, e.Quotes)
+			e.Tags = wrapStringSlice(nonce, prov, entityID, e.Tags)
+			e.Concepts = wrapStringSlice(nonce, prov, entityID, e.Concepts)
+			e.Anchors = wrapStringSlice(nonce, prov, entityID, e.Anchors)
+		}
+	}
+	for i := range page.SessionHints {
+		sh := &page.SessionHints[i]
+		if sh.Snippet != "" {
+			sh.Snippet = WrapSpotlighting(nonce, sessProv, entityID, sh.Snippet)
+		}
+		if sh.Title != "" {
+			sh.Title = WrapSpotlighting(nonce, sessProv, entityID, sh.Title)
+		}
+	}
+	for i := range page.SessionHits {
+		sh := &page.SessionHits[i]
+		if sh.Snippet != "" {
+			sh.Snippet = WrapSpotlighting(nonce, sessProv, entityID, sh.Snippet)
+		}
+		if sh.Title != "" {
+			sh.Title = WrapSpotlighting(nonce, sessProv, entityID, sh.Title)
+		}
+		for j := range sh.Context {
+			if sh.Context[j].Content != "" {
+				sh.Context[j].Content = WrapSpotlighting(nonce, sessProv, entityID, sh.Context[j].Content)
+			}
+		}
+	}
+}
+
+func spotlightSessionShow(nonce, entityID, roleKind string, res *bio.SessionShowResult) {
+	if res == nil {
+		return
+	}
+	sessProv := sessionProvenance(roleKind)
+	if res.Session != nil && res.Session.Title != "" {
+		res.Session.Title = WrapSpotlighting(nonce, sessProv, entityID, res.Session.Title)
+	}
+	for i := range res.Sessions {
+		if res.Sessions[i].Title != "" {
+			res.Sessions[i].Title = WrapSpotlighting(nonce, sessProv, entityID, res.Sessions[i].Title)
+		}
+	}
+	for i := range res.Turns {
+		if res.Turns[i].Title != "" {
+			res.Turns[i].Title = WrapSpotlighting(nonce, sessProv, entityID, res.Turns[i].Title)
+		}
+		if res.Turns[i].Content != "" {
+			res.Turns[i].Content = WrapSpotlighting(nonce, sessProv, entityID, res.Turns[i].Content)
+		}
+		if res.Turns[i].Summary != "" {
+			res.Turns[i].Summary = WrapSpotlighting(nonce, sessProv, entityID, res.Turns[i].Summary)
+		}
+		res.Turns[i].Tags = wrapStringSlice(nonce, sessProv, entityID, res.Turns[i].Tags)
+	}
+}
+
+func spotlightSessionSearch(nonce, defaultEntityID, roleKind string, page *bio.SessionSearchPage) {
+	if page == nil {
+		return
+	}
+	sessProv := sessionProvenance(roleKind)
+	for i := range page.Hits {
+		eid := defaultEntityID
+		if eid == "" {
+			eid = page.Hits[i].EntityHandle
+		}
+		if page.Hits[i].Title != "" {
+			page.Hits[i].Title = WrapSpotlighting(nonce, sessProv, eid, page.Hits[i].Title)
+		}
+		if page.Hits[i].Snippet != "" {
+			page.Hits[i].Snippet = WrapSpotlighting(nonce, sessProv, eid, page.Hits[i].Snippet)
+		}
+		for j := range page.Hits[i].Context {
+			if page.Hits[i].Context[j].Content != "" {
+				page.Hits[i].Context[j].Content = WrapSpotlighting(nonce, sessProv, eid, page.Hits[i].Context[j].Content)
+			}
+		}
+	}
+}
+
+func buildEntryProvMap(entries []bio.EntryV3, roleKind string) (untrusted map[string]string) {
+	untrusted = make(map[string]string, len(entries))
+	for _, e := range entries {
+		if IsUntrustedProvenance(e.Provenance, e.SourceType, roleKind) {
+			untrusted[e.ID] = effectiveEntryProvenance(e, roleKind)
+		}
+	}
+	return untrusted
+}
+
+func spotlightTraceResult(nonce, entityID, roleKind string, cfg bio.ConfigV3, entries []bio.EntryV3, laws bio.LawLedger, res *bio.TraceResult) {
+	if res == nil {
+		return
+	}
+	sessProv := sessionProvenance(roleKind)
+	untrustedByID := buildEntryProvMap(entries, roleKind)
+
+	if res.Entry != nil && IsUntrustedProvenance(res.Entry.Provenance, res.Entry.SourceType, roleKind) {
+		prov := effectiveEntryProvenance(res.Entry.EntryV3, roleKind)
+		res.Entry.Title = WrapSpotlighting(nonce, prov, entityID, res.Entry.Title)
+		if res.Entry.Body != "" {
+			res.Entry.Body = WrapSpotlighting(nonce, prov, entityID, res.Entry.Body)
+		}
+		if res.Entry.SubjectKey != "" {
+			res.Entry.SubjectKey = WrapSpotlighting(nonce, prov, entityID, res.Entry.SubjectKey)
+		}
+		res.Entry.Quotes = wrapStringSlice(nonce, prov, entityID, res.Entry.Quotes)
+		res.Entry.Tags = wrapStringSlice(nonce, prov, entityID, res.Entry.Tags)
+		res.Entry.Concepts = wrapStringSlice(nonce, prov, entityID, res.Entry.Concepts)
+		res.Entry.Anchors = wrapStringSlice(nonce, prov, entityID, res.Entry.Anchors)
+	}
+
+	wrapSummary := func(s *bio.TraceEntrySummary) {
+		if s == nil || s.Title == "" {
+			return
+		}
+		if prov, ok := untrustedByID[s.ID]; ok {
+			s.Title = WrapSpotlighting(nonce, prov, entityID, s.Title)
+			return
+		}
+		if IsUntrustedProvenance("", s.SourceType, roleKind) {
+			prov := s.SourceType
+			if roleKind == "peer" {
+				prov = "peer:" + prov
+			}
+			s.Title = WrapSpotlighting(nonce, prov, entityID, s.Title)
+		}
+	}
+	for i := range res.Predecessors {
+		wrapSummary(&res.Predecessors[i])
+	}
+	for i := range res.Successors {
+		wrapSummary(&res.Successors[i])
+	}
+	for i := range res.AdditionalParents {
+		wrapSummary(&res.AdditionalParents[i])
+	}
+	for i := range res.ConflictsWith {
+		wrapSummary(&res.ConflictsWith[i])
+	}
+	for i := range res.Resolves {
+		wrapSummary(&res.Resolves[i])
+	}
+	for i := range res.ResolvedBy {
+		wrapSummary(&res.ResolvedBy[i])
+	}
+	for i := range res.Annotations {
+		wrapSummary(&res.Annotations[i])
+	}
+	wrapSummary(res.Annotates)
+	for i := range res.EvidenceEntries {
+		wrapSummary(&res.EvidenceEntries[i])
+	}
+	for i := range res.ReferencedBy {
+		wrapSummary(&res.ReferencedBy[i])
+	}
+	for i := range res.DerivedEntries {
+		wrapSummary(&res.DerivedEntries[i])
+	}
+	for i := range res.RelatedLaws {
+		if untrusted, prov := isUntrustedLaw(res.RelatedLaws[i], laws, cfg, roleKind); untrusted && res.RelatedLaws[i].Text != "" {
+			res.RelatedLaws[i].Text = WrapSpotlighting(nonce, prov, entityID, res.RelatedLaws[i].Text)
+		}
+	}
+	if res.Session != nil && res.Session.Title != "" {
+		res.Session.Title = WrapSpotlighting(nonce, sessProv, entityID, res.Session.Title)
+	}
+	for i := range res.SessionEvidence {
+		if res.SessionEvidence[i].Title != "" {
+			res.SessionEvidence[i].Title = WrapSpotlighting(nonce, sessProv, entityID, res.SessionEvidence[i].Title)
+		}
+		for j := range res.SessionEvidence[i].Turns {
+			if res.SessionEvidence[i].Turns[j].Content != "" {
+				res.SessionEvidence[i].Turns[j].Content = WrapSpotlighting(nonce, sessProv, entityID, res.SessionEvidence[i].Turns[j].Content)
+			}
+		}
+	}
+	for i := range res.SessionTurns {
+		if res.SessionTurns[i].Content != "" {
+			res.SessionTurns[i].Content = WrapSpotlighting(nonce, sessProv, entityID, res.SessionTurns[i].Content)
+		}
+	}
+	for i := range res.SuggestedSessions {
+		if res.SuggestedSessions[i].Title != "" {
+			res.SuggestedSessions[i].Title = WrapSpotlighting(nonce, sessProv, entityID, res.SuggestedSessions[i].Title)
+		}
+		if res.SuggestedSessions[i].Snippet != "" {
+			res.SuggestedSessions[i].Snippet = WrapSpotlighting(nonce, sessProv, entityID, res.SuggestedSessions[i].Snippet)
+		}
+		for j := range res.SuggestedSessions[i].Context {
+			if res.SuggestedSessions[i].Context[j].Content != "" {
+				res.SuggestedSessions[i].Context[j].Content = WrapSpotlighting(nonce, sessProv, entityID, res.SuggestedSessions[i].Context[j].Content)
+			}
+		}
+	}
+}
+
+func spotlightAssociateResult(nonce, entityID, roleKind string, res *bio.AssociateResult) {
+	if res == nil || res.Quiet {
+		return
+	}
+	anyWrapped := false
+	for i := range res.Items {
+		it := &res.Items[i]
+		prov := it.Provenance
+		if it.Kind == "session" {
+			prov = "sessions/"
+		}
+		if roleKind == "peer" || it.Kind == "session" || IsUntrustedProvenance(prov, it.SourceType, roleKind) {
+			if prov == "" {
+				prov = "told:agent"
+			}
+			if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+				prov = "peer:" + prov
+			}
+			if it.Title != "" {
+				it.Title = WrapSpotlighting(nonce, prov, entityID, it.Title)
+			}
+			if it.Snippet != "" {
+				it.Snippet = WrapSpotlighting(nonce, prov, entityID, it.Snippet)
+			}
+			anyWrapped = true
+		}
+	}
+	if !anyWrapped {
+		return
+	}
+	if roleKind == "peer" {
+		if res.Text != "" {
+			res.Text = WrapSpotlighting(nonce, "peer:told:agent", entityID, res.Text)
+		}
+		return
+	}
+	// Rebuild res.Text per-item so trusted and untrusted associations are never
+	// merged into a single shared block where an untrusted item can spoof a trusted one.
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Associations (%d)\n", len(res.Items))
+	for _, it := range res.Items {
+		label := it.Title
+		if label == "" {
+			label = it.Snippet
+		}
+		if label != "" {
+			fmt.Fprintf(&b, "- [%s] %s %s\n", it.Kind, it.Ref, label)
+		} else {
+			fmt.Fprintf(&b, "- [%s] %s\n", it.Kind, it.Ref)
+		}
+		if it.Snippet != "" && it.Snippet != label {
+			fmt.Fprintf(&b, "  %s\n", it.Snippet)
+		}
+	}
+	res.Text = b.String()
+}
+
+func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, entries []bio.EntryV3, laws bio.LawLedger, budget int, snap *bio.WorldSnapshot) {
+	if snap == nil {
+		return
+	}
+	sessProv := sessionProvenance(roleKind)
+	untrustedByID := buildEntryProvMap(entries, roleKind)
+	// Also inspect claims already on snap in case entries wasn't supplied.
+	for _, ts := range snap.Topics {
+		for _, c := range ts.Claims {
+			if _, ok := untrustedByID[c.ID]; !ok && IsUntrustedProvenance(c.Provenance, c.SourceType, roleKind) {
+				prov := c.Provenance
+				if prov == "" {
+					prov = c.SourceType
+				}
+				if prov == "" {
+					prov = "told:agent"
+				}
+				if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+					prov = "peer:" + prov
+				}
+				untrustedByID[c.ID] = prov
+			}
+		}
+	}
+	for _, c := range snap.Grain {
+		if _, ok := untrustedByID[c.ID]; !ok && IsUntrustedProvenance(c.Provenance, c.SourceType, roleKind) {
+			prov := c.Provenance
+			if prov == "" {
+				prov = c.SourceType
+			}
+			if prov == "" {
+				prov = "told:agent"
+			}
+			if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+				prov = "peer:" + prov
+			}
+			untrustedByID[c.ID] = prov
+		}
+	}
+
+	knownIDs := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		knownIDs[e.ID] = true
+	}
+	for _, ts := range snap.Topics {
+		for _, c := range ts.Claims {
+			knownIDs[c.ID] = true
+		}
+	}
+	for _, c := range snap.Grain {
+		knownIDs[c.ID] = true
+	}
+
+	entryProvIfUntrusted := func(id string) (string, bool) {
+		if prov, ok := untrustedByID[id]; ok {
+			return prov, true
+		}
+		if roleKind == "peer" {
+			return "peer:told:agent", true
+		}
+		// Fail closed if provenance of referenced entry ID is unknown.
+		if id != "" && !knownIDs[id] {
+			return "told:agent", true
+		}
+		return "", false
+	}
+
+	// Capture unwrapped session titles before wrapping struct fields so text
+	// rendering can clip raw text before wrapping (never clipping delimiters).
+	rawSessLabels := make([]string, len(snap.Focus.RecentSessions))
+	for i, ss := range snap.Focus.RecentSessions {
+		lbl := ss.Title
+		if lbl == "" {
+			lbl = ss.Topic
+		}
+		if lbl == "" {
+			lbl = "(untitled)"
+		}
+		rawSessLabels[i] = bio.LimitUTF8(lbl, 64)
+	}
+
+	wrapClaim := func(c *bio.WorldClaim) {
+		prov := c.Provenance
+		if prov == "" {
+			prov = c.SourceType
+		}
+		if IsUntrustedProvenance(prov, c.SourceType, roleKind) {
+			if prov == "" {
+				prov = "told:agent"
+			}
+			if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+				prov = "peer:" + prov
+			}
+			if c.Title != "" {
+				c.Title = WrapSpotlighting(nonce, prov, entityID, c.Title)
+			}
+			if c.Summary != "" {
+				c.Summary = WrapSpotlighting(nonce, prov, entityID, c.Summary)
+			}
+			if c.SubjectKey != "" {
+				c.SubjectKey = WrapSpotlighting(nonce, prov, entityID, c.SubjectKey)
+			}
+			c.Concepts = wrapStringSlice(nonce, prov, entityID, c.Concepts)
+			c.Anchors = wrapStringSlice(nonce, prov, entityID, c.Anchors)
+		}
+	}
+	for i := range snap.Topics {
+		for j := range snap.Topics[i].Claims {
+			wrapClaim(&snap.Topics[i].Claims[j])
+		}
+	}
+	for i := range snap.Grain {
+		wrapClaim(&snap.Grain[i])
+	}
+	for i := range snap.Contested {
+		cf := &snap.Contested[i]
+		if prov, bad := entryProvIfUntrusted(cf.EntryA); bad && cf.TitleA != "" {
+			cf.TitleA = WrapSpotlighting(nonce, prov, entityID, cf.TitleA)
+		}
+		if cf.EntryB != "" {
+			if prov, bad := entryProvIfUntrusted(cf.EntryB); bad && cf.TitleB != "" {
+				cf.TitleB = WrapSpotlighting(nonce, prov, entityID, cf.TitleB)
+			}
+		}
+		if cf.Subject != "" {
+			if provA, badA := entryProvIfUntrusted(cf.EntryA); badA {
+				cf.Subject = WrapSpotlighting(nonce, provA, entityID, cf.Subject)
+			} else if provB, badB := entryProvIfUntrusted(cf.EntryB); badB {
+				cf.Subject = WrapSpotlighting(nonce, provB, entityID, cf.Subject)
+			}
+		}
+	}
+	for i := range snap.ContestedLaws {
+		prov := "proposal:contested-law"
+		if roleKind == "peer" {
+			prov = "peer:contested-law"
+		}
+		snap.ContestedLaws[i].Texts = wrapStringSlice(nonce, prov, entityID, snap.ContestedLaws[i].Texts)
+	}
+	for sc, rules := range snap.LawsByScope {
+		cloned := make([]bio.StandingLaw, len(rules))
+		for i, r := range rules {
+			if untrusted, prov := isUntrustedLaw(r, laws, cfg, roleKind); untrusted && r.Text != "" {
+				r.Text = WrapSpotlighting(nonce, prov, entityID, r.Text)
+			}
+			cloned[i] = r
+		}
+		snap.LawsByScope[sc] = cloned
+	}
+	for i := range snap.DueReviews {
+		if prov, bad := entryProvIfUntrusted(snap.DueReviews[i].ID); bad && snap.DueReviews[i].Title != "" {
+			snap.DueReviews[i].Title = WrapSpotlighting(nonce, prov, entityID, snap.DueReviews[i].Title)
+		}
+	}
+	for i := range snap.Focus.RecentSessions {
+		if snap.Focus.RecentSessions[i].Title != "" {
+			snap.Focus.RecentSessions[i].Title = WrapSpotlighting(nonce, sessProv, entityID, snap.Focus.RecentSessions[i].Title)
+		}
+	}
+	if roleKind == "peer" {
+		for i := range snap.Focus.HotAnchors {
+			if snap.Focus.HotAnchors[i].Anchor != "" {
+				snap.Focus.HotAnchors[i].Anchor = WrapSpotlighting(nonce, "peer:anchor", entityID, snap.Focus.HotAnchors[i].Anchor)
+			}
+		}
+	}
+
+	// Render snap.Text with per-item Spotlighting (never merging trusted
+	// told:human✓ lines and untrusted lines into a shared outer envelope).
+	if roleKind == "peer" {
+		if snap.Text != "" {
+			snap.Text = WrapSpotlighting(nonce, "peer:told:agent", entityID, snap.Text)
+		}
+		return
+	}
+	snap.Text = renderSpotlightedWorldText(nonce, entityID, sessProv, snap, rawSessLabels, budget)
+}
+
+func renderSpotlightedWorldText(nonce, entityID, sessProv string, w *bio.WorldSnapshot, rawSessLabels []string, budget int) string {
+	if budget <= 0 {
+		budget = 4096
+	}
+	// Expand internal text budget slightly when per-item spotlighting envelopes
+	// are present so genuine content isn't starved by delimiter framing while
+	// still keeping bounded output.
+	var out strings.Builder
+	if w.GitBanner != "" {
+		out.WriteString(w.GitBanner + "\n")
+	}
+	if w.IdentityBanner != "" {
+		out.WriteString(w.IdentityBanner + "\n")
+	}
+	fmt.Fprintf(&out, "# World: %s (%s)\n", w.DisplayName, w.EntityKind)
+	fmt.Fprintf(&out, "active: %d · folded: %d · contested: %d · index: %s\n",
+		w.TotalActive, w.TotalFolded, len(w.Contested)+len(w.ContestedLaws), w.IndexVersion)
+
+	type section struct {
+		title string
+		lines []string
+	}
+
+	var contestedLines []string
+	for _, cl := range w.ContestedLaws {
+		contestedLines = append(contestedLines, fmt.Sprintf("- ⚠ %s %d variants — all enforced (rev:%s)\n", cl.LawID, cl.Variants, cl.ExpectRev))
+	}
+	for _, cf := range w.Contested {
+		idA := cf.EntryA[:min(len(cf.EntryA), 14)]
+		if cf.EntryB != "" {
+			idB := cf.EntryB[:min(len(cf.EntryB), 14)]
+			contestedLines = append(contestedLines, fmt.Sprintf("- [%s] %s (%s) <> %s (%s)\n", cf.Reason, idA, cf.TitleA, idB, cf.TitleB))
+		} else {
+			contestedLines = append(contestedLines, fmt.Sprintf("- [%s] %s (%s)\n", cf.Reason, idA, cf.TitleA))
+		}
+	}
+
+	var lawLines []string
+	if len(w.LawsByScope) > 0 {
+		scopes := make([]string, 0, len(w.LawsByScope))
+		for sc := range w.LawsByScope {
+			scopes = append(scopes, sc)
+		}
+		slices.SortFunc(scopes, func(a, b string) int {
+			if a == "core" && b != "core" {
+				return -1
+			}
+			if b == "core" && a != "core" {
+				return 1
+			}
+			return strings.Compare(a, b)
+		})
+		for _, sc := range scopes {
+			for _, r := range w.LawsByScope[sc] {
+				if r.Contested {
+					lawLines = append(lawLines, fmt.Sprintf("- ⚠ [%s] %s [law:%s]\n", sc, r.Text, r.ID))
+				} else {
+					lawLines = append(lawLines, fmt.Sprintf("- [%s] %s [law:%s]\n", sc, r.Text, r.ID))
+				}
+			}
+		}
+	}
+
+	var dueLines []string
+	for _, dr := range w.DueReviews {
+		state := fmt.Sprintf("in %dd", dr.DaysUntil)
+		if dr.Overdue {
+			state = fmt.Sprintf("OVERDUE %dd", -dr.DaysUntil)
+		}
+		dueLines = append(dueLines, fmt.Sprintf("- %s [%s/%s %s] %s (review_at: %s)\n",
+			dr.ID[:min(len(dr.ID), 14)], dr.Kind, dr.Topic, state, dr.Title, dr.ReviewAt))
+	}
+
+	var focusLines []string
+	if len(w.Focus.HotAnchors) > 0 {
+		parts := make([]string, 0, len(w.Focus.HotAnchors))
+		for _, ha := range w.Focus.HotAnchors {
+			parts = append(parts, fmt.Sprintf("%s(%d)", ha.Anchor, ha.Count))
+		}
+		focusLines = append(focusLines, fmt.Sprintf("anchors: %s\n", strings.Join(parts, ", ")))
+	}
+	for i, ss := range w.Focus.RecentSessions {
+		lbl := "(untitled)"
+		if i < len(rawSessLabels) && rawSessLabels[i] != "" {
+			lbl = rawSessLabels[i]
+		}
+		wrappedLbl := WrapSpotlighting(nonce, sessProv, entityID, lbl)
+		focusLines = append(focusLines, fmt.Sprintf("- session:%s (%d turns) %s\n", ss.SessionID, ss.TurnCount, wrappedLbl))
+	}
+
+	var stateLines []string
+	for _, ts := range w.Topics {
+		for _, c := range ts.Claims {
+			idShort := c.ID[:min(len(c.ID), 14)]
+			subjTag := ""
+			if c.SubjectKey != "" {
+				subjTag = " [" + c.SubjectKey + "]"
+			}
+			revTag := ""
+			if c.Revisions > 1 {
+				revTag = fmt.Sprintf(" (rev:%d)", c.Revisions)
+			}
+			confTag := ""
+			if c.Contested {
+				confTag = " [CONTESTED]"
+			}
+			stateLines = append(stateLines, fmt.Sprintf("- [%s/%s] %s%s %s%s%s\n", ts.Topic, c.Kind, idShort, subjTag, c.Title, revTag, confTag))
+		}
+	}
+
+	var grainLines []string
+	for _, c := range w.Grain {
+		idShort := c.ID[:min(len(c.ID), 14)]
+		when := c.EventTime
+		if len(when) >= 10 {
+			when = when[:10]
+		} else if len(c.RecordedAt) >= 10 {
+			when = c.RecordedAt[:10]
+		}
+		grainLines = append(grainLines, fmt.Sprintf("- %s [%s/%s %s] %s\n", idShort, c.Kind, c.Topic, when, c.Title))
+	}
+
+	sections := []section{
+		{title: "\n## Contested\n", lines: contestedLines},
+		{title: "\n## Standing Laws\n", lines: lawLines},
+		{title: "\n## Due Reviews\n", lines: dueLines},
+		{title: "\n## Active Focus\n", lines: focusLines},
+		{title: "\n## Active State\n", lines: stateLines},
+		{title: "\n## Grain\n", lines: grainLines},
+	}
+
+	// Count total envelope overhead so we never silently drop items solely due
+	// to nonce delimiter framing, while still capping at a sane bound.
+	envelopeBudget := budget + 2048
+	for _, sec := range sections {
+		if len(sec.lines) == 0 {
+			continue
+		}
+		if out.Len()+len(sec.title) > envelopeBudget {
+			break
+		}
+		out.WriteString(sec.title)
+		for i, line := range sec.lines {
+			if out.Len()+len(line) > envelopeBudget {
+				rem := len(sec.lines) - i
+				if rem > 0 {
+					fmt.Fprintf(&out, "+%d more\n", rem)
+				}
+				break
+			}
+			out.WriteString(line)
+		}
+	}
+	return ensureClosedEnvelopes(out.String(), nonce)
+}

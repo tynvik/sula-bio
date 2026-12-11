@@ -1,0 +1,46 @@
+Sula Bio (Standard 1.0 — sula-bio/standard@1)
+Copyright 2026 Tynvik Works
+
+This product includes software and specifications developed by Tynvik Works.
+
+DUAL LICENSING
+--------------
+- Software source code (`cmd/`, `internal/`, `adapters/`, `scripts/`,
+  `verifiers/`, and build tooling): licensed under the Apache License,
+  Version 2.0 (see `LICENSE`).
+- Normative specification and conformance vectors (`spec/`, `spec/vectors/`,
+  `spec/registry/`): licensed under the Creative Commons Attribution 4.0
+  International License (see `LICENSE-SPEC`).
+
+ZERO EXTERNAL RUNTIME DEPENDENCIES
+----------------------------------
+The `sula-bio` Go reference implementation (`go.mod`) uses exclusively the Go
+standard library (`CGO_ENABLED=0`, zero external module dependencies). The
+independent Python `Reader-L1` verifier (`verifiers/python/sbverify.py`) uses
+exclusively the Python 3 standard library.
+
+CRYPTOGRAPHIC VERIFICATION & RELEASE ROOT OF TRUST
+--------------------------------------------------
+Sula Bio Standard 1.0 uses unified OpenSSH `SSHSIG` signatures (Ed25519 and
+FIDO `sk-ssh-ed25519@openssh.com`) verified in pure Go standard library code
+and via system `ssh-keygen -Y verify` in `scripts/install.sh` and
+`scripts/install.ps1`.
+
+The embedded default release manifest endpoint, pinned official release root
+SSH Ed25519 public key (`release-root@sula-bio.org`), and pre-rotation
+`next_digest` commitment in `internal/upgrade/`, `scripts/install.sh`, and
+`scripts/install.ps1` are solely for verifying official Tynvik Works
+`sula-bio/release@1` artifacts. Third-party forks distributing binaries must
+replace the default release URL, pinned root SSH public key, and pre-rotation
+digest with their own infrastructure and signing keys.
+
+TRADEMARK RESERVATION
+---------------------
+"TYNVIK", "Tynvik Works", "Sula", and "Sula Bio" are reserved trademarks of
+Tynvik Works. As stated in Section 6 of the Apache License, Version 2.0, the
+license grants no permission to use these trade names, trademarks, service
+marks, or product names except as required for reasonable and customary use in
+describing the origin of the Work and reproducing the content of this NOTICE
+file. Modified forks or derivative distributions must remove or replace
+official Tynvik Works and Sula Bio branding so users are not led to believe a
+modified distribution is an official Tynvik Works release.

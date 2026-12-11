@@ -1,0 +1,4 @@
+# Sula Bio ledger files are SHA-256 hash-sealed with canonical LF line endings.
+# Fold PR diffs and prevent Git core.autocrlf from rewriting bytes on checkout.
+.sula-bio/** linguist-generated=true
+* -text

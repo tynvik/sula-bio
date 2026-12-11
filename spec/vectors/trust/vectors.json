@@ -1,0 +1,434 @@
+[
+  {
+    "id": "trust-001",
+    "category": "trust",
+    "description": "real SSHSIG Ed25519 verification for sula-bio-entry@4",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-entry@4",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAQc3VsYS1iaW8tZW50cnlANAAAAAAAAAAGc2hhNTEyAAAAUwAA\nAAtzc2gtZWQyNTUxOQAAAEDj17vwpkch7yEEpSp0ahAjeITTlGo8sjMJV9puoSkg4CrT7Y\n/Nn4Y/vfC3iN+4XsHIBVdQ+aCyXbkNqxkUySYD\n-----END SSH SIGNATURE-----\n"
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-002",
+    "category": "trust",
+    "description": "real SSHSIG Ed25519 verification for sula-bio-erasure@1",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-erasure@1",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAASc3VsYS1iaW8tZXJhc3VyZUAxAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQHwNjwSihLK1eUbU5UHgDqI/LJWA+jgLySu3NVFjOU9zu8\nM4AItCuEtVK3eEyMWm6n0/fcjxMYVq1C1gig/qWA4=\n-----END SSH SIGNATURE-----\n"
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-003",
+    "category": "trust",
+    "description": "real SSHSIG Ed25519 verification for sula-bio-law-event@4",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-law-event@4",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAUc3VsYS1iaW8tbGF3LWV2ZW50QDQAAAAAAAAABnNoYTUxMgAA\nAFMAAAALc3NoLWVkMjU1MTkAAABAyooW4k4VqjaPBvAPLZDlH1qXy6LPxj7w6DO5Bm8dhG\nKrVQATcorXcvsb43sZ7jfbwI+otBeRfGdomZeIRzTYCg==\n-----END SSH SIGNATURE-----\n"
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-004",
+    "category": "trust",
+    "description": "real SSHSIG Ed25519 verification for sula-bio-session@2",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-session@2",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAASc3VsYS1iaW8tc2Vzc2lvbkAyAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQOVF1sUD2a9OVvqylrrJM7YYgO8TnZgrRyQQ9BJjHOqR5L\n0sf+c5GZp4zaBKqtEgPnHWTUuwQWI+1nGX117IbgA=\n-----END SSH SIGNATURE-----\n"
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-005",
+    "category": "trust",
+    "description": "real SSHSIG Ed25519 verification for sula-bio-controller@1",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-controller@1",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAVc3VsYS1iaW8tY29udHJvbGxlckAxAAAAAAAAAAZzaGE1MTIA\nAABTAAAAC3NzaC1lZDI1NTE5AAAAQKizdvJDj50ke5YVijY1oB3rmM9GmamT4MotlvlO1a\nstq8sCRWRsPv1iz/iB/CO4KP7ILRjSNTQC5phoXGAmHQ0=\n-----END SSH SIGNATURE-----\n"
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-006",
+    "category": "trust",
+    "description": "real SSHSIG Ed25519 verification for sula-bio-bundle@1",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-bundle@1",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAARc3VsYS1iaW8tYnVuZGxlQDEAAAAAAAAABnNoYTUxMgAAAFMA\nAAALc3NoLWVkMjU1MTkAAABA3AY3eHvNlAXb5jDPi2Ma32g6jdFnWE55OBZHtlX3i6RBiz\ndz2IJcTh9Xn/QGE88Np+y3v9LirNEtmaKaTXalCg==\n-----END SSH SIGNATURE-----\n"
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-007",
+    "category": "trust",
+    "description": "real SSHSIG Ed25519 verification for sula-bio-release@1",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-release@1",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAASc3VsYS1iaW8tcmVsZWFzZUAxAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQFaVnHxJSh1miXW6u82TLsJuDkWUuiEDDsQwW9MlEkVRua\n1Valg73b7Ubol3zhbgyL3lcSZf4KFjee+Psc4cZA8=\n-----END SSH SIGNATURE-----\n"
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-008",
+    "category": "trust",
+    "description": "cross-namespace SSHSIG replay rejected E_BAD_SIGNATURE",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-law-event@4",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAQc3VsYS1iaW8tZW50cnlANAAAAAAAAAAGc2hhNTEyAAAAUwAA\nAAtzc2gtZWQyNTUxOQAAAEDj17vwpkch7yEEpSp0ahAjeITTlGo8sjMJV9puoSkg4CrT7Y\n/Nn4Y/vfC3iN+4XsHIBVdQ+aCyXbkNqxkUySYD\n-----END SSH SIGNATURE-----\n"
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  },
+  {
+    "id": "trust-009",
+    "category": "trust",
+    "description": "tampered payload SSHSIG rejected E_BAD_SIGNATURE",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-entry@4",
+      "payload": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAQc3VsYS1iaW8tZW50cnlANAAAAAAAAAAGc2hhNTEyAAAAUwAA\nAAtzc2gtZWQyNTUxOQAAAEDj17vwpkch7yEEpSp0ahAjeITTlGo8sjMJV9puoSkg4CrT7Y\n/Nn4Y/vfC3iN+4XsHIBVdQ+aCyXbkNqxkUySYD\n-----END SSH SIGNATURE-----\n"
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  },
+  {
+    "id": "trust-010",
+    "category": "trust",
+    "description": "wrong pubkey SSHSIG rejected E_BAD_SIGNATURE",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-entry@4",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAQc3VsYS1iaW8tZW50cnlANAAAAAAAAAAGc2hhNTEyAAAAUwAA\nAAtzc2gtZWQyNTUxOQAAAEDj17vwpkch7yEEpSp0ahAjeITTlGo8sjMJV9puoSkg4CrT7Y\n/Nn4Y/vfC3iN+4XsHIBVdQ+aCyXbkNqxkUySYD\n-----END SSH SIGNATURE-----\n"
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  },
+  {
+    "id": "trust-011",
+    "category": "trust",
+    "description": "malformed SSHSIG armor rejected E_BAD_SIGNATURE",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-entry@4",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": "NOT A VALID ARMOR"
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  },
+  {
+    "id": "trust-012",
+    "category": "trust",
+    "description": "empty SSHSIG rejected E_BAD_SIGNATURE",
+    "input": {
+      "op": "sshsig",
+      "namespace": "sula-bio-entry@4",
+      "payload": "sha256:abababababababababababababababababababababababababababababababab",
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+      "sig": ""
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  },
+  {
+    "id": "trust-013",
+    "category": "trust",
+    "description": "valid 1-of-1 KERI pre-rotation matching next_digest",
+    "input": {
+      "op": "rotate",
+      "active_keys": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "threshold": 1,
+      "valid_signers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "prev_next_digest": "sha256:272bdb96a01f9ec74584ebb8bde348bfdc8ea6b5d19aad6640ffde27d1389921",
+      "new_keys_obj": {
+        "keys": [
+          "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY"
+        ],
+        "threshold": 1
+      }
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-014",
+    "category": "trust",
+    "description": "valid 2-of-2 threshold KERI pre-rotation",
+    "input": {
+      "op": "rotate",
+      "active_keys": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY"
+      ],
+      "threshold": 2,
+      "valid_signers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY"
+      ],
+      "prev_next_digest": "sha256:272bdb96a01f9ec74584ebb8bde348bfdc8ea6b5d19aad6640ffde27d1389921",
+      "new_keys_obj": {
+        "keys": [
+          "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY"
+        ],
+        "threshold": 1
+      }
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-015",
+    "category": "trust",
+    "description": "rotation below threshold rejected E_KEY_ROTATION_INVALID",
+    "input": {
+      "op": "rotate",
+      "active_keys": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY"
+      ],
+      "threshold": 2,
+      "valid_signers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "prev_next_digest": "sha256:272bdb96a01f9ec74584ebb8bde348bfdc8ea6b5d19aad6640ffde27d1389921",
+      "new_keys_obj": {
+        "keys": [
+          "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY"
+        ],
+        "threshold": 1
+      }
+    },
+    "expect": {
+      "error": "E_KEY_ROTATION_INVALID"
+    }
+  },
+  {
+    "id": "trust-016",
+    "category": "trust",
+    "description": "rotation signed by non-active key rejected E_KEY_ROTATION_INVALID",
+    "input": {
+      "op": "rotate",
+      "active_keys": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "threshold": 1,
+      "valid_signers": [
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY"
+      ],
+      "prev_next_digest": "sha256:272bdb96a01f9ec74584ebb8bde348bfdc8ea6b5d19aad6640ffde27d1389921",
+      "new_keys_obj": {
+        "keys": [
+          "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY"
+        ],
+        "threshold": 1
+      }
+    },
+    "expect": {
+      "error": "E_KEY_ROTATION_INVALID"
+    }
+  },
+  {
+    "id": "trust-017",
+    "category": "trust",
+    "description": "rotation mismatching prev_next_digest rejected E_KEY_ROTATION_INVALID",
+    "input": {
+      "op": "rotate",
+      "active_keys": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "threshold": 1,
+      "valid_signers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "prev_next_digest": "sha256:272bdb96a01f9ec74584ebb8bde348bfdc8ea6b5d19aad6640ffde27d1389921",
+      "new_keys_obj": {
+        "keys": [
+          "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+        ],
+        "threshold": 1
+      }
+    },
+    "expect": {
+      "error": "E_KEY_ROTATION_INVALID"
+    }
+  },
+  {
+    "id": "trust-018",
+    "category": "trust",
+    "description": "clockless revoke: seal in honored set remains verified",
+    "input": {
+      "op": "revoke",
+      "honored_txt": "sha256:1111111111111111111111111111111111111111111111111111111111111111\nsha256:2222222222222222222222222222222222222222222222222222222222222222\n",
+      "honor_root": "sha256:4788228df307dfa7ac5b1ef42c5a4cce54dda3f6f63f02303d37f7a30157e7bd",
+      "target_seal": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "expect": {
+      "result": "verified"
+    }
+  },
+  {
+    "id": "trust-019",
+    "category": "trust",
+    "description": "clockless revoke: seal outside honored set downgraded",
+    "input": {
+      "op": "revoke",
+      "honored_txt": "sha256:1111111111111111111111111111111111111111111111111111111111111111\nsha256:2222222222222222222222222222222222222222222222222222222222222222\n",
+      "honor_root": "sha256:4788228df307dfa7ac5b1ef42c5a4cce54dda3f6f63f02303d37f7a30157e7bd",
+      "target_seal": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "expect": {
+      "result": "downgraded"
+    }
+  },
+  {
+    "id": "trust-020",
+    "category": "trust",
+    "description": "clockless revoke: outside honored set but endorsed stays verified",
+    "input": {
+      "op": "revoke",
+      "honored_txt": "sha256:1111111111111111111111111111111111111111111111111111111111111111\nsha256:2222222222222222222222222222222222222222222222222222222222222222\n",
+      "honor_root": "sha256:4788228df307dfa7ac5b1ef42c5a4cce54dda3f6f63f02303d37f7a30157e7bd",
+      "target_seal": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "endorsed": true
+    },
+    "expect": {
+      "result": "verified"
+    }
+  },
+  {
+    "id": "trust-021",
+    "category": "trust",
+    "description": "clockless revoke: tampered honored_txt rejected E_KEY_ROTATION_INVALID",
+    "input": {
+      "op": "revoke",
+      "honored_txt": "sha256:1111111111111111111111111111111111111111111111111111111111111111\nsha256:2222222222222222222222222222222222222222222222222222222222222222\nsha256:3333333333333333333333333333333333333333333333333333333333333333\n",
+      "honor_root": "sha256:4788228df307dfa7ac5b1ef42c5a4cce54dda3f6f63f02303d37f7a30157e7bd",
+      "target_seal": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "expect": {
+      "error": "E_KEY_ROTATION_INVALID"
+    }
+  },
+  {
+    "id": "trust-022",
+    "category": "trust",
+    "description": "trust_item approved adapter hash matches",
+    "input": {
+      "op": "trust_item",
+      "kind": "adapter",
+      "raw": "{\"adapter\":\"generic\",\"format\":\"sula-bio/adapter@1\"}\n",
+      "approved_hash": "sha256:e5082bfef5f330b4c91a50120c4f1099b84dd2de8a408fbe6d76d86fe52bd08f"
+    },
+    "expect": {
+      "result": "sha256:e5082bfef5f330b4c91a50120c4f1099b84dd2de8a408fbe6d76d86fe52bd08f"
+    }
+  },
+  {
+    "id": "trust-023",
+    "category": "trust",
+    "description": "trust_item modified adapter rejected E_TRUST_UNAPPROVED",
+    "input": {
+      "op": "trust_item",
+      "kind": "adapter",
+      "raw": "{\"adapter\":\"generic\",\"format\":\"sula-bio/adapter@1\"}\n ",
+      "approved_hash": "sha256:e5082bfef5f330b4c91a50120c4f1099b84dd2de8a408fbe6d76d86fe52bd08f"
+    },
+    "expect": {
+      "error": "E_TRUST_UNAPPROVED"
+    }
+  },
+  {
+    "id": "trust-024",
+    "category": "trust",
+    "description": "fido_gate passes sk-ssh-ed25519 when require_fido=true",
+    "input": {
+      "op": "fido_gate",
+      "require_fido": true,
+      "pubkey": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIA== fido@sula-bio.invalid"
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-025",
+    "category": "trust",
+    "description": "fido_gate passes software ssh-ed25519 when require_fido=false",
+    "input": {
+      "op": "fido_gate",
+      "require_fido": false,
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid"
+    },
+    "expect": {
+      "result": "ok"
+    }
+  },
+  {
+    "id": "trust-026",
+    "category": "trust",
+    "description": "fido_gate rejects software ssh-ed25519 when require_fido=true E_BAD_SIGNATURE",
+    "input": {
+      "op": "fido_gate",
+      "require_fido": true,
+      "pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid"
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  }
+]

@@ -1,0 +1,1218 @@
+package capture
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/route"
+	"github.com/tynvik/sula-bio/internal/store"
+)
+
+// AttributionThreshold is the minimum score θ required for attrib@1 projection.
+const AttributionThreshold = 50
+
+// CandidateEntity represents a discovered Sula Bio entity eligible for attribution.
+type CandidateEntity struct {
+	EntityID     string
+	DisplayName  string
+	EntityKind   string
+	LedgerPath   string // <entity_root>/.sula-bio
+	EntityRoot   string // canonicalized <entity_root>
+	GitCommonDir string // canonicalized <git-common-dir>, if inside a Git repo
+	Tenant       string // active entity.tenant state value (may be "")
+	IsHost       bool
+	Writable     bool
+	PrivatePath  string
+}
+
+// AttributionMatch captures one candidate entity's score and evidence for a turn.
+type AttributionMatch struct {
+	Entity      CandidateEntity
+	Score       int
+	Signals     []string
+	LinkRefs    []string
+	SpatialHit  bool
+	EnvRejected bool
+}
+
+// AttributionDecision is the deterministic per-turn outcome of sula-bio/attrib@1.
+type AttributionDecision struct {
+	Rule            string
+	Matched         []AttributionMatch
+	TenantConflict  bool
+	ConflictTenants []string
+	RejectedEnvEID  string
+	Evidence        map[string]any
+}
+
+// DiscoverOptions controls how attrib@1 discovers candidate entities.
+type DiscoverOptions struct {
+	UserHome       string
+	UserConfig     string
+	HostConfigDir  string
+	HostDataDir    string
+	ExtraLedgers   []string // explicit ledger dirs (.sula-bio) from active session/CLI
+	ExtraWorkspace []string // explicit workspace dirs to inspect
+}
+
+// EntityCatalog holds discovered entities indexed for fast per-turn attribution.
+type EntityCatalog struct {
+	ByID        map[string]CandidateEntity
+	List        []CandidateEntity
+	HostEntity  *CandidateEntity
+	Fingerprint string
+	opts        DiscoverOptions
+}
+
+// DiscoverEntities builds an EntityCatalog from registry.json, active workspaces,
+// explicit session ledgers, and @host without mutating any ledger.
+func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
+	if opts.UserHome == "" {
+		if uh, err := os.UserHomeDir(); err == nil {
+			opts.UserHome = uh
+		}
+	}
+	if opts.HostConfigDir == "" {
+		opts.HostConfigDir = store.DefaultConfigDir(opts.UserHome)
+	}
+	if opts.UserConfig == "" {
+		if uc, err := os.UserConfigDir(); err == nil {
+			opts.UserConfig = uc
+		}
+	}
+
+	cat := &EntityCatalog{
+		ByID: make(map[string]CandidateEntity),
+		opts: opts,
+	}
+
+	// 1. Explicit ledger paths (e.g., from CLI/session).
+	for _, lp := range opts.ExtraLedgers {
+		cat.addLedgerPath(lp, false)
+	}
+
+	// 2. Explicit workspace roots (discover embedded .sula-bio or .sula-bio-link).
+	for _, ws := range opts.ExtraWorkspace {
+		cat.discoverFromPath(ws)
+	}
+
+	// 3. Registered entities from registry.json (both HostConfigDir and UserConfig/sula-bio).
+	regDirs := dedupeStrings([]string{
+		opts.HostConfigDir,
+		filepath.Join(opts.UserConfig, "sula-bio"),
+	})
+	for _, dir := range regDirs {
+		if dir == "" {
+			continue
+		}
+		raw, err := store.ReadRegular(filepath.Join(dir, "registry.json"))
+		if err != nil {
+			continue
+		}
+		var regs map[string]route.Registration
+		if json.Unmarshal(raw, &regs) != nil {
+			continue
+		}
+		for _, r := range regs {
+			if r.Path != "" {
+				cat.addLedgerPath(r.Path, false)
+			}
+		}
+	}
+
+	// 4. Host ledger (~/.sula-bio), tracked separately as HostEntity so $HOME
+	// does not accidentally swallow project subdirectories.
+	if opts.UserHome != "" {
+		hostLedger := filepath.Join(opts.UserHome, ".sula-bio")
+		if cand, ok := cat.loadCandidate(hostLedger, true); ok {
+			cp := cand
+			cat.HostEntity = &cp
+			if _, exists := cat.ByID[cand.EntityID]; !exists {
+				cat.ByID[cand.EntityID] = cand
+			}
+		}
+	}
+
+	cat.rebuildListAndFingerprint()
+	return cat
+}
+
+func (c *EntityCatalog) addLedgerPath(ledgerPath string, isHost bool) (CandidateEntity, bool) {
+	cand, ok := c.loadCandidate(ledgerPath, isHost)
+	if !ok {
+		return CandidateEntity{}, false
+	}
+	if existing, exists := c.ByID[cand.EntityID]; exists {
+		// Prefer non-worktree / primary path if one has an empty GitCommonDir.
+		if existing.GitCommonDir == "" && cand.GitCommonDir != "" {
+			c.ByID[cand.EntityID] = cand
+		}
+		return c.ByID[cand.EntityID], true
+	}
+	c.ByID[cand.EntityID] = cand
+	return cand, true
+}
+
+func (c *EntityCatalog) loadCandidate(ledgerPath string, isHostHint bool) (CandidateEntity, bool) {
+	if strings.TrimSpace(ledgerPath) == "" {
+		return CandidateEntity{}, false
+	}
+	absLedger, err := filepath.Abs(ledgerPath)
+	if err != nil {
+		return CandidateEntity{}, false
+	}
+	absLedger = filepath.Clean(absLedger)
+	h, err := store.OpenHomeWithOptions(absLedger, store.OpenHomeOptions{
+		ForWrite:      false,
+		UserHome:      c.opts.UserHome,
+		HostConfigDir: c.opts.HostConfigDir,
+		HostDataDir:   c.opts.HostDataDir,
+	})
+	if err != nil {
+		return CandidateEntity{}, false
+	}
+	defer h.Close()
+
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return CandidateEntity{}, false
+	}
+	// Hydrate mutable entity.* state attributes (including entity.tenant for
+	// SPEC-1.0 §7.4 cross-tenant isolation) strictly read-only.
+	if entries, eErr := bio.EnumerateEntries(h.Root(), cfg); eErr == nil {
+		bio.HydrateConfigFromEntries(&cfg, entries)
+	}
+
+	entityRoot := h.EntityRoot()
+	canonRoot := store.CanonicalPath(entityRoot)
+	isHost := isHostHint || cfg.EntityKind == "machine" || cfg.EntityKind == "server" || cfg.AttachedTo.Type == "proxy"
+	if c.opts.UserHome != "" && store.SamePath(canonRoot, store.CanonicalPath(c.opts.UserHome)) {
+		isHost = true
+	}
+
+	gs := h.GitState()
+	gcd := ""
+	if gs.IsGit && gs.GitCommonDir != "" {
+		gcd = store.CanonicalPath(gs.GitCommonDir)
+	}
+
+	return CandidateEntity{
+		EntityID:     cfg.EntityID,
+		DisplayName:  cfg.DisplayName,
+		EntityKind:   cfg.EntityKind,
+		LedgerPath:   h.Path(),
+		EntityRoot:   canonRoot,
+		GitCommonDir: gcd,
+		Tenant:       strings.TrimSpace(cfg.Tenant),
+		IsHost:       isHost,
+		Writable:     cfg.FormatAccess.CanWrite() && cfg.RoleKind != "backup_readonly" && !h.Caps().ReadOnly,
+		PrivatePath:  h.PrivatePath(),
+	}, true
+}
+
+// discoverFromPath dynamically discovers an entity attached to p (or its parent
+// directory up to 5 levels, or via .sula-bio-link, or via Git common-dir main repo).
+func (c *EntityCatalog) discoverFromPath(p string) (linkedEID string, linkPath string) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", ""
+	}
+	// If p is a file (or doesn't exist yet), walk up to existing directory.
+	dir := p
+	if st, err := os.Stat(dir); err == nil {
+		if !st.IsDir() {
+			dir = filepath.Dir(dir)
+		}
+	} else {
+		dir = filepath.Dir(dir)
+		if st2, err2 := os.Stat(dir); err2 != nil || !st2.IsDir() {
+			return "", ""
+		}
+	}
+
+	canonHome := ""
+	if c.opts.UserHome != "" {
+		canonHome = store.CanonicalPath(c.opts.UserHome)
+	}
+
+	// 1. Walk up looking for embedded .sula-bio/ (stopping at userHome).
+	cur := filepath.Clean(dir)
+	for depth := 0; depth < 6; depth++ {
+		if canonHome != "" && store.SamePath(store.CanonicalPath(cur), canonHome) {
+			break
+		}
+		candidateLedger := filepath.Join(cur, ".sula-bio")
+		if st, err := os.Lstat(candidateLedger); err == nil && st.IsDir() {
+			if _, ok := c.addLedgerPath(candidateLedger, false); ok {
+				c.rebuildListAndFingerprint()
+				break
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+
+	// 2. Check .sula-bio-link binding for this path.
+	if linkDir, lp, found := route.FindWorkspaceLink(dir, c.opts.UserHome); found {
+		if link, _, err := route.VerifyWorkspaceLink(linkDir, c.opts.UserHome); err == nil {
+			if _, ok := c.addLedgerPath(link.Home, false); ok {
+				c.rebuildListAndFingerprint()
+			}
+			linkedEID = link.EntityID
+			linkPath = lp
+		}
+	}
+
+	// 3. Check Git worktree common-dir -> main repo checkout (.sula-bio in parent of .git).
+	gs := store.InspectGitWorktreeState(dir)
+	if gs.IsGit && gs.GitCommonDir != "" {
+		// If git_common_dir is <main_repo>/.git, check <main_repo>/.sula-bio.
+		if filepath.Base(gs.GitCommonDir) == ".git" {
+			mainRepo := filepath.Dir(gs.GitCommonDir)
+			mainLedger := filepath.Join(mainRepo, ".sula-bio")
+			if st, err := os.Lstat(mainLedger); err == nil && st.IsDir() {
+				if _, ok := c.addLedgerPath(mainLedger, false); ok {
+					c.rebuildListAndFingerprint()
+				}
+			}
+		}
+	}
+	return linkedEID, linkPath
+}
+
+func (c *EntityCatalog) rebuildListAndFingerprint() {
+	list := make([]CandidateEntity, 0, len(c.ByID))
+	for _, e := range c.ByID {
+		list = append(list, e)
+	}
+	slices.SortFunc(list, func(a, b CandidateEntity) int {
+		return strings.Compare(a.EntityID, b.EntityID)
+	})
+	c.List = list
+
+	h := sha256.New()
+	_, _ = h.Write([]byte(AttribRuleVersion + "\n"))
+	for _, e := range list {
+		_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%t\n", e.EntityID, e.EntityRoot, e.GitCommonDir, e.Tenant, e.IsHost)
+	}
+	c.Fingerprint = hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// ScoreTurn evaluates a single TurnV1 against all discovered entities per
+// SPEC-1.0 §7.4 (sula-bio/attrib@1).
+func (c *EntityCatalog) ScoreTurn(t TurnV1) AttributionDecision {
+	// Resolve all spatial evidence paths from the turn.
+	var resolvedWS []string
+	for _, rawURI := range t.WorkspaceURIs {
+		if p := resolveWorkspacePath(rawURI); p != "" {
+			resolvedWS = append(resolvedWS, p)
+		}
+	}
+	resolvedWS = dedupeStrings(resolvedWS)
+
+	resolvedCWD := ""
+	if strings.TrimSpace(t.CWD) != "" {
+		resolvedCWD = resolveWorkspacePath(t.CWD)
+	}
+
+	var resolvedTouched []string
+	for _, pt := range t.PathsTouched {
+		pt = strings.TrimSpace(pt)
+		if pt == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(pt), "file://") {
+			if p := resolveWorkspacePath(pt); p != "" {
+				resolvedTouched = append(resolvedTouched, p)
+			}
+		} else if filepath.IsAbs(pt) || store.HasWindowsDrivePrefix(pt) {
+			resolvedTouched = append(resolvedTouched, store.CanonicalPath(pt))
+		} else if resolvedCWD != "" {
+			resolvedTouched = append(resolvedTouched, store.CanonicalPath(filepath.Join(resolvedCWD, filepath.FromSlash(pt))))
+		}
+	}
+	resolvedTouched = dedupeStrings(resolvedTouched)
+
+	// Dynamically discover entities, sibling worktrees, and .sula-bio-link bindings
+	// across ALL workspace_uris, cwd, and paths_touched!
+	linkedByEID := make(map[string][]string)
+	registerLink := func(eid, lp string) {
+		if eid != "" && lp != "" {
+			linkedByEID[eid] = dedupeStrings(append(linkedByEID[eid], lp))
+		}
+	}
+	if resolvedCWD != "" {
+		eid, lp := c.discoverFromPath(resolvedCWD)
+		registerLink(eid, lp)
+	}
+	for _, wp := range resolvedWS {
+		eid, lp := c.discoverFromPath(wp)
+		registerLink(eid, lp)
+	}
+	for _, tp := range resolvedTouched {
+		eid, lp := c.discoverFromPath(tp)
+		registerLink(eid, lp)
+	}
+
+	// Precompute GitCommonDir for each resolved path (pure filesystem, zero subprocesses).
+	pathCommonDir := make(map[string]string)
+	getCommonDir := func(p string) string {
+		if p == "" {
+			return ""
+		}
+		if v, ok := pathCommonDir[p]; ok {
+			return v
+		}
+		probe := p
+		if st, err := os.Stat(probe); err != nil || !st.IsDir() {
+			probe = filepath.Dir(probe)
+		}
+		gs := store.InspectGitWorktreeState(probe)
+		gcd := ""
+		if gs.IsGit && gs.GitCommonDir != "" {
+			gcd = store.CanonicalPath(gs.GitCommonDir)
+		}
+		pathCommonDir[p] = gcd
+		return gcd
+	}
+
+	// Score each candidate entity independently.
+	var matches []AttributionMatch
+	rejectedEnvEID := ""
+
+	for _, ent := range c.List {
+		// Never match @host by generic $HOME prefix (would swallow every project under $HOME).
+		if ent.IsHost {
+			// @host matches ONLY if explicitly linked via .sula-bio-link.
+			if links := linkedByEID[ent.EntityID]; len(links) > 0 {
+				m := AttributionMatch{
+					Entity:     ent,
+					Score:      70,
+					Signals:    []string{"workspace_link"},
+					LinkRefs:   links,
+					SpatialHit: true,
+				}
+				if t.EnvEntity != "" && t.EnvEntity == ent.EntityID {
+					m.Score += 20
+					m.Signals = append(m.Signals, "env_entity_corroborated")
+				}
+				matches = append(matches, m)
+			} else if t.EnvEntity != "" && t.EnvEntity == ent.EntityID {
+				rejectedEnvEID = ent.EntityID
+			}
+			continue
+		}
+
+		score := 0
+		var signals []string
+		spatialHit := false
+
+		// 1. Evaluate CWD.
+		if resolvedCWD != "" {
+			if store.IsSameOrDescendant(ent.EntityRoot, resolvedCWD) {
+				score += 70
+				signals = append(signals, "cwd")
+				spatialHit = true
+			} else if ent.GitCommonDir != "" && store.SamePath(ent.GitCommonDir, getCommonDir(resolvedCWD)) {
+				score += 70
+				signals = append(signals, "cwd_worktree")
+				spatialHit = true
+			}
+		}
+
+		// 2. Evaluate ALL workspace_uris (roots out Anomaly B uris[0] truncation!).
+		wsMatched := false
+		for _, wp := range resolvedWS {
+			if store.IsSameOrDescendant(ent.EntityRoot, wp) {
+				if !wsMatched {
+					score += 60
+					signals = append(signals, "workspace_uri")
+					wsMatched = true
+				}
+				spatialHit = true
+			} else if ent.GitCommonDir != "" && store.SamePath(ent.GitCommonDir, getCommonDir(wp)) {
+				if !wsMatched {
+					score += 60
+					signals = append(signals, "workspace_uri_worktree")
+					wsMatched = true
+				}
+				spatialHit = true
+			}
+		}
+
+		// 3. Evaluate paths_touched.
+		ptMatched := false
+		for _, tp := range resolvedTouched {
+			if store.IsSameOrDescendant(ent.EntityRoot, tp) {
+				if !ptMatched {
+					score += 55
+					signals = append(signals, "paths_touched")
+					ptMatched = true
+				}
+				spatialHit = true
+			} else if ent.GitCommonDir != "" && store.SamePath(ent.GitCommonDir, getCommonDir(tp)) {
+				if !ptMatched {
+					score += 55
+					signals = append(signals, "paths_touched_worktree")
+					ptMatched = true
+				}
+				spatialHit = true
+			}
+		}
+
+		// 4. Evaluate active .sula-bio-link bindings.
+		links := linkedByEID[ent.EntityID]
+		if len(links) > 0 {
+			score += 65
+			signals = append(signals, "workspace_link")
+			spatialHit = true
+		}
+
+		// 5. Bounded-Evidence Rule for SULA_BIO_ENTITY (SPEC-1.0 §7.3):
+		// Strictly corroborating evidence ONLY when spatialHit is already true.
+		// NEVER grants cross-entity write authorization by itself (e.g. poisoned .envrc).
+		envRejected := false
+		if t.EnvEntity != "" && t.EnvEntity == ent.EntityID {
+			if spatialHit {
+				score += 20
+				signals = append(signals, "env_entity_corroborated")
+			} else {
+				envRejected = true
+				rejectedEnvEID = ent.EntityID
+			}
+		}
+
+		if score >= AttributionThreshold {
+			matches = append(matches, AttributionMatch{
+				Entity:      ent,
+				Score:       score,
+				Signals:     dedupeStrings(signals),
+				LinkRefs:    links,
+				SpatialHit:  spatialHit,
+				EnvRejected: envRejected,
+			})
+		}
+	}
+
+	slices.SortFunc(matches, func(a, b AttributionMatch) int {
+		if a.Score != b.Score {
+			if a.Score > b.Score {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Entity.EntityID, b.Entity.EntityID)
+	})
+
+	// Cross-Tenant Hard Block (SPEC-1.0 §7.4, E_TENANT_ISOLATION):
+	// If >= 2 matched entities carry distinct non-empty tenant labels, block ALL
+	// automatic multi-projection and route to @host unattributed inbox.
+	tenantSet := make(map[string]bool)
+	for _, m := range matches {
+		if m.Entity.Tenant != "" {
+			tenantSet[m.Entity.Tenant] = true
+		}
+	}
+	var distinctTenants []string
+	for ten := range tenantSet {
+		distinctTenants = append(distinctTenants, ten)
+	}
+	slices.Sort(distinctTenants)
+	tenantConflict := len(distinctTenants) >= 2
+
+	var allLinks []string
+	for _, ls := range linkedByEID {
+		allLinks = append(allLinks, ls...)
+	}
+	evidence := map[string]any{
+		"rule": AttribRuleVersion,
+	}
+	if t.CWD != "" {
+		evidence["cwd"] = t.CWD
+	}
+	if len(t.WorkspaceURIs) > 0 {
+		evidence["workspace_uris"] = toAnyStrSlice(t.WorkspaceURIs)
+	}
+	if len(t.PathsTouched) > 0 {
+		evidence["paths_touched"] = toAnyStrSlice(t.PathsTouched)
+	}
+	if t.EnvEntity != "" {
+		evidence["env_entity"] = t.EnvEntity
+	}
+	if len(allLinks) > 0 {
+		evidence["link_refs"] = toAnyStrSlice(dedupeStrings(allLinks))
+	}
+	if rejectedEnvEID != "" {
+		evidence["env_entity_rejected"] = rejectedEnvEID
+	}
+
+	return AttributionDecision{
+		Rule:            AttribRuleVersion,
+		Matched:         matches,
+		TenantConflict:  tenantConflict,
+		ConflictTenants: distinctTenants,
+		RejectedEnvEID:  rejectedEnvEID,
+		Evidence:        evidence,
+	}
+}
+
+func resolveWorkspacePath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(raw), "file://") {
+		p, err := store.FileURIToPath(raw)
+		if err != nil {
+			return ""
+		}
+		return store.CanonicalPath(p)
+	}
+	if filepath.IsAbs(raw) || store.HasWindowsDrivePrefix(raw) {
+		return store.CanonicalPath(raw)
+	}
+	return ""
+}
+
+// AttributionReport summarizes spool projection results.
+type AttributionReport struct {
+	RecordsEvaluated int      `json:"records_evaluated"`
+	ProjectedTurns   int      `json:"projected_turns"`
+	ReplayedTurns    int      `json:"replayed_turns"`
+	Unattributed     int      `json:"unattributed"`
+	TenantConflicts  int      `json:"tenant_conflicts"`
+	Sessions         []string `json:"sessions,omitempty"`
+	EntityIDs        []string `json:"entity_ids,omitempty"`
+}
+
+// AttributeSpool scores all pending or invalidated unattributed records in host
+// spool using sula-bio/attrib@1, multi-projecting turns into each matched
+// entity's PrivateRoot(eid)/sessions/ with an independent fresh salt_i per entity.
+func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *EntityCatalog, now time.Time, dryRun bool) (AttributionReport, error) {
+	var rep AttributionReport
+	if svc == nil {
+		svc = &bio.Service{}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	recs, err := ListSpoolRecords(sp)
+	if err != nil {
+		return rep, err
+	}
+
+	sessionSet := make(map[string]bool)
+	entitySet := make(map[string]bool)
+
+	for _, rec := range recs {
+		// Skip already-projected records unless caller explicitly runs Reattribute.
+		if rec.Status == SpoolStatusProjected {
+			continue
+		}
+		// Never permanently negatively cache! Re-evaluate whenever pending OR
+		// rule/catalog fingerprint changed OR dynamically discovered links exist.
+		dec := cat.ScoreTurn(rec.Turn)
+		// Note: ScoreTurn may have discovered new entities/links and updated cat.Fingerprint.
+		if rec.Status != SpoolStatusPending &&
+			rec.LastAttribRule == AttribRuleVersion &&
+			rec.LastAttribFingerprint == cat.Fingerprint &&
+			len(dec.Matched) == 0 {
+			rep.Unattributed++
+			continue
+		}
+		rep.RecordsEvaluated++
+
+		rec.LastAttribRule = AttribRuleVersion
+		rec.LastAttribFingerprint = cat.Fingerprint
+
+		if dec.TenantConflict {
+			rep.TenantConflicts++
+			rep.Unattributed++
+			rec.Status = SpoolStatusUnattributedTenantConflict
+			rec.ConflictCode = bio.ErrTenantIsolation
+			rec.ConflictTenants = dec.ConflictTenants
+			rec.CandidateEntities = matchedEntityIDs(dec.Matched)
+			if !dryRun {
+				_ = SaveSpoolRecord(sp, rec)
+				writeHostUnattributedInbox(cat, rec)
+			}
+			continue
+		}
+
+		if len(dec.Matched) == 0 {
+			rep.Unattributed++
+			rec.Status = SpoolStatusUnattributed
+			rec.ConflictCode = ""
+			rec.ConflictTenants = nil
+			rec.CandidateEntities = nil
+			if !dryRun {
+				_ = SaveSpoolRecord(sp, rec)
+				writeHostUnattributedInbox(cat, rec)
+			}
+			continue
+		}
+
+		// Multi-project into each matched entity with independent CSPRNG salt_i.
+		if rec.ProjectedEntities == nil {
+			rec.ProjectedEntities = make(map[string]string)
+		}
+		projectedAny := false
+		for _, m := range dec.Matched {
+			if !m.Entity.Writable {
+				continue
+			}
+			sid := DeriveSessionID(rec.Turn.Client, rec.Turn.ConversationID)
+			evCopy := cloneAnyMap(dec.Evidence)
+			evCopy["score"] = int64(m.Score)
+			evCopy["matched_signals"] = toAnyStrSlice(m.Signals)
+			if len(m.LinkRefs) > 0 {
+				evCopy["entity_link_refs"] = toAnyStrSlice(m.LinkRefs)
+			}
+
+			if dryRun {
+				rep.ProjectedTurns++
+				sessionSet[sid] = true
+				entitySet[m.Entity.EntityID] = true
+				projectedAny = true
+				continue
+			}
+
+			receipt, pErr := projectTurnToEntity(ctx, svc, m.Entity, rec.Turn, rec.SpoolRef, sid, evCopy, cat.opts)
+			if pErr != nil {
+				// Erased turns return E_ERASED; treat as non-resurrectable and continue.
+				var be *bio.Error
+				if errors.As(pErr, &be) && be.Code == bio.ErrErased {
+					continue
+				}
+				return rep, pErr
+			}
+			if receipt.Replayed {
+				rep.ReplayedTurns++
+			} else {
+				rep.ProjectedTurns++
+			}
+			rec.ProjectedEntities[m.Entity.EntityID] = receipt.TurnID
+			sessionSet[sid] = true
+			entitySet[m.Entity.EntityID] = true
+			projectedAny = true
+		}
+
+		if projectedAny && !dryRun {
+			rec.Status = SpoolStatusProjected
+			rec.ProjectedAt = now.UTC().Format(time.RFC3339)
+			rec.ConflictCode = ""
+			rec.ConflictTenants = nil
+			rec.CandidateEntities = nil
+			if err := SaveSpoolRecord(sp, rec); err != nil {
+				return rep, err
+			}
+			removeHostUnattributedInbox(cat, rec.SpoolRef)
+		}
+	}
+
+	for s := range sessionSet {
+		rep.Sessions = append(rep.Sessions, s)
+	}
+	slices.Sort(rep.Sessions)
+	for eid := range entitySet {
+		rep.EntityIDs = append(rep.EntityIDs, eid)
+	}
+	slices.Sort(rep.EntityIDs)
+	return rep, nil
+}
+
+func projectTurnToEntity(ctx context.Context, svc *bio.Service, ent CandidateEntity, t TurnV1, spoolRef, sid string, attribEvidence map[string]any, opts DiscoverOptions) (bio.SessionAppendReceipt, error) {
+	h, err := store.OpenHomeWithOptions(ent.LedgerPath, store.OpenHomeOptions{
+		ForWrite:      true,
+		UserHome:      opts.UserHome,
+		HostConfigDir: opts.HostConfigDir,
+		HostDataDir:   opts.HostDataDir,
+	})
+	if err != nil {
+		return bio.SessionAppendReceipt{}, err
+	}
+	defer h.Close()
+
+	content := t.PlainText()
+	if strings.TrimSpace(content) == "" && len(t.ToolCalls) > 0 {
+		rawTC, _ := json.Marshal(t.ToolCalls)
+		content = "[tool_calls] " + string(rawTC)
+	}
+
+	var toolCallsAny []any
+	for _, tc := range t.ToolCalls {
+		toolCallsAny = append(toolCallsAny, tc)
+	}
+	var contentPartsAny []any
+	for _, cp := range t.ContentParts {
+		pm := map[string]any{
+			"type": cp.Type,
+			"text": cp.Text,
+		}
+		for k, v := range cp.Extra {
+			pm[k] = v
+		}
+		contentPartsAny = append(contentPartsAny, pm)
+	}
+
+	idemKey := t.IdempotencyKey
+	if idemKey == "" {
+		idemKey = fmt.Sprintf("attrib1:%s:%s:%d", sanitizeKeySegment(t.Client), sanitizeKeySegment(sid), t.TurnIndex)
+	} else {
+		idemKey = sanitizeKeySegment(idemKey)
+		if len(idemKey) < 4 {
+			idemKey = fmt.Sprintf("attrib1:%s:%d", idemKey, t.TurnIndex)
+		}
+	}
+	if len(idemKey) > 250 {
+		sum := sha256.Sum256([]byte(idemKey))
+		idemKey = "attrib1:" + hex.EncodeToString(sum[:16])
+	}
+
+	in := bio.SessionAppendInput{
+		SessionID:      sid,
+		Role:           t.Role,
+		Content:        content,
+		ContentParts:   contentPartsAny,
+		IdempotencyKey: idemKey,
+		Timestamp:      t.TS,
+		Client:         t.Client,
+		TurnIndex:      t.TurnIndex,
+		Completeness:   t.Completeness,
+		Provenance:     "told:agent",
+		SpoolRef:       spoolRef,
+		AttribEvidence: attribEvidence,
+		ToolCalls:      toolCallsAny,
+		Actor:          t.Actor,
+		Agent:          t.Client,
+		Title:          t.Title,
+		Topic:          t.Topic,
+		Tags:           t.Tags,
+		Summary:        t.Summary,
+		EvidenceRefs:   t.EvidenceRefs,
+		ActorRole:      t.ActorRole,
+		Model:          t.Model,
+		Harness:        firstNonEmptyStr(t.Harness, t.Client),
+		Scope:          t.Scope,
+		Channel:        "harvest",
+	}
+	return svc.SessionAppend(ctx, h, ent.EntityID, in)
+}
+
+// ReattributeReport summarizes `sula-bio reattribute` execution.
+type ReattributeReport struct {
+	TurnsEvaluated     int      `json:"turns_evaluated"`
+	ProjectedTurns     int      `json:"projected_turns"`
+	ReplayedTurns      int      `json:"replayed_turns"`
+	PurgedProjections  int      `json:"purged_projections"`
+	TenantConflicts    int      `json:"tenant_conflicts"`
+	Unattributed       int      `json:"unattributed"`
+	AffectedEntityIDs  []string `json:"affected_entity_ids,omitempty"`
+}
+
+// Reattribute re-scores both host spool turns AND existing projected session-turn@2
+// records (using their stored content_obj.attrib_evidence), projecting to newly
+// matched entities and purging obsolete projections via WP3 Purge with
+// reason_class="reattribution" (SPEC-1.0 §7.4).
+func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *EntityCatalog, now time.Time, dryRun bool) (ReattributeReport, error) {
+	var rep ReattributeReport
+	if svc == nil {
+		svc = &bio.Service{}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	affected := make(map[string]bool)
+	purgePlan := make(map[string][]string) // eid -> []turn_id to purge
+
+	// Phase 1: Re-score existing projected session-turn@2 records across all discovered
+	// entities using stored content_obj.attrib_evidence (works even after spool expiry!).
+	for _, ent := range cat.List {
+		if ent.IsHost || !ent.Writable {
+			continue
+		}
+		h, err := store.OpenHomeWithOptions(ent.LedgerPath, store.OpenHomeOptions{
+			ForWrite:      false,
+			UserHome:      cat.opts.UserHome,
+			HostConfigDir: cat.opts.HostConfigDir,
+			HostDataDir:   cat.opts.HostDataDir,
+		})
+		if err != nil {
+			continue
+		}
+		cfg, cfgErr := bio.OpenConfig(h)
+		if cfgErr != nil {
+			h.Close()
+			continue
+		}
+		sessions, sErr := bio.LoadAllSessions(h, cfg)
+		h.Close()
+		if sErr != nil {
+			continue
+		}
+		for _, ps := range sessions {
+			for _, turn := range ps.Turns {
+				if turn.Erased || turn.ContentObj == nil {
+					continue
+				}
+				ev, ok := turn.ContentObj["attrib_evidence"].(map[string]any)
+				if !ok || len(ev) == 0 {
+					continue
+				}
+				// Skip turns without spatial evidence (e.g. direct manual session append).
+				t := turnV1FromSessionTurn(turn, ev)
+				if t.CWD == "" && len(t.WorkspaceURIs) == 0 && len(t.PathsTouched) == 0 && t.EnvEntity == "" {
+					continue
+				}
+				rep.TurnsEvaluated++
+				dec := cat.ScoreTurn(t)
+
+				stillMatchesCurrent := false
+				if !dec.TenantConflict {
+					for _, m := range dec.Matched {
+						if m.Entity.EntityID == ent.EntityID {
+							stillMatchesCurrent = true
+						} else if m.Entity.Writable {
+							// Project to newly matched entity FIRST before purging obsolete entity!
+							sid := DeriveSessionID(t.Client, t.ConversationID)
+							evCopy := cloneAnyMap(dec.Evidence)
+							evCopy["score"] = int64(m.Score)
+							evCopy["matched_signals"] = toAnyStrSlice(m.Signals)
+							if dryRun {
+								rep.ProjectedTurns++
+								affected[m.Entity.EntityID] = true
+							} else {
+								receipt, pErr := projectTurnToEntity(ctx, svc, m.Entity, t, turn.SpoolRef, sid, evCopy, cat.opts)
+								if pErr == nil {
+									if receipt.Replayed {
+										rep.ReplayedTurns++
+									} else {
+										rep.ProjectedTurns++
+									}
+									affected[m.Entity.EntityID] = true
+								}
+							}
+						}
+					}
+				} else {
+					rep.TenantConflicts++
+				}
+
+				if !stillMatchesCurrent {
+					purgePlan[ent.EntityID] = append(purgePlan[ent.EntityID], turn.TurnID)
+					affected[ent.EntityID] = true
+				}
+			}
+		}
+	}
+
+	// Phase 2: Re-evaluate all host spool records (including previously projected ones).
+	spoolRecs, _ := ListSpoolRecords(sp)
+	for _, rec := range spoolRecs {
+		rep.TurnsEvaluated++
+		dec := cat.ScoreTurn(rec.Turn)
+		rec.LastAttribRule = AttribRuleVersion
+		rec.LastAttribFingerprint = cat.Fingerprint
+
+		matchedSet := make(map[string]AttributionMatch)
+		if !dec.TenantConflict {
+			for _, m := range dec.Matched {
+				matchedSet[m.Entity.EntityID] = m
+			}
+		}
+
+		// Queue obsolete projections recorded on the spool record for purge.
+		for oldEID, oldTurnID := range rec.ProjectedEntities {
+			if _, ok := matchedSet[oldEID]; !ok && oldTurnID != "" {
+				purgePlan[oldEID] = append(purgePlan[oldEID], oldTurnID)
+				affected[oldEID] = true
+				delete(rec.ProjectedEntities, oldEID)
+			}
+		}
+
+		if dec.TenantConflict {
+			rep.TenantConflicts++
+			rep.Unattributed++
+			rec.Status = SpoolStatusUnattributedTenantConflict
+			rec.ConflictCode = bio.ErrTenantIsolation
+			rec.ConflictTenants = dec.ConflictTenants
+			rec.CandidateEntities = matchedEntityIDs(dec.Matched)
+			if !dryRun {
+				_ = SaveSpoolRecord(sp, rec)
+				writeHostUnattributedInbox(cat, rec)
+			}
+			continue
+		}
+
+		if len(dec.Matched) == 0 {
+			rep.Unattributed++
+			rec.Status = SpoolStatusUnattributed
+			rec.ConflictCode = ""
+			rec.ConflictTenants = nil
+			rec.CandidateEntities = nil
+			if !dryRun {
+				_ = SaveSpoolRecord(sp, rec)
+				writeHostUnattributedInbox(cat, rec)
+			}
+			continue
+		}
+
+		if rec.ProjectedEntities == nil {
+			rec.ProjectedEntities = make(map[string]string)
+		}
+		for _, m := range dec.Matched {
+			if !m.Entity.Writable {
+				continue
+			}
+			sid := DeriveSessionID(rec.Turn.Client, rec.Turn.ConversationID)
+			evCopy := cloneAnyMap(dec.Evidence)
+			evCopy["score"] = int64(m.Score)
+			evCopy["matched_signals"] = toAnyStrSlice(m.Signals)
+			if dryRun {
+				rep.ProjectedTurns++
+				affected[m.Entity.EntityID] = true
+				continue
+			}
+			receipt, pErr := projectTurnToEntity(ctx, svc, m.Entity, rec.Turn, rec.SpoolRef, sid, evCopy, cat.opts)
+			if pErr != nil {
+				var be *bio.Error
+				if errors.As(pErr, &be) && be.Code == bio.ErrErased {
+					continue
+				}
+				return rep, pErr
+			}
+			if receipt.Replayed {
+				rep.ReplayedTurns++
+			} else {
+				rep.ProjectedTurns++
+			}
+			rec.ProjectedEntities[m.Entity.EntityID] = receipt.TurnID
+			affected[m.Entity.EntityID] = true
+		}
+		if !dryRun {
+			rec.Status = SpoolStatusProjected
+			rec.ProjectedAt = now.UTC().Format(time.RFC3339)
+			rec.ConflictCode = ""
+			rec.ConflictTenants = nil
+			rec.CandidateEntities = nil
+			_ = SaveSpoolRecord(sp, rec)
+			removeHostUnattributedInbox(cat, rec.SpoolRef)
+		}
+	}
+
+	// Phase 3: Execute WP3 cryptographic Purge with reason_class="reattribution" on obsolete projections.
+	for eid, turnIDs := range purgePlan {
+		turnIDs = dedupeStrings(turnIDs)
+		if len(turnIDs) == 0 {
+			continue
+		}
+		if dryRun {
+			rep.PurgedProjections += len(turnIDs)
+			continue
+		}
+		ent, ok := cat.ByID[eid]
+		if !ok || !ent.Writable {
+			continue
+		}
+		h, err := store.OpenHomeWithOptions(ent.LedgerPath, store.OpenHomeOptions{
+			ForWrite:      true,
+			UserHome:      cat.opts.UserHome,
+			HostConfigDir: cat.opts.HostConfigDir,
+			HostDataDir:   cat.opts.HostDataDir,
+		})
+		if err != nil {
+			return rep, err
+		}
+		pRes, pErr := svc.Purge(ctx, h, eid, bio.PurgeInput{
+			TurnIDs:        turnIDs,
+			ReasonClass:    "reattribution",
+			By:             "actor:reattribute",
+			SpoolDir:       sp.Root,
+			SkipSpoolScrub: true,
+		})
+		h.Close()
+		if pErr != nil {
+			return rep, pErr
+		}
+		rep.PurgedProjections += len(pRes.PurgedTurns)
+	}
+
+	for eid := range affected {
+		rep.AffectedEntityIDs = append(rep.AffectedEntityIDs, eid)
+	}
+	slices.Sort(rep.AffectedEntityIDs)
+	return rep, nil
+}
+
+func turnV1FromSessionTurn(st bio.SessionTurn, ev map[string]any) TurnV1 {
+	var parts []ContentPart
+	if rawParts, ok := st.ContentObj["content_parts"].([]any); ok {
+		for _, item := range rawParts {
+			if m, ok := item.(map[string]any); ok {
+				typ, _ := m["type"].(string)
+				txt, _ := m["text"].(string)
+				if typ == "" {
+					typ = "text"
+				}
+				parts = append(parts, ContentPart{Type: typ, Text: txt})
+			}
+		}
+	}
+	if len(parts) == 0 && st.Content != "" {
+		parts = []ContentPart{{Type: "text", Text: st.Content}}
+	}
+	var toolCalls []map[string]any
+	if rawTC, ok := st.ContentObj["tool_calls"].([]any); ok {
+		for _, item := range rawTC {
+			if m, ok := item.(map[string]any); ok {
+				toolCalls = append(toolCalls, m)
+			}
+		}
+	}
+	return TurnV1{
+		Format:         TurnV1Format,
+		Client:         st.Client,
+		ConversationID: st.ConversationID,
+		TurnIndex:      st.TurnIndex,
+		Role:           st.Role,
+		TS:             st.Timestamp,
+		Completeness:   st.Completeness,
+		ContentParts:   parts,
+		Model:          st.Model,
+		CWD:            mapStr(ev, "cwd"),
+		WorkspaceURIs:  mapStringSlice(ev, "workspace_uris"),
+		PathsTouched:   mapStringSlice(ev, "paths_touched"),
+		ToolCalls:      toolCalls,
+		EnvEntity:      mapStr(ev, "env_entity"),
+		Title:          st.Title,
+		Topic:          st.Topic,
+		Summary:        st.Summary,
+		Actor:          st.Actor,
+		ActorRole:      st.ActorRole,
+		Harness:        st.Harness,
+		Scope:          st.Scope,
+		Tags:           st.Tags,
+		EvidenceRefs:   st.EvidenceRefs,
+	}
+}
+
+func writeHostUnattributedInbox(cat *EntityCatalog, rec SpoolRecord) {
+	if cat == nil || cat.HostEntity == nil || cat.HostEntity.PrivatePath == "" {
+		return
+	}
+	inboxDir := filepath.Join(cat.HostEntity.PrivatePath, "unattributed_inbox")
+	if err := os.MkdirAll(inboxDir, 0o700); err != nil {
+		return
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	_ = store.WriteFileAtomic(filepath.Join(inboxDir, rec.SpoolRef+".json"), append(raw, '\n'), 0o600)
+}
+
+func removeHostUnattributedInbox(cat *EntityCatalog, spoolRef string) {
+	if cat == nil || cat.HostEntity == nil || cat.HostEntity.PrivatePath == "" || spoolRef == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(cat.HostEntity.PrivatePath, "unattributed_inbox", spoolRef+".json"))
+}
+
+// DeriveSessionID produces a deterministic cross-filesystem-safe session ID
+// (4..96 chars matching bio.IsSessionID) from (client, conversationID).
+func DeriveSessionID(client, convID string) string {
+	c := sanitizeSessionSeg(client)
+	id := sanitizeSessionSeg(convID)
+	if c == "" {
+		c = "sess"
+	}
+	var candidate string
+	if id == "" {
+		candidate = c + "-session"
+	} else if strings.HasPrefix(strings.ToLower(id), strings.ToLower(c)+"-") {
+		candidate = id
+	} else {
+		candidate = c + "-" + id
+	}
+	if len(candidate) > 96 {
+		sum := sha256.Sum256([]byte(client + "\x00" + convID))
+		h := hex.EncodeToString(sum[:8])
+		prefixLen := 96 - 1 - len(h)
+		if prefixLen < 4 {
+			prefixLen = 4
+		}
+		candidate = strings.TrimRight(candidate[:prefixLen], ".-_") + "-" + h
+	}
+	if !bio.IsSessionID(candidate) {
+		sum := sha256.Sum256([]byte(client + "\x00" + convID))
+		candidate = "s-" + hex.EncodeToString(sum[:12])
+	}
+	return candidate
+}
+
+func sanitizeSessionSeg(s string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), ".-_")
+	for strings.Contains(out, "..") {
+		out = strings.ReplaceAll(out, "..", "-")
+	}
+	return out
+}
+
+func sanitizeKeySegment(s string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '.' || r == '_' || r == ':' || r == '/' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func matchedEntityIDs(matches []AttributionMatch) []string {
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, m.Entity.EntityID)
+	}
+	return out
+}
+
+func toAnyStrSlice(in []string) []any {
+	out := make([]any, 0, len(in))
+	for _, s := range in {
+		out = append(out, s)
+	}
+	return out
+}
+
+func cloneAnyMap(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in)+4)
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}

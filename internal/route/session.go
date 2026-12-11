@@ -1,0 +1,750 @@
+package route
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/store"
+)
+
+type Profile string
+
+const (
+	Full     Profile = "full"
+	Readonly Profile = "readonly"
+	Guard    Profile = "guard"
+)
+
+type BoundEntity struct {
+	Handle     string   `json:"handle"`
+	Aliases    []string `json:"aliases,omitempty"`
+	RootPath   string   `json:"root_path,omitempty"`
+	EntityID   string   `json:"entity_id"`
+	EntityKind string   `json:"entity_kind"`
+	Name       string   `json:"display_name"`
+	Tenant     string   `json:"tenant,omitempty"`
+	RoleKind   string   `json:"role_kind"`
+	SchemaVer  string   `json:"schema_version"`
+	FSType     string   `json:"fs_type,omitempty"`
+	LockMode   string   `json:"lock_mode,omitempty"`
+	Online      bool     `json:"online"`
+	Writable    bool     `json:"writable"`
+	ReplicaKind string   `json:"replica_kind,omitempty"`
+	Conflict    string   `json:"conflict,omitempty"`
+}
+
+// RootHandleSpec binds a discovered multi-root workspace ledger to @root:<n>.
+type RootHandleSpec struct {
+	Handle     string
+	LedgerPath string
+	ExpectedID string
+}
+
+type SessionOptions struct {
+	Profile             Profile
+	WorkspaceCWD        string
+	FlagHome            string
+	FlagHere            bool
+	DisableImplicitHere bool
+	RootBindings        []RootHandleSpec
+	ExtraRoots          []string
+	EnvHome             string
+	UserHome            string
+	UserConfig          string
+	SystemRoot          string
+}
+
+type binding struct {
+	BoundEntity
+	dev, ino      uint64
+	stableInode   bool
+	isPeer        bool
+	peerCallerID  string
+	peerOutbound  string
+	peerEffective string
+}
+
+type deniedPeer struct {
+	Alias    string
+	EntityID string
+	Status   string
+	Error    string
+}
+
+type Session struct {
+	opts                  SessionOptions
+	entries               []binding
+	handles               map[string]int
+	deniedPeers           []deniedPeer
+	workspaceLinkPath     string
+	workspaceLinkErr      error
+	defaultRead, explicit string
+}
+
+var aliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+var idPrefix = regexp.MustCompile(`^(?:e2[a-z2-7]{6,32}|[0-9a-f]{8,32})$`)
+var rootHandlePattern = regexp.MustCompile(`^@root:[1-9][0-9]*$`)
+
+func ValidHandle(handle string) bool {
+	if handle == "@host" || handle == "@here" || slices.Contains([]string{"@here^1", "@here^2", "@here^3", "@here^4"}, handle) {
+		return true
+	}
+	if rootHandlePattern.MatchString(handle) {
+		return true
+	}
+	if prefix, ok := strings.CutPrefix(handle, "@id:"); ok {
+		return idPrefix.MatchString(prefix)
+	}
+	return aliasPattern.MatchString(handle)
+}
+
+func routeError(code, message string) *bio.Error { return &bio.Error{Code: code, Message: message} }
+
+func OpenSession(opts SessionOptions) (*Session, error) {
+	if opts.Profile == "" {
+		opts.Profile = Full
+	}
+	if !slices.Contains([]Profile{Full, Readonly, Guard}, opts.Profile) {
+		return nil, errors.New("invalid profile")
+	}
+	var err error
+	if opts.WorkspaceCWD == "" {
+		opts.WorkspaceCWD, err = os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+	}
+	opts.WorkspaceCWD, err = filepath.Abs(opts.WorkspaceCWD)
+	if err != nil {
+		return nil, err
+	}
+	if opts.UserHome == "" {
+		if uh, uErr := os.UserHomeDir(); uErr == nil {
+			opts.UserHome = uh
+		}
+	}
+	if opts.UserConfig == "" {
+		if uc, cErr := os.UserConfigDir(); cErr == nil {
+			opts.UserConfig = uc
+		}
+	}
+	if opts.SystemRoot == "" {
+		opts.SystemRoot = store.DefaultSystemRoot()
+	}
+	if opts.EnvHome == "" {
+		opts.EnvHome = os.Getenv("SULA_BIO_HOME")
+	}
+	session := &Session{opts: opts, handles: map[string]int{}}
+	var hostCandidates []string
+	if opts.SystemRoot != "" {
+		hostCandidates = append(hostCandidates, opts.SystemRoot)
+	}
+	if opts.UserHome != "" {
+		hostCandidates = append(hostCandidates, filepath.Join(opts.UserHome, ".sula-bio"))
+	}
+	for _, path := range hostCandidates {
+		index, err := session.capture(path, "@host", "")
+		if err == nil {
+			if kind := session.entries[index].EntityKind; kind == "machine" || kind == "server" {
+				break
+			}
+			delete(session.handles, "@host")
+			session.entries = session.entries[:index]
+		}
+	}
+	workspace := opts.WorkspaceCWD
+	if !opts.DisableImplicitHere {
+		path := workspace
+		base, err := os.Stat(path)
+		if err != nil {
+			return nil, err
+		}
+		device, hasDev := store.FileDev(base)
+		for depth := 0; depth < 5; {
+			if (opts.UserHome != "" && store.SamePath(path, opts.UserHome)) || path == filepath.Dir(path) {
+				break
+			}
+			st, err := os.Stat(path)
+			if err != nil {
+				break
+			}
+			if d, ok := store.FileDev(st); hasDev && ok && d != device {
+				break
+			}
+			homePath := filepath.Join(path, ".sula-bio")
+			handle := "@here"
+			if depth > 0 {
+				handle = fmt.Sprintf("@here^%d", depth)
+			}
+			if h, err := store.OpenHome(homePath, false, opts.UserHome); err == nil {
+				cfg, err := bio.OpenConfig(h)
+				h.Close()
+				if err == nil && cfg.LocalAttachment {
+					if _, err := session.capture(homePath, handle, ""); err == nil {
+						depth++
+					}
+				}
+			}
+			path = filepath.Dir(path)
+		}
+		if _, hasHere := session.handles["@here"]; !hasHere {
+			if linkDir, linkPath, found := FindWorkspaceLink(workspace, opts.UserHome); found {
+				session.workspaceLinkPath = linkPath
+				link, _, err := VerifyWorkspaceLink(linkDir, opts.UserHome)
+				if err != nil {
+					session.workspaceLinkErr = err
+				} else if _, err := session.capture(link.Home, "@here", link.EntityID); err != nil {
+					session.workspaceLinkErr = err
+				}
+			}
+		}
+	}
+	for _, rb := range opts.RootBindings {
+		if rb.Handle == "" || rb.LedgerPath == "" {
+			continue
+		}
+		_, _ = session.capture(rb.LedgerPath, rb.Handle, rb.ExpectedID)
+	}
+	var records map[string]Registration
+	if opts.UserConfig != "" {
+		records, err = readRegistry(opts.UserConfig)
+		if err != nil {
+			return nil, err
+		}
+	}
+	keys := make([]string, 0, len(records))
+	for alias := range records {
+		keys = append(keys, alias)
+	}
+	slices.Sort(keys)
+	for _, alias := range keys {
+		record := records[alias]
+		if _, err := session.capture(record.Path, alias, record.EntityID); err != nil {
+			session.handles[alias] = len(session.entries)
+			session.entries = append(session.entries, binding{BoundEntity: BoundEntity{Handle: alias, RootPath: record.Path, EntityID: record.EntityID, Online: false}})
+		}
+	}
+	for _, root := range opts.ExtraRoots {
+		if _, err := session.capture(root, "", ""); err != nil {
+			return nil, err
+		}
+	}
+	if opts.EnvHome != "" {
+		if index, err := session.capture(opts.EnvHome, "", ""); err == nil {
+			session.defaultRead = session.entries[index].Handle
+		}
+	}
+	if opts.FlagHere && opts.FlagHome != "" {
+		return nil, errors.New("--home and --here are mutually exclusive")
+	}
+	if opts.FlagHome != "" || opts.FlagHere {
+		root := opts.FlagHome
+		expectedID := ""
+		if opts.FlagHere {
+			root = filepath.Join(workspace, ".sula-bio")
+			if _, statErr := os.Lstat(root); errors.Is(statErr, os.ErrNotExist) {
+				if _, linkStatErr := os.Lstat(filepath.Join(workspace, WorkspaceLinkFile)); linkStatErr == nil {
+					link, _, linkErr := VerifyWorkspaceLink(workspace, opts.UserHome)
+					if linkErr != nil {
+						return nil, linkErr
+					}
+					root = link.Home
+					expectedID = link.EntityID
+				}
+			}
+		}
+		index, err := session.capture(root, "", expectedID)
+		if err != nil {
+			return nil, err
+		}
+		session.explicit, session.defaultRead = session.entries[index].Handle, session.entries[index].Handle
+	}
+	if session.defaultRead == "" {
+		for _, handle := range []string{"@here", "@host"} {
+			if _, ok := session.handles[handle]; ok {
+				session.defaultRead = handle
+				break
+			}
+		}
+	}
+	if session.defaultRead == "" && len(session.entries) == 1 {
+		session.defaultRead = session.entries[0].Handle
+	}
+	// Target-verified peer mounting for the active primary ledger (@here / --home / defaultRead).
+	var peerCallers []int
+	addCaller := func(handle string) {
+		if handle == "" {
+			return
+		}
+		if idx, ok := session.handles[handle]; ok && !slices.Contains(peerCallers, idx) {
+			peerCallers = append(peerCallers, idx)
+		}
+	}
+	addCaller(session.explicit)
+	addCaller("@here")
+	if len(peerCallers) == 0 {
+		addCaller(session.defaultRead)
+	}
+	for _, idx := range peerCallers {
+		session.mountPeersFor(idx)
+	}
+	for i := range session.entries {
+		entry := &session.entries[i]
+		if !entry.Online || entry.RoleKind != "primary" {
+			continue
+		}
+		for j := range session.entries {
+			other := &session.entries[j]
+			if i != j && other.Online && other.EntityID == entry.EntityID && other.RoleKind == "primary" {
+				if store.SameGitCommonDir(entry.RootPath, other.RootPath) {
+					entry.ReplicaKind = "sibling-worktree"
+					continue
+				}
+				entry.Conflict, entry.Writable = "duplicate-primary", false
+			}
+		}
+	}
+	return session, nil
+}
+
+func (s *Session) capture(path, handle, expected string) (int, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return 0, err
+	}
+	h, err := store.OpenHome(absolute, false, s.opts.UserHome)
+	if err != nil {
+		return 0, err
+	}
+	defer h.Close()
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return 0, err
+	}
+	bio.HydrateConfig(h, &cfg)
+	if expected != "" && cfg.EntityID != expected {
+		return 0, routeError("E_ENTITY_CHANGED", "registered entity identity changed")
+	}
+	caps := h.Caps()
+	for i := range s.entries {
+		e := &s.entries[i]
+		if e.EntityID == cfg.EntityID && (e.dev == caps.Dev && e.ino == caps.RootIno || store.SamePath(e.RootPath, absolute)) {
+			if handle != "" && handle != e.Handle && !slices.Contains(e.Aliases, handle) {
+				e.Aliases = append(e.Aliases, handle)
+				s.handles[handle] = i
+			}
+			return i, nil
+		}
+	}
+	if handle == "" {
+		handle = "@id:" + cfg.EntityID
+	}
+	index := len(s.entries)
+	s.entries = append(s.entries, binding{
+		BoundEntity: BoundEntity{Handle: handle, RootPath: absolute, EntityID: cfg.EntityID, EntityKind: cfg.EntityKind, Name: cfg.DisplayName, Tenant: cfg.Tenant,
+			RoleKind: cfg.RoleKind, SchemaVer: cfg.SchemaVersion, FSType: caps.FSType, LockMode: caps.LockMode(), Online: true,
+			Writable: s.opts.Profile != Readonly && cfg.FormatAccess.CanWrite() && cfg.SchemaVersion == bio.CurrentSchema && cfg.RoleKind != "backup_readonly" && h.PotentiallyWritable()},
+		dev: caps.Dev, ino: caps.RootIno, stableInode: caps.StableInode,
+	})
+	s.handles[handle] = index
+	return index, nil
+}
+
+func (s *Session) mountPeersFor(callerIdx int) {
+	if callerIdx < 0 || callerIdx >= len(s.entries) {
+		return
+	}
+	caller := s.entries[callerIdx]
+	if !caller.Online || caller.RootPath == "" {
+		return
+	}
+	h, err := store.OpenHome(caller.RootPath, false, s.opts.UserHome)
+	if err != nil {
+		return
+	}
+	callerCfg, err := bio.OpenConfig(h)
+	h.Close()
+	if err != nil || (len(callerCfg.Peers) == 0 && len(callerCfg.UnapprovedPeers) == 0) {
+		return
+	}
+	for _, p := range callerCfg.UnapprovedPeers {
+		s.deniedPeers = append(s.deniedPeers, deniedPeer{
+			Alias:    p.Alias,
+			EntityID: p.EntityID,
+			Status:   "unapproved",
+			Error:    "E_TRUST_UNAPPROVED: peer not approved in trust.json",
+		})
+	}
+	for _, p := range callerCfg.Peers {
+		if p.OutboundAccess == bio.PeerAccessNone {
+			continue
+		}
+		insp := bio.InspectPeer(callerCfg, p, s.opts.UserHome)
+		if insp.EffectiveAccess == bio.PeerAccessNone {
+			s.deniedPeers = append(s.deniedPeers, deniedPeer{
+				Alias:    p.Alias,
+				EntityID: p.EntityID,
+				Status:   insp.Status,
+				Error:    insp.Error,
+			})
+			continue
+		}
+		if err := s.capturePeer(p, callerCfg.EntityID, insp.EffectiveAccess); err != nil {
+			s.deniedPeers = append(s.deniedPeers, deniedPeer{
+				Alias:    p.Alias,
+				EntityID: p.EntityID,
+				Status:   "unreachable",
+				Error:    err.Error(),
+			})
+		}
+	}
+}
+
+func (s *Session) capturePeer(p bio.Peer, callerEntityID, effective string) error {
+	absolute, err := filepath.Abs(p.Path)
+	if err != nil {
+		return err
+	}
+	h, err := store.OpenHome(absolute, false, s.opts.UserHome)
+	if err != nil {
+		return err
+	}
+	defer h.Close()
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return err
+	}
+	bio.HydrateConfig(h, &cfg)
+	if cfg.EntityID != p.EntityID {
+		return routeError("E_ENTITY_CHANGED", "peer entity_id changed")
+	}
+	if err := bio.VerifyPeerHomePermissions(h, cfg); err != nil {
+		return err
+	}
+	handle := p.Alias
+	if handle == "" {
+		handle = "@id:" + cfg.EntityID
+	}
+	caps := h.Caps()
+	for i := range s.entries {
+		e := &s.entries[i]
+		if e.EntityID == cfg.EntityID && (e.dev == caps.Dev && e.ino == caps.RootIno || store.SamePath(e.RootPath, absolute)) {
+			if handle != "" && handle != e.Handle && !slices.Contains(e.Aliases, handle) {
+				if _, exists := s.handles[handle]; !exists {
+					e.Aliases = append(e.Aliases, handle)
+					s.handles[handle] = i
+				}
+			}
+			return nil
+		}
+	}
+	if _, exists := s.handles[handle]; exists {
+		// Never clobber an existing handle (such as @here, @host, or a registered alias).
+		handle = "@id:" + cfg.EntityID
+	}
+	writable := effective == bio.PeerAccessReadWrite &&
+		s.opts.Profile != Readonly &&
+		cfg.FormatAccess.CanWrite() &&
+		cfg.SchemaVersion == bio.CurrentSchema &&
+		cfg.RoleKind != "backup_readonly" &&
+		h.PotentiallyWritable()
+	index := len(s.entries)
+	s.entries = append(s.entries, binding{
+		BoundEntity: BoundEntity{
+			Handle:     handle,
+			RootPath:   absolute,
+			EntityID:   cfg.EntityID,
+			EntityKind: cfg.EntityKind,
+			Name:       cfg.DisplayName,
+			Tenant:     cfg.Tenant,
+			RoleKind:   "peer",
+			SchemaVer:  cfg.SchemaVersion,
+			FSType:     caps.FSType,
+			LockMode:   caps.LockMode(),
+			Online:     true,
+			Writable:   writable,
+		},
+		dev:           caps.Dev,
+		ino:           caps.RootIno,
+		stableInode:   caps.StableInode,
+		isPeer:        true,
+		peerCallerID:  callerEntityID,
+		peerOutbound:  p.OutboundAccess,
+		peerEffective: effective,
+	})
+	s.handles[handle] = index
+	return nil
+}
+
+func (s *Session) WorkspaceLinkPath() string { return s.workspaceLinkPath }
+func (s *Session) WorkspaceLinkError() error { return s.workspaceLinkErr }
+
+// ResolveWorkspaceLedger resolves workspace (walking up to 5 ancestors bounded
+// by userHome, filesystem root, and mount boundary) to its ledger path and config.
+func ResolveWorkspaceLedger(workspace, userHome string) (ledgerPath string, cfg bio.ConfigV3, ok bool) {
+	absWS, err := filepath.Abs(workspace)
+	if err != nil {
+		return "", bio.ConfigV3{}, false
+	}
+	base, err := os.Stat(absWS)
+	if err != nil || !base.IsDir() {
+		return "", bio.ConfigV3{}, false
+	}
+	if userHome == "" {
+		userHome, _ = os.UserHomeDir()
+	}
+	device, hasDev := store.FileDev(base)
+	cur := absWS
+	for depth := 0; depth < 5; depth++ {
+		if (userHome != "" && store.SamePath(cur, userHome)) || cur == filepath.Dir(cur) {
+			break
+		}
+		st, err := os.Stat(cur)
+		if err != nil {
+			break
+		}
+		if d, ok := store.FileDev(st); hasDev && ok && d != device {
+			break
+		}
+		homePath := filepath.Join(cur, ".sula-bio")
+		if h, err := store.OpenHome(homePath, false, userHome); err == nil {
+			c, cfgErr := bio.OpenConfig(h)
+			if cfgErr == nil && c.LocalAttachment {
+				bio.HydrateConfig(h, &c)
+				h.Close()
+				return homePath, c, true
+			}
+			h.Close()
+		}
+		cur = filepath.Dir(cur)
+	}
+	if linkDir, _, found := FindWorkspaceLink(absWS, userHome); found {
+		if link, _, err := VerifyWorkspaceLink(linkDir, userHome); err == nil {
+			if h, err := store.OpenHome(link.Home, false, userHome); err == nil {
+				c, cfgErr := bio.OpenConfig(h)
+				if cfgErr == nil {
+					bio.HydrateConfig(h, &c)
+					h.Close()
+					return link.Home, c, true
+				}
+				h.Close()
+			}
+		}
+	}
+	return "", bio.ConfigV3{}, false
+}
+
+// HasWorkspaceLedger reports whether workspace (or an ancestor within 5 levels,
+// bounded by userHome, filesystem root, and mount boundary) contains either a
+// valid embedded .sula-bio/ ledger or a valid .sula-bio-link workspace pointer.
+func HasWorkspaceLedger(workspace, userHome string) bool {
+	_, _, ok := ResolveWorkspaceLedger(workspace, userHome)
+	return ok
+}
+
+func (s *Session) ListEntities() []BoundEntity {
+	all := make([]BoundEntity, 0, len(s.entries))
+	for _, bound := range s.entries {
+		if s.opts.Profile == Guard {
+			bound.RootPath = ""
+		}
+		all = append(all, bound.BoundEntity)
+	}
+	return all
+}
+
+func (s *Session) DefaultRead() string     { return s.defaultRead }
+func (s *Session) Options() SessionOptions { return s.opts }
+
+func (s *Session) CliWriteTarget(requested string) (string, error) {
+	if requested != "" {
+		if s.explicit != "" {
+			explicit, err := s.resolve(s.explicit)
+			if err != nil {
+				return "", err
+			}
+			chosen, err := s.resolve(requested)
+			if err != nil {
+				return "", err
+			}
+			if explicit != chosen {
+				// Allow targeting a verified peer mounted by the explicit --home/--here ledger.
+				if !(s.entries[chosen].isPeer && s.entries[chosen].peerCallerID == s.entries[explicit].EntityID) {
+					return "", routeError("E_ENTITY_REQUIRED", "explicit selectors target different entities")
+				}
+			}
+		}
+		return requested, nil
+	}
+	if s.explicit != "" {
+		return s.explicit, nil
+	}
+	if len(s.entries) == 1 {
+		return s.entries[0].Handle, nil
+	}
+	candidates := []string{}
+	for _, e := range s.entries {
+		candidates = append(candidates, e.Handle)
+	}
+	return "", routeError("E_ENTITY_REQUIRED", "select an entity: "+strings.Join(candidates, ", "))
+}
+
+func (s *Session) resolve(handle string) (int, error) {
+	if handle == "" {
+		handle = s.defaultRead
+	}
+	if !ValidHandle(handle) {
+		return 0, routeError("E_ENTITY_NOT_FOUND", "invalid or unavailable entity handle")
+	}
+	if prefix, ok := strings.CutPrefix(handle, "@id:"); ok {
+		index := -1
+		for i, e := range s.entries {
+			if strings.HasPrefix(e.EntityID, prefix) {
+				if index >= 0 {
+					return 0, routeError("E_ENTITY_AMBIGUOUS", "entity prefix matches multiple directories")
+				}
+				index = i
+			}
+		}
+		if index >= 0 {
+			return index, nil
+		}
+		for _, dp := range s.deniedPeers {
+			if strings.HasPrefix(dp.EntityID, prefix) {
+				return 0, routeError("E_PEER_UNAUTHORIZED", fmt.Sprintf("peer %s is not authorized (%s)", handle, dp.Status))
+			}
+		}
+	} else if index, ok := s.handles[handle]; ok {
+		return index, nil
+	} else {
+		for _, dp := range s.deniedPeers {
+			if dp.Alias != "" && dp.Alias == handle {
+				return 0, routeError("E_PEER_UNAUTHORIZED", fmt.Sprintf("peer %q is not authorized (%s)", handle, dp.Status))
+			}
+		}
+	}
+	return 0, routeError("E_ENTITY_NOT_FOUND", "entity is outside this session")
+}
+
+func (s *Session) BindRead(handle string) (*store.Home, BoundEntity, error) {
+	return s.bind(handle, false)
+}
+
+func (s *Session) BindWrite(handle string) (*store.Home, BoundEntity, error) {
+	if s.opts.Profile == Readonly {
+		return nil, BoundEntity{}, routeError("E_PROFILE_FORBIDDEN", "profile is read-only")
+	}
+	if handle == "" {
+		return nil, BoundEntity{}, routeError("E_ENTITY_REQUIRED", "entity is required")
+	}
+	if id, ok := strings.CutPrefix(handle, "@id:"); ok && !bio.IsEntityID(id) {
+		return nil, BoundEntity{}, routeError("E_ENTITY_REQUIRED", "writes require the complete entity ID")
+	}
+	return s.bind(handle, true)
+}
+
+func (s *Session) bind(handle string, write bool) (*store.Home, BoundEntity, error) {
+	index, err := s.resolve(handle)
+	if err != nil {
+		return nil, BoundEntity{}, err
+	}
+	bound := s.entries[index]
+	h, err := store.OpenHome(bound.RootPath, false, s.opts.UserHome)
+	if err != nil || !bound.Online {
+		if h != nil {
+			h.Close()
+		}
+		return nil, bound.BoundEntity, routeError("E_ENTITY_OFFLINE", "authorized entity is offline")
+	}
+	validate := func(home *store.Home) (bio.ConfigV3, error) {
+		cfg, err := bio.OpenConfig(home)
+		caps := home.Caps()
+		if err != nil {
+			if strings.HasPrefix(bio.ErrorPayload(err).Code, "E_FORMAT_") {
+				return cfg, err
+			}
+			return cfg, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
+		}
+		if cfg.EntityID != bound.EntityID {
+			return cfg, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
+		}
+		// On authoritative stable-inode POSIX filesystems, a directory swap on
+		// the same mount changes RootIno. On overlayfs/btrfs-remount/FAT/FUSE/SMB,
+		// anchor identity on OpenDirPinned + 128-bit entity_id so copy-up or
+		// remount does not falsely kill long-lived MCP sessions.
+		if bound.stableInode && caps.StableInode && caps.Dev == bound.dev && caps.RootIno != bound.ino {
+			return cfg, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
+		}
+		return cfg, nil
+	}
+	cfg, err := validate(h)
+	if err != nil {
+		h.Close()
+		return nil, bound.BoundEntity, err
+	}
+	if bound.isPeer {
+		if err := bio.VerifyPeerHomePermissions(h, cfg); err != nil {
+			h.Close()
+			return nil, bound.BoundEntity, routeError("E_PEER_UNAUTHORIZED", "peer ledger permissions invalid: "+err.Error())
+		}
+		liveGrant := bio.FindPeerInboundGrant(cfg, bound.peerCallerID)
+		liveEff := bio.EffectivePeerAccess(bound.peerOutbound, liveGrant)
+		if liveEff == bio.PeerAccessNone {
+			h.Close()
+			return nil, bound.BoundEntity, routeError("E_PEER_UNAUTHORIZED", "peer access is not authorized by target ledger")
+		}
+		if write && (liveEff != bio.PeerAccessReadWrite || bound.peerEffective != bio.PeerAccessReadWrite) {
+			h.Close()
+			return nil, bound.BoundEntity, routeError("E_PEER_READONLY", "peer is mounted read-only")
+		}
+	}
+	if write {
+		h.Close()
+		if bound.Conflict != "" {
+			return nil, bound.BoundEntity, routeError("E_ENTITY_DUPLICATE_PRIMARY", "duplicate primary entity")
+		}
+		if cfg.SchemaVersion != bio.CurrentSchema {
+			return nil, bound.BoundEntity, routeError("E_SCHEMA_MIGRATION_REQUIRED", "migrate the old ledger")
+		}
+		if cfg.RoleKind == "backup_readonly" {
+			return nil, bound.BoundEntity, routeError("E_ENTITY_READONLY_ROLE", "backup is read-only")
+		}
+		if err := bio.CheckFormatWrite(cfg.FormatAccess); err != nil {
+			return nil, bound.BoundEntity, err
+		}
+		h, err = store.OpenHome(bound.RootPath, true, s.opts.UserHome)
+		if err != nil {
+			return nil, bound.BoundEntity, err
+		}
+		cfgAfter, err := validate(h)
+		if err != nil {
+			h.Close()
+			return nil, bound.BoundEntity, err
+		}
+		if err := bio.CheckFormatWrite(cfgAfter.FormatAccess); err != nil {
+			h.Close()
+			return nil, bound.BoundEntity, err
+		}
+		if bound.isPeer {
+			liveGrant := bio.FindPeerInboundGrant(cfgAfter, bound.peerCallerID)
+			liveEff := bio.EffectivePeerAccess(bound.peerOutbound, liveGrant)
+			if liveEff == bio.PeerAccessNone {
+				h.Close()
+				return nil, bound.BoundEntity, routeError("E_PEER_UNAUTHORIZED", "peer access is not authorized by target ledger")
+			}
+			if liveEff != bio.PeerAccessReadWrite {
+				h.Close()
+				return nil, bound.BoundEntity, routeError("E_PEER_READONLY", "peer is mounted read-only")
+			}
+		}
+	}
+	bound.FSType = h.Caps().FSType
+	bound.LockMode = h.Caps().LockMode()
+	return h, bound.BoundEntity, nil
+}

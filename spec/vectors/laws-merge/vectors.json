@@ -1,0 +1,2068 @@
+[
+  {
+    "id": "laws-001",
+    "category": "laws-merge",
+    "description": "single add creates active law with derived L-id",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "active",
+          "frontier": [
+            "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+          ],
+          "expect_rev": "lr4:14ea8b5e93c4cc69",
+          "texts": [
+            "Never store plaintext secrets."
+          ]
+        }
+      },
+      "proposals": [],
+      "audit_order": [
+        "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+      ],
+      "warnings": []
+    }
+  },
+  {
+    "id": "laws-002",
+    "category": "laws-merge",
+    "description": "linear add -> edit updates active law",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Never store plaintext secrets or tokens."
+          },
+          "event_hash": "sha256:16fbac29c1c4453375959fe5d184c904bf6362419d13ded2dd767831c38e3317"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "active",
+          "frontier": [
+            "sha256:16fbac29c1c4453375959fe5d184c904bf6362419d13ded2dd767831c38e3317"
+          ],
+          "expect_rev": "lr4:f28f9b7378720a78",
+          "texts": [
+            "Never store plaintext secrets or tokens."
+          ]
+        }
+      },
+      "audit_order": [
+        "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d",
+        "sha256:16fbac29c1c4453375959fe5d184c904bf6362419d13ded2dd767831c38e3317"
+      ]
+    }
+  },
+  {
+    "id": "laws-003",
+    "category": "laws-merge",
+    "description": "linear add -> retract marks law retracted",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "retract",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv"
+          },
+          "event_hash": "sha256:e37e1f6841f593945f40e62f412c6b4881f49fd88df104d240a66ea5dd7d88f5"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "retracted",
+          "frontier": [
+            "sha256:e37e1f6841f593945f40e62f412c6b4881f49fd88df104d240a66ea5dd7d88f5"
+          ],
+          "expect_rev": "lr4:7c7873256ebd9cd6",
+          "texts": []
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-004",
+    "category": "laws-merge",
+    "description": "add -> retract -> resolve(active) reactivates law",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "retract",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv"
+          },
+          "event_hash": "sha256:e37e1f6841f593945f40e62f412c6b4881f49fd88df104d240a66ea5dd7d88f5"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "resolve",
+            "parents": [
+              "sha256:e37e1f6841f593945f40e62f412c6b4881f49fd88df104d240a66ea5dd7d88f5"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Re-enabled invariant.",
+            "outcome": "active"
+          },
+          "event_hash": "sha256:978a24f024fdf087841cc47e3e7ecbff68b81b9bb1f2403a3682d771441c9076"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "active",
+          "frontier": [
+            "sha256:978a24f024fdf087841cc47e3e7ecbff68b81b9bb1f2403a3682d771441c9076"
+          ],
+          "expect_rev": "lr4:1b8179336ee33804",
+          "texts": [
+            "Re-enabled invariant."
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-005",
+    "category": "laws-merge",
+    "description": "concurrent edit + edit enters contested with both variants",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:01Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant B"
+          },
+          "event_hash": "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "contested",
+          "frontier": [
+            "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf",
+            "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+          ],
+          "expect_rev": "lr4:b598ecd844442f5e",
+          "texts": [
+            "Variant A",
+            "Variant B"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-006",
+    "category": "laws-merge",
+    "description": "OR-Set Add-Wins: concurrent edit + retract keeps edit active in contested state",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "retract",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv"
+          },
+          "event_hash": "sha256:e37e1f6841f593945f40e62f412c6b4881f49fd88df104d240a66ea5dd7d88f5"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "contested",
+          "frontier": [
+            "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf",
+            "sha256:e37e1f6841f593945f40e62f412c6b4881f49fd88df104d240a66ea5dd7d88f5"
+          ],
+          "expect_rev": "lr4:6f48abdb7e974d43",
+          "texts": [
+            "Variant A"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-007",
+    "category": "laws-merge",
+    "description": "concurrent retract + retract yields retracted with 2-node frontier",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "retract",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv"
+          },
+          "event_hash": "sha256:e37e1f6841f593945f40e62f412c6b4881f49fd88df104d240a66ea5dd7d88f5"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "retract",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T02:00:00Z",
+            "law_id": "L-ppvyasvjkv"
+          },
+          "event_hash": "sha256:5f66b36e2304e535cd56dba368aeecdd6fb6ade1437854e00dd7efde13ed17d2"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "retracted",
+          "frontier": [
+            "sha256:5f66b36e2304e535cd56dba368aeecdd6fb6ade1437854e00dd7efde13ed17d2",
+            "sha256:e37e1f6841f593945f40e62f412c6b4881f49fd88df104d240a66ea5dd7d88f5"
+          ],
+          "expect_rev": "lr4:5fc5c9c6981b5361",
+          "texts": []
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-008",
+    "category": "laws-merge",
+    "description": "resolve covering full frontier clears contested to active",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:01Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant B"
+          },
+          "event_hash": "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "resolve",
+            "parents": [
+              "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf",
+              "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Unified AB",
+            "outcome": "active"
+          },
+          "event_hash": "sha256:01339fb9d45b830f00a2203c2b1098b0f4963b5590a0fb62d16067dd3bda454d"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "active",
+          "frontier": [
+            "sha256:01339fb9d45b830f00a2203c2b1098b0f4963b5590a0fb62d16067dd3bda454d"
+          ],
+          "expect_rev": "lr4:638ac357b8623af3",
+          "texts": [
+            "Unified AB"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-009",
+    "category": "laws-merge",
+    "description": "resolve(retract) covering full frontier retracts law",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:01Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant B"
+          },
+          "event_hash": "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "resolve",
+            "parents": [
+              "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf",
+              "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "outcome": "retract"
+          },
+          "event_hash": "sha256:e159c119c0386f10fd7aec1ec52287ba6bcdf1139edd89d6314f9a229bee0e29"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "retracted",
+          "frontier": [
+            "sha256:e159c119c0386f10fd7aec1ec52287ba6bcdf1139edd89d6314f9a229bee0e29"
+          ],
+          "expect_rev": "lr4:5e0c6f6146c25d5c",
+          "texts": []
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-010",
+    "category": "laws-merge",
+    "description": "partial resolve leaving second branch uncovered stays contested",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:01Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant B"
+          },
+          "event_hash": "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "resolve",
+            "parents": [
+              "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Partial",
+            "outcome": "active"
+          },
+          "event_hash": "sha256:cc8eff786c992727076e89497789aa6c80e6f61a3cbe1945b26cd838aba53558"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "contested",
+          "frontier": [
+            "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6",
+            "sha256:cc8eff786c992727076e89497789aa6c80e6f61a3cbe1945b26cd838aba53558"
+          ],
+          "expect_rev": "lr4:4bae7f51d6b96e40",
+          "texts": [
+            "Variant B",
+            "Partial"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-011",
+    "category": "laws-merge",
+    "description": "diamond DAG merge followed by edit",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:01Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant B"
+          },
+          "event_hash": "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "resolve",
+            "parents": [
+              "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf",
+              "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Unified AB",
+            "outcome": "active"
+          },
+          "event_hash": "sha256:01339fb9d45b830f00a2203c2b1098b0f4963b5590a0fb62d16067dd3bda454d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:01339fb9d45b830f00a2203c2b1098b0f4963b5590a0fb62d16067dd3bda454d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Post-merge C"
+          },
+          "event_hash": "sha256:509766c9940121b62c40fb8d6554fa3caea6136cee484c4b91a82d01db13a520"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "active",
+          "frontier": [
+            "sha256:509766c9940121b62c40fb8d6554fa3caea6136cee484c4b91a82d01db13a520"
+          ],
+          "expect_rev": "lr4:b5e3ee145a88cdce",
+          "texts": [
+            "Post-merge C"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-012",
+    "category": "laws-merge",
+    "description": "three-way concurrent edits all retained in frontier",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:01Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant B"
+          },
+          "event_hash": "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:02Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant C"
+          },
+          "event_hash": "sha256:ad570a96f54124a3c54fdabb7c9b2220570f2fc7b5777c5811c945cfad6a2b97"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "contested",
+          "frontier": [
+            "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf",
+            "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6",
+            "sha256:ad570a96f54124a3c54fdabb7c9b2220570f2fc7b5777c5811c945cfad6a2b97"
+          ],
+          "expect_rev": "lr4:504a74735d227d5a",
+          "texts": [
+            "Variant A",
+            "Variant B",
+            "Variant C"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-013",
+    "category": "laws-merge",
+    "description": "two independent laws deterministic audit_order (forward input)",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "22222222222222222222222222222222",
+            "text": "Second law."
+          },
+          "event_hash": "sha256:f479322fc4d8c412e42c94bb465f634912057f96aff0ac03d4f24b27f2c3c370"
+        }
+      ]
+    },
+    "expect": {
+      "audit_order": [
+        "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d",
+        "sha256:f479322fc4d8c412e42c94bb465f634912057f96aff0ac03d4f24b27f2c3c370"
+      ]
+    }
+  },
+  {
+    "id": "laws-014",
+    "category": "laws-merge",
+    "description": "two independent laws identical result regardless of ingestion order",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "22222222222222222222222222222222",
+            "text": "Second law."
+          },
+          "event_hash": "sha256:f479322fc4d8c412e42c94bb465f634912057f96aff0ac03d4f24b27f2c3c370"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        }
+      ]
+    },
+    "expect": {
+      "audit_order": [
+        "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d",
+        "sha256:f479322fc4d8c412e42c94bb465f634912057f96aff0ac03d4f24b27f2c3c370"
+      ]
+    }
+  },
+  {
+    "id": "laws-015",
+    "category": "laws-merge",
+    "description": "reverse topological input order produces identical folded state",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:01339fb9d45b830f00a2203c2b1098b0f4963b5590a0fb62d16067dd3bda454d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Post-merge C"
+          },
+          "event_hash": "sha256:509766c9940121b62c40fb8d6554fa3caea6136cee484c4b91a82d01db13a520"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "resolve",
+            "parents": [
+              "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf",
+              "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Unified AB",
+            "outcome": "active"
+          },
+          "event_hash": "sha256:01339fb9d45b830f00a2203c2b1098b0f4963b5590a0fb62d16067dd3bda454d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:01Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant B"
+          },
+          "event_hash": "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "active",
+          "frontier": [
+            "sha256:509766c9940121b62c40fb8d6554fa3caea6136cee484c4b91a82d01db13a520"
+          ],
+          "expect_rev": "lr4:b5e3ee145a88cdce",
+          "texts": [
+            "Post-merge C"
+          ]
+        }
+      },
+      "audit_order": [
+        "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d",
+        "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf",
+        "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6",
+        "sha256:01339fb9d45b830f00a2203c2b1098b0f4963b5590a0fb62d16067dd3bda454d",
+        "sha256:509766c9940121b62c40fb8d6554fa3caea6136cee484c4b91a82d01db13a520"
+      ]
+    }
+  },
+  {
+    "id": "laws-016",
+    "category": "laws-merge",
+    "description": "4-node linear law evolution chain",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Never store plaintext secrets or tokens."
+          },
+          "event_hash": "sha256:16fbac29c1c4453375959fe5d184c904bf6362419d13ded2dd767831c38e3317"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:16fbac29c1c4453375959fe5d184c904bf6362419d13ded2dd767831c38e3317"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Step 2"
+          },
+          "event_hash": "sha256:85d65a6d0c2ea343b28b9c35890b02f98213f53b1e21090bebc522a87287a1f6"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:85d65a6d0c2ea343b28b9c35890b02f98213f53b1e21090bebc522a87287a1f6"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Step 3"
+          },
+          "event_hash": "sha256:46e4bb1bfb5231803886c99b0c6faf1bfc5235d1f9495ca18ad5ec21877a935f"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "active",
+          "frontier": [
+            "sha256:46e4bb1bfb5231803886c99b0c6faf1bfc5235d1f9495ca18ad5ec21877a935f"
+          ],
+          "expect_rev": "lr4:94ea43ae462033a7",
+          "texts": [
+            "Step 3"
+          ]
+        }
+      },
+      "audit_order": [
+        "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d",
+        "sha256:16fbac29c1c4453375959fe5d184c904bf6362419d13ded2dd767831c38e3317",
+        "sha256:85d65a6d0c2ea343b28b9c35890b02f98213f53b1e21090bebc522a87287a1f6",
+        "sha256:46e4bb1bfb5231803886c99b0c6faf1bfc5235d1f9495ca18ad5ec21877a935f"
+      ]
+    }
+  },
+  {
+    "id": "laws-017",
+    "category": "laws-merge",
+    "description": "CAS check succeeds with matching expect_rev",
+    "input": {
+      "op": "cas_check",
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Never store plaintext secrets or tokens."
+          },
+          "event_hash": "sha256:16fbac29c1c4453375959fe5d184c904bf6362419d13ded2dd767831c38e3317"
+        }
+      ],
+      "law_id": "L-ppvyasvjkv",
+      "expect_rev": "lr4:f28f9b7378720a78"
+    },
+    "expect": {
+      "ok": true,
+      "expect_rev": "lr4:f28f9b7378720a78"
+    }
+  },
+  {
+    "id": "laws-018",
+    "category": "laws-merge",
+    "description": "CAS check fails with stale expect_rev E_EXPECT_REV",
+    "input": {
+      "op": "cas_check",
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Never store plaintext secrets or tokens."
+          },
+          "event_hash": "sha256:16fbac29c1c4453375959fe5d184c904bf6362419d13ded2dd767831c38e3317"
+        }
+      ],
+      "law_id": "L-ppvyasvjkv",
+      "expect_rev": "lr4:14ea8b5e93c4cc69"
+    },
+    "expect": {
+      "error": "E_EXPECT_REV"
+    }
+  },
+  {
+    "id": "laws-019",
+    "category": "laws-merge",
+    "description": "CAS check fails on contested law E_LAWS_CONTESTED",
+    "input": {
+      "op": "cas_check",
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:01Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant B"
+          },
+          "event_hash": "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+        }
+      ],
+      "law_id": "L-ppvyasvjkv",
+      "expect_rev": "lr4:b598ecd844442f5e"
+    },
+    "expect": {
+      "error": "E_LAWS_CONTESTED"
+    }
+  },
+  {
+    "id": "laws-020",
+    "category": "laws-merge",
+    "description": "CAS check succeeds after resolve restores single frontier",
+    "input": {
+      "op": "cas_check",
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:01Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant B"
+          },
+          "event_hash": "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "resolve",
+            "parents": [
+              "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf",
+              "sha256:6144c6ed94f061a332dcf138b082f19dadaf2575a05b9806b75e443e0717e4d6"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Unified AB",
+            "outcome": "active"
+          },
+          "event_hash": "sha256:01339fb9d45b830f00a2203c2b1098b0f4963b5590a0fb62d16067dd3bda454d"
+        }
+      ],
+      "law_id": "L-ppvyasvjkv",
+      "expect_rev": "lr4:638ac357b8623af3"
+    },
+    "expect": {
+      "ok": true,
+      "expect_rev": "lr4:638ac357b8623af3"
+    }
+  },
+  {
+    "id": "laws-021",
+    "category": "laws-merge",
+    "description": "controller-signed add enforced",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "33333333333333333333333333333333",
+            "text": "Signed law."
+          },
+          "event_hash": "sha256:a068d4bbb7787eccaa85620ade2e6b64de36d571648cbfd484e36a3816eceaf8",
+          "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAUc3VsYS1iaW8tbGF3LWV2ZW50QDQAAAAAAAAABnNoYTUxMgAA\nAFMAAAALc3NoLWVkMjU1MTkAAABAyw7mMvhIA4m+V4WiG/yC6+1WYMxGyhV/2h3dQ8/ZYE\nFVoChLhC8WLE5Hlzoa6NIoETBK3egHPZDCIz86Uwd5Dw==\n-----END SSH SIGNATURE-----\n"
+        }
+      ],
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "laws": {
+        "L-ubunjo5xpb": {
+          "status": "active",
+          "frontier": [
+            "sha256:a068d4bbb7787eccaa85620ade2e6b64de36d571648cbfd484e36a3816eceaf8"
+          ],
+          "expect_rev": "lr4:37dc109ba2cc0e5b",
+          "texts": [
+            "Signed law."
+          ]
+        }
+      },
+      "proposals": []
+    }
+  },
+  {
+    "id": "laws-022",
+    "category": "laws-merge",
+    "description": "unsigned event becomes proposal when controllers configured",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        }
+      ],
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "laws": {},
+      "proposals": [
+        "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+      ]
+    }
+  },
+  {
+    "id": "laws-023",
+    "category": "laws-merge",
+    "description": "non-controller signed edit downgraded to proposal without altering enforced law",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "33333333333333333333333333333333",
+            "text": "Signed law."
+          },
+          "event_hash": "sha256:a068d4bbb7787eccaa85620ade2e6b64de36d571648cbfd484e36a3816eceaf8",
+          "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAUc3VsYS1iaW8tbGF3LWV2ZW50QDQAAAAAAAAABnNoYTUxMgAA\nAFMAAAALc3NoLWVkMjU1MTkAAABAyw7mMvhIA4m+V4WiG/yC6+1WYMxGyhV/2h3dQ8/ZYE\nFVoChLhC8WLE5Hlzoa6NIoETBK3egHPZDCIz86Uwd5Dw==\n-----END SSH SIGNATURE-----\n"
+        },
+        {
+          "event": {
+            "by": "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:a068d4bbb7787eccaa85620ade2e6b64de36d571648cbfd484e36a3816eceaf8"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ubunjo5xpb",
+            "text": "Rogue edit"
+          },
+          "event_hash": "sha256:a29a6e5ea9a7bc6bacb2dba104197618d3f614b6cec798b5af249b2b614efbd7",
+          "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgtcGDy49gz7Xr9YNgaJ9+DVxnB8\nZ1+NR/8FH2qNf7hkgAAAAUc3VsYS1iaW8tbGF3LWV2ZW50QDQAAAAAAAAABnNoYTUxMgAA\nAFMAAAALc3NoLWVkMjU1MTkAAABAfFL1X2dZWuLBDCnHrG3ku5AenvfuH7Y1w6Yht1e2H9\nwC5VCdUX63DHcYXl7h8s6x9kPkacD38Wl0pI9lV9H8BQ==\n-----END SSH SIGNATURE-----\n"
+        }
+      ],
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "laws": {
+        "L-ubunjo5xpb": {
+          "status": "active",
+          "frontier": [
+            "sha256:a068d4bbb7787eccaa85620ade2e6b64de36d571648cbfd484e36a3816eceaf8"
+          ],
+          "expect_rev": "lr4:37dc109ba2cc0e5b",
+          "texts": [
+            "Signed law."
+          ]
+        }
+      },
+      "proposals": [
+        "sha256:a29a6e5ea9a7bc6bacb2dba104197618d3f614b6cec798b5af249b2b614efbd7"
+      ]
+    }
+  },
+  {
+    "id": "laws-024",
+    "category": "laws-merge",
+    "description": "controller-signed edit enforced",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "33333333333333333333333333333333",
+            "text": "Signed law."
+          },
+          "event_hash": "sha256:a068d4bbb7787eccaa85620ade2e6b64de36d571648cbfd484e36a3816eceaf8",
+          "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAUc3VsYS1iaW8tbGF3LWV2ZW50QDQAAAAAAAAABnNoYTUxMgAA\nAFMAAAALc3NoLWVkMjU1MTkAAABAyw7mMvhIA4m+V4WiG/yC6+1WYMxGyhV/2h3dQ8/ZYE\nFVoChLhC8WLE5Hlzoa6NIoETBK3egHPZDCIz86Uwd5Dw==\n-----END SSH SIGNATURE-----\n"
+        },
+        {
+          "event": {
+            "by": "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:a068d4bbb7787eccaa85620ade2e6b64de36d571648cbfd484e36a3816eceaf8"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ubunjo5xpb",
+            "text": "Authorized edit"
+          },
+          "event_hash": "sha256:d007188172637719402811600247769df149fb020d0abba0f68765d420cbe762",
+          "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAUc3VsYS1iaW8tbGF3LWV2ZW50QDQAAAAAAAAABnNoYTUxMgAA\nAFMAAAALc3NoLWVkMjU1MTkAAABA8L8Z2SPyF8ju0LEKAaKu7NjZkLrJN/JuO4ymXe4d3F\nrFom6tS4U99fkv0nGmedlb6zMwaVyAFBNhi8vJrrjqCA==\n-----END SSH SIGNATURE-----\n"
+        }
+      ],
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "laws": {
+        "L-ubunjo5xpb": {
+          "status": "active",
+          "frontier": [
+            "sha256:d007188172637719402811600247769df149fb020d0abba0f68765d420cbe762"
+          ],
+          "expect_rev": "lr4:21b5136456c58c3f",
+          "texts": [
+            "Authorized edit"
+          ]
+        }
+      },
+      "proposals": []
+    }
+  },
+  {
+    "id": "laws-025",
+    "category": "laws-merge",
+    "description": "controller-signed event with bad signature rejected E_BAD_SIGNATURE",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "33333333333333333333333333333333",
+            "text": "Signed law."
+          },
+          "event_hash": "sha256:a068d4bbb7787eccaa85620ade2e6b64de36d571648cbfd484e36a3816eceaf8",
+          "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAUc3VsYS1iaW8tbGF3LWV2ZW50QDQAAAAAAAAABnNoYTUxMgAA\nAFMAAAALc3NoLWVkMjU1MTkAAABAyw7mMvhIA4m+V4WiG/yC6+1WYMxGyhV/2h3dQ8/ZYE\nFVoChLhC8WLE5Hlzoa6NIoETBK3egHPZDCIz86Uwd5Dw==\n-----END SSH SIGNATURE-----\n"
+        }
+      ],
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      }
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  },
+  {
+    "id": "laws-026",
+    "category": "laws-merge",
+    "description": "require_fido rejects non-sk ssh-ed25519 key E_BAD_SIGNATURE",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "33333333333333333333333333333333",
+            "text": "Signed law."
+          },
+          "event_hash": "sha256:a068d4bbb7787eccaa85620ade2e6b64de36d571648cbfd484e36a3816eceaf8",
+          "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg9ef9TnkICOcuiDtJHUsT0J1nmY\nrO7O/vfWrs30J2KZQAAAAUc3VsYS1iaW8tbGF3LWV2ZW50QDQAAAAAAAAABnNoYTUxMgAA\nAFMAAAALc3NoLWVkMjU1MTkAAABAyw7mMvhIA4m+V4WiG/yC6+1WYMxGyhV/2h3dQ8/ZYE\nFVoChLhC8WLE5Hlzoa6NIoETBK3egHPZDCIz86Uwd5Dw==\n-----END SSH SIGNATURE-----\n"
+        }
+      ],
+      "controllers": [
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw"
+      ],
+      "pubkeys": {
+        "SHA256:x2E3b4zE2/TUxgrd5SbJuNZUO8jI3NkoHnYjewcq5tw": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXn/U55CAjnLog7SR1LE9CdZ5mKzuzv731q7N9CdimU ctrl_a@sula-bio.invalid",
+        "SHA256:hhKEFYfBIO5N+xkCq0xxrx0FYwFwvTj9E66XEZSzwAY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXBg8uPYM+16/WDYGiffg1cZwfGdfjUf/BR9qjX+4ZI ctrl_b@sula-bio.invalid"
+      },
+      "require_fido": true
+    },
+    "expect": {
+      "error": "E_BAD_SIGNATURE"
+    }
+  },
+  {
+    "id": "laws-027",
+    "category": "laws-merge",
+    "description": "tampered event_hash rejected E_LAWS_CORRUPT",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_LAWS_CORRUPT"
+    }
+  },
+  {
+    "id": "laws-028",
+    "category": "laws-merge",
+    "description": "add containing explicit law_id rejected E_LAWS_CORRUPT",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-1234567890",
+            "nonce": "44444444444444444444444444444444",
+            "text": "Bad add"
+          },
+          "event_hash": "sha256:484cc11d3e33e3b3556999e229290d2a7866a4b529c13f661305ef3544a25d0d"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_LAWS_CORRUPT"
+    }
+  },
+  {
+    "id": "laws-029",
+    "category": "laws-merge",
+    "description": "add with short nonce rejected E_LAWS_CORRUPT",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "short",
+            "text": "Bad nonce"
+          },
+          "event_hash": "sha256:f9b9ee9d95de28dd2a198f92089222e70eaf5577a293faf50d63feacec1a47b4"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_LAWS_CORRUPT"
+    }
+  },
+  {
+    "id": "laws-030",
+    "category": "laws-merge",
+    "description": "add with empty text rejected E_LAWS_CORRUPT",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "45454545454545454545454545454545",
+            "text": ""
+          },
+          "event_hash": "sha256:cf54f38f2d05e9cc15dcd9937ff50c13611bbc8988fee155058a47d4bebfe294"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_LAWS_CORRUPT"
+    }
+  },
+  {
+    "id": "laws-031",
+    "category": "laws-merge",
+    "description": "edit missing L- law_id rejected E_LAWS_CORRUPT",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "text": "No lid"
+          },
+          "event_hash": "sha256:d9011526ef8f357e149e9db7d35896e0ef8e123d0ddf427069563be987312ba0"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_LAWS_CORRUPT"
+    }
+  },
+  {
+    "id": "laws-032",
+    "category": "laws-merge",
+    "description": "unknown op rejected E_LAWS_CORRUPT",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "delete",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv"
+          },
+          "event_hash": "sha256:aa7278a05b5a7dce9d4e90a66a76824f9b18a5f0941a737e80c2e2be96b08aea"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_LAWS_CORRUPT"
+    }
+  },
+  {
+    "id": "laws-033",
+    "category": "laws-merge",
+    "description": "unsupported crit rejected E_UNSUPPORTED_CRIT",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [
+              "sula-bio/v2"
+            ],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "46464646464646464646464646464646",
+            "text": "Crit"
+          },
+          "event_hash": "sha256:a1175723665fe66024c9d3386683ce457b0c51956916911f843d356277b8a280"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_UNSUPPORTED_CRIT"
+    }
+  },
+  {
+    "id": "laws-034",
+    "category": "laws-merge",
+    "description": "dangling parent emits W_LAWS_DANGLING_PARENT",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Orphan edit"
+          },
+          "event_hash": "sha256:f0e77f1b286487f24d0db441765aba40448437bc5be9f72fda347a7508ed4f5e"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "active",
+          "frontier": [
+            "sha256:f0e77f1b286487f24d0db441765aba40448437bc5be9f72fda347a7508ed4f5e"
+          ],
+          "expect_rev": "lr4:1d2cb0fb1a72d023",
+          "texts": [
+            "Orphan edit"
+          ]
+        }
+      },
+      "warnings": [
+        "W_LAWS_DANGLING_PARENT"
+      ]
+    }
+  },
+  {
+    "id": "laws-035",
+    "category": "laws-merge",
+    "description": "wrong law-event format rejected E_LAWS_CORRUPT",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@3",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:1f7c4765de3d097ac3649fd66006a2de51f158f49d64a78f4ad72aaf3a899dd4"
+        }
+      ]
+    },
+    "expect": {
+      "error": "E_LAWS_CORRUPT"
+    }
+  },
+  {
+    "id": "laws-036",
+    "category": "laws-merge",
+    "description": "resolve(retract) settles add-wins contested edit+retract to retracted",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "nonce": "11111111111111111111111111111111",
+            "text": "Never store plaintext secrets."
+          },
+          "event_hash": "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "edit",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T01:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "text": "Variant A"
+          },
+          "event_hash": "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "retract",
+            "parents": [
+              "sha256:7beb804aa9556741977e6fb46c131324c9e56469a3fcfa192476b9a7d4ad9f6d"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv"
+          },
+          "event_hash": "sha256:e37e1f6841f593945f40e62f412c6b4881f49fd88df104d240a66ea5dd7d88f5"
+        },
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "op": "resolve",
+            "parents": [
+              "sha256:362b219cf0603be881381e75ba50582f4fe86de71d28f58fa80e002e327f5fdf",
+              "sha256:e37e1f6841f593945f40e62f412c6b4881f49fd88df104d240a66ea5dd7d88f5"
+            ],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "law_id": "L-ppvyasvjkv",
+            "outcome": "retract"
+          },
+          "event_hash": "sha256:08f229b4d1a6df71d36940ab130c0b53112940d2f7118f04a8139fee14e2fe6b"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-ppvyasvjkv": {
+          "status": "retracted",
+          "frontier": [
+            "sha256:08f229b4d1a6df71d36940ab130c0b53112940d2f7118f04a8139fee14e2fe6b"
+          ],
+          "expect_rev": "lr4:1864e00e0082b183",
+          "texts": []
+        }
+      }
+    }
+  },
+  {
+    "id": "laws-037",
+    "category": "laws-merge",
+    "description": "law-event@4 with unescaped UTF-8 U+2028 and U+2029 verifies identically",
+    "input": {
+      "events": [
+        {
+          "event": {
+            "by": "actor:local",
+            "crit": [],
+            "entity_id": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk",
+            "format": "sula-bio/law-event@4",
+            "nonce": "99999999999999999999999999999999",
+            "op": "add",
+            "parents": [],
+            "recorded_at": "2026-12-09T00:00:00Z",
+            "text": "Preserve line separators verbatim."
+          },
+          "event_hash": "sha256:ecedf52d42edd1edf501f202c1ceb848cf26388dca7fdd258e90aa6a1b823f71"
+        }
+      ]
+    },
+    "expect": {
+      "laws": {
+        "L-5tw7klkc5x": {
+          "status": "active",
+          "frontier": [
+            "sha256:ecedf52d42edd1edf501f202c1ceb848cf26388dca7fdd258e90aa6a1b823f71"
+          ],
+          "expect_rev": "lr4:ae4db2950e678db8",
+          "texts": [
+            "Preserve line separators verbatim."
+          ]
+        }
+      },
+      "proposals": [],
+      "audit_order": [
+        "sha256:ecedf52d42edd1edf501f202c1ceb848cf26388dca7fdd258e90aa6a1b823f71"
+      ],
+      "warnings": []
+    }
+  }
+]

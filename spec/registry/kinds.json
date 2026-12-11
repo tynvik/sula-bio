@@ -1,0 +1,66 @@
+{
+  "format": "sula-bio/registry-kinds@1",
+  "spec": "sula-bio/standard@1",
+  "temporal_laws": [
+    "state",
+    "grain"
+  ],
+  "entry_kinds": [
+    {"kind": "fact", "default_temporal_law": "state", "description": "Verifiable factual assertion about the entity or its environment."},
+    {"kind": "observation", "default_temporal_law": "state", "description": "Measured carrier or environment observation."},
+    {"kind": "event", "default_temporal_law": "state", "description": "Dated occurrence or milestone in the entity timeline."},
+    {"kind": "decision", "default_temporal_law": "state", "description": "Architectural, operational, or policy decision with rationale."},
+    {"kind": "boundary", "default_temporal_law": "state", "description": "Constraint, invariant, or scope boundary."},
+    {"kind": "incident", "default_temporal_law": "state", "description": "Fault, outage, regression, or security incident record."},
+    {"kind": "correction", "default_temporal_law": "state", "description": "Explicit correction superseding a prior state or grain entry."},
+    {"kind": "annotation", "default_temporal_law": "state", "description": "Non-superseding commentary attached to an existing entry."},
+    {"kind": "resolution", "default_temporal_law": "state", "description": "Unifying resolution superseding two or more contested variants."},
+    {"kind": "ethos", "default_temporal_law": "grain", "description": "Enduring principle, craft standard, or guiding value."},
+    {"kind": "impression", "default_temporal_law": "grain", "description": "Qualitative observation or sensibility that coexists across time."},
+    {"kind": "reflection", "default_temporal_law": "grain", "description": "Retrospective synthesis or learned perspective."},
+    {"kind": "question", "default_temporal_law": "grain", "description": "Open inquiry or unresolved design question."}
+  ],
+  "entity_kinds": [
+    "project",
+    "directory",
+    "machine",
+    "server",
+    "volume",
+    "device",
+    "object",
+    "person",
+    "signal-source",
+    "custom"
+  ],
+  "source_types": [
+    "told",
+    "observed",
+    "inferred",
+    "signal",
+    "imported"
+  ],
+  "confidence_levels": [
+    "high",
+    "medium",
+    "low"
+  ],
+  "erasure_reason_classes": [
+    "secret_leak",
+    "pii_gdpr",
+    "reattribution",
+    "policy",
+    "user_request"
+  ],
+  "law_ops": [
+    "add",
+    "edit",
+    "retract",
+    "resolve"
+  ],
+  "controller_ops": [
+    "bootstrap",
+    "rotate",
+    "revoke",
+    "endorse"
+  ]
+}

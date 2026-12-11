@@ -1,0 +1,365 @@
+[
+  {
+    "id": "unicode-001",
+    "category": "unicode",
+    "description": "clean ASCII text unchanged",
+    "input": {
+      "text": "Hello, Sula Bio 1.0!"
+    },
+    "expect": {
+      "escaped": "Hello, Sula Bio 1.0!",
+      "normalized": [],
+      "warning": ""
+    }
+  },
+  {
+    "id": "unicode-002",
+    "category": "unicode",
+    "description": "clean CJK and Hangul text unchanged",
+    "input": {
+      "text": "简体中文 日本語 한국어"
+    },
+    "expect": {
+      "escaped": "简体中文 日本語 한국어",
+      "normalized": [],
+      "warning": ""
+    }
+  },
+  {
+    "id": "unicode-003",
+    "category": "unicode",
+    "description": "clean emoji without variation selector unchanged",
+    "input": {
+      "text": "Launch 🚀 ok"
+    },
+    "expect": {
+      "escaped": "Launch 🚀 ok",
+      "normalized": [],
+      "warning": ""
+    }
+  },
+  {
+    "id": "unicode-004",
+    "category": "unicode",
+    "description": "Unicode Tag U+E0001 language tag",
+    "input": {
+      "text": "a󠀁b"
+    },
+    "expect": {
+      "escaped": "a[U+E0001]b",
+      "normalized": [
+        "unicode-tags"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-005",
+    "category": "unicode",
+    "description": "Unicode Tag U+E0000 and U+E007F boundaries",
+    "input": {
+      "text": "󠀀x󠁿"
+    },
+    "expect": {
+      "escaped": "[U+E0000]x[U+E007F]",
+      "normalized": [
+        "unicode-tags"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-006",
+    "category": "unicode",
+    "description": "smuggled hidden ASCII in Unicode Tags block",
+    "input": {
+      "text": "ok󠁁󠁂"
+    },
+    "expect": {
+      "escaped": "ok[U+E0041][U+E0042]",
+      "normalized": [
+        "unicode-tags"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-007",
+    "category": "unicode",
+    "description": "Bidi RLO U+202E Trojan Source",
+    "input": {
+      "text": "if (a‮b)"
+    },
+    "expect": {
+      "escaped": "if (a[U+202E]b)",
+      "normalized": [
+        "bidi-controls"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-008",
+    "category": "unicode",
+    "description": "Bidi Arabic Letter Mark U+061C",
+    "input": {
+      "text": "x؜y"
+    },
+    "expect": {
+      "escaped": "x[U+061C]y",
+      "normalized": [
+        "bidi-controls"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-009",
+    "category": "unicode",
+    "description": "Bidi LRM U+200E and RLM U+200F",
+    "input": {
+      "text": "‎a‏"
+    },
+    "expect": {
+      "escaped": "[U+200E]a[U+200F]",
+      "normalized": [
+        "bidi-controls"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-010",
+    "category": "unicode",
+    "description": "Bidi LRI..PDI isolates U+2066..U+2069",
+    "input": {
+      "text": "⁦⁧⁨⁩"
+    },
+    "expect": {
+      "escaped": "[U+2066][U+2067][U+2068][U+2069]",
+      "normalized": [
+        "bidi-controls"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-011",
+    "category": "unicode",
+    "description": "Zero-width space U+200B",
+    "input": {
+      "text": "sec​ret"
+    },
+    "expect": {
+      "escaped": "sec[U+200B]ret",
+      "normalized": [
+        "zero-width"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-012",
+    "category": "unicode",
+    "description": "Zero-width ZWNJ U+200C and ZWJ U+200D",
+    "input": {
+      "text": "a‌b‍c"
+    },
+    "expect": {
+      "escaped": "a[U+200C]b[U+200D]c",
+      "normalized": [
+        "zero-width"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-013",
+    "category": "unicode",
+    "description": "Word joiner U+2060 and invisible operators U+2061..U+2064",
+    "input": {
+      "text": "⁠⁡⁤"
+    },
+    "expect": {
+      "escaped": "[U+2060][U+2061][U+2064]",
+      "normalized": [
+        "zero-width"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-014",
+    "category": "unicode",
+    "description": "BOM U+FEFF inside text",
+    "input": {
+      "text": "﻿start"
+    },
+    "expect": {
+      "escaped": "[U+FEFF]start",
+      "normalized": [
+        "zero-width"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-015",
+    "category": "unicode",
+    "description": "Variation selector VS16 U+FE0F",
+    "input": {
+      "text": "⚠️"
+    },
+    "expect": {
+      "escaped": "⚠[U+FE0F]",
+      "normalized": [
+        "variation-selectors"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-016",
+    "category": "unicode",
+    "description": "Variation selector supplement U+E0100 and U+E01EF",
+    "input": {
+      "text": "字󠄀󠇯"
+    },
+    "expect": {
+      "escaped": "字[U+E0100][U+E01EF]",
+      "normalized": [
+        "variation-selectors"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-017",
+    "category": "unicode",
+    "description": "Combined all 4 classes sorted alphabetically",
+    "input": {
+      "text": "󠀠​‮️"
+    },
+    "expect": {
+      "escaped": "[U+E0020][U+200B][U+202E][U+FE0F]",
+      "normalized": [
+        "bidi-controls",
+        "unicode-tags",
+        "variation-selectors",
+        "zero-width"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-018",
+    "category": "unicode",
+    "description": "Deduplicated repeated class tags",
+    "input": {
+      "text": "​​‍"
+    },
+    "expect": {
+      "escaped": "[U+200B][U+200B][U+200D]",
+      "normalized": [
+        "zero-width"
+      ],
+      "warning": "W_INVISIBLE_UNICODE"
+    }
+  },
+  {
+    "id": "unicode-019",
+    "category": "unicode",
+    "description": "NFC Latin-1 e+acute",
+    "input": {
+      "op": "nfc",
+      "text": "café"
+    },
+    "expect": {
+      "nfc": "café"
+    }
+  },
+  {
+    "id": "unicode-020",
+    "category": "unicode",
+    "description": "NFC Latin-1 a+ring and n+tilde",
+    "input": {
+      "op": "nfc",
+      "text": "år ñ"
+    },
+    "expect": {
+      "nfc": "år ñ"
+    }
+  },
+  {
+    "id": "unicode-021",
+    "category": "unicode",
+    "description": "NFC Latin-1 c+cedilla",
+    "input": {
+      "op": "nfc",
+      "text": "façade"
+    },
+    "expect": {
+      "nfc": "façade"
+    }
+  },
+  {
+    "id": "unicode-022",
+    "category": "unicode",
+    "description": "NFC Latin Extended-A S+caron and z+dot",
+    "input": {
+      "op": "nfc",
+      "text": "Š ż"
+    },
+    "expect": {
+      "nfc": "Š ż"
+    }
+  },
+  {
+    "id": "unicode-023",
+    "category": "unicode",
+    "description": "NFC Hangul Jamo L+V+T syllable",
+    "input": {
+      "op": "nfc",
+      "text": "한글"
+    },
+    "expect": {
+      "nfc": "한글"
+    }
+  },
+  {
+    "id": "unicode-024",
+    "category": "unicode",
+    "description": "NFC Hangul Jamo L+V syllable",
+    "input": {
+      "op": "nfc",
+      "text": "가나"
+    },
+    "expect": {
+      "nfc": "가나"
+    }
+  },
+  {
+    "id": "unicode-025",
+    "category": "unicode",
+    "description": "NFC Japanese Hiragana dakuten and handakuten",
+    "input": {
+      "op": "nfc",
+      "text": "が ぱ"
+    },
+    "expect": {
+      "nfc": "が ぱ"
+    }
+  },
+  {
+    "id": "unicode-026",
+    "category": "unicode",
+    "description": "NFC Japanese Katakana dakuten and handakuten",
+    "input": {
+      "op": "nfc",
+      "text": "ガ パ"
+    },
+    "expect": {
+      "nfc": "ガ パ"
+    }
+  }
+]

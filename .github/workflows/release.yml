@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+      release_seq:
+        description: "Monotonic release sequence integer (> previous release_seq)"
+        required: true
+        type: string
+      base_url:
+        description: "Public HTTPS base URL where release artifacts will be hosted"
+        required: false
+        default: "https://bio.sula.page/releases/latest"
+        type: string
+      channel:
+        description: "Release channel"
+        required: false
+        default: "stable"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Repro-Verify, Sign & Publish (10 Platforms)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: "go.mod"
+
+      - name: Resolve version and monotonic release_seq
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_SEQ: ${{ github.event.inputs.release_seq }}
+          INPUT_BASE_URL: ${{ github.event.inputs.base_url }}
+          INPUT_CHANNEL: ${{ github.event.inputs.channel }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          VERSION="${TAG#v}"
+          SEQ="$INPUT_RELEASE_SEQ"
+          if [ -z "$SEQ" ]; then
+            SEQ=$(git tag -l 'v*' | wc -l | tr -d '[:space:]')
+            if [ "$SEQ" -le 0 ]; then SEQ=1; fi
+          fi
+          BASE_URL="${INPUT_BASE_URL:-https://bio.sula.page/releases/latest}"
+          CHANNEL="${INPUT_CHANNEL:-stable}"
+          case "$TAG$VERSION$SEQ$BASE_URL$CHANNEL" in
+            *$'\n'*|*$'\r'*)
+              echo "ERROR: newline forbidden in release metadata inputs" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_seq=$SEQ" >> "$GITHUB_OUTPUT"
+          echo "base_url=$BASE_URL" >> "$GITHUB_OUTPUT"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests, golden vectors, and Python Reader-L1 verifier
+        run: |
+          go test -count=1 -race ./...
+          make vectors
+
+      - name: Build all 10 platforms twice and assert byte-identical reproducibility
+        env:
+          META_VERSION: ${{ steps.meta.outputs.version }}
+          META_RELEASE_SEQ: ${{ steps.meta.outputs.release_seq }}
+        run: |
+          mkdir -p dist dist-check
+          LDFLAGS="-s -w -X main.version=${META_VERSION} -X main.releaseSeq=${META_RELEASE_SEQ}"
+          for plat in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 linux/riscv64 windows/amd64 windows/arm64 freebsd/amd64 openbsd/amd64 netbsd/amd64; do
+            os="${plat%/*}"
+            arch="${plat#*/}"
+            ext=""
+            if [ "$os" = "windows" ]; then ext=".exe"; fi
+            out1="dist/sula-bio-${os}-${arch}${ext}"
+            out2="dist-check/sula-bio-${os}-${arch}${ext}"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -a -trimpath -buildvcs=true -ldflags="$LDFLAGS" -o "$out1" ./cmd/sula-bio
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -a -trimpath -buildvcs=true -ldflags="$LDFLAGS" -o "$out2" ./cmd/sula-bio
+            h1=$(sha256sum "$out1" | awk '{print $1}')
+            h2=$(sha256sum "$out2" | awk '{print $1}')
+            if [ "$h1" != "$h2" ]; then
+              echo "ERROR: non-reproducible build for ${os}/${arch}: $h1 != $h2" >&2
+              exit 1
+            fi
+          done
+          rm -rf dist-check
+          (cd dist && sha256sum sula-bio-* > SHA256SUMS)
+
+      - name: Generate embedded Go buildinfo SBOM
+        run: |
+          : > dist/SBOM.txt
+          for f in dist/sula-bio-*; do
+            echo "=== $f ===" >> dist/SBOM.txt
+            go version -m "$f" >> dist/SBOM.txt
+          done
+          if grep -E '^[[:space:]]+dep[[:space:]]+' dist/SBOM.txt; then
+            echo "ERROR: third-party dependency detected in release SBOM" >&2
+            exit 1
+          fi
+
+      - name: Generate and SSHSIG-sign sula-bio/release@1 manifest
+        env:
+          RELEASE_SSH_KEY: ${{ secrets.SULA_BIO_RELEASE_SSH_KEY }}
+          RELEASE_SSH_PUB: ${{ secrets.SULA_BIO_RELEASE_SSH_PUB }}
+          META_VERSION: ${{ steps.meta.outputs.version }}
+          META_TAG: ${{ steps.meta.outputs.tag }}
+          META_RELEASE_SEQ: ${{ steps.meta.outputs.release_seq }}
+          META_CHANNEL: ${{ steps.meta.outputs.channel }}
+          META_BASE_URL: ${{ steps.meta.outputs.base_url }}
+        run: |
+          ./dist/sula-bio-linux-amd64 release-manifest \
+            --dist dist \
+            --version "$META_VERSION" \
+            --tag "$META_TAG" \
+            --release-seq "$META_RELEASE_SEQ" \
+            --channel "$META_CHANNEL" \
+            --base-url "$META_BASE_URL" \
+            --out dist/latest.json
+
+          if [ -n "$RELEASE_SSH_KEY" ]; then
+            TMPKEY=$(mktemp -d)
+            trap 'rm -rf "$TMPKEY"' EXIT
+            printf '%s\n' "$RELEASE_SSH_KEY" > "$TMPKEY/release_ed25519"
+            chmod 0600 "$TMPKEY/release_ed25519"
+            if [ -n "$RELEASE_SSH_PUB" ]; then
+              printf '%s\n' "$RELEASE_SSH_PUB" > "$TMPKEY/release_ed25519.pub"
+            else
+              ssh-keygen -y -f "$TMPKEY/release_ed25519" > "$TMPKEY/release_ed25519.pub"
+            fi
+            python3 - dist/latest.json "$TMPKEY/release_ed25519" "$TMPKEY/release_ed25519.pub" <<'PY'
+          import base64, hashlib, json, struct, subprocess, sys
+          mpath, keypath, pubpath = sys.argv[1:4]
+          with open(mpath, "r", encoding="utf-8") as f:
+              m = json.load(f)
+          pub_line = open(pubpath, "r", encoding="utf-8").read().strip()
+          pk_parts = pub_line.split()
+          pk_blob = base64.b64decode(pk_parts[1])
+          fp = "SHA256:" + base64.b64encode(hashlib.sha256(pk_blob).digest()).decode("ascii").rstrip("=")
+          m["signer"] = fp
+          env = {k: v for k, v in m.items() if k not in ("sig", "signer")}
+          jcs = json.dumps(env, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+          dom = b"sula-bio/release@1"
+          framed = struct.pack(">Q", len(dom)) + dom + struct.pack(">Q", len(jcs)) + jcs
+          digest = ("sha256:" + hashlib.sha256(framed).hexdigest()).encode("ascii")
+          res = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", keypath, "-n", "sula-bio-release@1"], input=digest, capture_output=True, check=True)
+          m["sig"] = res.stdout.decode("utf-8")
+          with open(mpath, "w", encoding="utf-8") as f:
+              json.dump(m, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          with open(mpath + ".sig", "wb") as f:
+              f.write(res.stdout)
+          # Self-verify with ssh-keygen -Y verify before publishing.
+          allowed = keypath + ".allowed"
+          with open(allowed, "w", encoding="utf-8") as f:
+              f.write(f"release-root@sula-bio.org {pk_parts[0]} {pk_parts[1]}\n")
+          subprocess.run(["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", "release-root@sula-bio.org", "-n", "sula-bio-release@1", "-s", mpath + ".sig"], input=digest, check=True)
+          print(f"Signed and verified dist/latest.json with {fp}")
+          PY
+          else
+            echo "NOTE: SULA_BIO_RELEASE_SSH_KEY secret not configured; dist/latest.json left unsigned for offline hardware signing."
+          fi
+
+      - name: Copy installer scripts into dist/
+        run: |
+          cp scripts/install.sh dist/install.sh
+          cp scripts/install.ps1 dist/install.ps1
+          chmod 0755 dist/install.sh
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          META_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          gh release create "$META_TAG" \
+            --title "Sula Bio $META_TAG" \
+            --generate-notes \
+            dist/sula-bio-* \
+            dist/SHA256SUMS \
+            dist/SBOM.txt \
+            dist/latest.json \
+            dist/install.sh \
+            dist/install.ps1
