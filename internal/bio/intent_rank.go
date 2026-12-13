@@ -364,9 +364,34 @@ func ScoreEntriesWithPlanAt(
 
 func prepScoredEntries(cands []EntryV4) []scoredEntryDoc {
 	prepped := make([]scoredEntryDoc, len(cands))
+	var misses []int
+	scoredEntryMemMu.RLock()
 	for i, e := range cands {
-		prepped[i] = prepScoredEntry(e)
+		if e.Seal != "" {
+			if cached, ok := scoredEntryMem[e.Seal]; ok {
+				prepped[i] = cached
+				continue
+			}
+		}
+		misses = append(misses, i)
 	}
+	scoredEntryMemMu.RUnlock()
+	if len(misses) == 0 {
+		return prepped
+	}
+	for _, i := range misses {
+		prepped[i] = prepScoredEntry(cands[i])
+	}
+	scoredEntryMemMu.Lock()
+	if len(scoredEntryMem)+len(misses) > 4096 {
+		clear(scoredEntryMem)
+	}
+	for _, i := range misses {
+		if cands[i].Seal != "" {
+			scoredEntryMem[cands[i].Seal] = prepped[i]
+		}
+	}
+	scoredEntryMemMu.Unlock()
 	return prepped
 }
 

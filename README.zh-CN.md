@@ -43,7 +43,7 @@
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.0.3 -X main.releaseSeq=4" \
+  -ldflags="-s -w -X main.version=1.1.0 -X main.releaseSeq=5" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -84,6 +84,16 @@ sula-bio --entity @here doctor
 ---
 
 ## 核心能力总览
+
+### 写时量化，读时算术（`v1.1.0` 四大高维坐标：`Slot · Shape · Crystal · Tension`）
+
+在不引入任何本地向量模型、外部数据库、后台守护进程或内置 LLM API Key 的前提下，`v1.1.0` 在 100% 兼容 Standard 1.0（`FORMAT read=1 write=1`、`bio.json` 字节不可变、`sbverify.py <= 300` 行）之上落地四组确定性高维坐标：
+
+- **只追加附注 `amend` 与回声-纠正协议（`sula-bio amend`、`bio_record.amend`）**：以不可变 `kind: "amend"` 记录补全或修正槽键、别名、`Shape@1` 形码、折叠裁决与张力裁决，绝不篡改原条目字节（`human > agent` 优先级；不同代理冲突生成注释争议）；读工具单次最多附 1 行 `<= 30 Tokens` 高 EVI `↳` 提示（单 MCP 会话内存上限 3 次）。
+- **槽位引力 `Slot Gravity` 与鲜尾挑战者**：内置约 42 组中英属性同义表与等价并查集（`KeyDSU`），采用 Drain 风格声明模板掩码折叠存量无键状态（严格隔离 `staging`/`prod` 等环境与主机修饰词），结合二进制倒排表探测未入账最新聊天更新（`⟂ 挑战者`）并执行反谄媚过期前提镜像核对（`⟂ 账本现行值为 ...`）。
+- **形码 `Shape@1` 跨域结构共振（6 族 × 6 原语 = 36 原语 `uint64` 位图）**：以纯文本 slug（`!primitive` 记入 `Avoid`）刻画跨领域结构模式并支持账本本地 `x-<slug>` 扩展，经 `p < 0.001` 零假设阈值校准后接入 `splat.go` 结构通道，识别词面零重叠的跨时空同形回路（`↻ 同形回路`）与盲点指纹。
+- **矿 → 晶 → 丹勘探、反回音壁与确定性张力探测（`sula-bio distill`、`bio_recall.ore`）**：`harvest --due` 增量提取孤儿指令、`⚠ 访客陷阱` 与未结晶矿脉至 `local/ore.json`，提供 `<= 600 Tokens` 防注入围栏蒸馏包、纯标准库 `quote` 原文子串校验与立法权归人校验；`splat.go` 仅对根会话集合互不相交的多通道授予相干叠加奖励并对二手条目降权 `×0.7`；确定性探测言行背离（`Avoid & Has`）、槽位分裂、休眠铁律与回声膨胀。
+- **老兵直觉画像 `Portrait v2` 与 `Sula-Bench-HD`（`sula-bio bench`）**：`bio_describe` 默认紧凑视图采用子模贪心选择控制在 `<= 750 Tokens` 内并经 `local/portrait.cache` 达 `< 20 ms` 缓存命中，维持 6 个默认 MCP 核心工具（`tools/list <= 4.2 KB`），内置零合作 vs 合作双轨自动化基准套件（`sula-bio bench --score`）。
 
 ### 双平面存储与 `git worktree` 安全
 

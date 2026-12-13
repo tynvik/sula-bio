@@ -16,13 +16,14 @@ type toolSpec struct {
 }
 
 // coreTools is the default lean 6-tool MCP profile (--profile core) designed
-// to keep tools/list schema overhead <= 3.5 KB while covering all daily workflows.
+// to keep tools/list schema overhead <= 4.2 KB (<= 4300 bytes) while exposing
+// all v1.1 capabilities (Portrait v2, Slot Gravity, Shape@1, Ore Distill, Amend).
 var coreTools = []toolSpec{
-	{"bio_describe", false, nil, []string{"entity", "cwd", "mode", "budget_bytes"}, "Entity portrait (live state, recent, core & @host laws)."},
-	{"bio_associate", false, []string{"cues"}, []string{"entity", "cwd", "cues", "layer", "scope", "limit", "include_low_trust"}, "Associate paths, symbols, errors, or topics."},
-	{"bio_recall", false, nil, []string{"entity", "cwd", "id", "query", "topic", "layer", "scope", "include_superseded", "include_sessions", "limit", "cursor", "budget_bytes"}, "Search entries & sessions; entity=\"*\" merges same-tenant."},
+	{"bio_describe", false, nil, []string{"entity", "cwd", "mode", "budget_bytes"}, "Entity Portrait v2 (laws, hot slots, traps, tensions)."},
+	{"bio_associate", false, nil, []string{"entity", "cwd", "cues", "shape", "layer", "scope", "limit", "include_low_trust"}, "Associate cues or Shape@1 slugs."},
+	{"bio_recall", false, nil, []string{"entity", "cwd", "id", "query", "ore", "topic", "layer", "scope", "include_superseded", "include_sessions", "limit", "cursor", "budget_bytes"}, "Search entries/sessions or ore distill packet; entity=\"*\" merges tenant."},
 	{"bio_trace", false, []string{"target"}, []string{"entity", "cwd", "target", "context_turns"}, "Trace entry:<id>, law:<id>, or session:<id>#turn:<n>."},
-	{"bio_record", true, []string{"entity", "idempotency_key", "source_type", "title", "body"}, []string{"entity", "cwd", "kind", "source_type", "topic", "title", "body", "subject_key", "supersedes", "evidence_refs", "temporal_law", "tags", "scope", "idempotency_key"}, "Record durable decision, fact, correction, or ethos."},
+	{"bio_record", true, []string{"entity", "idempotency_key"}, []string{"entity", "cwd", "kind", "source_type", "topic", "title", "body", "subject_key", "supersedes", "evidence_refs", "temporal_law", "tags", "scope", "shape", "valid_from", "quote", "amend", "idempotency_key"}, "Record entry or amend target."},
 	{"bio_laws", false, nil, []string{"entity", "cwd", "scopes"}, "Standing laws and laws_head."},
 }
 
@@ -33,8 +34,8 @@ var fullTools = []toolSpec{
 	{"bio_live", false, nil, []string{"entity", "cwd", "workspace"}, "Live observer sample including transient fields; never writes."},
 	{"bio_laws", false, nil, []string{"entity", "cwd", "workspace", "scopes", "budget_bytes"}, "Standing laws (core always included) and the exact laws_head."},
 	{"bio_world", false, nil, []string{"entity", "cwd", "workspace", "format", "limit", "topic", "subject", "layer", "scope", "model", "role", "budget_bytes", "cursor"}, "Folded current world state of an entity (default format=text; format=json enforces limit<=200)."},
-	{"bio_associate", false, []string{"cues"}, []string{"entity", "cwd", "workspace", "cues", "expand", "layer", "scope", "model", "role", "limit", "budget_bytes", "include_low_trust"}, "Anchor-triggered precision association for file paths, symbols, error codes, or topics (quiet when no strong signal)."},
-	{"bio_recall", false, nil, []string{"entity", "cwd", "workspace", "id", "query", "topic", "kinds", "source_types", "layer", "scope", "model", "role", "since", "until", "axis", "via_laws", "include_superseded", "include_observations", "include_sessions", "session_limit", "limit", "cursor", "budget_bytes"}, "Search the ledger with snapshot cursors and session hints; entity \"*\" merges same-tenant entities."},
+	{"bio_associate", false, nil, []string{"entity", "cwd", "workspace", "cues", "expand", "shape", "layer", "scope", "model", "role", "limit", "budget_bytes", "include_low_trust"}, "Anchor-triggered precision association for file paths, symbols, error codes, topics, or Shape@1 slugs (quiet when no strong signal)."},
+	{"bio_recall", false, nil, []string{"entity", "cwd", "workspace", "id", "query", "ore", "topic", "kinds", "source_types", "layer", "scope", "model", "role", "since", "until", "axis", "via_laws", "include_superseded", "include_observations", "include_sessions", "session_limit", "limit", "cursor", "budget_bytes"}, "Search the ledger with snapshot cursors, session hints, or ore distillation packets; entity \"*\" merges same-tenant entities."},
 	{"bio_session_show", false, nil, []string{"entity", "cwd", "workspace", "session_id", "from_turn", "to_turn", "limit"}, "List sessions or read turns from a session log."},
 	{"bio_session_search", false, []string{"query"}, []string{"entity", "cwd", "workspace", "query", "session_id", "role", "actor_role", "model", "scope", "topic", "since", "until", "limit", "context_turns"}, "Search session transcripts with bilingual precision ranking and bounded context windows; entity \"*\" searches same-tenant entities."},
 	{"bio_trace", false, []string{"target"}, []string{"entity", "cwd", "workspace", "target", "context_turns", "suggest_sessions"}, "Trace provenance bidirectionally between entries, session turns, and standing laws."},
@@ -43,7 +44,7 @@ var fullTools = []toolSpec{
 	{"bio_proposals", false, []string{"op"}, []string{"entity", "cwd", "workspace", "op", "id", "status", "why", "limit"}, "List, show, accept or reject guard proposals."},
 	{"bio_observe", true, []string{"entity"}, []string{"entity", "cwd", "workspace", "apply", "flush_volatile", "idempotency_key"}, "Preview or commit observed changes."},
 	{"bio_archaeology", true, []string{"entity"}, []string{"entity", "cwd", "workspace", "apply", "max"}, "Preview or commit bounded history traces."},
-	{"bio_record", true, []string{"entity", "idempotency_key", "source_type", "title", "body"}, []string{"entity", "cwd", "workspace", "kind", "source_type", "topic", "title", "body", "tags", "concepts", "event_time", "event_time_precision", "event_time_end", "event_time_basis", "subject_key", "supersedes", "additional_parents", "evidence_refs", "conflicts_with", "annotates", "resolves", "actor", "relayed_by", "confidence", "temporal_law", "review_at", "actor_role", "model", "harness", "machine", "voice", "scope", "signer", "sig", "idempotency_key"}, "Record told:agent or inferred knowledge with channel-stamped provenance and model/role lineage."},
+	{"bio_record", true, []string{"entity", "idempotency_key"}, []string{"entity", "cwd", "workspace", "kind", "source_type", "topic", "title", "body", "tags", "concepts", "event_time", "event_time_precision", "event_time_end", "event_time_basis", "subject_key", "supersedes", "additional_parents", "evidence_refs", "conflicts_with", "annotates", "resolves", "actor", "relayed_by", "confidence", "temporal_law", "review_at", "actor_role", "model", "harness", "machine", "voice", "scope", "shape", "valid_from", "quote", "amend", "signer", "sig", "idempotency_key"}, "Record told:agent or inferred knowledge (or append-only amend) with channel-stamped provenance and Shape@1/Slot Gravity."},
 	{"bio_session_append", true, []string{"entity", "session_id", "role", "content", "idempotency_key"}, []string{"entity", "cwd", "workspace", "session_id", "role", "content", "idempotency_key", "timestamp", "actor", "agent", "actor_role", "model", "harness", "machine", "voice", "scope", "title", "topic", "tags", "summary", "evidence_refs"}, "Append one redacted, hash-chained turn to an entity session log with an idempotency key."},
 	{"bio_checkpoint", true, []string{"entity", "session_id", "summary", "idempotency_key"}, []string{"entity", "cwd", "workspace", "session_id", "summary", "content", "role", "idempotency_key", "timestamp", "topic", "tags", "evidence_refs", "completeness", "actor_role", "model", "harness", "scope"}, "Write an explicit structured checkpoint summary/turn into an entity session log (Tier D capture)."},
 	{"bio_signal_ingest", true, []string{"entity", "signals"}, []string{"entity", "cwd", "workspace", "signals"}, "Ingest 1..100 typed external signals idempotently by (source, seq)."},
@@ -105,8 +106,8 @@ var (
 	enumWorldFormat  = []string{"text", "json"}
 	enumAllSources   = []string{"observed", "signal", "imported", "told:human", "told:agent", "inferred", "unspecified"}
 	enumConfidence   = []string{"reported", "likely", "speculative"}
-	enumAllKinds     = []string{"fact", "observation", "event", "decision", "boundary", "incident", "correction", "annotation", "resolution", "ethos", "impression", "reflection", "question"}
-	enumRecordKinds  = []string{"fact", "event", "decision", "boundary", "incident", "correction", "annotation", "resolution", "ethos", "impression", "reflection", "question"}
+	enumAllKinds     = []string{"fact", "observation", "event", "decision", "boundary", "incident", "correction", "annotation", "resolution", "ethos", "impression", "reflection", "question", "amend"}
+	enumRecordKinds  = []string{"fact", "event", "decision", "boundary", "incident", "correction", "annotation", "resolution", "ethos", "impression", "reflection", "question", "amend"}
 	enumPrecision    = []string{"exact", "second", "minute", "hour", "day", "month", "year", "range", "unknown"}
 	enumEventBasis   = []string{"exact", "date", "approximate", "told", "unknown", "git-committer-date", "git-tagger-date", "file-mtime", "file-birthtime", "signal-observed-at"}
 )
@@ -114,8 +115,9 @@ var (
 const (
 	descEntity         = "@here, @host, @root:<n>, @id:<eid>, alias, or dir path"
 	descEntityWildcard = "@here, @host, @root:<n>, @id:<eid>, alias, dir path, or *"
-	descEntityCore     = "@here, @host, or dir path (read-only)"
-	descEntityCoreWild = "@here, @host, dir path, or *"
+	descShapeCompact   = "Shape@1 (!x=avoid): single-point,shared-mutable,hidden-coupling,boundary-erosion,indirection-tax,copy-divergence,ordering-race,feedback-lag,slow-accumulation,staleness,irreversible-step,scale-threshold,hidden-assumption,silent-default,proxy-metric,unobserved-state,name-reality-gap,false-confirmation,ownership-gap,misaligned-incentive,asymmetric-goodwill,premise-manipulation,sunk-cost-lock,overcommitment,partial-migration,version-skew,fix-displaces,environment-drift,workaround-ossified,deferred-cost,cascade,oscillation,lock-in,runaway-loop,slack-removal,echo-amplification"
+	descEntityCore     = "@here,@host,or dir(ro)"
+	descEntityCoreWild = "@here,@host,dir,or *"
 	descRFC3339        = "RFC 3339 UTC timestamp (e.g. 2026-12-09T00:00:00Z); bare YYYY-MM-DD rejected"
 	descScope          = "self | ops | project:<slug>"
 	descLawScope       = "core or topic slug (default core)"
@@ -136,7 +138,7 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 			if spec.Name == "guard_answer" {
 				kind = "integer"
 			}
-		case "tags", "concepts", "expand", "parents", "evidence_refs", "scopes", "kinds", "source_types", "signals", "additional_parents", "conflicts_with", "resolves", "source_refs", "cues":
+		case "tags", "concepts", "expand", "parents", "evidence_refs", "scopes", "kinds", "source_types", "signals", "additional_parents", "conflicts_with", "resolves", "source_refs", "cues", "shape":
 			kind = "array"
 		case "via_laws", "include_superseded", "include_observations", "include_sessions", "include_low_trust", "suggest_sessions", "apply", "flush_volatile", "claims_human_origin":
 			kind = "boolean"
@@ -147,6 +149,13 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 		}
 		if field == "signals" {
 			shape["items"] = map[string]any{"type": "object"}
+		}
+		if field == "amend" {
+			delete(shape, "type")
+			shape["oneOf"] = []any{
+				map[string]any{"type": "object"},
+				map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+			}
 		}
 		if kind == "integer" && len(field) <= 5 && spec.Name == "guard_answer" {
 			shape["minimum"], shape["maximum"] = 0, 8
@@ -304,6 +313,18 @@ func applyCoreFieldSchema(toolName, field string, shape map[string]any) {
 		if toolName == "bio_trace" {
 			shape["description"] = "entry:<id>, law:<id>, or session:<id>#turn:<n>"
 		}
+	case "shape":
+		if toolName == "bio_record" {
+			shape["description"] = descShapeCompact
+		} else {
+			shape["description"] = "Shape@1 slugs"
+		}
+	case "amend":
+		shape["description"] = "{target,key?,alias?,shape?,fold?,verdict?}"
+	case "ore":
+		shape["description"] = "top|<id> distill packet"
+	case "quote":
+		shape["description"] = "Verbatim turn substring"
 	}
 }
 

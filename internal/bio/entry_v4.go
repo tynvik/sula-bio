@@ -71,6 +71,17 @@ type EntryV4 struct {
 	Provenance        string         `json:"provenance,omitempty"`
 	Confidence        string         `json:"confidence,omitempty"`
 	SubjectKey        string         `json:"subject_key,omitempty"`
+	KeyBy             string         `json:"key_by,omitempty"`
+	KeyGiven          string         `json:"key_given,omitempty"`
+	ValidFrom         string         `json:"valid_from,omitempty"`
+	Shape             []string       `json:"shape,omitempty"`
+	Quote             string         `json:"quote,omitempty"`
+	AmendTarget       string         `json:"target,omitempty"`
+	AmendKey          string         `json:"key,omitempty"`
+	AmendAlias        []string       `json:"alias,omitempty"`
+	AmendFold         string         `json:"fold,omitempty"`
+	AmendVerdict      string         `json:"verdict,omitempty"`
+	AmendAt           string         `json:"at,omitempty"`
 	Supersedes        string         `json:"supersedes,omitempty"`
 	AdditionalParents []string       `json:"additional_parents,omitempty"`
 	ConflictsWith     []string       `json:"conflicts_with,omitempty"`
@@ -490,8 +501,18 @@ func ParseEntryV4(raw []byte, opts VerifyEntryV4Options) (EntryV4, error) {
 		SourceType:    stringField(env, "source_type"),
 		Provenance:    provStr,
 		Confidence:    stringField(env, "confidence"),
-		SubjectKey:    stringField(env, "subject_key"),
-		Supersedes:    stringField(env, "supersedes"),
+		SubjectKey:        stringField(env, "subject_key"),
+		KeyBy:             stringField(env, "key_by"),
+		KeyGiven:          stringField(env, "key_given"),
+		ValidFrom:         stringField(env, "valid_from"),
+		Shape:             stringSliceField(env, "shape"),
+		AmendTarget:       stringField(env, "target"),
+		AmendKey:          stringField(env, "key"),
+		AmendAlias:        stringSliceField(env, "alias"),
+		AmendFold:         stringField(env, "fold"),
+		AmendVerdict:      stringField(env, "verdict"),
+		AmendAt:           stringField(env, "at"),
+		Supersedes:        stringField(env, "supersedes"),
 		AdditionalParents: stringSliceField(env, "additional_parents"),
 		ConflictsWith: stringSliceField(env, "conflicts_with"),
 		Annotates:     stringField(env, "annotates"),
@@ -544,6 +565,10 @@ func ParseEntryV4(raw []byte, opts VerifyEntryV4Options) (EntryV4, error) {
 		rec.Concepts = stringSliceField(cm, "concepts")
 		rec.Anchors = stringSliceField(cm, "anchors")
 		rec.Quotes = stringSliceField(cm, "quotes")
+		rec.Quote = stringField(cm, "quote")
+		if rec.Quote != "" && !slices.Contains(rec.Quotes, rec.Quote) {
+			rec.Quotes = append(rec.Quotes, rec.Quote)
+		}
 		if len(rec.Tags) == 0 {
 			rec.Tags = stringSliceField(cm, "tags")
 		}
@@ -585,6 +610,15 @@ func detectInvisibleInEntry(rec EntryV4) []string {
 		scan(s)
 	}
 	for _, s := range rec.Quotes {
+		scan(s)
+	}
+	scan(rec.Quote)
+	scan(rec.KeyGiven)
+	scan(rec.AmendKey)
+	for _, s := range rec.Shape {
+		scan(s)
+	}
+	for _, s := range rec.AmendAlias {
 		scan(s)
 	}
 	if len(allTags) == 0 {
@@ -1105,6 +1139,17 @@ type BuildEntryV4Input struct {
 	Provenance        string
 	Confidence        string
 	SubjectKey        string
+	KeyBy             string
+	KeyGiven          string
+	ValidFrom         string
+	Shape             []string
+	Quote             string
+	AmendTarget       string
+	AmendKey          string
+	AmendAlias        []string
+	AmendFold         string
+	AmendVerdict      string
+	AmendAt           string
 	Supersedes        string
 	AdditionalParents []string
 	ConflictsWith     []string
@@ -1219,6 +1264,9 @@ func BuildEntryV4(in BuildEntryV4Input) (EntryV4, []byte, error) {
 			quotes = append(quotes, cq)
 		}
 	}
+	quote := strings.TrimSpace(normStr(in.Quote))
+	shapeList := normSlice(in.Shape)
+	amendAlias := normSlice(in.AmendAlias)
 	evRefs := normSlice(in.EvidenceRefs)
 	addParents := normSlice(in.AdditionalParents)
 	conflicts := normSlice(in.ConflictsWith)
@@ -1240,6 +1288,9 @@ func BuildEntryV4(in BuildEntryV4Input) (EntryV4, []byte, error) {
 	}
 	if len(quotes) > 0 {
 		cm["quotes"] = toAnySlice(quotes)
+	}
+	if quote != "" {
+		cm["quote"] = quote
 	}
 	cObj := make(map[string]any, len(cm)+1)
 	for k, v := range cm {
@@ -1319,6 +1370,36 @@ func BuildEntryV4(in BuildEntryV4Input) (EntryV4, []byte, error) {
 	}
 	if in.SubjectKey != "" {
 		env["subject_key"] = in.SubjectKey
+	}
+	if in.KeyBy != "" {
+		env["key_by"] = in.KeyBy
+	}
+	if in.KeyGiven != "" {
+		env["key_given"] = normStr(in.KeyGiven)
+	}
+	if in.ValidFrom != "" {
+		env["valid_from"] = in.ValidFrom
+	}
+	if len(shapeList) > 0 {
+		env["shape"] = toAnySlice(shapeList)
+	}
+	if in.AmendTarget != "" {
+		env["target"] = in.AmendTarget
+	}
+	if in.AmendKey != "" {
+		env["key"] = normStr(in.AmendKey)
+	}
+	if len(amendAlias) > 0 {
+		env["alias"] = toAnySlice(amendAlias)
+	}
+	if in.AmendFold != "" {
+		env["fold"] = in.AmendFold
+	}
+	if in.AmendVerdict != "" {
+		env["verdict"] = in.AmendVerdict
+	}
+	if in.AmendAt != "" {
+		env["at"] = in.AmendAt
 	}
 	if in.Supersedes != "" {
 		env["supersedes"] = in.Supersedes

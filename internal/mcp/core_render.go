@@ -73,17 +73,62 @@ func (w *spotlightMarkdownWriter) String() string {
 	return w.b.String()
 }
 
+// renderPortraitV2Spotlighted renders a PortraitV2 with per-item CSPRNG Spotlighting
+// (consecutive untrusted lines merged into one outer envelope, trusted human/law lines bare).
+func renderPortraitV2Spotlighted(nonce, entityID, roleKind string, pv bio.PortraitV2, hitchhike string) string {
+	w := newSpotlightMarkdownWriter(nonce)
+	w.writeTrusted(pv.Header)
+	curSec := ""
+	for _, ln := range pv.Lines {
+		if ln.Section != "" && ln.Section != "☰" && ln.Section != "→ 轨迹" && ln.Section != "? 未决" && ln.Section != curSec {
+			w.writeTrusted(ln.Section)
+			curSec = ln.Section
+		}
+		if ln.Trusted && roleKind != "peer" {
+			w.writeTrusted(ln.Text)
+		} else {
+			prov := ln.Provenance
+			if prov == "" {
+				prov = "told:agent"
+			}
+			if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+				prov = "peer:" + prov
+			}
+			w.writeUntrusted(prov, entityID, ln.Text)
+		}
+	}
+	if pv.HostSection != "" {
+		w.writeTrusted(pv.HostSection)
+	}
+	if hitchhike != "" {
+		w.writeTrusted(hitchhike)
+	}
+	return w.String()
+}
+
 // renderCoreAssociate renders a single lean Markdown association payload with
 // merged consecutive same-provenance Spotlighting envelopes (zero JSON+text duplication).
-func renderCoreAssociate(nonce, entityID, roleKind string, res bio.AssociateResult) string {
+func renderCoreAssociate(nonce, entityID, roleKind string, res bio.AssociateResult, hitchhike string) string {
 	if res.Quiet || len(res.Items) == 0 {
-		if len(res.VocabHint) > 0 {
-			return "quiet: true\nvocab: " + strings.Join(res.VocabHint, ", ") + "\n"
+		if len(res.SlotCards) == 0 && len(res.PremiseMirrors) == 0 {
+			if len(res.VocabHint) > 0 {
+				return "quiet: true\nvocab: " + strings.Join(res.VocabHint, ", ") + "\n"
+			}
+			return "quiet: true\n"
 		}
-		return "quiet: true\n"
 	}
 	w := newSpotlightMarkdownWriter(nonce)
-	w.writeTrusted(fmt.Sprintf("# Associations (%d/%d)", len(res.Items), res.TotalMatched))
+	for _, card := range res.SlotCards {
+		w.writeTrusted(card)
+	}
+	if len(res.SlotCards) == 0 {
+		for _, pm := range res.PremiseMirrors {
+			w.writeTrusted(pm)
+		}
+	}
+	if len(res.Items) > 0 {
+		w.writeTrusted(fmt.Sprintf("# Associations (%d/%d)", len(res.Items), res.TotalMatched))
+	}
 	for _, it := range res.Items {
 		prov := it.Provenance
 		if it.Kind == "session" {
@@ -121,17 +166,34 @@ func renderCoreAssociate(nonce, entityID, roleKind string, res bio.AssociateResu
 			w.writeTrusted(item.String())
 		}
 	}
+	if res.MirrorLine != "" {
+		w.writeTrusted(res.MirrorLine)
+	}
+	if hitchhike != "" {
+		w.writeTrusted(hitchhike)
+	}
 	return w.String()
 }
 
 // renderCoreRecall renders a single lean Markdown recall payload with merged
 // consecutive same-provenance Spotlighting envelopes and post-Spotlighting budget control.
-func renderCoreRecall(nonce, defaultEntityID, roleKind string, page bio.RecallPage, filter bio.RecallOptions, origSeals []string, budget int) string {
+func renderCoreRecall(nonce, defaultEntityID, roleKind string, page bio.RecallPage, filter bio.RecallOptions, origSeals []string, budget int, hitchhike string) string {
+	if page.Distill != nil {
+		return WrapSpotlighting(nonce, "sessions/", defaultEntityID, page.Distill.Text) + "\n"
+	}
 	if budget <= 0 {
 		budget = DefaultMCPCoreRecallBudgetBytes
 	}
 	renderSlice := func(entries []bio.RecallHit, hints []bio.SessionHint, hits []bio.SessionSearchHit, cursor string) string {
 		w := newSpotlightMarkdownWriter(nonce)
+		for _, card := range page.SlotCards {
+			w.writeTrusted(card)
+		}
+		if len(page.SlotCards) == 0 {
+			for _, pm := range page.PremiseMirrors {
+				w.writeTrusted(pm)
+			}
+		}
 		var hdr strings.Builder
 		fmt.Fprintf(&hdr, "# Recall (%d)", len(entries))
 		if page.LedgerHead != "" {
@@ -243,6 +305,9 @@ func renderCoreRecall(nonce, defaultEntityID, roleKind string, page bio.RecallPa
 				}
 				w.writeUntrusted(sessProv, eid, fmt.Sprintf("- %s %s", ref, strings.ReplaceAll(sh.Snippet, "\n", " ")))
 			}
+		}
+		if hitchhike != "" {
+			w.writeTrusted(hitchhike)
 		}
 		return w.String()
 	}

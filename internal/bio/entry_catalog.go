@@ -25,7 +25,7 @@ const (
 	maxEntryCatalogBytes = 128 << 20
 )
 
-var entryCatalogMagic = [8]byte{'S', 'B', 'E', 'C', '0', '1', 0x00, 0x01}
+var entryCatalogMagic = [8]byte{'S', 'B', 'E', 'C', '0', '1', 0x00, 0x02}
 
 type catalogEntryRecord struct {
 	FileSize  int64
@@ -482,6 +482,15 @@ func loadEntryCatalogBinary(srcPath, expectedEID, expectedGovDigest string) (ent
 	if srcPath == "" {
 		return cat, false
 	}
+	if ff, ok := statFileFinger(srcPath); ok {
+		entryCatMemMu.RLock()
+		if hit, exists := entryCatMem[srcPath]; exists && hit.ff == ff && hit.entityID == expectedEID && hit.govDigest == expectedGovDigest {
+			res := hit.cat
+			entryCatMemMu.RUnlock()
+			return res, true
+		}
+		entryCatMemMu.RUnlock()
+	}
 	dirRoot, err := store.OpenDirPinned(filepath.Dir(srcPath))
 	if err != nil {
 		return cat, false
@@ -556,6 +565,19 @@ func loadEntryCatalogBinary(srcPath, expectedEID, expectedGovDigest string) (ent
 	}
 	if r.Len() != 0 {
 		return entryCatalog{}, false
+	}
+	if ff, ok := statFileFinger(srcPath); ok {
+		entryCatMemMu.Lock()
+		if len(entryCatMem) >= 4 {
+			clear(entryCatMem)
+		}
+		entryCatMem[srcPath] = struct {
+			ff        fileFinger
+			entityID  string
+			govDigest string
+			cat       entryCatalog
+		}{ff: ff, entityID: expectedEID, govDigest: expectedGovDigest, cat: cat}
+		entryCatMemMu.Unlock()
 	}
 	return cat, true
 }
@@ -633,6 +655,17 @@ func writeBinEntryV4(w *bytes.Buffer, e *EntryV4) {
 	writeBinStr(w, e.Provenance)
 	writeBinStr(w, e.Confidence)
 	writeBinStr(w, e.SubjectKey)
+	writeBinStr(w, e.KeyBy)
+	writeBinStr(w, e.KeyGiven)
+	writeBinStr(w, e.ValidFrom)
+	writeBinStrSlice(w, e.Shape)
+	writeBinStr(w, e.Quote)
+	writeBinStr(w, e.AmendTarget)
+	writeBinStr(w, e.AmendKey)
+	writeBinStrSlice(w, e.AmendAlias)
+	writeBinStr(w, e.AmendFold)
+	writeBinStr(w, e.AmendVerdict)
+	writeBinStr(w, e.AmendAt)
 	writeBinStr(w, e.Supersedes)
 	writeBinStrSlice(w, e.AdditionalParents)
 	writeBinStrSlice(w, e.ConflictsWith)
@@ -744,6 +777,39 @@ func readBinEntryV4(r *bytes.Reader) (EntryV4, error) {
 		return e, err
 	}
 	if e.SubjectKey, err = readBinStr(r); err != nil {
+		return e, err
+	}
+	if e.KeyBy, err = readBinStr(r); err != nil {
+		return e, err
+	}
+	if e.KeyGiven, err = readBinStr(r); err != nil {
+		return e, err
+	}
+	if e.ValidFrom, err = readBinStr(r); err != nil {
+		return e, err
+	}
+	if e.Shape, err = readBinStrSlice(r); err != nil {
+		return e, err
+	}
+	if e.Quote, err = readBinStr(r); err != nil {
+		return e, err
+	}
+	if e.AmendTarget, err = readBinStr(r); err != nil {
+		return e, err
+	}
+	if e.AmendKey, err = readBinStr(r); err != nil {
+		return e, err
+	}
+	if e.AmendAlias, err = readBinStrSlice(r); err != nil {
+		return e, err
+	}
+	if e.AmendFold, err = readBinStr(r); err != nil {
+		return e, err
+	}
+	if e.AmendVerdict, err = readBinStr(r); err != nil {
+		return e, err
+	}
+	if e.AmendAt, err = readBinStr(r); err != nil {
 		return e, err
 	}
 	if e.Supersedes, err = readBinStr(r); err != nil {

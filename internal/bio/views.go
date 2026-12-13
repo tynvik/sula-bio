@@ -34,6 +34,7 @@ type RecallOptions struct {
 	Limit               int      `json:"limit,omitempty"`
 	Cursor              string   `json:"cursor,omitempty"`
 	Budget              int      `json:"budget_bytes,omitempty"`
+	Ore                 string   `json:"ore,omitempty"` // v1.1 "top" | "<ore-id>" distillation packet
 }
 
 type RecallHit struct {
@@ -58,6 +59,10 @@ type RecallPage struct {
 	SessionHitsCount int                `json:"session_hits_count,omitempty"`
 	SessionHints     []SessionHint      `json:"session_hints,omitempty"`
 	SessionHits      []SessionSearchHit `json:"session_hits,omitempty"`
+	Distill          *DistillPacket     `json:"distill,omitempty"`
+	SlotCards        []string           `json:"slot_cards,omitempty"`
+	PremiseMirrors   []string           `json:"premise_mirrors,omitempty"`
+	Hitchhike        string             `json:"hitchhike,omitempty"`
 	AsOf             string             `json:"-"`
 	WallNow          string             `json:"-"`
 }
@@ -293,6 +298,13 @@ func (s *Service) RecallV3(h *store.Home, cfg ConfigV3, query RecallOptions) (Re
 }
 
 func (s *Service) RecallV3Cached(h *store.Home, cfg ConfigV3, query RecallOptions, allowWriteCache bool) (RecallPage, error) {
+	if strings.TrimSpace(query.Ore) != "" {
+		pkt, err := s.BuildDistillPacket(h, cfg, query.Ore, allowWriteCache)
+		if err != nil {
+			return RecallPage{}, err
+		}
+		return RecallPage{Entries: []RecallHit{}, Distill: &pkt}, nil
+	}
 	entries, err := LoadEntriesCataloged(h, cfg, allowWriteCache)
 	if err != nil {
 		return RecallPage{}, err
@@ -395,10 +407,22 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 	entries = fold.Canonical
 	superseded := fold.SupersededSet
 	aliases := ExtractTrustedConceptAliases(fold)
+	slotIdx, _, _ := LoadOrBuildQuantizeCaches(h, cfg, entries, aliases, allowWriteCache)
 	plan := BuildQueryPlan(query.Query, aliases)
 	hasQuery := strings.TrimSpace(query.Query) != ""
 	if hasQuery && plan.EmptyAfterStrip {
 		return page, nil
+	}
+	if hasQuery && slotIdx != nil && len(slotIdx.Slots) > 0 {
+		resolved := slotIdx.ResolveSlotsForQuery(query.Query, 3)
+		for _, sm := range resolved {
+			if sm.PremiseConflict != "" {
+				page.PremiseMirrors = append(page.PremiseMirrors, sm.PremiseConflict)
+			}
+			if plan.Intent == IntentCurrent {
+				page.SlotCards = append(page.SlotCards, FormatSlotAnswerCard(sm.Slot, sm.PremiseConflict))
+			}
+		}
 	}
 	type lawMatch struct {
 		via   string
@@ -421,6 +445,9 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 	var cands []EntryV3
 	for _, e := range entries {
 		if e.Erased && query.ID == "" {
+			continue
+		}
+		if e.Kind == "amend" && query.ID == "" && !slices.Contains(query.Kinds, "amend") {
 			continue
 		}
 		if query.ID != "" && !strings.HasPrefix(e.ID, query.ID) || !query.IncludeSuperseded && superseded[e.ID] && query.ID == "" ||
@@ -459,6 +486,14 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 				exactTier = rf.ExactTier
 				currentTier = rf.CurrentTier
 				timeBasis = rf.TimeBasis
+				if !query.IncludeSuperseded && plan.Intent == IntentCurrent {
+					if _, isShadowFolded := slotIdx.ShadowFolded[e.ID]; isShadowFolded {
+						score *= 0.20
+						if currentTier > 0 {
+							currentTier--
+						}
+					}
+				}
 			} else if lm, ok := matched[e.ID]; ok {
 				via = lm.via
 				score = lm.score * 0.85
@@ -539,9 +574,10 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 			sessLim = 64
 		}
 		ctxTurns := 0
-		maxCands := min(max(sessLim*16, 96), 512)
+		maxCands := min(max(sessLim*2, 6), 12)
 		if query.IncludeSessions {
 			ctxTurns = 1
+			maxCands = min(max(sessLim*16, 96), 512)
 		}
 		sp, spErr := s.searchSessionsFast(h, cfg, SessionSearchOptions{
 			Query:     query.Query,

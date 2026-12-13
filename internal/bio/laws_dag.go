@@ -135,6 +135,7 @@ type LawOp struct {
 	ExpectGovDigest      string   `json:"expect_gov_digest,omitempty"`
 	RequireActiveSources bool     `json:"require_active_sources,omitempty"`
 	RequireActiveEntries []string `json:"require_active_entries,omitempty"`
+	RequireHumanOrigin   bool     `json:"require_human_origin,omitempty"` // v1.1 C3: enforce human-origin provenance chain
 }
 
 // LawsVerifyOptions configures controller signature gating during DAG evaluation.
@@ -945,6 +946,17 @@ func (s *Service) ApplyLaw(ctx context.Context, h *store.Home, expected string, 
 			return err
 		}
 
+		// v1.1 C3: Human-sovereign law provenance check (立法权归人).
+		var humanCheck *LawProvenanceCheck
+		if action == "add" {
+			curEntries, _ := LoadEntriesCataloged(h, cfg, false)
+			chk := CheckLawHumanOrigin(h, cfg, normSourceRefs, curEntries)
+			humanCheck = &chk
+			if op.RequireHumanOrigin && !chk.HumanGrounded {
+				return fail(ErrProvenance, chk.Reason)
+			}
+		}
+
 		// Enforce per-law CAS rules (SPEC-1.0 §6.4).
 		var parents []string
 		switch action {
@@ -1017,6 +1029,14 @@ func (s *Service) ApplyLaw(ctx context.Context, h *store.Home, expected string, 
 		receipt.Head = updated.Head
 		if lr, ok := updated.Laws[lawID]; ok {
 			receipt.ExpectRev = lr.ExpectRev
+		}
+		if humanCheck != nil {
+			hg := humanCheck.HumanGrounded
+			receipt.HumanGrounded = &hg
+			if !hg {
+				receipt.Warnings = append(receipt.Warnings, "W_LAW_NO_HUMAN_ORIGIN")
+				receipt.Guidance = append(receipt.Guidance, humanCheck.Reason)
+			}
 		}
 
 		// Best-effort fenced refresh of gitignored derived view .sula-bio/views/laws.md (B1).

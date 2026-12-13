@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -19,7 +20,7 @@ import (
 const (
 	// WorldIndexVersion is bumped whenever the derived index schema or anchor
 	// extraction logic upgrades; older cached indexes are rebuilt automatically.
-	WorldIndexVersion  = "sula-bio/world-index@3"
+	WorldIndexVersion  = "sula-bio/world-index@4"
 	worldIndexFileName = "world_index.json"
 	maxWorldIndexBytes = 128 << 20
 
@@ -745,17 +746,24 @@ func entryNodeRef(e EntryV4, multiSeal map[string]bool) string {
 func (b *worldIndexBuilder) addEntriesAndLaws(entries []EntryV4, laws LawLedger) {
 	fold := FoldEntriesV4(entries)
 	aliases := ExtractTrustedConceptAliases(fold)
+	amend := ApplyAmendments(fold.Canonical)
 	multiSeal := multiSealEntryIDs(fold.Canonical)
 	for _, r := range laws.Rules {
 		b.stats.IndexedLaws++
 		b.addNode(IndexedNode{Kind: NodeKindLaw, Ref: r.ID}, ExtractLawAnchors(r))
 	}
 	for _, e := range fold.Canonical {
-		if e.Erased {
+		if e.Erased || e.Kind == "amend" {
 			continue
 		}
 		b.stats.IndexedEntries++
 		anchors := ExtractEntryAnchors(e)
+		if ak, ok := amend.KeyByTarget[e.ID]; ok && ak != "" {
+			sa := "subject:" + ak
+			if !slices.Contains(anchors, sa) {
+				anchors = append(anchors, sa)
+			}
+		}
 		if len(aliases) > 0 && len(e.Concepts) > 0 {
 			for _, c := range e.Concepts {
 				if canon, ok := aliases[strings.ToLower(c)]; ok {
@@ -837,12 +845,40 @@ func readCachedWorldIndex(h *store.Home) (WorldIndex, error) {
 	if h.CachePath() == "" {
 		return WorldIndex{}, os.ErrNotExist
 	}
+	binPath := filepath.Join(h.CachePath(), worldIndexBinFileName)
+	var jSize, jMtime int64
+	if jInfo, jErr := os.Lstat(filepath.Join(h.CachePath(), worldIndexFileName)); jErr == nil && jInfo.Mode().IsRegular() {
+		jSize = jInfo.Size()
+		jMtime = jInfo.ModTime().UnixNano()
+	}
+	if ff, ok := statFileFinger(binPath); ok {
+		worldIdxMemMu.RLock()
+		if hit, exists := worldIdxMem[binPath]; exists && hit.ff == ff && hit.jSize == jSize && hit.jMtime == jMtime {
+			res := hit.idx
+			worldIdxMemMu.RUnlock()
+			return res, nil
+		}
+		worldIdxMemMu.RUnlock()
+	}
 	root, err := store.OpenDirPinned(h.CachePath())
 	if err != nil {
 		return WorldIndex{}, err
 	}
 	defer root.Close()
 	if idx, err := readCachedWorldIndexBin(root); err == nil {
+		if ff, ok := statFileFinger(binPath); ok {
+			worldIdxMemMu.Lock()
+			if len(worldIdxMem) >= 4 {
+				clear(worldIdxMem)
+			}
+			worldIdxMem[binPath] = struct {
+				ff     fileFinger
+				jSize  int64
+				jMtime int64
+				idx    WorldIndex
+			}{ff: ff, jSize: jSize, jMtime: jMtime, idx: idx}
+			worldIdxMemMu.Unlock()
+		}
 		return idx, nil
 	}
 	raw, err := store.ReadRegularBounded(root, worldIndexFileName, maxWorldIndexBytes)

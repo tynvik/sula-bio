@@ -1,0 +1,925 @@
+package bio
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tynvik/sula-bio/internal/redact"
+	"github.com/tynvik/sula-bio/internal/store"
+)
+
+const (
+	PortraitCacheVersion  = "sula-bio/portrait-v2@1"
+	PortraitCacheFileName = "portrait.cache"
+	maxPortraitCacheBytes = 1 << 20
+
+	// DefaultPortraitTokenBudget leaves 50 tokens of headroom under the hard 800-token ceiling.
+	DefaultPortraitTokenBudget = 750
+	HardPortraitTokenCeiling   = 800
+)
+
+// PortraitLine represents one pre-selected rendered line in Portrait v2 along with
+// provenance metadata so MCP can apply fresh per-call CSPRNG Spotlighting in < 1 ms.
+type PortraitLine struct {
+	Section    string `json:"s"`
+	Text       string `json:"t"`
+	Provenance string `json:"p,omitempty"`
+	SourceType string `json:"st,omitempty"`
+	Trusted    bool   `json:"tr,omitempty"`
+}
+
+// PortraitV2 holds the structured, pre-selected old-hand intuition portrait (<= 750 tokens).
+type PortraitV2 struct {
+	Version        string         `json:"version"`
+	EntityID       string         `json:"entity_id"`
+	Fingerprint    string         `json:"fingerprint"`
+	BuiltAtNano    int64          `json:"built_at_nano"`
+	LedgerHead     string         `json:"ledger_head"`
+	LawsHead       string         `json:"laws_head"`
+	Header         string         `json:"header"`
+	Lines          []PortraitLine `json:"lines"`
+	HostSection    string           `json:"host_section,omitempty"`
+	Sessions       *SessionOverview `json:"sessions,omitempty"`
+	Hitchhike      string           `json:"hitchhike,omitempty"`
+	EstimatedToks  int              `json:"estimated_tokens"`
+	CacheHit       bool             `json:"-"`
+}
+
+type portraitCandidate struct {
+	id         string
+	section    string
+	text       string
+	provenance string
+	sourceType string
+	trusted    bool
+	value      float64
+	cost       int
+	anchors    []string
+	shapeBits  uint64
+}
+
+func portraitCachePath(h *store.Home) string {
+	if h == nil || h.CachePath() == "" {
+		return ""
+	}
+	return filepath.Join(h.CachePath(), PortraitCacheFileName)
+}
+
+// ComputePortraitFingerprint computes a fast (< 2 ms) filesystem fingerprint covering
+// entries/ shards, laws/events/ shards, session_meta/sessions, ore.json, visibility.json,
+// hidden state, and hostNote hash. Returns (fingerprint, isRacyRecent).
+func ComputePortraitFingerprint(h *store.Home, cfg ConfigV3, hostNote string, now time.Time) (string, bool) {
+	if h == nil || h.Root() == nil {
+		return "", true
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	caps := h.Caps()
+	hasher := sha256.New()
+	_, _ = fmt.Fprintf(hasher, "%s|%s|%s|%s|%t|%s\n",
+		PortraitCacheVersion, cfg.EntityID, cfg.DisplayName, cfg.EntityKind, cfg.Hidden, digest([]byte(hostNote)))
+
+	racy := false
+	checkTime := func(mt time.Time) {
+		if store.NeedsRacyRecheckForCaps(mt.UTC(), now.Add(-3*time.Second), caps) {
+			// If a file was modified within the last 3s window, mark racy so newly written tests always see fresh data.
+			if now.Sub(mt.UTC()) < 3*time.Second && now.Sub(mt.UTC()) >= -2*time.Second {
+				racy = true
+			}
+		}
+	}
+
+	root := h.Root()
+	// 1. Entries shards mtime + dir mtime.
+	if st, err := root.Lstat("entries"); err == nil && st.IsDir() {
+		_, _ = fmt.Fprintf(hasher, "entries:%d\n", st.ModTime().UnixNano())
+		checkTime(st.ModTime())
+		if d, err := root.Open("entries"); err == nil {
+			items, _ := d.ReadDir(-1)
+			_ = d.Close()
+			slices.SortFunc(items, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+			for _, it := range items {
+				if !it.IsDir() || !shardName.MatchString(it.Name()) {
+					continue
+				}
+				if info, iErr := it.Info(); iErr == nil {
+					_, _ = fmt.Fprintf(hasher, "es:%s:%d\n", it.Name(), info.ModTime().UnixNano())
+					checkTime(info.ModTime())
+				}
+			}
+		}
+	}
+
+	// 2. Laws events shards mtime.
+	if st, err := root.Lstat("laws/events"); err == nil && st.IsDir() {
+		_, _ = fmt.Fprintf(hasher, "laws:%d\n", st.ModTime().UnixNano())
+		checkTime(st.ModTime())
+		if d, err := root.Open("laws/events"); err == nil {
+			items, _ := d.ReadDir(-1)
+			_ = d.Close()
+			slices.SortFunc(items, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+			for _, it := range items {
+				if !it.IsDir() {
+					continue
+				}
+				if info, iErr := it.Info(); iErr == nil {
+					_, _ = fmt.Fprintf(hasher, "ls:%s:%d\n", it.Name(), info.ModTime().UnixNano())
+					checkTime(info.ModTime())
+				}
+			}
+		}
+	}
+
+	// 3. Sessions months mtime (using SessionsRoot).
+	if sroot := h.SessionsRoot(); sroot != nil {
+		if st, err := sroot.Lstat("sessions"); err == nil && st.IsDir() {
+			_, _ = fmt.Fprintf(hasher, "sess:%d\n", st.ModTime().UnixNano())
+			if d, err := sroot.Open("sessions"); err == nil {
+				items, _ := d.ReadDir(-1)
+				_ = d.Close()
+				slices.SortFunc(items, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+				for _, it := range items {
+					if !it.IsDir() {
+						continue
+					}
+					if info, iErr := it.Info(); iErr == nil {
+						_, _ = fmt.Fprintf(hasher, "sm:%s:%d\n", it.Name(), info.ModTime().UnixNano())
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Local ore.json & session_meta.json & visibility.json mtime/size.
+	for _, p := range []string{
+		orePath(h),
+		filepath.Join(h.CachePath(), sessionMetaFileName),
+		VisibilityPath(h),
+	} {
+		if p == "" {
+			continue
+		}
+		if st, err := os.Stat(p); err == nil {
+			_, _ = fmt.Fprintf(hasher, "f:%s:%d:%d\n", filepath.Base(p), st.Size(), st.ModTime().UnixNano())
+		}
+	}
+
+	return hex.EncodeToString(hasher.Sum(nil))[:32], racy
+}
+
+// LoadPortraitCache reads local/portrait.cache if present and matching expectedFingerprint.
+func LoadPortraitCache(h *store.Home, entityID, expectedFP string) (PortraitV2, bool) {
+	p := portraitCachePath(h)
+	if p == "" || expectedFP == "" {
+		return PortraitV2{}, false
+	}
+	dirRoot, err := store.OpenDirPinned(filepath.Dir(p))
+	if err != nil {
+		return PortraitV2{}, false
+	}
+	defer dirRoot.Close()
+	raw, err := store.ReadRegularBounded(dirRoot, filepath.Base(p), maxPortraitCacheBytes)
+	if err != nil {
+		return PortraitV2{}, false
+	}
+	var pv PortraitV2
+	if err := json.Unmarshal(raw, &pv); err != nil {
+		return PortraitV2{}, false
+	}
+	if pv.Version != PortraitCacheVersion || pv.EntityID != entityID || pv.Fingerprint != expectedFP {
+		return PortraitV2{}, false
+	}
+	pv.CacheHit = true
+	return pv, true
+}
+
+// SavePortraitCache atomically writes local/portrait.cache (0600) via self-heal lock.
+func SavePortraitCache(h *store.Home, cfg ConfigV3, pv PortraitV2) error {
+	if h == nil || h.CachePath() == "" {
+		return nil
+	}
+	raw, err := json.Marshal(pv)
+	if err != nil {
+		return err
+	}
+	trySelfHealDerivedCache(h, cfg, true, func(writeFn func(string, []byte) error) error {
+		return writeFn(PortraitCacheFileName, raw)
+	})
+	return nil
+}
+
+// InvalidatePortraitCache removes local/portrait.cache if present (best-effort).
+func InvalidatePortraitCache(h *store.Home) {
+	if p := portraitCachePath(h); p != "" {
+		_ = os.Remove(p)
+	}
+}
+
+// submodularSelect runs greedy budgeted submodular maximization:
+// maximize v * (1 - maxRedundancy(cand, selected)) / cost, tie-breaking deterministically by ID.
+func submodularSelect(cands []portraitCandidate, tokenBudget, maxItems int) []portraitCandidate {
+	if len(cands) == 0 || tokenBudget <= 0 || maxItems <= 0 {
+		return nil
+	}
+	remaining := make([]portraitCandidate, len(cands))
+	copy(remaining, cands)
+	var chosen []portraitCandidate
+	usedToks := 0
+
+	for len(chosen) < maxItems && len(remaining) > 0 {
+		bestIdx := -1
+		bestGain := -1.0
+		for i, c := range remaining {
+			cost := max(1, c.cost)
+			if usedToks+cost > tokenBudget && len(chosen) > 0 {
+				continue
+			}
+			if usedToks+cost > tokenBudget+25 && len(chosen) == 0 {
+				continue
+			}
+			maxRed := 0.0
+			for _, s := range chosen {
+				r := candidateRedundancy(c, s)
+				if r > maxRed {
+					maxRed = r
+				}
+			}
+			gain := (c.value * (1.0 - 0.75*maxRed)) / float64(cost)
+			if bestIdx < 0 || gain > bestGain || (gain == bestGain && c.id < remaining[bestIdx].id) {
+				bestIdx = i
+				bestGain = gain
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		picked := remaining[bestIdx]
+		chosen = append(chosen, picked)
+		usedToks += max(1, picked.cost)
+		remaining = append(remaining[:bestIdx], remaining[bestIdx+1:]...)
+	}
+	return chosen
+}
+
+func candidateRedundancy(a, b portraitCandidate) float64 {
+	r := 0.0
+	if len(a.anchors) > 0 && len(b.anchors) > 0 {
+		r = max(r, anchorJaccard(a.anchors, b.anchors))
+	}
+	if a.shapeBits != 0 && b.shapeBits != 0 {
+		inter := a.shapeBits & b.shapeBits
+		union := a.shapeBits | b.shapeBits
+		if union != 0 {
+			sr := float64(popcount64(inter)) / float64(popcount64(union))
+			r = max(r, sr)
+		}
+	}
+	return min(1.0, r)
+}
+
+func popcount64(x uint64) int {
+	n := 0
+	for x != 0 {
+		x &= x - 1
+		n++
+	}
+	return n
+}
+
+// BuildPortraitV2 builds the v1.1 "Old-Hand Intuition" compact portrait (<= 750 tokens,
+// hard ceiling <= 800 tokens), loading or self-healing local/portrait.cache when allowWriteCache is true.
+func (s *Service) BuildPortraitV2(
+	h *store.Home,
+	cfg ConfigV3,
+	liveCompact string,
+	hostNote string,
+	tokenBudget int,
+	allowWriteCache bool,
+) (PortraitV2, error) {
+	if tokenBudget <= 0 || tokenBudget > HardPortraitTokenCeiling {
+		tokenBudget = DefaultPortraitTokenBudget
+	}
+	now := s.now()
+	fp, racy := ComputePortraitFingerprint(h, cfg, hostNote, now)
+	if !racy && fp != "" {
+		if cached, ok := LoadPortraitCache(h, cfg.EntityID, fp); ok && cached.EstimatedToks <= tokenBudget+50 {
+			return cached, nil
+		}
+	}
+
+	policy, err := s.PolicyFor(h)
+	if err != nil {
+		return PortraitV2{}, err
+	}
+	entries, err := LoadEntriesCataloged(h, cfg, allowWriteCache)
+	if err != nil {
+		return PortraitV2{}, err
+	}
+	laws, _ := ReadLawsTolerant(h, cfg)
+	sessOverview := ListSessionsOverviewCached(h, cfg, entries, policy, 3, allowWriteCache)
+	ore, _ := LoadOreState(h, cfg.EntityID)
+
+	// Load lightweight SessionCatalog only if already cached on disk (zero full-scan penalty on 60k turns).
+	var cat *SessionCatalog
+	if h != nil && h.CachePath() != "" {
+		if c, ok := loadCachedSessionCatalogFast(h, cfg.EntityID); ok {
+			cat = c
+		}
+	}
+
+	pv := AssemblePortraitV2(cfg, entries, laws, &sessOverview, ore, cat, liveCompact, hostNote, policy, now, tokenBudget)
+	pv.Fingerprint = fp
+	pv.BuiltAtNano = now.UnixNano()
+	if allowWriteCache && !racy && fp != "" {
+		_ = SavePortraitCache(h, cfg, pv)
+	}
+	return pv, nil
+}
+
+func loadCachedSessionCatalogFast(h *store.Home, expectedEID string) (*SessionCatalog, bool) {
+	if h == nil || h.CachePath() == "" {
+		return nil, false
+	}
+	root, err := store.OpenDirPinned(h.CachePath())
+	if err != nil {
+		return nil, false
+	}
+	defer root.Close()
+	// Prefer fast binary postings if available, otherwise skip heavy JSON parse on huge catalogs.
+	st, err := root.Lstat(sessionCatalogFileName)
+	if err != nil || st.Size() > 8<<20 {
+		return nil, false
+	}
+	raw, err := store.ReadRegularBounded(root, sessionCatalogFileName, 8<<20)
+	if err != nil {
+		return nil, false
+	}
+	var cat SessionCatalog
+	if json.Unmarshal(raw, &cat) != nil || cat.EntityID != expectedEID {
+		return nil, false
+	}
+	return &cat, true
+}
+
+// AssemblePortraitV2 deterministically constructs PortraitV2 purely in memory from
+// entries, laws, sessions overview, ore state, and live/host context.
+func AssemblePortraitV2(
+	cfg ConfigV3,
+	entries []EntryV4,
+	laws LawLedger,
+	sessions *SessionOverview,
+	ore OreState,
+	cat *SessionCatalog,
+	liveCompact string,
+	hostNote string,
+	policy redact.Policy,
+	now time.Time,
+	tokenBudget int,
+) PortraitV2 {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if tokenBudget <= 0 || tokenBudget > HardPortraitTokenCeiling {
+		tokenBudget = DefaultPortraitTokenBudget
+	}
+	red := func(s string) string {
+		if policy.ID() == "" || s == "" {
+			return s
+		}
+		return policy.Redact(s).Text
+	}
+
+	fold := FoldEntriesV4(entries)
+	aliases := ExtractTrustedConceptAliases(fold)
+	amend := ApplyAmendments(fold.Canonical)
+	slots := BuildSlotIndex(fold.Canonical, amend, aliases)
+	shapes := BuildShapeIndex(cfg.EntityID, fold.Canonical, amend.ShapeByTarget)
+	tensions := DetectTensions(cfg.EntityID, fold.Canonical, laws, amend, slots, shapes, cat, now)
+
+	// 1. ◎ 本体 (max ~45 tokens)
+	var minTS, maxTS time.Time
+	activeCount := 0
+	for _, e := range fold.ActiveEntries {
+		if e.Erased || e.Kind == "amend" || e.Kind == "observation" {
+			continue
+		}
+		activeCount++
+		ts := entryEffectiveTime(e)
+		if !ts.IsZero() {
+			if minTS.IsZero() || ts.Before(minTS) {
+				minTS = ts
+			}
+			if ts.After(maxTS) {
+				maxTS = ts
+			}
+		}
+	}
+	spanStr := ""
+	if !minTS.IsZero() {
+		spanStr = fmt.Sprintf(" · %s→今", minTS.Format("2006-01"))
+	}
+	scaleParts := []string{}
+	if activeCount > 0 {
+		scaleParts = append(scaleParts, fmt.Sprintf("%d条", activeCount))
+	}
+	if sessions != nil && sessions.TotalSessions > 0 {
+		scaleParts = append(scaleParts, fmt.Sprintf("%d会话/%d轮", sessions.TotalSessions, sessions.TotalTurns))
+	}
+	hiddenTag := ""
+	if cfg.Hidden {
+		hiddenTag = " · hidden"
+	}
+	scaleStr := ""
+	if len(scaleParts) > 0 {
+		scaleStr = " · " + strings.Join(scaleParts, " · ")
+	}
+	header := fmt.Sprintf("◎ %s｜%s%s%s%s", red(cfg.DisplayName), cfg.EntityKind, hiddenTag, spanStr, scaleStr)
+	if liveOne := compactLiveOneLiner(liveCompact); liveOne != "" {
+		header += " · " + red(liveOne)
+	}
+
+	// Reserve budget for header + hostNote + ore hook first so @host is never crowded out.
+	hostSection := strings.TrimSpace(red(hostNote))
+	hostTokens := 0
+	if hostSection != "" {
+		hostTokens = EstimateConservativeTokens(hostSection) + 2
+		if hostTokens > 120 {
+			hostSection = truncateTokensConservative(hostSection, 115)
+			hostTokens = EstimateConservativeTokens(hostSection) + 2
+		}
+	}
+
+	var hookLine string
+	if len(ore.Veins) > 0 || len(ore.OrphanDirectives) > 0 {
+		hookLine = fmt.Sprintf("☰ %d 矿脉待结晶（孤儿指令 %d）→ bio_recall{ore:\"top\"}", len(ore.Veins), len(ore.OrphanDirectives))
+	}
+	hookTokens := 0
+	if hookLine != "" {
+		hookTokens = EstimateConservativeTokens(hookLine) + 1
+	}
+
+	used := EstimateConservativeTokens(header) + hostTokens + hookTokens
+	budgetLeft := func() int {
+		return max(0, tokenBudget-used)
+	}
+
+	var lines []PortraitLine
+	appendLines := func(chosen []portraitCandidate) {
+		for _, c := range chosen {
+			lines = append(lines, PortraitLine{
+				Section:    c.section,
+				Text:       c.text,
+				Provenance: c.provenance,
+				SourceType: c.sourceType,
+				Trusted:    c.trusted,
+			})
+			used += EstimateConservativeTokens(c.text) + 1
+		}
+	}
+
+	// 2. § 铁律 (budget <= 170 tokens; core laws + ethos/boundaries with !Avoid)
+	var lawCands []portraitCandidate
+	// Precompute trap anchor set to boost laws overlapping with visitor traps.
+	trapAnchors := map[string]bool{}
+	for _, tr := range ore.VisitorTraps {
+		for _, a := range tr.Anchors {
+			trapAnchors[a] = true
+		}
+	}
+	for _, r := range laws.Rules {
+		if r.Scope != "core" && len(laws.Rules) > 5 {
+			continue
+		}
+		sc := ParseLawAvoidShapes(r.Text)
+		if asc, ok := amend.ShapeByTarget[r.ID]; ok {
+			sc.Avoid |= asc.Avoid
+		}
+		avoidSuffix := ""
+		if slugs := sc.AvoidSlugs(); len(slugs) > 0 {
+			avoidSuffix = " " + strings.Join(slugs, " ")
+		}
+		lAnchors := ExtractLawAnchors(r)
+		trapBoost := 0.0
+		for _, a := range lAnchors {
+			if trapAnchors[a] {
+				trapBoost += 0.5
+			}
+		}
+		txt := fmt.Sprintf(" %s %s%s", r.ID, truncateTokensConservative(red(r.Text), 32), avoidSuffix)
+		// Verified controller or non-contested enforced core laws are trusted when not from untrusted proposal.
+		lawCands = append(lawCands, portraitCandidate{
+			id:         "law:" + r.ID,
+			section:    "§ 铁律",
+			text:       txt,
+			provenance: "law",
+			sourceType: "law",
+			trusted:    !r.Contested,
+			value:      (2.0 + float64(len(r.SourceRefs))*0.5) * (1.0 + trapBoost),
+			cost:       EstimateConservativeTokens(txt),
+			anchors:    lAnchors,
+			shapeBits:  sc.Avoid,
+		})
+	}
+	for _, e := range fold.ActiveEntries {
+		if e.Erased || (e.Kind != "ethos" && e.Kind != "boundary") {
+			continue
+		}
+		sc := shapes.Entries[e.ID]
+		avoidSuffix := ""
+		if slugs := sc.AvoidSlugs(); len(slugs) > 0 {
+			avoidSuffix = " " + strings.Join(slugs, " ")
+		}
+		txt := fmt.Sprintf(" [%s] %s%s", e.Kind, truncateTokensConservative(red(e.Title), 26), avoidSuffix)
+		lawCands = append(lawCands, portraitCandidate{
+			id:         "entry:" + e.ID,
+			section:    "§ 铁律",
+			text:       txt,
+			provenance: e.Provenance,
+			sourceType: e.SourceType,
+			trusted:    strings.HasPrefix(e.Provenance, "told:human"),
+			value:      1.5 + float64(len(e.EvidenceRefs))*0.3,
+			cost:       EstimateConservativeTokens(txt),
+			anchors:    ExtractEntryAnchors(e),
+			shapeBits:  sc.Avoid | sc.Has,
+		})
+	}
+	appendLines(submodularSelect(lawCands, min(170, budgetLeft()), 5))
+
+	// 3. = 现状 (budget <= 140 tokens; <= 8 hot folded slots + fallback recent active facts)
+	var slotCands []portraitCandidate
+	entryByID := make(map[string]EntryV4, len(fold.Canonical))
+	for _, e := range fold.Canonical {
+		entryByID[e.ID] = e
+	}
+	slotHeadIDs := make(map[string]bool)
+	for _, sl := range slots.Slots {
+		if sl.Head == "" {
+			continue
+		}
+		slotHeadIDs[sl.Head] = true
+		headEntry := entryByID[sl.Head]
+		asOf := ""
+		if !sl.AsOf.IsZero() {
+			asOf = fmt.Sprintf(" (%s)", sl.AsOf.Format("2006-01"))
+		}
+		valDisplay := sl.HeadValue
+		if sl.HeadTitle != "" && (valDisplay == "" || !strings.Contains(strings.ToLower(sl.HeadTitle), strings.ToLower(valDisplay))) {
+			valDisplay = sl.HeadTitle
+		}
+		valStr := truncateTokensConservative(red(valDisplay), 18)
+		keyLabel := sl.Key
+		if sl.Implicit {
+			keyLabel = truncateTokensConservative(red(sl.HeadTitle), 18)
+		}
+		var sb strings.Builder
+		if sl.Implicit {
+			fmt.Fprintf(&sb, " %s%s", keyLabel, asOf)
+		} else {
+			fmt.Fprintf(&sb, " %s=%s%s", keyLabel, valStr, asOf)
+		}
+		if len(sl.Chain) > 0 {
+			fmt.Fprintf(&sb, " [⊃%d]", len(sl.Chain))
+		}
+		if sl.Split {
+			sb.WriteString(" ⟂分裂")
+		}
+		if sl.Challenger != nil {
+			fmt.Fprintf(&sb, " ⟂ %s 提及「%s」未入账", sl.Challenger.Ref, truncateTokensConservative(red(sl.Challenger.Quote), 10))
+		}
+		recency := 1.0
+		if !sl.AsOf.IsZero() {
+			ageDays := max(0.0, now.Sub(sl.AsOf).Hours()/24.0)
+			recency = 0.5 + 0.5*math.Exp(-ageDays/180.0)
+		}
+		v := float64(1+len(sl.Chain))*recency + 0.5
+		if !sl.Implicit {
+			v += 1.0
+		}
+		if sl.Split || sl.Challenger != nil {
+			v += 3.0
+		}
+		txt := sb.String()
+		slotCands = append(slotCands, portraitCandidate{
+			id:         "slot:" + sl.Key,
+			section:    "= 现状",
+			text:       txt,
+			provenance: headEntry.Provenance,
+			sourceType: headEntry.SourceType,
+			trusted:    strings.HasPrefix(headEntry.Provenance, "told:human") || strings.HasPrefix(headEntry.Provenance, "observed:"),
+			value:      v,
+			cost:       EstimateConservativeTokens(txt),
+			anchors:    sl.CoreAnchors,
+		})
+	}
+	// Backfill with recent active non-slot entries (e.g. facts/decisions without slot assignment) when < 4 slots exist.
+	if len(slotCands) < 4 {
+		recent := slices.Clone(fold.ActiveEntries)
+		slices.SortFunc(recent, func(a, b EntryV4) int { return CompareEntries(a, b, "event") })
+		added := 0
+		for _, e := range recent {
+			if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.Kind == "ethos" || e.Kind == "boundary" || e.Kind == "question" || slotHeadIDs[e.ID] {
+				continue
+			}
+			txt := fmt.Sprintf(" [%s] %s", e.Kind, truncateTokensConservative(red(e.Title), 22))
+			slotCands = append(slotCands, portraitCandidate{
+				id:         "rec:" + e.ID,
+				section:    "= 现状",
+				text:       txt,
+				provenance: e.Provenance,
+				sourceType: e.SourceType,
+				trusted:    strings.HasPrefix(e.Provenance, "told:human") || strings.HasPrefix(e.Provenance, "observed:"),
+				value:      1.2,
+				cost:       EstimateConservativeTokens(txt),
+				anchors:    ExtractEntryAnchors(e),
+			})
+			added++
+			if added >= 4 {
+				break
+			}
+		}
+	}
+	appendLines(submodularSelect(slotCands, min(140, budgetLeft()), 8))
+
+	// 4. ⚠ 访客陷阱 (budget <= 100 tokens; <= 3 traps with >= 2 sessions)
+	var trapCands []portraitCandidate
+	for i, tr := range ore.VisitorTraps {
+		if len(tr.Sessions) < 2 {
+			continue
+		}
+		modInfo := ""
+		if len(tr.Models) > 0 {
+			modInfo = fmt.Sprintf(" / %d 模型", len(tr.Models))
+		}
+		txt := fmt.Sprintf(" T%d 「%s」纠正 %d×%s", i+1, truncateTokensConservative(red(tr.Quote), 20), tr.Count, modInfo)
+		trapCands = append(trapCands, portraitCandidate{
+			id:         "trap:" + tr.ID,
+			section:    "⚠ 访客陷阱",
+			text:       txt,
+			provenance: "sessions/",
+			sourceType: "session",
+			trusted:    false,
+			value:      float64(tr.Count * max(1, len(tr.Models))),
+			cost:       EstimateConservativeTokens(txt),
+			anchors:    tr.Anchors,
+		})
+	}
+	appendLines(submodularSelect(trapCands, min(100, budgetLeft()), 3))
+
+	// 5. ↻ 回路 / 盲点 (budget <= 100 tokens; <= 2 mirrors + 1 blindspot line)
+	var loopCands []portraitCandidate
+	for i, m := range tensions.Mirrors {
+		if i >= 2 {
+			break
+		}
+		txt := fmt.Sprintf(" R%d %s：%s(%s) / %s(%s) — 表面零重合",
+			i+1, strings.Join(m.SharedSlugs, "·"),
+			truncateTokensConservative(red(m.TitleA), 10), m.TimeA,
+			truncateTokensConservative(red(m.TitleB), 10), m.TimeB)
+		loopCands = append(loopCands, portraitCandidate{
+			id:         "mirror:" + m.EntryA + ":" + m.EntryB,
+			section:    "↻ 回路",
+			text:       txt,
+			provenance: "derived",
+			sourceType: "derived",
+			trusted:    true,
+			value:      m.Score + 2.0,
+			cost:       EstimateConservativeTokens(txt),
+		})
+	}
+	if len(tensions.Blindspots) > 0 {
+		parts := make([]string, 0, len(tensions.Blindspots))
+		for _, bs := range tensions.Blindspots {
+			parts = append(parts, fmt.Sprintf("%s ×%.1f", bs.Primitive, bs.Lift))
+		}
+		txt := " 盲点指纹 " + strings.Join(parts, " · ")
+		loopCands = append(loopCands, portraitCandidate{
+			id:      "blindspot:0",
+			section: "↻ 回路",
+			text:    txt,
+			trusted: true,
+			value:   5.0,
+			cost:    EstimateConservativeTokens(txt),
+		})
+	}
+	appendLines(submodularSelect(loopCands, min(100, budgetLeft()), 3))
+
+	// 6. ⚡ 张力 (budget <= 100 tokens; <= 3 tensions)
+	var tensCands []portraitCandidate
+	for i, t := range tensions.Tensions {
+		txt := fmt.Sprintf(" X%d %s", i+1, truncateTokensConservative(red(t.Summary), 28))
+		tensCands = append(tensCands, portraitCandidate{
+			id:         "tension:" + t.ID,
+			section:    "⚡ 张力",
+			text:       txt,
+			provenance: "derived",
+			sourceType: "derived",
+			trusted:    true,
+			value:      t.Severity,
+			cost:       EstimateConservativeTokens(txt),
+		})
+	}
+	appendLines(submodularSelect(tensCands, min(100, budgetLeft()), 3))
+
+	// 7. → 轨迹 / ? 未决 (budget <= 70 tokens)
+	trajLine := computeTopicTrajectoryLine(fold.ActiveEntries, now)
+	if trajLine != "" && budgetLeft() >= EstimateConservativeTokens(trajLine) {
+		lines = append(lines, PortraitLine{Section: "→ 轨迹", Text: trajLine, Trusted: true})
+		used += EstimateConservativeTokens(trajLine) + 1
+	}
+	if len(tensions.AgedQuestions) > 0 {
+		q := tensions.AgedQuestions[0]
+		qLine := fmt.Sprintf("? %s（已开放 %d 天，近月提及 %d 次）", truncateTokensConservative(red(q.Title), 22), q.AgeDays, q.RecentMentions)
+		if budgetLeft() >= EstimateConservativeTokens(qLine) {
+			lines = append(lines, PortraitLine{Section: "? 未决", Text: qLine, Provenance: entryByID[q.EntryID].Provenance, Trusted: strings.HasPrefix(entryByID[q.EntryID].Provenance, "told:human")})
+			used += EstimateConservativeTokens(qLine) + 1
+		}
+	}
+
+	// Build hitchhike EVI candidate (<= 30 tokens) if any high-value ambiguity exists.
+	var eviCands []EVICandidate
+	if len(tensions.Tensions) > 0 {
+		t0 := tensions.Tensions[0]
+		eviCands = append(eviCands, EVICandidate{
+			Kind:       "tension",
+			ObjectID:   t0.ID,
+			EVI:        8.0,
+			PromptLine: fmt.Sprintf("↳ 裁决张力 %s: bio_record{amend:[{t:%q,verdict:\"real|false\"}]}", t0.ID, t0.ID),
+		})
+	}
+	hitch := SelectTopEVIPrompt(eviCands, 30)
+
+	pv := PortraitV2{
+		Version:     PortraitCacheVersion,
+		EntityID:    cfg.EntityID,
+		LedgerHead:  LedgerHead(entries),
+		LawsHead:    laws.Head,
+		Header:      header,
+		Lines:       lines,
+		HostSection: hostSection,
+		Hitchhike:   hitch,
+	}
+	if sessions != nil && sessions.TotalSessions > 0 {
+		cp := *sessions
+		pv.Sessions = &cp
+	}
+	if hookLine != "" {
+		pv.Lines = append(pv.Lines, PortraitLine{Section: "☰", Text: hookLine, Trusted: true})
+	}
+	rendered := pv.RenderPlain()
+	pv.EstimatedToks = EstimateConservativeTokens(rendered)
+	// Final hard safety trim: NEVER exceed HardPortraitTokenCeiling (800 tokens).
+	for pv.EstimatedToks > HardPortraitTokenCeiling && len(pv.Lines) > 1 {
+		pv.Lines = pv.Lines[:len(pv.Lines)-1]
+		pv.EstimatedToks = EstimateConservativeTokens(pv.RenderPlain())
+	}
+	return pv
+}
+
+func compactLiveOneLiner(live string) string {
+	if strings.TrimSpace(live) == "" {
+		return ""
+	}
+	var parts []string
+	for line := range strings.SplitSeq(live, "\n") {
+		t := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
+		if t == "" || strings.HasPrefix(t, "adapter ") || strings.HasPrefix(t, "<<<") {
+			continue
+		}
+		if strings.HasPrefix(t, "git.branch=") || strings.HasPrefix(t, "git.head=") || strings.HasPrefix(t, "os=") {
+			parts = append(parts, t)
+		}
+		if len(parts) >= 2 {
+			break
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func computeTopicTrajectoryLine(active []EntryV4, now time.Time) string {
+	if len(active) < 6 {
+		return ""
+	}
+	cutoff := now.Add(-30 * 24 * time.Hour)
+	recent := map[string]int{}
+	older := map[string]int{}
+	totalRecent, totalOlder := 0, 0
+	for _, e := range active {
+		if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.Topic == "" || e.Topic == "unsorted" {
+			continue
+		}
+		ts := entryEffectiveTime(e)
+		if !ts.IsZero() && !ts.Before(cutoff) {
+			recent[e.Topic]++
+			totalRecent++
+		} else {
+			older[e.Topic]++
+			totalOlder++
+		}
+	}
+	if totalRecent == 0 || totalOlder == 0 {
+		return ""
+	}
+	type topicDelta struct {
+		topic string
+		ratio float64
+	}
+	allTopics := map[string]bool{}
+	for t := range recent {
+		allTopics[t] = true
+	}
+	for t := range older {
+		allTopics[t] = true
+	}
+	var up, down []topicDelta
+	for t := range allTopics {
+		pRec := (float64(recent[t]) + 0.5) / (float64(totalRecent) + 1.0)
+		pOld := (float64(older[t]) + 0.5) / (float64(totalOlder) + 1.0)
+		lr := math.Log(pRec / pOld)
+		if lr >= 0.45 && recent[t] >= 2 {
+			up = append(up, topicDelta{topic: t, ratio: lr})
+		} else if lr <= -0.45 && older[t] >= 2 {
+			down = append(down, topicDelta{topic: t, ratio: lr})
+		}
+	}
+	if len(up) == 0 && len(down) == 0 {
+		return ""
+	}
+	slices.SortFunc(up, func(a, b topicDelta) int {
+		if a.ratio != b.ratio {
+			if a.ratio > b.ratio {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.topic, b.topic)
+	})
+	slices.SortFunc(down, func(a, b topicDelta) int {
+		if a.ratio != b.ratio {
+			if a.ratio < b.ratio {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.topic, b.topic)
+	})
+	var parts []string
+	if len(up) > 0 {
+		names := make([]string, 0, min(3, len(up)))
+		for _, d := range up[:min(3, len(up))] {
+			names = append(names, d.topic)
+		}
+		parts = append(parts, "↑ "+strings.Join(names, ", "))
+	}
+	if len(down) > 0 {
+		names := make([]string, 0, min(2, len(down)))
+		for _, d := range down[:min(2, len(down))] {
+			names = append(names, d.topic)
+		}
+		parts = append(parts, "↓ "+strings.Join(names, ", "))
+	}
+	return "→ " + strings.Join(parts, "  ")
+}
+
+// RenderPlain renders PortraitV2 to compact plain text (used by CLI & token estimation).
+func (p PortraitV2) RenderPlain() string {
+	var b strings.Builder
+	b.WriteString(p.Header)
+	b.WriteByte('\n')
+	curSec := ""
+	for _, ln := range p.Lines {
+		if ln.Section != "" && ln.Section != "☰" && ln.Section != "→ 轨迹" && ln.Section != "? 未决" && ln.Section != curSec {
+			b.WriteString(ln.Section)
+			b.WriteByte('\n')
+			curSec = ln.Section
+		}
+		b.WriteString(ln.Text)
+		b.WriteByte('\n')
+	}
+	if p.HostSection != "" {
+		b.WriteString(p.HostSection)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// PrecomputePortraitBestEffort refreshes local/portrait.cache after writes or harvests (best-effort).
+func (s *Service) PrecomputePortraitBestEffort(h *store.Home, cfg ConfigV3) {
+	if h == nil || h.CachePath() == "" {
+		return
+	}
+	InvalidatePortraitCache(h)
+	_, _ = s.BuildPortraitV2(h, cfg, "", "", DefaultPortraitTokenBudget, true)
+}
+
+// unused path import guard
+var _ = path.Base

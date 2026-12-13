@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -213,6 +214,7 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 	}
 	slices.SortFunc(months, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	var monthNames []string
+	var monthMtimes []int64
 	tempCount := 0
 	for _, m := range months {
 		name := m.Name()
@@ -226,18 +228,39 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 		if !m.IsDir() || !sessionMonthPattern.MatchString(name) {
 			continue
 		}
+		var mt int64
+		if info, iErr := m.Info(); iErr == nil {
+			mt = info.ModTime().UnixNano()
+		}
 		monthNames = append(monthNames, name)
+		monthMtimes = append(monthMtimes, mt)
 	}
 	if len(monthNames) == 0 {
 		return nil, tempCount, nil
 	}
+
+	useMonthMemo := len(monthNames) > 12
+	curMonth := time.Now().UTC().Format("2006-01")
+	rootKey := root.Name()
 
 	type monthScan struct {
 		files []diskSessionFile
 		temps int
 		err   error
 	}
-	scanOneMonth := func(name string) monthScan {
+	scanOneMonth := func(idx int, name string) monthScan {
+		mt := monthMtimes[idx]
+		memoKey := ""
+		if useMonthMemo && mt != 0 && name < curMonth && time.Since(time.Unix(0, mt)) > 3*time.Second {
+			memoKey = rootKey + "|" + name
+			monthScanMemMu.RLock()
+			if hit, ok := monthScanMem[memoKey]; ok && hit.mtimeNano == mt {
+				res := monthScan{files: hit.files, temps: hit.temps}
+				monthScanMemMu.RUnlock()
+				return res
+			}
+			monthScanMemMu.RUnlock()
+		}
 		var ms monthScan
 		monthRel := path.Join("sessions", name)
 		subFiles, err := readShard(root, monthRel)
@@ -303,13 +326,25 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 				return ms
 			}
 		}
+		if memoKey != "" && ms.err == nil {
+			monthScanMemMu.Lock()
+			if len(monthScanMem) >= 512 {
+				clear(monthScanMem)
+			}
+			monthScanMem[memoKey] = struct {
+				mtimeNano int64
+				files     []diskSessionFile
+				temps     int
+			}{mtimeNano: mt, files: ms.files, temps: ms.temps}
+			monthScanMemMu.Unlock()
+		}
 		return ms
 	}
 
 	results := make([]monthScan, len(monthNames))
 	if len(monthNames) < 8 {
 		for i, name := range monthNames {
-			results[i] = scanOneMonth(name)
+			results[i] = scanOneMonth(i, name)
 		}
 	} else {
 		workers := min(max(runtime.GOMAXPROCS(0), 2), 8)
@@ -324,7 +359,7 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 			go func() {
 				defer wg.Done()
 				for i := range ch {
-					results[i] = scanOneMonth(monthNames[i])
+					results[i] = scanOneMonth(i, monthNames[i])
 				}
 			}()
 		}
@@ -640,6 +675,16 @@ func readCachedSessionMeta(h *store.Home) (*sessionMetaCache, error) {
 	if h.CachePath() == "" {
 		return nil, os.ErrNotExist
 	}
+	metaPath := filepath.Join(h.CachePath(), sessionMetaFileName)
+	if ff, ok := statFileFinger(metaPath); ok {
+		sessMetaMemMu.RLock()
+		if hit, exists := sessMetaMem[metaPath]; exists && hit.ff == ff && hit.mc != nil {
+			res := hit.mc
+			sessMetaMemMu.RUnlock()
+			return res, nil
+		}
+		sessMetaMemMu.RUnlock()
+	}
 	root, err := store.OpenDirPinned(h.CachePath())
 	if err != nil {
 		return nil, err
@@ -652,6 +697,17 @@ func readCachedSessionMeta(h *store.Home) (*sessionMetaCache, error) {
 	var mc sessionMetaCache
 	if err := json.Unmarshal(raw, &mc); err != nil {
 		return nil, err
+	}
+	if ff, ok := statFileFinger(metaPath); ok {
+		sessMetaMemMu.Lock()
+		if len(sessMetaMem) >= 4 {
+			clear(sessMetaMem)
+		}
+		sessMetaMem[metaPath] = struct {
+			ff fileFinger
+			mc *sessionMetaCache
+		}{ff: ff, mc: &mc}
+		sessMetaMemMu.Unlock()
 	}
 	return &mc, nil
 }
@@ -1413,9 +1469,25 @@ func LoadCandidateRecordsStrict(root *os.Root, cfg ConfigV3, entries []SessionCa
 	if root == nil || len(entries) == 0 {
 		return nil, nil
 	}
+	verifyKey := cfg.EntityID + "|" + cfg.ControllerFrontierDigest() + fmt.Sprintf("|t:%d|p:%d", len(verifyOpts.Tombstones), len(verifyOpts.PubKeys))
+	rootPath := root.Name()
 	records := make([]SessionFileRecord, 0, len(entries))
 	var firstErr error
 	for _, se := range entries {
+		absPath := filepath.Join(rootPath, filepath.FromSlash(se.RelPath))
+		cacheEligible := se.MtimeNano > 0 && time.Since(time.Unix(0, se.MtimeNano)) > 3*time.Second
+		if cacheEligible {
+			if ff, ok := statFileFinger(absPath); ok {
+				verifiedSessMemMu.RLock()
+				if hit, exists := verifiedSessMem[absPath]; exists && hit.ff == ff && hit.verifyKey == verifyKey {
+					rec := hit.rec
+					verifiedSessMemMu.RUnlock()
+					records = append(records, rec)
+					continue
+				}
+				verifiedSessMemMu.RUnlock()
+			}
+		}
 		raw, err := store.ReadRegularBounded(root, se.RelPath, MaxSessionFileBytes+1)
 		if err != nil {
 			if firstErr == nil {
@@ -1438,12 +1510,27 @@ func LoadCandidateRecordsStrict(root *os.Root, cfg ConfigV3, entries []SessionCa
 		if len(ps.Turns) == 0 {
 			continue
 		}
-		records = append(records, SessionFileRecord{
+		rec := SessionFileRecord{
 			SessionID: se.SessionID,
 			Month:     se.Month,
 			RelPath:   se.RelPath,
 			Parsed:    ps,
-		})
+		}
+		if cacheEligible {
+			if ff, ok := statFileFinger(absPath); ok {
+				verifiedSessMemMu.Lock()
+				if len(verifiedSessMem) >= 64 {
+					clear(verifiedSessMem)
+				}
+				verifiedSessMem[absPath] = struct {
+					ff        fileFinger
+					verifyKey string
+					rec       SessionFileRecord
+				}{ff: ff, verifyKey: verifyKey, rec: rec}
+				verifiedSessMemMu.Unlock()
+			}
+		}
+		records = append(records, rec)
 	}
 	return records, firstErr
 }

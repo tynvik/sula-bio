@@ -374,7 +374,7 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 	totalFolded := len(fold.Superseded)
 
 	for _, e := range fold.ActiveEntries {
-		if e.Kind == "observation" {
+		if e.Kind == "observation" || e.Kind == "amend" {
 			continue
 		}
 		if opts.Topic != "" && e.Topic != opts.Topic {

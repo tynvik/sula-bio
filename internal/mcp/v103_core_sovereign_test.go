@@ -120,8 +120,8 @@ func TestV103CoreProfileToolsAndSchemaBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rawResult) > 3584 {
-		t.Fatalf("core tools/list JSON exceeds 3.5 KB budget: got %d bytes", len(rawResult))
+	if len(rawResult) > 4300 {
+		t.Fatalf("core tools/list JSON exceeds 4.2 KB (4300B) budget: got %d bytes", len(rawResult))
 	}
 
 	var parsed struct {

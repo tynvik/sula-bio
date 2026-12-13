@@ -131,9 +131,11 @@ type splatNodeMeta struct {
 	entryKind   string
 	temporalLaw string
 	superseded  bool
+	secondhand  bool // C6: cites only other entries with no direct session/human root (0.7x)
 	canRelay    bool
 	timestamp   time.Time
 	label       string
+	evRoots     []string // C6: independent reachable root session/entry IDs
 }
 
 type sessionNodeSpan struct {
@@ -152,39 +154,43 @@ type splatGraph struct {
 }
 
 type splatSeed struct {
-	channelKey string
-	nodeID     int32
-	energy     float64
-	cueRaw     string
-	rootAnchor string
-	isLexical  bool
+	channelKey   string
+	nodeID       int32
+	energy       float64
+	cueRaw       string
+	rootAnchor   string
+	isLexical    bool
+	isStructural bool
 }
 
 type splatChannelHit struct {
-	channelKey string
-	energy     float64
-	hop        int
-	path       string
-	cueRaw     string
-	rootAnchor string
-	isLexical  bool
+	channelKey   string
+	energy       float64
+	hop          int
+	path         string
+	cueRaw       string
+	rootAnchor   string
+	isLexical    bool
+	isStructural bool
+	sourceRoots  []string // C6: independent root session/entry IDs backing this wavefront channel
 }
 
 type splatFieldEntry struct {
-	nodeID         int32
-	ref            string
-	kind           string // "law" | "entry" | "session"
-	id             string
-	directEnergy   float64
-	diffusedEnergy float64
-	totalEnergy    float64
-	hop            int
-	channels       int
-	viaPaths       []string
-	viaTags        []string
-	matchedAnchors []string
-	matchedCues    []string
-	causalLinks    int
+	nodeID           int32
+	ref              string
+	kind             string // "law" | "entry" | "session"
+	id               string
+	directEnergy     float64
+	diffusedEnergy   float64
+	totalEnergy      float64
+	hop              int
+	channels         int
+	independentRoots int // C6: count of independent reachable source roots
+	viaPaths         []string
+	viaTags          []string
+	matchedAnchors   []string
+	matchedCues      []string
+	causalLinks      int
 }
 
 func truncateRunes(s string, maxRunes int) string {
@@ -324,6 +330,9 @@ func anchorConductivity(src *splatNodeMeta, anchor string, now time.Time) float6
 		if src.superseded {
 			base *= 0.55
 		}
+		if src.secondhand {
+			base *= 0.70
+		}
 	}
 	return base
 }
@@ -372,6 +381,9 @@ func directEdgeConductivity(src *splatNodeMeta, kind splatEdgeKind, now time.Tim
 		}
 		if src.superseded {
 			base *= 0.65
+		}
+		if src.secondhand {
+			base *= 0.70
 		}
 		return base
 	}
@@ -425,6 +437,7 @@ func buildSplatGraph(
 	redactFn func(string) string,
 ) *splatGraph {
 	multiSeal := multiSealEntryIDs(entries)
+	evRootsByID, secondhandByID, _ := ComputeEntryEvidenceRoots(entries)
 	entryByNodeRef := make(map[string]EntryV3, len(entries))
 	for _, e := range entries {
 		if e.Erased {
@@ -462,11 +475,25 @@ func buildSplatGraph(
 				continue
 			}
 			g.curatedID["law:"+n.Ref] = nid
+			var lawRoots []string
+			for _, sref := range r.SourceRefs {
+				if sr, ok := ParseSessionRef(sref); ok {
+					lawRoots = append(lawRoots, "session:"+sr.SessionID)
+				} else if eid, ok := strings.CutPrefix(sref, "entry:"); ok {
+					lawRoots = append(lawRoots, evRootsByID[eid]...)
+				}
+			}
+			if len(lawRoots) == 0 {
+				lawRoots = []string{"law:" + r.ID}
+			}
+			slices.Sort(lawRoots)
+			lawRoots = slices.Compact(lawRoots)
 			g.nodes[nid] = splatNodeMeta{
 				kind:      NodeKindLaw,
 				canRelay:  true,
 				timestamp: parseTimestampUTC(r.UpdatedAt),
 				label:     formatNodeLabel("law", r.ID, ""),
+				evRoots:   lawRoots,
 			}
 		case NodeKindEntry:
 			e, ok := entryByNodeRef[n.Ref]
@@ -488,14 +515,21 @@ func buildSplatGraph(
 				entryKind:   e.Kind,
 				temporalLaw: e.EffectiveTemporalLaw(),
 				superseded:  superseded[e.ID],
+				secondhand:  secondhandByID[e.ID],
 				canRelay:    e.Kind != "observation",
 				timestamp:   parseTimestampUTC(ts),
 				label:       formatNodeLabel("entry", e.ID, title),
+				evRoots:     evRootsByID[e.ID],
 			}
 		case NodeKindSession:
+			var sRoots []string
+			if sr, ok := ParseSessionRef(n.Ref); ok && sr.SessionID != "" {
+				sRoots = []string{"session:" + sr.SessionID}
+			}
 			g.nodes[nid] = splatNodeMeta{
 				kind:     NodeKindSession,
 				canRelay: true,
+				evRoots:  sRoots,
 			}
 			// Track contiguous turn spans per session for O(1) lookup & turn±1 traversal,
 			// plus first 2 active node IDs per SID so whole-SID evidence still links even if turn 1 was erased (S2-3).
@@ -732,28 +766,40 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 		slices.Sort(seedIDs)
 
 		var repSeed splatSeed
+		chRootSet := map[string]bool{}
 		for _, nid := range seedIDs {
 			sd := seedMap[nid]
 			repSeed = sd
+			for _, rt := range g.nodes[nid].evRoots {
+				chRootSet[rt] = true
+			}
 			cueLabel := truncateRunes(sd.cueRaw, 24)
 			var p string
-			if sd.rootAnchor != "" {
+			if sd.isStructural {
+				p = fmt.Sprintf("shape:%s -> %s", cueLabel, g.nodeLabel(nid))
+				recordMeta(nid, sd.cueRaw, sd.rootAnchor, "shape:"+sd.rootAnchor, false)
+			} else if sd.rootAnchor != "" {
 				p = fmt.Sprintf("cue:%s -[%s]-> %s", cueLabel, sd.rootAnchor, g.nodeLabel(nid))
 				recordMeta(nid, sd.cueRaw, sd.rootAnchor, "anchor:"+sd.rootAnchor, false)
 			} else {
 				p = fmt.Sprintf("cue:%s -> %s", cueLabel, g.nodeLabel(nid))
 				recordMeta(nid, sd.cueRaw, "", "lexical", false)
 			}
+			seedE := sd.energy
+			if g.nodes[nid].secondhand {
+				seedE *= 0.70
+			}
 			ws := waveState{
-				energy:  sd.energy,
+				energy:  seedE,
 				hop:     1,
 				path:    p,
 				visited: []int32{nid},
 			}
 			best[nid] = ws
 			frontier[nid] = ws
-			directByNode[nid] += sd.energy
+			directByNode[nid] += seedE
 		}
+		chRoots := sortedSetKeys(chRootSet)
 
 		for hop := 2; hop <= splatMaxHops && len(frontier) > 0; hop++ {
 			nextFrontier := map[int32]waveState{}
@@ -851,13 +897,15 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 
 		for nid, ws := range best {
 			hitsByNode[nid] = append(hitsByNode[nid], splatChannelHit{
-				channelKey: ck,
-				energy:     ws.energy,
-				hop:        ws.hop,
-				path:       ws.path,
-				cueRaw:     repSeed.cueRaw,
-				rootAnchor: repSeed.rootAnchor,
-				isLexical:  repSeed.isLexical,
+				channelKey:   ck,
+				energy:       ws.energy,
+				hop:          ws.hop,
+				path:         ws.path,
+				cueRaw:       repSeed.cueRaw,
+				rootAnchor:   repSeed.rootAnchor,
+				isLexical:    repSeed.isLexical,
+				isStructural: repSeed.isStructural,
+				sourceRoots:  chRoots,
 			})
 		}
 	}
@@ -880,6 +928,12 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 
 		sumEnergy := 0.0
 		sigChannels := 0
+		indepChannels := 0
+		seenRoots := map[string]bool{}
+		allReachableRoots := map[string]bool{}
+		for _, rt := range g.nodes[nid].evRoots {
+			allReachableRoots[rt] = true
+		}
 		minSigHop := splatMaxHops + 1
 		minAnyHop := splatMaxHops + 1
 		viaPaths := make([]string, 0, min(3, len(hits)))
@@ -890,10 +944,35 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 			if h.hop < minAnyHop {
 				minAnyHop = h.hop
 			}
+			for _, rt := range h.sourceRoots {
+				allReachableRoots[rt] = true
+			}
 			if h.energy >= splatChannelEpsilon {
 				sigChannels++
 				if h.hop < minSigHop {
 					minSigHop = h.hop
+				}
+				// C6 Anti-Echo-Chamber: coherent superposition boost (+0.20x) is granted ONLY
+				// when a channel's root session_id set is disjoint from already-counted channels.
+				disjoint := true
+				hasSessionRoot := false
+				for _, rt := range h.sourceRoots {
+					if strings.HasPrefix(rt, "session:") {
+						hasSessionRoot = true
+						if seenRoots[rt] {
+							disjoint = false
+							break
+						}
+					}
+				}
+				// Distinct cue/anchor channels without shared session roots count as independent.
+				if !hasSessionRoot || disjoint {
+					indepChannels++
+					for _, rt := range h.sourceRoots {
+						if strings.HasPrefix(rt, "session:") {
+							seenRoots[rt] = true
+						}
+					}
 				}
 			}
 			if len(viaPaths) < 3 && !seenPaths[h.path] {
@@ -906,34 +985,38 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 		if hop > splatMaxHops {
 			hop = minAnyHop
 		}
-		channels := sigChannels
+		channels := indepChannels
 		if channels == 0 && len(hits) > 0 {
 			channels = 1
 		}
 
-		if sigChannels >= 2 {
-			extra := min(sigChannels-1, splatSuperpositionMaxExtra)
+		if indepChannels >= 2 {
+			extra := min(indepChannels-1, splatSuperpositionMaxExtra)
 			sumEnergy *= 1.0 + splatSuperpositionStep*float64(extra)
+		}
+		if g.nodes[nid].secondhand {
+			sumEnergy *= 0.70
 		}
 
 		directE := directByNode[nid]
 		diffusedE := max(0.0, sumEnergy-directE)
 
 		out[nid] = &splatFieldEntry{
-			nodeID:         nid,
-			ref:            node.CanonicalRef(),
-			kind:           nodeKindString(node.Kind),
-			id:             node.Ref,
-			directEnergy:   directE,
-			diffusedEnergy: diffusedE,
-			totalEnergy:    sumEnergy,
-			hop:            hop,
-			channels:       channels,
-			viaPaths:       viaPaths,
-			viaTags:        sortedSetKeys(viaTagsByNode[nid]),
-			matchedAnchors: sortedSetKeys(anchorsByNode[nid]),
-			matchedCues:    sortedSetKeys(cuesByNode[nid]),
-			causalLinks:    causalLinksByNode[nid],
+			nodeID:           nid,
+			ref:              node.CanonicalRef(),
+			kind:             nodeKindString(node.Kind),
+			id:               node.Ref,
+			directEnergy:     directE,
+			diffusedEnergy:   diffusedE,
+			totalEnergy:      sumEnergy,
+			hop:              hop,
+			channels:         channels,
+			independentRoots: len(allReachableRoots),
+			viaPaths:         viaPaths,
+			viaTags:          sortedSetKeys(viaTagsByNode[nid]),
+			matchedAnchors:   sortedSetKeys(anchorsByNode[nid]),
+			matchedCues:      sortedSetKeys(cuesByNode[nid]),
+			causalLinks:      causalLinksByNode[nid],
 		}
 	}
 

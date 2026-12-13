@@ -185,6 +185,7 @@ func runWithTTY(args []string, stdin io.Reader, stdout, stderr io.Writer, isTTY 
 		"describe": c.cmdDescribe, "live": c.cmdLive, "probe": c.cmdLive,
 		"observe": c.cmdObserve, "archaeology": c.cmdArchaeology, "tell": c.cmdTell, "note": c.cmdNote,
 		"infer": c.cmdInfer, "correct": c.cmdCorrect, "resolve": c.cmdResolve, "annotate": c.cmdAnnotate,
+		"amend": c.cmdAmend, "distill": c.cmdDistill, "bench": c.cmdBench,
 		"signal": c.cmdSignal, "recall": c.cmdRecall, "world": c.cmdWorld, "associate": c.cmdAssociate,
 		"harvest": c.cmdHarvest, "ingest": c.cmdIngest, "reattribute": c.cmdReattribute, "run": c.cmdRun,
 		"index": c.cmdIndex, "session": c.cmdSession, "trace": c.cmdTrace,
@@ -936,6 +937,8 @@ type recordFlags struct {
 	fs                                                       *flag.FlagSet
 	kind, topic, title, text, textFile, tags, actor          *string
 	concepts                                                 *repeatFlag
+	shapes                                                   *repeatFlag
+	validFrom, quote                                         *string
 	key, expectLedgerHead, expectGovDigest, requireActiveEntries, evidence, subjectKey, eventTime, precision *string
 	eventEnd, basis, relayed, conflicts, source, super       *string
 	temporalLaw, reviewAt, role, model, harness, machine     *string
@@ -947,13 +950,17 @@ type recordFlags struct {
 func (c *cli) recordFlags(name string) recordFlags {
 	fs := c.flags(name)
 	var concepts repeatFlag
+	var shapes repeatFlag
 	fs.Var(&concepts, "concept", "bilingual concept anchor slug (repeatable)")
+	fs.Var(&shapes, "shape", "Shape@1 primitive slug (repeatable, prefix '!' for Avoid)")
 	return recordFlags{fs: fs,
-		kind: fs.String("kind", "fact", "entry kind (fact|event|decision|boundary|incident|ethos|impression|reflection|question|...)"),
+		kind: fs.String("kind", "fact", "entry kind (fact|event|decision|boundary|incident|ethos|impression|reflection|question|amend|...)"),
 		topic: fs.String("topic", "", "kebab-case topic"),
 		title: fs.String("title", "", "single-line title"), text: fs.String("text", "", "body text"),
 		textFile: fs.String("text-file", "", "body file or - for stdin"), tags: fs.String("tags", "", "comma separated"),
-		concepts: &concepts,
+		concepts: &concepts, shapes: &shapes,
+		validFrom: fs.String("valid-from", "", "effective valid_from date or RFC 3339 timestamp"),
+		quote: fs.String("quote", "", "verbatim substring quote verified against cited session turn"),
 		actor: fs.String("actor", "", "actor"), key: fs.String("idempotency-key", "", "client idempotency key"),
 		expectLedgerHead: fs.String("expect-ledger-head", "", "optional atomic CAS precondition on current ledger_head for first write"),
 		expectGovDigest: fs.String("expect-gov-digest", "", "optional atomic precondition on current governance/erasure digest"),
@@ -992,6 +999,17 @@ func (r recordFlags) input(c *cli, dash bool) (bio.RecordInput, error) {
 	if r.concepts != nil {
 		conceptList = []string(*r.concepts)
 	}
+	var shapeList []string
+	if r.shapes != nil {
+		shapeList = []string(*r.shapes)
+	}
+	validFromVal, quoteVal := "", ""
+	if r.validFrom != nil {
+		validFromVal = strings.TrimSpace(*r.validFrom)
+	}
+	if r.quote != nil {
+		quoteVal = strings.TrimSpace(*r.quote)
+	}
 	pubKeyText := ""
 	if r.signerPubKey != nil && strings.TrimSpace(*r.signerPubKey) != "" {
 		rawPub, pErr := os.ReadFile(strings.TrimSpace(*r.signerPubKey))
@@ -1012,6 +1030,7 @@ func (r recordFlags) input(c *cli, dash bool) (bio.RecordInput, error) {
 		IdempotencyKey: *r.key, ExpectLedgerHead: strings.TrimSpace(*r.expectLedgerHead), ExpectGovDigest: strings.TrimSpace(*r.expectGovDigest), RequireActiveEntries: splitList(*r.requireActiveEntries), EvidenceRefs: splitList(*r.evidence), SubjectKey: *r.subjectKey, RelayedBy: *r.relayed,
 		ConflictsWith: splitList(*r.conflicts), TemporalLaw: *r.temporalLaw, ReviewAt: *r.reviewAt,
 		ActorRole: *r.role, Model: *r.model, Harness: *r.harness, Machine: machine, Voice: *r.voice, Scope: *r.scope,
+		Shape: shapeList, ValidFrom: validFromVal, Quote: quoteVal,
 		Signer: signerVal, SignerPubKey: pubKeyText, Sig: sigVal,
 		Now: *r.now, Channel: c.cliChannel(),
 		EventTime: bio.EventTime{Time: *r.eventTime, Precision: *r.precision, End: *r.eventEnd, Basis: *r.basis}}
@@ -1060,6 +1079,9 @@ func (c *cli) recordWithSignKey(in bio.RecordInput, signKeyPath string) (any, er
 	}
 	var msg strings.Builder
 	fmt.Fprintf(&msg, "%s %s (redactions: %d)\n", state, receipt.ID, receipt.RedactionCount)
+	if receipt.Echo != "" {
+		fmt.Fprintf(&msg, "%s\n", receipt.Echo)
+	}
 	for _, g := range receipt.Guidance {
 		fmt.Fprintf(&msg, "hint: %s\n", g)
 	}
@@ -1330,6 +1352,7 @@ func (c *cli) cmdRecall(args []string) (any, error) {
 	fs := c.flags("recall")
 	id := fs.String("id", "", "entry ID prefix")
 	query := fs.String("query", "", "search terms")
+	ore := fs.String("ore", "", "distill ore packet: top | <ore-id>")
 	topic := fs.String("topic", "", "topic")
 	kinds := fs.String("kind", "", "comma separated kinds")
 	sources := fs.String("source-type", "", "comma separated source types")
@@ -1350,7 +1373,7 @@ func (c *cli) cmdRecall(args []string) (any, error) {
 	if err := c.parse(fs, args); err != nil {
 		return nil, err
 	}
-	a := map[string]any{"id": *id, "query": *query, "topic": *topic, "kinds": splitList(*kinds), "source_types": splitList(*sources),
+	a := map[string]any{"id": *id, "query": *query, "ore": *ore, "topic": *topic, "kinds": splitList(*kinds), "source_types": splitList(*sources),
 		"layer": *layer, "scope": *scope, "model": *model, "role": *role,
 		"since": *since, "until": *until, "axis": *axis, "include_superseded": *superseded, "include_observations": *observations,
 		"include_sessions": *sessions, "limit": *limit, "cursor": *cursor}
@@ -1374,7 +1397,13 @@ func (c *cli) cmdRecall(args []string) (any, error) {
 	case bio.RecallPage:
 		page = v
 	case map[string]any:
+		if dt, ok := v["text"].(string); ok && v["distill"] != nil {
+			return humanText{dt, v}, nil
+		}
 		page = v["page"].(bio.RecallPage)
+	}
+	if page.Distill != nil {
+		return humanText{page.Distill.Text, page}, nil
 	}
 	var b strings.Builder
 	fullMode := *verbose || (*id != "" && len(page.Entries) == 1)

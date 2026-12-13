@@ -20,7 +20,7 @@ const (
 	worldIndexBinFileName      = "world_index.bin"
 	sessionPostingsBinFileName = "session_postings.bin"
 
-	worldIndexBinMagic      = "SBWI06\x00\x01"
+	worldIndexBinMagic      = "SBWI07\x00\x01"
 	sessionPostingsBinMagic = "SBSP03\x00\x01"
 	binChecksumBytes        = sha256.Size
 )
@@ -839,6 +839,17 @@ func readCachedSessionPostingsBin(h *store.Home, entityID, sessionsDigest, govDi
 	if govDigest == "" {
 		return nil, errors.New("session_postings.bin requires non-empty gov_digest")
 	}
+	binPath := filepath.Join(h.CachePath(), sessionPostingsBinFileName)
+	if ff, ok := statFileFinger(binPath); ok {
+		postingsMemMu.RLock()
+		if hit, exists := postingsMem[binPath]; exists && hit.ff == ff && hit.view != nil &&
+			hit.view.entityID == entityID && hit.view.sessionsDigest == sessionsDigest && hit.view.govDigest == govDigest {
+			v := hit.view
+			postingsMemMu.RUnlock()
+			return v, nil
+		}
+		postingsMemMu.RUnlock()
+	}
 	root, err := store.OpenDirPinned(h.CachePath())
 	if err != nil {
 		return nil, err
@@ -854,6 +865,17 @@ func readCachedSessionPostingsBin(h *store.Home, entityID, sessionsDigest, govDi
 	}
 	if view.entityID != entityID || view.sessionsDigest != sessionsDigest || view.govDigest != govDigest {
 		return nil, errors.New("session_postings.bin digest/governance mismatch")
+	}
+	if ff, ok := statFileFinger(binPath); ok {
+		postingsMemMu.Lock()
+		if len(postingsMem) >= 4 {
+			clear(postingsMem)
+		}
+		postingsMem[binPath] = struct {
+			ff   fileFinger
+			view *binaryPostingsView
+		}{ff: ff, view: view}
+		postingsMemMu.Unlock()
 	}
 	return view, nil
 }

@@ -206,8 +206,10 @@ func (c *cli) cmdAssociate(args []string) (any, error) {
 	fs := c.flags("associate")
 	var cueFlags repeatFlag
 	var expandFlags repeatFlag
+	var shapeFlags repeatFlag
 	fs.Var(&cueFlags, "cue", "file path, error code, symbol, or topic cue (repeatable)")
 	fs.Var(&expandFlags, "expand", "additional bilingual/synonym query expansion term (repeatable)")
+	fs.Var(&shapeFlags, "shape", "Shape@1 structural query primitive (repeatable)")
 	layer := fs.String("layer", "", "all|state|grain")
 	scope := fs.String("scope", "", "scope filter (self|ops|project:<slug>)")
 	model := fs.String("model", "", "model substring filter")
@@ -218,14 +220,17 @@ func (c *cli) cmdAssociate(args []string) (any, error) {
 		return nil, err
 	}
 	cues := append(slices.Clone([]string(cueFlags)), fs.Args()...)
-	if len(cues) == 0 {
-		return nil, usage("usage: sula-bio associate <cue...> [--cue C]... [--expand E]... [--layer L] [--scope S] [--limit N] [--budget B]")
+	if len(cues) == 0 && len(shapeFlags) == 0 {
+		return nil, usage("usage: sula-bio associate <cue...> [--cue C]... [--expand E]... [--shape S]... [--layer L] [--scope S] [--limit N] [--budget B]")
 	}
 	a := map[string]any{
 		"cues":              cues,
 		"limit":             *limit,
 		"budget_bytes":      *budget,
 		"include_low_trust": true,
+	}
+	if len(shapeFlags) > 0 {
+		a["shape"] = []string(shapeFlags)
 	}
 	if len(expandFlags) > 0 {
 		a["expand"] = []string(expandFlags)

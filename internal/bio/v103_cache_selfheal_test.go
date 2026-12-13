@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -381,13 +382,15 @@ func TestV103VisibilityPersistenceDoesNotModifyBioJSON(t *testing.T) {
 	if err != nil || changed2 || !st2.Hidden {
 		t.Fatalf("idempotent SetVisibility(true): st=%+v changed=%v err=%v", st2, changed2, err)
 	}
-	// Verify file permissions 0600 and bio.json untouched.
+	// Verify file permissions 0600 (POSIX) and bio.json untouched.
 	info, err := os.Stat(VisibilityPath(hPlain))
 	if err != nil {
 		t.Fatalf("stat visibility.json: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("visibility.json mode=%o want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("visibility.json mode=%o want 0600", perm)
+		}
 	}
 	bioAfter, _ := os.ReadFile(filepath.Join(plainLedger, "bio.json"))
 	if string(bioBefore) != string(bioAfter) {

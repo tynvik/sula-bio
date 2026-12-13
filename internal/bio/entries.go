@@ -31,6 +31,9 @@ type Receipt struct {
 	RedactionCount    int          `json:"redaction_count"`
 	Redactions        []redact.Hit `json:"redactions,omitempty"`
 	Guidance          []string     `json:"guidance,omitempty"`
+	Echo              string       `json:"echo,omitempty"`
+	HumanGrounded     *bool        `json:"human_grounded,omitempty"`
+	Warnings          []string     `json:"warnings,omitempty"`
 }
 
 type Service struct {
@@ -76,6 +79,18 @@ type RecordInput struct {
 	Confidence        string         `json:"confidence,omitempty"`
 	EvidenceRefs      []string       `json:"evidence_refs,omitempty"`
 	SubjectKey        string         `json:"subject_key,omitempty"`
+	KeyBy             string         `json:"key_by,omitempty"`
+	KeyGiven          string         `json:"key_given,omitempty"`
+	ValidFrom         string         `json:"valid_from,omitempty"`
+	Shape             []string       `json:"shape,omitempty"`
+	Quote             string         `json:"quote,omitempty"`
+	AmendTarget       string         `json:"target,omitempty"`
+	AmendKey          string         `json:"key,omitempty"`
+	AmendAlias        []string       `json:"alias,omitempty"`
+	AmendFold         string         `json:"fold,omitempty"`
+	AmendVerdict      string         `json:"verdict,omitempty"`
+	AmendAt           string         `json:"at,omitempty"`
+	Amend             []AmendSpec    `json:"amend,omitempty"`
 	IdempotencyKey       string         `json:"idempotency_key,omitempty"`
 	ExpectLedgerHead     string         `json:"expect_ledger_head,omitempty"`
 	ExpectGovDigest      string         `json:"expect_gov_digest,omitempty"`
@@ -553,6 +568,84 @@ func (s *Service) writeEntryV4(h *store.Home, tx *store.Tx, cfg Config, req Reco
 	if cfg.GovernanceErr != nil && !cfg.GovernanceUnapprovedBoot {
 		return Receipt{}, cfg.GovernanceErr
 	}
+	// v1.1 Module B: validate Shape@1 slugs early.
+	if len(req.Shape) > 0 {
+		canonShape, _, sErr := ParseShapeSlugs(req.Shape)
+		if sErr != nil {
+			return Receipt{}, sErr
+		}
+		req.Shape = canonShape
+	}
+	// v1.1 Module C2: deterministic verbatim quote verification against cited session turn.
+	if strings.TrimSpace(req.Quote) != "" {
+		if qErr := VerifyQuoteAgainstTurn(h, cfg, req.Quote, req.EvidenceRefs); qErr != nil {
+			return Receipt{}, qErr
+		}
+	}
+	// v1.1 Module A1/A3: write-time slot key canonicalization & completion on interactive CLI/MCP writes.
+	// Preserves strict O(1) write latency on huge uncached ledgers (e.g. 100k entries):
+	// (1) skip immediately if unkeyed write has no declarative assignment;
+	// (2) only read existing entries when entry_catalog.bin exists or ledger has <= 16 entry shards.
+	var keyComp KeyCompletionResult
+	if (route.channel == "cli" || route.channel == "mcp" || route.channel == "cli-noninteractive") && req.Kind != "amend" {
+		tLaw := req.TemporalLaw
+		if tLaw == "" {
+			if IsGrainKind(req.Kind) {
+				tLaw = "grain"
+			} else {
+				tLaw = "state"
+			}
+		}
+		if tLaw == "state" && req.Kind != "observation" && req.Kind != "event" {
+			givenKey := strings.TrimSpace(req.SubjectKey)
+			needSlotComp := givenKey != ""
+			if !needSlotComp {
+				tpl := ExtractDeclarativeTemplate(req.Title, req.Body)
+				needSlotComp = tpl.HasAssign && tpl.PrimaryVal != "" && len(tpl.Tokens) > 0
+			}
+			if needSlotComp {
+				canScanFast := false
+				if cp := entryCatalogPath(h); cp != "" {
+					if _, sErr := os.Stat(cp); sErr == nil {
+						canScanFast = true
+					}
+				}
+				if !canScanFast && h != nil && h.Root() != nil {
+					if d, oErr := h.Root().Open("entries"); oErr == nil {
+						items, _ := d.ReadDir(20)
+						_ = d.Close()
+						if len(items) <= 16 {
+							canScanFast = true
+						}
+					}
+				}
+				var existing []EntryV4
+				if canScanFast {
+					if loaded, lErr := LoadEntriesCataloged(h, cfg, false); lErr == nil {
+						existing = loaded
+					}
+				}
+				if len(existing) > 0 {
+					fold := FoldEntriesV4(existing)
+					amend := ApplyAmendments(fold.Canonical)
+					aliases := ExtractTrustedConceptAliases(fold)
+					keyComp = CompleteSlotKeyOnWrite(req, fold.Canonical, amend, aliases)
+				} else {
+					keyComp = CompleteSlotKeyOnWrite(req, nil, AmendOverlay{}, nil)
+				}
+				if keyComp.Key != "" {
+					req.SubjectKey = keyComp.Key
+					req.KeyBy = keyComp.KeyBy
+					req.KeyGiven = keyComp.KeyGiven
+				}
+			}
+		}
+		if req.ValidFrom == "" {
+			if vf := ExtractValidFromText(req.Title + " " + req.Body); vf != "" {
+				req.ValidFrom = vf
+			}
+		}
+	}
 	buildIn, counts, err := prepareEntryV4Input(req, route, cfg.EntityID, now, policy)
 	if err != nil {
 		return Receipt{}, err
@@ -651,9 +744,14 @@ func (s *Service) writeEntryV4(h *store.Home, tx *store.Tx, cfg Config, req Reco
 		return Receipt{}, err
 	}
 	noteRecordedClock(h, tx, entry.RecordedAt)
-	// Non-blocking write guidance (never mutates user input, idempotency key, or signature).
+	// Non-blocking write guidance & v1.1 Echo-Amend line (never mutates user input, idempotency key, or signature).
 	if route.channel == "cli" || route.channel == "mcp" || route.channel == "cli-noninteractive" {
 		counts.Guidance = buildWriteGuidance(h, cfg, req, entry)
+		var weakShapes []string
+		if len(entry.Shape) == 0 && IsShapeResonanceKind(entry.Kind) {
+			weakShapes = SuggestShapesFromText(entry.Title+"\n"+entry.Body, 2)
+		}
+		counts.Echo = FormatRecordEcho(entry, keyComp.FoldedTitle, keyComp.FoldedPrev, keyComp.Confidence, keyComp.AltKeys, weakShapes)
 	}
 	return counts, nil
 }
@@ -799,6 +897,17 @@ func prepareEntryV4Input(req RecordInput, route recordRoute, entity string, now 
 		Provenance:        provenance,
 		Confidence:        confidence,
 		SubjectKey:        strings.TrimSpace(req.SubjectKey),
+		KeyBy:             strings.TrimSpace(req.KeyBy),
+		KeyGiven:          strings.TrimSpace(req.KeyGiven),
+		ValidFrom:         strings.TrimSpace(req.ValidFrom),
+		Shape:             req.Shape,
+		Quote:             clean(strings.TrimSpace(req.Quote)),
+		AmendTarget:       strings.TrimSpace(req.AmendTarget),
+		AmendKey:          strings.TrimSpace(req.AmendKey),
+		AmendAlias:        cleanList(req.AmendAlias),
+		AmendFold:         strings.TrimSpace(req.AmendFold),
+		AmendVerdict:      strings.TrimSpace(req.AmendVerdict),
+		AmendAt:           strings.TrimSpace(req.AmendAt),
 		Supersedes:        strings.TrimSpace(req.Supersedes),
 		AdditionalParents: unique(slices.Clone(req.AdditionalParents)),
 		ConflictsWith:     unique(slices.Clone(req.ConflictsWith)),
@@ -966,6 +1075,8 @@ func buildWriteGuidance(h *store.Home, cfg Config, req RecordInput, entry EntryV
 	if entry.EffectiveTemporalLaw() == "state" && entry.Kind != "event" && entry.Kind != "observation" {
 		if entry.SubjectKey == "" {
 			hints = append(hints, "state entry written without subject_key; pass --subject-key <object.attr> for mutable current-state slots")
+		} else if entry.KeyBy == "infer@1" {
+			hints = append(hints, fmt.Sprintf("state entry written without explicit subject_key; inferred subject_key %q (amend or pass --subject-key if needed)", entry.SubjectKey))
 		}
 	}
 	if entry.Kind == "correction" && entry.Supersedes != "" {

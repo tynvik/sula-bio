@@ -43,7 +43,7 @@ It ships as a single static binary (`CGO_ENABLED=0`, zero external Go dependenci
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.0.3 -X main.releaseSeq=4" \
+  -ldflags="-s -w -X main.version=1.1.0 -X main.releaseSeq=5" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -84,6 +84,16 @@ sula-bio --entity @here doctor
 ---
 
 ## Core Capabilities
+
+### Quantize on Write, Arithmetic on Read (`v1.1.0`: Slot · Shape · Crystal · Tension)
+
+Without introducing embeddings, external databases, background daemons, or LLM API keys inside `sula-bio`, v1.1.0 adds four deterministic coordinates directly on top of Standard 1.0 (`FORMAT read=1 write=1`, byte-immutable `bio.json`, `sbverify.py <= 300` lines):
+
+- **Append-Only `amend` & Echo-Amend (`sula-bio amend`, `bio_record.amend`)**: Refines slot keys, key aliases, `Shape@1` codes, fold decisions, and tension verdicts via immutable `kind: "amend"` records without touching target entry bytes (`human > agent` precedence; conflicting agent amends surface as annotation disputes). Read responses carry at most one `<= 30`-token EVI `↳` prompt (capped at 3 per stdio MCP session).
+- **Slot Gravity & Fresh-Tail Challenger**: Normalizes keys via ~42 bilingual attribute synonyms and Union-Find (`KeyDSU`), folds unkeyed declarative statements via Drain-style value masking while strictly isolating environment/host qualifiers (`staging` vs `prod`), surfaces newer unrecorded session updates (`⟂ 挑战者`), and checks user queries against current slot heads to counter stale-premise sycophancy (`⟂ 账本现行值为 ...`).
+- **Shape@1 Structural Resonance (`uint64`, 6 families × 6 primitives = 36 primitives)**: Encodes domain-independent failure/decision structures as 36-primitive bitmaps (`Has` and `!Avoid`) plus optional `x-<slug>` local extensions, calibrated via a `p < 0.001` null-hypothesis threshold to surface zero-lexical-overlap cross-domain recurrences (`↻ 同形回路`) and blindspot fingerprints inside `associate`.
+- **Ore → Crystal → Law, Anti-Echo-Chamber & Tension Detection (`sula-bio distill`, `bio_recall.ore`)**: Incrementally prospects raw sessions during `harvest --due` into `local/ore.json` (orphan directives, `⚠ Visitor Traps`, and uncrystallized ore veins), emits injection-fenced `<= 600`-token distillation packets, enforces deterministic verbatim `quote` substring checks and human-origin checks for standing laws, restricts multi-channel coherent boost to disjoint root session sets (downweighting secondhand echoes `×0.7`), and detects say-do gaps (`Avoid & Has`), slot splits, dormant laws, and echo inflation.
+- **Portrait v2 (`bio_describe`, `<= 750` tokens, `< 20 ms` warm cache hit) & `Sula-Bench-HD` (`sula-bio bench`)**: Submodular greedy compact portrait cached in `local/portrait.cache`, preserving the 6-tool core MCP profile (`tools/list <= 4.2 KB`) and verifiable with the built-in dual-track benchmark (`sula-bio bench --score`).
 
 ### Two-Plane Storage & `git worktree` Safety
 

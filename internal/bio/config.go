@@ -495,8 +495,69 @@ func HydrateConfig(h *store.Home, cfg *Config) {
 	if h == nil || cfg == nil {
 		return
 	}
+	catPath := entryCatalogPath(h)
+	var entMtime int64
+	if h.Root() != nil {
+		if st, err := h.Root().Lstat("entries"); err == nil {
+			entMtime = st.ModTime().UnixNano()
+		}
+	}
+	if catPath != "" && entMtime != 0 {
+		if ff, ok := statFileFinger(catPath); ok {
+			// Verify entries/ dir wasn't modified in the last 3 seconds (racy window).
+			if time.Since(time.Unix(0, entMtime)) >= 3*time.Second {
+				hydrateMemMu.RLock()
+				if hit, exists := hydrateMem[catPath]; exists && hit.catFF == ff && hit.entriesMtime == entMtime {
+					if hit.name != "" {
+						cfg.DisplayName = hit.name
+					}
+					if hit.lifecycle != "" {
+						cfg.Lifecycle = hit.lifecycle
+					}
+					if hit.tenant != "" {
+						cfg.Tenant = hit.tenant
+					}
+					if !hit.anchors.Empty() {
+						cfg.Anchors = hit.anchors
+					}
+					if len(hit.topics) > 0 {
+						cfg.Topics = slices.Clone(hit.topics)
+					}
+					hydrateMemMu.RUnlock()
+					return
+				}
+				hydrateMemMu.RUnlock()
+			}
+		}
+	}
 	if entries, err := LoadEntriesCataloged(h, *cfg, false); err == nil && len(entries) > 0 {
 		HydrateConfigFromEntries(cfg, entries)
+		if catPath != "" && entMtime != 0 {
+			if ff, ok := statFileFinger(catPath); ok && time.Since(time.Unix(0, entMtime)) >= 3*time.Second {
+				hydrateMemMu.Lock()
+				if len(hydrateMem) >= 8 {
+					clear(hydrateMem)
+				}
+				hydrateMem[catPath] = struct {
+					entriesMtime int64
+					catFF        fileFinger
+					name         string
+					lifecycle    string
+					tenant       string
+					anchors      AnchorsV1
+					topics       []string
+				}{
+					entriesMtime: entMtime,
+					catFF:        ff,
+					name:         cfg.DisplayName,
+					lifecycle:    cfg.Lifecycle,
+					tenant:       cfg.Tenant,
+					anchors:      cfg.Anchors,
+					topics:       slices.Clone(cfg.Topics),
+				}
+				hydrateMemMu.Unlock()
+			}
+		}
 	}
 }
 

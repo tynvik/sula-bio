@@ -67,14 +67,14 @@ func IsScope(scope string) bool { return len(scope) <= 64 && scopePattern.MatchS
 
 // IsGrainKind reports whether kind belongs to the coexisting grain temporal stream.
 func IsGrainKind(kind string) bool {
-	return oneOf(kind, "ethos", "impression", "reflection", "question")
+	return oneOf(kind, "ethos", "impression", "reflection", "question", "amend")
 }
 
-// IsEntryKind reports whether kind is one of the 13 standard entry kinds.
+// IsEntryKind reports whether kind is one of the standard entry kinds.
 func IsEntryKind(kind string) bool {
 	return oneOf(kind,
 		"fact", "observation", "event", "decision", "boundary", "incident", "correction", "annotation", "resolution",
-		"ethos", "impression", "reflection", "question",
+		"ethos", "impression", "reflection", "question", "amend",
 	)
 }
 

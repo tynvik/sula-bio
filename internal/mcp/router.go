@@ -42,6 +42,36 @@ type Engine struct {
 	sessionMu          sync.RWMutex
 	multiRootAmbiguous bool
 	rootCandidates     []RootCandidate
+	hitchhikeCount     int // v1.1 Module 0: in-memory per-session cap of 3 EVI hitchhike prompts
+	healthCacheMu      sync.Mutex
+	healthCacheKey     string
+	healthCacheAt      time.Time
+	healthCache        capture.CaptureHealthReport
+	hostNoteCacheMu    sync.Mutex
+	hostNoteKey        string
+	hostNoteAt         time.Time
+	hostNoteVal        string
+}
+
+const maxSessionHitchhikes = 3
+
+// takeHitchhike enforces the v1.1 hard per-session budget of 3 low-tax `↳` prompts
+// in process memory (zero persistence, zero daemon).
+func (e *Engine) takeHitchhike(prompt string) string {
+	p := strings.TrimSpace(prompt)
+	if p == "" {
+		return ""
+	}
+	if bio.EstimateConservativeTokens(p) > 30 {
+		return ""
+	}
+	e.sessionMu.Lock()
+	defer e.sessionMu.Unlock()
+	if e.hitchhikeCount >= maxSessionHitchhikes {
+		return ""
+	}
+	e.hitchhikeCount++
+	return p
 }
 
 func (e *Engine) session() *route.Session {
@@ -316,7 +346,81 @@ func (e *Engine) evaluateCaptureHealth() capture.CaptureHealthReport {
 	if dataDir == "" {
 		dataDir = store.DefaultDataDir(userHome)
 	}
-	return capture.EvaluateCaptureHealth(cfgDir, dataDir, userHome, e.now())
+	now := e.now()
+	// Short 30s TTL keyed by (cfgDir, dataDir, health_state.json & unattributed mtime/size),
+	// active ONLY when health_state.json exists and is > 3s old (respecting the 3s racy window
+	// so freshly mutated files in tests or harvests always recompute immediately).
+	hsStatKey := ""
+	if sp, err := capture.ResolveSpoolPaths(dataDir, userHome); err == nil {
+		if st, sErr := os.Stat(sp.HealthFile); sErr == nil && time.Since(st.ModTime()) > 3*time.Second {
+			uMtime := int64(0)
+			if ust, uErr := os.Stat(sp.Unattributed); uErr == nil {
+				uMtime = ust.ModTime().UnixNano()
+			}
+			hsStatKey = fmt.Sprintf("%s|%s|%d:%d|u:%d", cfgDir, dataDir, st.Size(), st.ModTime().UnixNano(), uMtime)
+		}
+	}
+	if hsStatKey != "" {
+		e.healthCacheMu.Lock()
+		if e.healthCacheKey == hsStatKey && !e.healthCacheAt.IsZero() {
+			delta := now.Sub(e.healthCacheAt)
+			if delta >= 0 && delta < 30*time.Second {
+				cached := e.healthCache
+				e.healthCacheMu.Unlock()
+				return cached
+			}
+		}
+		e.healthCacheMu.Unlock()
+	}
+
+	rep := capture.EvaluateCaptureHealth(cfgDir, dataDir, userHome, now)
+	if hsStatKey != "" {
+		e.healthCacheMu.Lock()
+		e.healthCacheKey = hsStatKey
+		e.healthCacheAt = now
+		e.healthCache = rep
+		e.healthCacheMu.Unlock()
+	}
+	return rep
+}
+
+func (e *Engine) cachedHostNote(bound route.BoundEntity) string {
+	if bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host") {
+		return ""
+	}
+	now := e.now()
+	sess := e.session()
+	if sess == nil {
+		return ""
+	}
+	e.hostNoteCacheMu.Lock()
+	if e.hostNoteKey == bound.EntityID && !e.hostNoteAt.IsZero() {
+		delta := now.Sub(e.hostNoteAt)
+		if delta >= 0 && delta < 30*time.Second {
+			val := e.hostNoteVal
+			e.hostNoteCacheMu.Unlock()
+			return val
+		}
+	}
+	e.hostNoteCacheMu.Unlock()
+
+	hostNote := ""
+	if host, hb, err := sess.BindRead("@host"); err == nil {
+		if hb.EntityID != bound.EntityID {
+			if hostCfg, err := bio.LoadConfigV3(host.Root()); err == nil {
+				if hl, err := bio.ReadLawsTolerant(host, hostCfg); err == nil {
+					hostNote = bio.HostNote(hostCfg, hl)
+				}
+			}
+		}
+		host.Close()
+	}
+	e.hostNoteCacheMu.Lock()
+	e.hostNoteKey = bound.EntityID
+	e.hostNoteAt = now
+	e.hostNoteVal = hostNote
+	e.hostNoteCacheMu.Unlock()
+	return hostNote
 }
 
 func formatContextText(entities []route.BoundEntity, health capture.CaptureHealthReport) string {
@@ -367,6 +471,104 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		healthLine = health.Line
 	}
 	refresh := "skipped:read-purity"
+	hostNote := e.cachedHostNote(bound)
+
+	// v1.1 Module D fast path: Portrait v2 compact mode with < 20 ms local/portrait.cache hit!
+	if mode == "compact" {
+		tokBudget := bio.DefaultPortraitTokenBudget
+		if budget > 0 && budget < 2048 {
+			tokBudget = min(bio.DefaultPortraitTokenBudget, max(250, budget/3))
+		}
+		now := e.now()
+		fp, racy := bio.ComputePortraitFingerprint(h, cfg, hostNote, now)
+		var pv bio.PortraitV2
+		var pvErr error
+		if !racy && fp != "" {
+			if cached, ok := bio.LoadPortraitCache(h, cfg.EntityID, fp); ok && cached.EstimatedToks <= tokBudget+50 {
+				pv = cached
+			}
+		}
+		if pv.Version == "" {
+			live := ""
+			if sample, sErr := observe.SampleSubjectAt(ctx, cfg, h.Path()); sErr == nil {
+				live = observe.SummarizeSampleCompact(sample)
+			}
+			pv, pvErr = e.Bio.BuildPortraitV2(h, cfg, live, hostNote, tokBudget, e.allowCacheWrite(bound))
+			if pvErr != nil {
+				return nil, pvErr
+			}
+		}
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return nil, err
+		}
+		p, err := e.Bio.PolicyFor(h)
+		if err != nil {
+			return nil, err
+		}
+		redactFn := func(s string) string { return p.Redact(s).Text }
+		var rendered string
+		if bound.RoleKind == "peer" {
+			plain := pv.RenderPlain()
+			if gitBanner := h.GitState().Banner(); gitBanner != "" {
+				plain = gitBanner + "\n" + plain
+			}
+			rendered = WrapSpotlighting(nonce, "peer:told:agent", cfg.EntityID, redactFn(plain))
+		} else {
+			hitch := ""
+			if pv.Hitchhike != "" && pv.EstimatedToks+bio.EstimateConservativeTokens(pv.Hitchhike) <= bio.HardPortraitTokenCeiling-10 {
+				hitch = e.takeHitchhike(pv.Hitchhike)
+			}
+			rendered = renderPortraitV2Spotlighted(nonce, cfg.EntityID, bound.RoleKind, pv, hitch)
+			if e.Profile() != route.Core && pv.Sessions != nil && len(pv.Sessions.Recent) > 0 {
+				var sb strings.Builder
+				sb.WriteString("## Sessions\n")
+				for _, rs := range pv.Sessions.Recent {
+					when := rs.LastAt[:min(len(rs.LastAt), 10)]
+					lbl := rs.Title
+					if lbl == "" {
+						lbl = rs.Topic
+					}
+					fmt.Fprintf(&sb, "- %s [%s] %s (%d turns)\n", rs.SessionID, when, bio.LimitUTF8(lbl, 48), rs.TurnCount)
+				}
+				rendered += WrapSpotlighting(nonce, "sessions/", cfg.EntityID, redactFn(sb.String())) + "\n"
+			}
+			if gitBanner := h.GitState().Banner(); gitBanner != "" {
+				rendered = gitBanner + "\n" + rendered
+			}
+			rendered = p.Redact(rendered).Text
+		}
+		if healthLine != "" {
+			rendered = healthLine + "\n" + rendered
+		}
+		out := map[string]any{
+			"text":        rendered,
+			"refresh":     refresh,
+			"entity":      bound,
+			"ledger_head": pv.LedgerHead,
+			"laws_head":   pv.LawsHead,
+			"cache_hit":   pv.CacheHit,
+		}
+		if pv.Sessions != nil && pv.Sessions.TotalSessions > 0 {
+			sessCopy := *pv.Sessions
+			sessCopy.Recent = slices.Clone(pv.Sessions.Recent)
+			sessProv := "sessions/"
+			if bound.RoleKind == "peer" {
+				sessProv = "peer:sessions/"
+			}
+			for i := range sessCopy.Recent {
+				if sessCopy.Recent[i].Title != "" {
+					sessCopy.Recent[i].Title = WrapSpotlighting(nonce, sessProv, cfg.EntityID, sessCopy.Recent[i].Title)
+				}
+			}
+			out["sessions_summary"] = sessCopy
+		}
+		if gitBanner := h.GitState().Banner(); gitBanner != "" {
+			out["git_banner"] = gitBanner
+		}
+		return out, nil
+	}
+
 	entries, err := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
 	if err != nil {
 		return nil, err
@@ -375,30 +577,13 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 	live := ""
 	var incomplete []string
 	if sample, err := observe.SampleSubjectAt(ctx, cfg, h.Path()); err == nil {
-		if mode == "compact" {
-			live = observe.SummarizeSampleCompact(sample)
-		} else {
-			live = observe.SummarizeSample(sample)
-		}
+		live = observe.SummarizeSample(sample)
 		for gName, g := range sample.Groups {
 			if !g.Complete {
 				incomplete = append(incomplete, gName+":"+g.Reason)
 			}
 		}
 		slices.Sort(incomplete)
-	}
-	hostNote := ""
-	if bound.Handle != "@host" && !slices.Contains(bound.Aliases, "@host") {
-		if host, hb, err := e.session().BindRead("@host"); err == nil {
-			if hb.EntityID != bound.EntityID {
-				if hostCfg, err := bio.LoadConfigV3(host.Root()); err == nil {
-					if hl, err := bio.ReadLawsTolerant(host, hostCfg); err == nil {
-						hostNote = bio.HostNote(hostCfg, hl)
-					}
-				}
-			}
-			host.Close()
-		}
 	}
 	p, err := e.Bio.PolicyFor(h)
 	if err != nil {
@@ -855,7 +1040,11 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		}
 		if e.Profile() == route.Core {
 			e.emitTrace("bio_associate", bound.EntityID, "ok", "core")
-			return renderCoreAssociate(nonce, cfg.EntityID, bound.RoleKind, res), nil
+			hitch := e.takeHitchhike(res.Hitchhike)
+			return renderCoreAssociate(nonce, cfg.EntityID, bound.RoleKind, res, hitch), nil
+		}
+		if res.Hitchhike != "" {
+			res.Hitchhike = e.takeHitchhike(res.Hitchhike)
 		}
 		spotlightAssociateResult(nonce, cfg.EntityID, bound.RoleKind, &res)
 		e.emitTrace("bio_associate", bound.EntityID, "ok", "")
@@ -901,7 +1090,11 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 			return nil, err
 		}
 		if e.Profile() == route.Core {
-			return renderCoreRecall(nonce, cfg.EntityID, bound.RoleKind, page, filter, origSeals, effectiveBudget), nil
+			hitch := e.takeHitchhike(page.Hitchhike)
+			return renderCoreRecall(nonce, cfg.EntityID, bound.RoleKind, page, filter, origSeals, effectiveBudget, hitch), nil
+		}
+		if page.Distill != nil {
+			return map[string]any{"distill": page.Distill, "text": WrapSpotlighting(nonce, "sessions/", cfg.EntityID, page.Distill.Text), "refresh": refresh}, nil
 		}
 		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
 		applyPostSpotlightingRecallBudget(&page, refresh, cfg.EntityID, filter, origSeals, effectiveBudget)
@@ -1029,15 +1222,63 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		spotlightTraceResult(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, &res)
 		return res, nil
 	case "bio_record":
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rawMap); err != nil {
+			return nil, err
+		}
+		var amendSpecs []bio.AmendSpec
+		if rawAmend, hasAmend := rawMap["amend"]; hasAmend {
+			var aErr error
+			amendSpecs, aErr = bio.ParseAmendSpecs(rawAmend)
+			if aErr != nil {
+				return nil, aErr
+			}
+			delete(rawMap, "amend")
+		}
+		cleanRaw, _ := json.Marshal(rawMap)
 		var args bio.RecordInput
-		if err := json.Unmarshal(raw, &args); err != nil {
+		if err := json.Unmarshal(cleanRaw, &args); err != nil {
 			return nil, err
 		}
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(args.SubjectKey)), "entity.") {
 			return nil, domainError(bio.ErrProvenance, fmt.Sprintf("MCP channel cannot write reserved entity attribute %q", strings.TrimSpace(args.SubjectKey)))
 		}
 		args.Channel = "mcp"
-		return e.Bio.Record(ctx, h, cfg.EntityID, args)
+		// Pure amend call via bio_record{entity, idempotency_key, amend:[...]} without title/body.
+		if len(amendSpecs) > 0 && strings.TrimSpace(args.Title) == "" && strings.TrimSpace(args.Body) == "" {
+			var receipts []bio.Receipt
+			for i, spec := range amendSpecs {
+				meta := args
+				if len(amendSpecs) > 1 && meta.IdempotencyKey != "" {
+					meta.IdempotencyKey = fmt.Sprintf("%s:a%d", meta.IdempotencyKey, i)
+				}
+				r, aErr := e.Bio.RecordAmend(ctx, h, cfg.EntityID, spec, meta)
+				if aErr != nil {
+					return nil, aErr
+				}
+				receipts = append(receipts, r)
+			}
+			if len(receipts) == 1 {
+				return receipts[0], nil
+			}
+			return map[string]any{"amended": len(receipts), "receipts": receipts}, nil
+		}
+		rec, err := e.Bio.Record(ctx, h, cfg.EntityID, args)
+		if err != nil {
+			return nil, err
+		}
+		for i, spec := range amendSpecs {
+			meta := args
+			meta.Title = ""
+			meta.Body = ""
+			if meta.IdempotencyKey != "" {
+				meta.IdempotencyKey = fmt.Sprintf("%s:a%d", meta.IdempotencyKey, i)
+			}
+			if _, aErr := e.Bio.RecordAmend(ctx, h, cfg.EntityID, spec, meta); aErr != nil {
+				return nil, aErr
+			}
+		}
+		return rec, nil
 	case "bio_signal_ingest":
 		var args struct {
 			Signals []bio.SignalInput `json:"signals"`
@@ -1500,7 +1741,7 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 		out.SessionHits = out.SessionHits[:min(len(out.SessionHits), filter.Limit)]
 	}
 	if e.Profile() == route.Core {
-		return renderCoreRecall(nonce, "", "primary", out, filter, nil, effectiveBudget), nil
+		return renderCoreRecall(nonce, "", "primary", out, filter, nil, effectiveBudget, ""), nil
 	}
 	applyPostSpotlightingRecallBudget(&out, "", "", filter, nil, effectiveBudget)
 	return out, nil

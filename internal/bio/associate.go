@@ -24,31 +24,36 @@ const (
 
 // AssociateOptions configures an anchor-triggered precision association query.
 type AssociateOptions struct {
-	Cues            []string `json:"cues"`
-	Expand          []string `json:"expand,omitempty"`
-	Layer           string   `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
-	Scope           string   `json:"scope,omitempty"`
-	Model           string   `json:"model,omitempty"`
-	Role            string   `json:"role,omitempty"`
-	Limit           int      `json:"limit,omitempty"`
-	BudgetBytes     int      `json:"budget_bytes,omitempty"`
-	IncludeLowTrust   bool      `json:"include_low_trust,omitempty"`
-	ExcludeLowTrust   bool      `json:"-"`
+	Cues              []string `json:"cues"`
+	Expand            []string `json:"expand,omitempty"`
+	Shape             []string `json:"shape,omitempty"` // v1.1 Shape@1 structural query primitives
+	Layer             string   `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
+	Scope             string   `json:"scope,omitempty"`
+	Model             string   `json:"model,omitempty"`
+	Role              string   `json:"role,omitempty"`
+	Limit             int      `json:"limit,omitempty"`
+	BudgetBytes       int      `json:"budget_bytes,omitempty"`
+	IncludeLowTrust   bool     `json:"include_low_trust,omitempty"`
+	ExcludeLowTrust   bool     `json:"-"`
 	maxUniqueSIDOpens int       // package-internal test override; <= 0 defaults to 512
 	testLoopEvents    *[]string // package-internal test hook; nil in production
 }
 
 // AssociateResult returns high-signal associations or explicit quiet silence.
 type AssociateResult struct {
-	EntityID     string                 `json:"entity_id"`
-	Cues         []string               `json:"cues"`
-	IndexVersion string                 `json:"index_version"`
-	Quiet        bool                   `json:"quiet"`
-	VocabHint    []string               `json:"vocab_hint,omitempty"`
-	Threshold    float64                `json:"threshold"`
-	TotalMatched int                    `json:"total_matched"`
-	Items        []AssociationCandidate `json:"items"`
-	Text         string                 `json:"text,omitempty"`
+	EntityID       string                 `json:"entity_id"`
+	Cues           []string               `json:"cues"`
+	IndexVersion   string                 `json:"index_version"`
+	Quiet          bool                   `json:"quiet"`
+	VocabHint      []string               `json:"vocab_hint,omitempty"`
+	Threshold      float64                `json:"threshold"`
+	TotalMatched   int                    `json:"total_matched"`
+	Items          []AssociationCandidate `json:"items"`
+	SlotCards      []string               `json:"slot_cards,omitempty"`
+	PremiseMirrors []string               `json:"premise_mirrors,omitempty"`
+	MirrorLine     string                 `json:"mirror_line,omitempty"`
+	Hitchhike      string                 `json:"hitchhike,omitempty"`
+	Text           string                 `json:"text,omitempty"`
 }
 
 var assocStopwords = map[string]bool{
@@ -231,8 +236,16 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			cleanCues = append(cleanCues, t)
 		}
 	}
-	if len(cleanCues) == 0 {
-		return AssociateResult{}, fail("E_INVALID_REQUEST", "at least one cue is required for associate")
+	var explicitQueryShape ShapeCode
+	if len(opts.Shape) > 0 {
+		var sErr error
+		_, explicitQueryShape, sErr = ParseShapeSlugs(opts.Shape)
+		if sErr != nil {
+			return AssociateResult{}, sErr
+		}
+	}
+	if len(cleanCues) == 0 && explicitQueryShape.IsEmpty() {
+		return AssociateResult{}, fail("E_INVALID_REQUEST", "at least one cue or shape is required for associate")
 	}
 	if len(cleanCues) > 16 {
 		return AssociateResult{}, fail("E_BUDGET", "associate accepts at most 16 cues")
@@ -271,6 +284,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	}
 	fold := FoldEntriesV4(entries)
 	aliases := ExtractTrustedConceptAliases(fold)
+	slotIdx, shapeIdx, _ := LoadOrBuildQuantizeCaches(h, cfg, fold.Canonical, aliases, allowWriteCache)
 	// S2-2: Do NOT duplicate entity alias canonicals back into cleanCues — BuildQueryPlan
 	// already expands active trusted aliases at weight 0.85 without doubling cue energy.
 	combinedPlan := BuildQueryPlan(strings.Join(cleanCues, " "), aliases)
@@ -283,7 +297,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return AssociateResult{}, err
 	}
 
-	if combinedPlan.EmptyAfterStrip {
+	if combinedPlan.EmptyAfterStrip && explicitQueryShape.IsEmpty() {
 		hints := NearestConceptHints(cleanCues, entries, 8)
 		text := "no strong associations (quiet)\n"
 		if len(hints) > 0 {
@@ -341,9 +355,31 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 
 	// Build compact integer-indexed heterogeneous graph (zero full-session scan).
 	// T2: Always pass fold.Canonical so graph node keying matches index.go's canonical set.
-	graph := buildSplatGraph(idx, fold.Canonical, superseded, laws, func(s string) string {
-		return policy.Redact(s).Text
-	})
+	// Cache the read-only *splatGraph in-process keyed by exact immutable index heads so warm
+	// associate calls on 60k-turn ledgers skip rebuilding 100k+ graph nodes.
+	graphKey := ""
+	if idx.EntityID != "" && idx.LedgerHead != "" && s.policyOverride == nil {
+		graphKey = idx.EntityID + "|" + idx.LedgerHead + "|" + idx.LawsHead + "|" + idx.SessionsDigest + "|" + idx.GovDigest + "|" + s.BlocklistPath
+	}
+	var graph *splatGraph
+	if graphKey != "" {
+		splatGraphMemMu.RLock()
+		graph = splatGraphMem[graphKey]
+		splatGraphMemMu.RUnlock()
+	}
+	if graph == nil {
+		graph = buildSplatGraph(idx, fold.Canonical, superseded, laws, func(s string) string {
+			return policy.Redact(s).Text
+		})
+		if graphKey != "" {
+			splatGraphMemMu.Lock()
+			if len(splatGraphMem) >= 2 {
+				clear(splatGraphMem)
+			}
+			splatGraphMem[graphKey] = graph
+			splatGraphMemMu.Unlock()
+		}
+	}
 
 	// Detect multi-term queries and whether all cues are purely technical
 	// (paths, error codes, or code identifiers) for dual-frequency grain gating.
@@ -1171,6 +1207,103 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 	}
 
+	// Step 2.5 (v1.1 Modules A & B): Slot Gravity current-state resolution + Shape@1 structural channel.
+	var resolvedSlots []SlotMatch
+	var slotCards []string
+	var premiseMirrors []string
+	if len(cleanCues) > 0 && slotIdx != nil && len(slotIdx.Slots) > 0 {
+		rawQuery := strings.Join(cleanCues, " ")
+		resolvedSlots = slotIdx.ResolveSlotsForQuery(rawQuery, 3)
+		for i := range resolvedSlots {
+			sm := &resolvedSlots[i]
+			if sm.PremiseConflict != "" {
+				premiseMirrors = append(premiseMirrors, sm.PremiseConflict)
+			}
+			if combinedPlan.Intent == IntentCurrent {
+				if ch := s.FindFreshTailChallenger(h, cfg, cat, sm.Slot); ch != nil {
+					sm.Slot.Challenger = ch
+				}
+				slotCards = append(slotCards, FormatSlotAnswerCard(sm.Slot, sm.PremiseConflict))
+				// Boost resolved slot Head so current value wins cleanly over stale mentions.
+				if sm.Slot.Head != "" {
+					if nid, ok := graph.lookupNodeID("entry:" + sm.Slot.Head); ok {
+						addOrBoostSeed(rawQuery, splatSeed{
+							channelKey: "slot:" + sm.Slot.Key,
+							nodeID:     nid,
+							energy:     20.0,
+							cueRaw:     rawQuery,
+							rootAnchor: "subject:" + sm.Slot.Key,
+						}, true)
+					}
+				}
+			}
+		}
+	}
+
+	// Shape@1 structural resonance channel (explicit opts.Shape or zero-cooperation seed vote).
+	queryShape := explicitQueryShape
+	if queryShape.IsEmpty() && shapeIdx != nil && shapeIdx.N >= 2 && len(seeds) >= 2 {
+		type scoredSeed struct {
+			eid    string
+			energy float64
+		}
+		var lexSeeds []scoredSeed
+		for _, sd := range seeds {
+			n := idx.Nodes[sd.nodeID]
+			if n.Kind == NodeKindEntry {
+				if e, ok := entryByNodeRef[n.Ref]; ok && !e.Erased {
+					lexSeeds = append(lexSeeds, scoredSeed{eid: e.ID, energy: sd.energy})
+				}
+			}
+		}
+		slices.SortFunc(lexSeeds, func(a, b scoredSeed) int {
+			if a.energy != b.energy {
+				if a.energy > b.energy {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.eid, b.eid)
+		})
+		var topIDs []string
+		seenSeed := map[string]bool{}
+		for _, ls := range lexSeeds {
+			if !seenSeed[ls.eid] {
+				seenSeed[ls.eid] = true
+				topIDs = append(topIDs, ls.eid)
+				if len(topIDs) >= 5 {
+					break
+				}
+			}
+		}
+		queryShape = shapeIdx.VoteShapeFromSeeds(topIDs)
+	}
+	var shapeMatches []ShapeMatch
+	if !queryShape.IsEmpty() && shapeIdx != nil {
+		shapeMatches = shapeIdx.QueryResonance(queryShape, fold.Canonical, nil, max(limit, 5))
+		for _, sm := range shapeMatches {
+			e, ok := entryByNodeRef[sm.EntryID]
+			if !ok || entryFilteredOut(e) {
+				continue
+			}
+			nref := entryNodeRef(e, multiSeal)
+			nid, ok := graph.lookupNodeID("entry:" + nref)
+			if !ok {
+				continue
+			}
+			// Inject structural wave at 0.5x normalized amplitude relative to 20.0 anchor wave.
+			amp := 7.0 + 5.0*sm.NormScore
+			addOrBoostSeed("shape:"+strings.Join(sm.SharedSlugs, "+"), splatSeed{
+				channelKey:   "shape:" + sm.EntryID,
+				nodeID:       nid,
+				energy:       amp,
+				cueRaw:       strings.Join(sm.SharedSlugs, "+"),
+				rootAnchor:   strings.Join(sm.SharedSlugs, "+"),
+				isStructural: true,
+			}, true)
+		}
+	}
+
 	if len(seeds) == 0 {
 		hints := NearestConceptHints(cleanCues, entries, 8)
 		text := "no strong associations (quiet)\n"
@@ -1321,7 +1454,15 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			}
 			redBody := policy.Redact(e.Body).Text
 			cand.Snippet = ExtractSnippet(redBody, qForSnippet, cand.MatchedAnchors, 200)
-			if cand.Superseded {
+			if headID, isShadowFolded := slotIdx.ShadowFolded[e.ID]; isShadowFolded {
+				if combinedPlan.Intent == IntentCurrent {
+					mult = 0.20
+				} else {
+					mult = 0.50
+				}
+				hShort := headID[:min(len(headID), 12)]
+				cand.Snippet = fmt.Sprintf("~被 %s 取代 · %s", hShort, cand.Snippet)
+			} else if cand.Superseded {
 				mult = 0.30
 			} else if e.Kind == "observation" {
 				mult = 0.45
@@ -1485,7 +1626,96 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	// never crowd distilled world knowledge out of the 1,536 B default budget.
 	selected, text := selectAssociationBudgeted(filtered, limit, budget)
 	res.Items = selected
-	res.Text = text
+	res.SlotCards = slotCards
+	res.PremiseMirrors = premiseMirrors
+
+	// Module B mirror channel (max 1 line): cross-domain (Jaccard < 0.1) & cross-time (> 90d) match.
+	if len(shapeMatches) > 0 && len(selected) > 0 {
+		refEntry, hasRef := EntryV4{}, false
+		for _, it := range selected {
+			if it.Kind == "entry" {
+				if e, ok := entryByNodeRef[it.ID]; ok {
+					refEntry, hasRef = e, true
+					break
+				}
+			}
+		}
+		if hasRef {
+			refAnchors := ExtractEntryAnchors(refEntry)
+			refTS := entryEffectiveTime(refEntry)
+			for _, sm := range shapeMatches {
+				if sm.EntryID == refEntry.ID {
+					continue
+				}
+				me, ok := entryByNodeRef[sm.EntryID]
+				if !ok {
+					continue
+				}
+				mTS := entryEffectiveTime(me)
+				if !refTS.IsZero() && !mTS.IsZero() {
+					spanDays := int(math.Abs(refTS.Sub(mTS).Hours()) / 24.0)
+					if spanDays > 90 && anchorJaccard(refAnchors, ExtractEntryAnchors(me)) < 0.1 {
+						res.MirrorLine = fmt.Sprintf("↻ 同形 %s(%s)：%s，表面零重合", me.ID[:min(len(me.ID), 12)], mTS.Format("2006-01"), strings.Join(sm.SharedSlugs, "·"))
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Module 0 EVI hitchhike prompt strictly on objects already present in this response.
+	var eviCands []EVICandidate
+	for _, sm := range resolvedSlots {
+		if sm.Slot.Challenger != nil {
+			eviCands = append(eviCands, EVICandidate{
+				Kind:       "fresh-tail",
+				ObjectID:   sm.Slot.Key,
+				EVI:        9.0,
+				PromptLine: fmt.Sprintf("↳ %s 鲜尾变更(%s)，若生效请 bio_record 更新", sm.Slot.Key, sm.Slot.Challenger.Ref),
+			})
+		} else if sm.Slot.Implicit && sm.Slot.Head != "" {
+			short := sm.Slot.Head[:min(len(sm.Slot.Head), 12)]
+			eviCands = append(eviCands, EVICandidate{
+				Kind:       "unkeyed-slot",
+				ObjectID:   sm.Slot.Head,
+				EVI:        6.5,
+				PromptLine: fmt.Sprintf("↳ 隐式槽 %s 可补键: bio_record{amend:[{t:%q,key:\"<键>\"}]}", short, short),
+			})
+		}
+	}
+	for _, it := range selected {
+		if it.Kind == "entry" && IsShapeResonanceKind(it.EntryKind) {
+			if sc, ok := shapeIdx.Entries[it.ID]; !ok || sc.Has == 0 {
+				short := it.ID[:min(len(it.ID), 12)]
+				eviCands = append(eviCands, EVICandidate{
+					Kind:       "unshaped-entry",
+					ObjectID:   it.ID,
+					EVI:        5.0,
+					PromptLine: fmt.Sprintf("↳ %s 未标形码: bio_record{amend:[{t:%q,shape:[...]}]}", short, short),
+				})
+				break
+			}
+		}
+	}
+	res.Hitchhike = SelectTopEVIPrompt(eviCands, 30)
+
+	var outText strings.Builder
+	for _, card := range slotCards {
+		outText.WriteString(card)
+		outText.WriteByte('\n')
+	}
+	if len(slotCards) == 0 {
+		for _, pm := range premiseMirrors {
+			outText.WriteString(pm)
+			outText.WriteByte('\n')
+		}
+	}
+	outText.WriteString(text)
+	if res.MirrorLine != "" {
+		outText.WriteString(res.MirrorLine)
+		outText.WriteByte('\n')
+	}
+	res.Text = outText.String()
 	return res, nil
 }
 

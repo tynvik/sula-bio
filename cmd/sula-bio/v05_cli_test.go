@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tynvik/sula-bio/internal/bio"
 )
 
 func TestCLIV05HarvestWorldAssociateAndIndex(t *testing.T) {
@@ -99,11 +101,11 @@ func TestCLIV05HarvestWorldAssociateAndIndex(t *testing.T) {
 
 	// 4. `sula-bio index rebuild` + `sula-bio status` shows index version & anchor stats.
 	idxOut, e, c := cliRun(t, "", "--entity", "@here", "index", "rebuild")
-	if c != 0 || !strings.Contains(idxOut, "sula-bio/world-index@3") {
+	if c != 0 || !strings.Contains(idxOut, bio.WorldIndexVersion) {
 		t.Fatalf("index rebuild: code=%d out=%q err=%q", c, idxOut, e)
 	}
 	stOut, e, c := cliRun(t, "", "--entity", "@here", "status")
-	if c != 0 || !strings.Contains(stOut, "index: sula-bio/world-index@3 (fresh") {
+	if c != 0 || !strings.Contains(stOut, "index: "+bio.WorldIndexVersion+" (fresh") {
 		t.Fatalf("status missing index info: code=%d out=%q err=%q", c, stOut, e)
 	}
 

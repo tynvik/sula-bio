@@ -544,6 +544,7 @@ func (s *Service) RefreshIndexAfterWrite(ctx context.Context, h *store.Home, tx 
 	if len(cs.Entries) == 0 && !cs.LawsChanged && len(cs.Sessions) == 0 {
 		return nil
 	}
+	InvalidatePortraitCache(h)
 
 	if isSmallLedgerFast(h) {
 		_, err := s.compactIndexWithTx(h, tx, cfg, false)

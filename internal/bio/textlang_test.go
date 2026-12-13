@@ -3,7 +3,6 @@ package bio
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 )
 
@@ -300,8 +299,8 @@ func TestGlobalMultilingual8ScriptsRecallSearchAssociateAndQuietGate(t *testing.
 		if err != nil || res.Quiet || len(res.Items) == 0 {
 			t.Fatalf("Associate(%q) expected hit, got quiet=%v items=%d err=%v", extraQ, res.Quiet, len(res.Items), err)
 		}
-		if !strings.Contains(res.IndexVersion, "world-index@3") {
-			t.Fatalf("unexpected index version: %s", res.IndexVersion)
+		if res.IndexVersion != WorldIndexVersion {
+			t.Fatalf("unexpected index version: %s (want %s)", res.IndexVersion, WorldIndexVersion)
 		}
 	}
 }

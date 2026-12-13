@@ -780,6 +780,13 @@ func attributeSpoolWithOptions(ctx context.Context, svc *bio.Service, sp SpoolPa
 			}
 			if cfg, cErr := bio.OpenConfig(h); cErr == nil && cfg.EntityID == ent.EntityID {
 				_ = svc.CompactOrRefreshIndex(ctx, h, cfg)
+				// v1.1 C1/D: incremental ore exploration & Portrait v2 cache refresh ONLY on entities with newly projected turns.
+				if recs, sErr := bio.LoadAllSessions(h, cfg); sErr == nil && len(recs) > 0 {
+					ents, _ := bio.LoadEntriesCataloged(h, cfg, true)
+					lws, _ := bio.ReadLawsTolerant(h, cfg)
+					_, _, _ = svc.UpdateOreIncremental(h, cfg, recs, ents, lws, true)
+				}
+				svc.PrecomputePortraitBestEffort(h, cfg)
 			}
 			h.Close()
 		}

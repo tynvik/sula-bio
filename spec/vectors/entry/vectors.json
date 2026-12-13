@@ -1189,5 +1189,33 @@
       "contested": [],
       "warnings": []
     }
+  },
+  {
+    "id": "entry-067",
+    "category": "entry",
+    "description": "valid v1.1 entry@4 kind=amend temporal_law=grain with target/key/alias/shape/fold/verdict/at",
+    "input": {
+      "raw": "---\nalias: [\"db.engine\",\"database.backend\"]\nat: \"2026-12-13T00:00:00Z\"\ncontent: \"sha256:6bce1d2c02bcfbe85eb0ed440673ab4d9bcfa0e411fc077029774ffb85f275cd\"\ncontent_meta: {\"title\":\"Amend slot key and shape\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nfold: \"yes:k-ba9dbc81adf6270f8a8735544df3fdaadc5171f6747654a40eb7ac1b5924c496\"\nformat: \"sula-bio/entry@4\"\nid: \"k-548ee9a2b3771ee9dd0ab46df6ca4eebf3c07559775d9a29f7a1bf55d8950253\"\nkey: \"db.engine\"\nkey_ns: \"amend\"\nkind: \"amend\"\nop_digest: \"sha256:6373a8c5f3c72399deb744fc90b0646503e3857e070bc7dbf53228c97844d9d7\"\nprovenance: \"told:human\"\nrecorded_at: \"2026-12-13T00:00:00Z\"\nsalt: \"7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d\"\nseal: \"sha256:3d1850d2a9a3eb84d6ec8c7ca3d04c98d56322ae0626d7a5e83fb439a6a44385\"\nshape: [\"!shared-mutable\",\"staleness\"]\ntarget: \"k-ba9dbc81adf6270f8a8735544df3fdaadc5171f6747654a40eb7ac1b5924c496\"\ntemporal_law: \"grain\"\ntopic: \"amendments\"\nverdict: \"real\"\n---\n\nBind canonical key and shape via append-only amend.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-548ee9a2b3771ee9dd0ab46df6ca4eebf3c07559775d9a29f7a1bf55d8950253",
+      "seal": "sha256:3d1850d2a9a3eb84d6ec8c7ca3d04c98d56322ae0626d7a5e83fb439a6a44385",
+      "erased": false
+    }
+  },
+  {
+    "id": "entry-068",
+    "category": "entry",
+    "description": "valid v1.1 entry@4 kind=decision with optional shape, key_by, key_given, valid_from, and quote",
+    "input": {
+      "raw": "---\ncontent: \"sha256:ebb632fa14c668ea31c6293a2b2684083d2d26af7d721c44a18e16a7a19081d0\"\ncontent_meta: {\"quote\":\"cache upgraded to 7.4\",\"title\":\"Cache version is 7.4\"}\ncrit: []\nentity_id: \"e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk\"\nformat: \"sula-bio/entry@4\"\nid: \"k-5abf2c280abb48d7058097d529fbd3bc3cb12f389d8e96d591b27a8e9af0d838\"\nkey_by: \"canon\"\nkey_given: \"cache_ver\"\nkey_ns: \"auto\"\nkind: \"decision\"\nop_digest: \"sha256:9ee45904319452128aef4023c72d264bd44ec1451c7ecaebe554081ef3151df0\"\nprovenance: \"told:human\"\nrecorded_at: \"2026-12-13T00:00:00Z\"\nsalt: \"7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e\"\nseal: \"sha256:b7c7c047880046b1af3f3813d73d11e9d7b79d789222f9a66f19e12142427837\"\nshape: [\"copy-divergence\",\"staleness\"]\nsubject_key: \"cache.version\"\ntemporal_law: \"state\"\ntopic: \"architecture\"\nvalid_from: \"2026-12-01\"\n---\n\nUpgraded primary cache cluster to 7.4.\n",
+      "eid": "e2w3ribeuoesyrvfty7h62lbh3pxsoc3pk"
+    },
+    "expect": {
+      "id": "k-5abf2c280abb48d7058097d529fbd3bc3cb12f389d8e96d591b27a8e9af0d838",
+      "seal": "sha256:b7c7c047880046b1af3f3813d73d11e9d7b79d789222f9a66f19e12142427837",
+      "erased": false
+    }
   }
 ]
