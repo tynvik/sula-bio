@@ -138,7 +138,7 @@ func DetectTensions(
 				ID:         tid,
 				Kind:       "say-do-gap",
 				Severity:   9.0 + float64(len(hitIDs)),
-				Summary:    fmt.Sprintf("%s 要求避开 %s，但近30天 %s 触发", ar.label, strings.Join(prims, "/"), strings.Join(hitIDs[:min(3, len(hitIDs))], "、")),
+				Summary:    fmt.Sprintf("%s avoids %s; triggered in 30d by %s", ar.label, strings.Join(prims, "/"), strings.Join(hitIDs[:min(3, len(hitIDs))], ", ")),
 				Refs:       append([]string{ar.ref}, hitIDs...),
 				Primitives: prims,
 			})
@@ -162,7 +162,7 @@ func DetectTensions(
 			ID:       tid,
 			Kind:     "slot-split",
 			Severity: 8.5,
-			Summary:  fmt.Sprintf("槽 %s 存在 %d 个未折叠冲突值 (%s)", sl.Key, len(sl.SplitHeads), strings.Join(shortHeads, " vs ")),
+			Summary:  fmt.Sprintf("slot %s has %d unfolded heads (%s)", sl.Key, len(sl.SplitHeads), strings.Join(shortHeads, " vs ")),
 			Refs:     sl.SplitHeads,
 		})
 	}
@@ -220,7 +220,7 @@ func DetectTensions(
 					ID:       tid,
 					Kind:     "dormant-law",
 					Severity: 7.0 + mathLog1p(float64(len(recentSess))),
-					Summary:  fmt.Sprintf("近60天 %d 次会话触及 %s 关联锚点，但该铁律从未被引用：过时还是被无视？", len(recentSess), r.ID),
+					Summary:  fmt.Sprintf("%d sessions in 60d touched %s anchors, 0 citations (stale or ignored?)", len(recentSess), r.ID),
 					Refs:     []string{"law:" + r.ID},
 				})
 			}
@@ -301,7 +301,7 @@ func DetectTensions(
 					ID:       tid,
 					Kind:     "echo-inflation",
 					Severity: 7.5 + float64(len(group))*0.4,
-					Summary:  fmt.Sprintf("「%s」近重复主张 %d 条但原话溯源度仅 %.0f%%（被重复不等于被证实）", truncateRunes(group[0].e.Title, 28), len(group), avgG*100),
+					Summary:  fmt.Sprintf("%q repeated %dx with %.0f%% root grounding (echo != proof)", truncateRunes(group[0].e.Title, 28), len(group), avgG*100),
 					Refs:     refs,
 				})
 			}
@@ -315,7 +315,7 @@ func DetectTensions(
 			ID:       tid,
 			Kind:     "amend-conflict",
 			Severity: 6.5,
-			Summary:  fmt.Sprintf("注释争议 %s.%s：%s（来自 %s）", ac.Target[:min(len(ac.Target), 12)], ac.Field, strings.Join(ac.Values, " vs "), strings.Join(ac.Actors, "/")),
+			Summary:  fmt.Sprintf("amend conflict %s.%s: %s (by %s)", ac.Target[:min(len(ac.Target), 12)], ac.Field, strings.Join(ac.Values, " vs "), strings.Join(ac.Actors, "/")),
 			Refs:     ac.EntryIDs,
 		})
 	}

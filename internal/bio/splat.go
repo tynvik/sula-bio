@@ -151,6 +151,9 @@ type splatGraph struct {
 	sessionFirstActive map[string][]int32
 	extraSessionID     map[string]int32
 	direct             map[int32][]splatDirectEdge
+	anchorByLower      map[string][]int
+	lexCombinedDeg     map[string]int
+	allPathAnchorIDs   []int
 }
 
 type splatSeed struct {
@@ -455,9 +458,27 @@ func buildSplatGraph(
 		lawByID[r.ID] = r
 	}
 
+	anchorByLower := make(map[string][]int, len(idx.Anchors))
+	lexCombinedDeg := make(map[string]int, len(idx.Anchors)/2+1)
+	var allPathAnchorIDs []int
+	for aid, a := range idx.Anchors {
+		low := strings.ToLower(a)
+		anchorByLower[low] = append(anchorByLower[low], aid)
+		if strings.HasPrefix(a, "path:") {
+			allPathAnchorIDs = append(allPathAnchorIDs, aid)
+		} else if v, ok := strings.CutPrefix(low, "symbol:"); ok {
+			lexCombinedDeg[v] += len(idx.AnchorNodes[aid])
+		} else if v, ok := strings.CutPrefix(low, "term:"); ok {
+			lexCombinedDeg[v] += len(idx.AnchorNodes[aid])
+		}
+	}
+
 	g := &splatGraph{
 		idx:                idx,
 		nodes:              make([]splatNodeMeta, len(idx.Nodes)),
+		anchorByLower:      anchorByLower,
+		lexCombinedDeg:     lexCombinedDeg,
+		allPathAnchorIDs:   allPathAnchorIDs,
 		curatedID:          make(map[string]int32, len(entries)+len(laws.Rules)),
 		sessionSpans:       make(map[string]sessionNodeSpan, idx.Stats.IndexedSessions+1),
 		sessionFirstActive: make(map[string][]int32, idx.Stats.IndexedSessions+1),
@@ -777,7 +798,9 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 			var p string
 			if sd.isStructural {
 				p = fmt.Sprintf("shape:%s -> %s", cueLabel, g.nodeLabel(nid))
-				recordMeta(nid, sd.cueRaw, sd.rootAnchor, "shape:"+sd.rootAnchor, false)
+				// Do NOT inflate MatchedCues/MatchedAnchors with synthetic shape strings so
+				// rerank multi-cue/multi-anchor bonuses stay faithful to real lexical/anchor hits.
+				recordMeta(nid, "", "", "shape:"+sd.rootAnchor, false)
 			} else if sd.rootAnchor != "" {
 				p = fmt.Sprintf("cue:%s -[%s]-> %s", cueLabel, sd.rootAnchor, g.nodeLabel(nid))
 				recordMeta(nid, sd.cueRaw, sd.rootAnchor, "anchor:"+sd.rootAnchor, false)

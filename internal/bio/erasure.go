@@ -2117,6 +2117,10 @@ func invalidateDerivedCachesBeforePurge(h *store.Home, tx *store.Tx) (int, error
 		sessionCatalogFileName,
 		sessionMetaFileName,
 		sessionPostingsBinFileName,
+		turnIndexBinFileName,
+		PortraitCacheFileName,
+		OreFileName,
+		QuantizeCacheFileName,
 	)
 	cleared := 0
 	var root *os.Root
@@ -2152,6 +2156,10 @@ func isKnownDerivedCacheFile(name string) bool {
 		sessionCatalogFileName,
 		sessionMetaFileName,
 		sessionPostingsBinFileName,
+		turnIndexBinFileName,
+		PortraitCacheFileName,
+		OreFileName,
+		QuantizeCacheFileName,
 		"fscaps.json",
 		"index_meta.json":
 		return true

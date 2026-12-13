@@ -3,6 +3,8 @@ package upgrade
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -355,5 +357,83 @@ func TestWP5UpgradeSignedZeroExecutionAndNegativeSecuritySuite(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != "sula-bio" {
 		t.Fatalf("(g) unexpected leftover temp files: %v", entries)
+	}
+}
+
+func TestUpgradeDefaultTimeoutsAndSlowBinaryStream(t *testing.T) {
+	// 1. Verify production defaults: 180s binary download, 15s manifest, short connect/TLS/header timeouts, no 30s total client cap.
+	if DefaultDownloadTimeout != 180*time.Second {
+		t.Fatalf("DefaultDownloadTimeout = %v, want 180s", DefaultDownloadTimeout)
+	}
+	if DefaultManifestTimeout != 15*time.Second {
+		t.Fatalf("DefaultManifestTimeout = %v, want 15s", DefaultManifestTimeout)
+	}
+	cli := newDefaultUpgradeHTTPClient()
+	if cli.Timeout != 0 {
+		t.Fatalf("default upgrade http.Client.Timeout = %v, want 0 (per-request context timeouts)", cli.Timeout)
+	}
+	tr, ok := cli.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", cli.Transport)
+	}
+	if tr.TLSHandshakeTimeout != DefaultTLSHandshakeTimeout || tr.ResponseHeaderTimeout != DefaultResponseHeaderTimeout {
+		t.Fatalf("unexpected transport timeouts: tls=%v header=%v", tr.TLSHandshakeTimeout, tr.ResponseHeaderTimeout)
+	}
+
+	// 2. Verify slow binary body stream succeeds when > manifestTimeout while within downloadTimeout,
+	//    and slow manifest still fails fast under manifestTimeout.
+	prevMan, prevDL := manifestTimeoutOverride, downloadTimeoutOverride
+	manifestTimeoutOverride = 120 * time.Millisecond
+	downloadTimeoutOverride = 800 * time.Millisecond
+	t.Cleanup(func() {
+		manifestTimeoutOverride = prevMan
+		downloadTimeoutOverride = prevDL
+	})
+
+	payload := bytes.Repeat([]byte("SULA-STREAM-CHUNK-"), 128)
+	sum := sha256.Sum256(payload)
+	artDigest := "sha256:" + hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow-manifest.json":
+			time.Sleep(250 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		case "/slow-binary":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			half := len(payload) / 2
+			_, _ = w.Write(payload[:half])
+			if fl != nil {
+				fl.Flush()
+			}
+			// Stream takes 240ms (> 120ms manifest timeout, < 800ms download timeout).
+			time.Sleep(240 * time.Millisecond)
+			_, _ = w.Write(payload[half:])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Slow manifest must time out fast under manifest timeout.
+	if _, err := fetchManifestRaw(context.Background(), cli, srv.URL+"/slow-manifest.json"); err == nil {
+		t.Fatal("expected slow manifest to fail under fast manifest timeout")
+	}
+
+	// Slow binary stream must succeed under relaxed download timeout.
+	stageDir := t.TempDir()
+	tmpPath, err := downloadAndStage(context.Background(), cli, PlatformArtifact{
+		URL:    srv.URL + "/slow-binary",
+		Size:   int64(len(payload)),
+		SHA256: artDigest,
+	}, stageDir)
+	if err != nil {
+		t.Fatalf("slow binary stream should succeed under relaxed download timeout: %v", err)
+	}
+	got, err := os.ReadFile(tmpPath)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("staged slow binary payload mismatch: err=%v len=%d", err, len(got))
 	}
 }

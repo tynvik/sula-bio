@@ -94,7 +94,7 @@ func acquireFlockLayer(ctx context.Context, locks *os.Root, caps *FSCaps, permsF
 		err error
 	)
 	openWait := 5 * time.Millisecond
-	for attempt := 0; attempt < 8; attempt++ {
+	for attempt := 0; attempt < 32; attempt++ {
 		f, err = locks.OpenFile(flockFileName, os.O_RDWR|os.O_CREATE|os.O_EXCL, permsFile)
 		if err == nil {
 			break
@@ -108,7 +108,7 @@ func acquireFlockLayer(ctx context.Context, locks *os.Root, caps *FSCaps, permsF
 				continue
 			}
 		}
-		if isTransientLockErr(err) && !try && attempt < 7 {
+		if isTransientLockErr(err) && !try && attempt < 31 {
 			jitter := openWait / 2
 			if jitter < time.Millisecond {
 				jitter = time.Millisecond

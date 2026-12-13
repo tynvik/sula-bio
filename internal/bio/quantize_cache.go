@@ -286,6 +286,12 @@ var (
 		rec       SessionFileRecord
 	}{}
 
+	oreStateMemMu sync.RWMutex
+	oreStateMem   = map[string]struct {
+		ff fileFinger
+		st OreState
+	}{}
+
 	scoredEntryMemMu sync.RWMutex
 	scoredEntryMem   = map[string]scoredEntryDoc{}
 )

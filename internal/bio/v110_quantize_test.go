@@ -173,7 +173,7 @@ func TestV110ModuleASlotGravityEnvIsolationAndFreshTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(res.Text, "Postgres 17") || !strings.Contains(res.Text, "挑战者") {
+	if !strings.Contains(res.Text, "Postgres 17") || !strings.Contains(res.Text, "challenger") {
 		t.Fatalf("expected fresh-tail challenger mentioning Postgres 17 in associate output:\n%s", res.Text)
 	}
 

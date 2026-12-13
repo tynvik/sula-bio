@@ -661,6 +661,83 @@ func (si *ShapeIndex) QueryResonance(q ShapeCode, entries []EntryV4, excludeIDs 
 	return matches
 }
 
+// QuerySoftResonance provides a conservative lexical-cue Shape@1 fallback for untagged
+// legacy ledgers where entries lack explicit shape tags. Returns NormScore capped <= 0.65
+// so it acts strictly as positive structural reinforcement without washing out exact cues.
+func QuerySoftResonance(q ShapeCode, entries []EntryV4, excludeIDs map[string]bool, topK int) []ShapeMatch {
+	qBits := bits.OnesCount64(q.Has)
+	if qBits == 0 {
+		return nil
+	}
+	if topK <= 0 {
+		topK = 5
+	}
+	minBits := 2
+	if qBits == 1 {
+		minBits = 1
+	}
+	var activeRules []shapeCueRule
+	for _, rule := range shapeCueLexicon {
+		if q.Has&(uint64(1)<<rule.bit) != 0 {
+			activeRules = append(activeRules, rule)
+		}
+	}
+	if len(activeRules) == 0 {
+		return nil
+	}
+	var matches []ShapeMatch
+	for _, e := range entries {
+		if e.Erased || e.Kind == "amend" || !IsShapeResonanceKind(e.Kind) || excludeIDs[e.ID] {
+			continue
+		}
+		low := strings.ToLower(e.Title + " " + LimitUTF8(e.Body, 1024))
+		matchedBits := 0
+		totalCueHits := 0
+		var sharedSlugs []string
+		for _, rule := range activeRules {
+			ruleHits := 0
+			for _, cue := range rule.cues {
+				if strings.Contains(low, cue) {
+					ruleHits++
+				}
+			}
+			if ruleHits > 0 {
+				matchedBits++
+				totalCueHits += ruleHits
+				sharedSlugs = append(sharedSlugs, ShapePrimitives[rule.bit])
+			}
+		}
+		if matchedBits < minBits || (qBits == 1 && totalCueHits < 2) {
+			continue
+		}
+		sc := float64(matchedBits)*1.5 + float64(min(totalCueHits, 4))*0.25
+		norm := min(0.65, 0.25+0.40*(float64(matchedBits)/float64(max(1, qBits))))
+		matches = append(matches, ShapeMatch{
+			EntryID:     e.ID,
+			Score:       sc,
+			NormScore:   norm,
+			SharedSlugs: sharedSlugs,
+			SharedBits:  matchedBits,
+		})
+	}
+	if len(matches) == 0 {
+		return nil
+	}
+	slices.SortFunc(matches, func(a, b ShapeMatch) int {
+		if a.Score != b.Score {
+			if a.Score > b.Score {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.EntryID, b.EntryID)
+	})
+	if len(matches) > topK {
+		matches = matches[:topK]
+	}
+	return matches
+}
+
 // VoteShapeFromSeeds computes a zero-cooperation fallback query ShapeCode by voting
 // across the top-5 lexical seed entries (keeping any bit shared by >= 2 seeds).
 func (si *ShapeIndex) VoteShapeFromSeeds(seedEntryIDs []string) ShapeCode {

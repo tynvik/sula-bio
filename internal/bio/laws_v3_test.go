@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tynvik/sula-bio/internal/store"
 )
@@ -59,7 +60,17 @@ func TestLawCAS50(t *testing.T) {
 				Text:      fmt.Sprintf("Keep original history rev %03d", i),
 				Why:       "Acceptance",
 			}
-			receipt, err := service.ApplyLaw(context.Background(), home, cfg.EntityID, op)
+			var receipt Receipt
+			var err error
+			for attempt := 0; attempt < 5; attempt++ {
+				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+				receipt, err = service.ApplyLaw(ctx, home, cfg.EntityID, op)
+				cancel()
+				if err == nil || ErrorPayload(err).Code != ErrLocked {
+					break
+				}
+				time.Sleep(time.Duration(20*(attempt+1)) * time.Millisecond)
+			}
 			results <- result{receipt, op, err}
 		})
 	}

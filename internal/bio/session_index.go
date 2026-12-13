@@ -1519,7 +1519,7 @@ func LoadCandidateRecordsStrict(root *os.Root, cfg ConfigV3, entries []SessionCa
 		if cacheEligible {
 			if ff, ok := statFileFinger(absPath); ok {
 				verifiedSessMemMu.Lock()
-				if len(verifiedSessMem) >= 64 {
+				if len(verifiedSessMem) >= 512 {
 					clear(verifiedSessMem)
 				}
 				verifiedSessMem[absPath] = struct {
@@ -1707,6 +1707,13 @@ func (s *Service) searchSessionsFast(
 	verifyOpts, voErr := sessionVerifyOptsForConfigStrict(h, cfg)
 	if voErr != nil {
 		return page, voErr
+	}
+	// O(k) Turn-Level Block-Max WAND + exact pread path (independent of total turn count N).
+	// Used whenever active controllers do not require full per-file hash-chain re-verification on every read.
+	if len(cfg.ActiveControllers()) == 0 && opts.SessionID == "" {
+		if tiPage, used, tiErr := s.searchSessionsViaTurnIndex(h, cfg, opts, since, until, limit, ctxTurns, policy, anchorTime, allowWriteCache); used {
+			return tiPage, tiErr
+		}
 	}
 	if maxCandidateSessions <= 0 {
 		maxCandidateSessions = 96

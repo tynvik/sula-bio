@@ -97,8 +97,8 @@ func TestV110MCPTokenBudgetPortraitV2AndEchoAmend(t *testing.T) {
 	if toks > 800 {
 		t.Fatalf("Portrait v2 exceeded 800 token gate: %d tokens\n%s", toks, desc1Txt)
 	}
-	if !strings.Contains(desc1Txt, "◎ v110-mcp-proj") || !strings.Contains(desc1Txt, "⚡ 张力") {
-		t.Fatalf("Portrait v2 missing expected sections (◎ / ⚡ 张力):\n%s", desc1Txt)
+	if !strings.Contains(desc1Txt, "◎ v110-mcp-proj") || !strings.Contains(desc1Txt, "⚡ Tension") {
+		t.Fatalf("Portrait v2 missing expected sections (◎ / ⚡ Tension):\n%s", desc1Txt)
 	}
 
 	// 3. Pure amend call via bio_record{entity, idempotency_key, amend:[...]}.

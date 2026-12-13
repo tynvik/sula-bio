@@ -672,6 +672,12 @@ func (s *Service) compactIndexWithTx(
 		}
 	}
 
+	if cat != nil && len(cat.Sessions) > 0 {
+		if binData, bErr := buildTurnIndexFromDisk(h, cfg, cat, sessGovDig, s.now()); bErr == nil && len(binData) > 0 {
+			_ = tx.WriteCacheFile(turnIndexBinFileName, binData)
+		}
+	}
+
 	idx := BuildWorldIndexFromCatalog(cfg, entries, laws, cat, s.now())
 	idx.GovDigest = govDig
 	if err := writeCachedWorldIndexWithWriter(h.CachePath(), idx, tx.WriteCacheFile); err != nil {

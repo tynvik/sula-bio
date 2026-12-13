@@ -3,7 +3,6 @@ package bio
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"time"
 
@@ -32,14 +31,17 @@ func canSelfHealDerivedCache(h *store.Home, cfg ConfigV3, allowWriteCache bool) 
 	if hasPurgeInProgressMarker(h) {
 		return false
 	}
-	if runtime.GOOS != "windows" {
-		if st, err := os.Stat(h.Path()); err == nil && st.Mode().Perm()&0o200 == 0 {
+	if st, err := os.Stat(h.Path()); err == nil && st.Mode().Perm()&0o200 == 0 {
+		return false
+	}
+	if pp := h.PrivatePath(); pp != "" {
+		if st, err := os.Stat(pp); err == nil && st.Mode().Perm()&0o200 == 0 {
 			return false
 		}
-		if pp := h.PrivatePath(); pp != "" {
-			if st, err := os.Stat(pp); err == nil && st.Mode().Perm()&0o200 == 0 {
-				return false
-			}
+	}
+	if cp := h.CachePath(); cp != "" {
+		if st, err := os.Stat(cp); err == nil && st.Mode().Perm()&0o200 == 0 {
+			return false
 		}
 	}
 	return true

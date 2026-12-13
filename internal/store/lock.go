@@ -328,7 +328,7 @@ func AcquireDirLock(ctx context.Context, locks *os.Root, caps *FSCaps, permsFile
 				caps.Writable = false
 				return nil, false, readOnlyFS(*caps)
 			}
-			if isTransientLockErr(err) && !try && transientRetries < 8 {
+			if isTransientLockErr(err) && !try && transientRetries < 32 {
 				transientRetries++
 				jitter := wait / 2
 				if jitter < time.Millisecond {

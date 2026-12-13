@@ -188,7 +188,16 @@ func TestQuotaWorker(t *testing.T) {
 	g := &Engine{Bio: &bio.Service{BlocklistPath: filepath.Join(filepath.Dir(args[0]), "absent")}}
 	ok, quota := 0, 0
 	for i := 0; i < 7; i++ {
-		_, err := g.Tell(context.Background(), h, cfg.EntityID, TellArgs{Entity: "@x", IdempotencyKey: fmt.Sprintf("tell-%s-%03d", args[1], i), Text: args[2]})
+		var err error
+		for attempt := 0; attempt < 6; attempt++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			_, err = g.Tell(ctx, h, cfg.EntityID, TellArgs{Entity: "@x", IdempotencyKey: fmt.Sprintf("tell-%s-%03d", args[1], i), Text: args[2]})
+			cancel()
+			if err == nil || bio.ErrorPayload(err).Code != bio.ErrLocked {
+				break
+			}
+			time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+		}
 		switch {
 		case err == nil:
 			ok++

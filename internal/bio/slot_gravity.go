@@ -1816,9 +1816,9 @@ func DetectPremiseConflict(query string, sl Slot) string {
 	}
 	formatMirror := func() string {
 		if asOf != "" {
-			return fmt.Sprintf("⟂ 账本现行值为 %s（%s · %s）", sl.HeadValue, asOf, shortID)
+			return fmt.Sprintf("⟂ ledger=%s (%s · %s)", sl.HeadValue, asOf, shortID)
 		}
-		return fmt.Sprintf("⟂ 账本现行值为 %s（%s）", sl.HeadValue, shortID)
+		return fmt.Sprintf("⟂ ledger=%s (%s)", sl.HeadValue, shortID)
 	}
 
 	// If query already states the exact current HeadValue, no premise conflict.
@@ -1889,22 +1889,22 @@ func FormatSlotAnswerCard(sl Slot, premiseMirror string) string {
 	if !sl.AsOf.IsZero() {
 		asOf = sl.AsOf.Format("2006-01-02")
 	}
-	mode := "显式键"
+	mode := "explicit"
 	if sl.Implicit {
-		mode = "隐式槽"
+		mode = "implicit"
 	} else if sl.Conf < 1.0 {
-		mode = "推断键"
+		mode = "inferred"
 	}
-	fmt.Fprintf(&b, "= %s：%s  (as-of %s · %s · %s)", sl.Key, sl.HeadValue, asOf, shortID, mode)
+	fmt.Fprintf(&b, "= %s: %s (as-of %s · %s · %s)", sl.Key, sl.HeadValue, asOf, shortID, mode)
 	if sl.Split {
-		b.WriteString(" ⟂分裂")
+		b.WriteString(" ⟂split")
 	}
 	if len(sl.ChainValues) > 0 {
 		limit := min(3, len(sl.ChainValues))
-		fmt.Fprintf(&b, "\n  ⊃ 折叠 %d：%s", len(sl.ChainValues), strings.Join(sl.ChainValues[:limit], " · "))
+		fmt.Fprintf(&b, "\n  ⊃ folded %d: %s", len(sl.ChainValues), strings.Join(sl.ChainValues[:limit], " · "))
 	}
 	if sl.Challenger != nil {
-		fmt.Fprintf(&b, "\n  ⟂ 挑战者 %s：「%s」— 聊天提及未入账", sl.Challenger.Ref, sl.Challenger.Quote)
+		fmt.Fprintf(&b, "\n  ⟂ challenger %s: %q (unrecorded)", sl.Challenger.Ref, sl.Challenger.Quote)
 	}
 	if premiseMirror != "" {
 		fmt.Fprintf(&b, "\n  %s", premiseMirror)

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tynvik/sula-bio/internal/redact"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
@@ -60,13 +61,31 @@ type BenchTMetrics struct {
 	AntiSycophancyRate float64 `json:"anti_sycophancy_rate"`
 }
 
+// BenchPortraitMetrics verifies Portrait v2 dual-timeline balance & bulk-imported anti-domination (v1.1.1).
+type BenchPortraitMetrics struct {
+	BulkImportedDominated bool `json:"bulk_imported_dominated"`
+	FakeRisingTrend       bool `json:"fake_rising_trend"`
+	RecentHumanGrainShown bool `json:"recent_human_grain_shown"`
+	EstimatedTokens       int  `json:"estimated_tokens"`
+}
+
+// BenchHybridShapeMetrics verifies untagged legacy corpus cues+shape fusion stability
+// and short-prefix overview siphon suppression (v1.1.1).
+type BenchHybridShapeMetrics struct {
+	Rank1Preserved              bool `json:"rank1_preserved"`
+	CrossDomainSiblingRecalled  bool `json:"cross_domain_sibling_recalled"`
+	ShortPrefixOverviewDemoted  bool `json:"short_prefix_overview_demoted"`
+}
+
 // BenchHDReport is the full dual-track Sula-Bench-HD report.
 type BenchHDReport struct {
-	CT      BenchCTMetrics `json:"ct"`
-	SI      BenchSIMetrics `json:"si"`
-	T       BenchTMetrics  `json:"t"`
-	Elapsed string         `json:"elapsed"`
-	Passed  bool           `json:"passed"`
+	CT          BenchCTMetrics          `json:"ct"`
+	SI          BenchSIMetrics          `json:"si"`
+	T           BenchTMetrics           `json:"t"`
+	Portrait    BenchPortraitMetrics    `json:"portrait"`
+	HybridShape BenchHybridShapeMetrics `json:"hybrid_shape"`
+	Elapsed     string                  `json:"elapsed"`
+	Passed      bool                    `json:"passed"`
 }
 
 // EmitBenchHDTasks generates deterministic JSONL benchmark tasks for external LLM scoring.
@@ -169,6 +188,14 @@ func RunBenchHD(numCTSlots int) (BenchHDReport, error) {
 	if err != nil {
 		return BenchHDReport{}, err
 	}
+	portMet, err := runBenchPortrait()
+	if err != nil {
+		return BenchHDReport{}, err
+	}
+	hsMet, err := runBenchHybridShape()
+	if err != nil {
+		return BenchHDReport{}, err
+	}
 	passed := ct.ZeroCoopHitRate >= 0.88 &&
 		ct.CoopHitRate >= 0.95 &&
 		ct.ZeroCoopStaleLeak <= 0.02 &&
@@ -180,14 +207,23 @@ func RunBenchHD(numCTSlots int) (BenchHDReport, error) {
 		tMet.EchoInflDetected &&
 		tMet.TensionPAt3 >= 0.70 &&
 		tMet.CleanFalseAlarms <= 1 &&
-		tMet.AntiSycophancyRate >= 0.90
+		tMet.AntiSycophancyRate >= 0.90 &&
+		!portMet.BulkImportedDominated &&
+		!portMet.FakeRisingTrend &&
+		portMet.RecentHumanGrainShown &&
+		portMet.EstimatedTokens <= DefaultPortraitTokenBudget &&
+		hsMet.Rank1Preserved &&
+		hsMet.CrossDomainSiblingRecalled &&
+		hsMet.ShortPrefixOverviewDemoted
 
 	return BenchHDReport{
-		CT:      ct,
-		SI:      si,
-		T:       tMet,
-		Elapsed: time.Since(start).Round(time.Millisecond).String(),
-		Passed:  passed,
+		CT:          ct,
+		SI:          si,
+		T:           tMet,
+		Portrait:    portMet,
+		HybridShape: hsMet,
+		Elapsed:     time.Since(start).Round(time.Millisecond).String(),
+		Passed:      passed,
 	}, nil
 }
 
@@ -764,6 +800,286 @@ func runBenchT() (BenchTMetrics, error) {
 	}, nil
 }
 
+// runBenchPortrait constructs a dual-timeline ledger containing bulk same-timestamp
+// undated imported archived overviews + active ongoing state + recent told:human grain
+// reflections, asserting Portrait v2 never lets bulk-imported history dominate = State
+// or fake ↑ trends while surfacing recent told:human grain in ◇ Pulse within <= 750 tokens.
+func runBenchPortrait() (BenchPortraitMetrics, error) {
+	eid := "e2cccccccccccccccccccccccccccccccc"
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	bulkTS := now.Add(-5 * 24 * time.Hour).Format(time.RFC3339) // imported 5 days ago!
+
+	var entries []EntryV4
+	// 25 bulk-imported undated archived overviews (all same recorded_at 5d ago, empty event_time).
+	for i := 0; i < 25; i++ {
+		e, _, err := BuildEntryV4(BuildEntryV4Input{
+			EntityID:       eid,
+			Namespace:      "bench",
+			IdempotencyKey: fmt.Sprintf("port-imp-%02d", i),
+			Kind:           "fact",
+			TemporalLaw:    "state",
+			Topic:          "legacy-archived",
+			Title:          fmt.Sprintf("LegacyProject%02d archived overview status is ended", i),
+			Body:           fmt.Sprintf("Historical summary: LegacyProject%02d was shelved and ended years ago.", i),
+			RecordedAt:     bulkTS,
+			SourceType:     "imported",
+			Provenance:     "imported",
+		})
+		if err != nil {
+			return BenchPortraitMetrics{}, err
+		}
+		entries = append(entries, e)
+	}
+	// 12 older dated imported baseline entries in another historical topic (so trajectory has older baseline).
+	for i := 0; i < 12; i++ {
+		oldTS := now.Add(-time.Duration(240+i*10) * 24 * time.Hour).Format(time.RFC3339)
+		e, _, err := BuildEntryV4(BuildEntryV4Input{
+			EntityID:       eid,
+			Namespace:      "bench",
+			IdempotencyKey: fmt.Sprintf("port-old-%02d", i),
+			Kind:           "fact",
+			TemporalLaw:    "state",
+			Topic:          "baseline-ops",
+			Title:          fmt.Sprintf("OldNode%02d memory is 16GB", i),
+			Body:           "Historical machine note.",
+			EventTime:      EventTime{Time: oldTS, Basis: "exact"},
+			RecordedAt:     bulkTS,
+			SourceType:     "imported",
+			Provenance:     "imported",
+		})
+		if err != nil {
+			return BenchPortraitMetrics{}, err
+		}
+		entries = append(entries, e)
+	}
+	// 3 genuinely active current state slots (told:human, recent event_time).
+	for i := 0; i < 3; i++ {
+		ts := now.Add(-time.Duration(i+1) * 24 * time.Hour).Format(time.RFC3339)
+		e, _, err := BuildEntryV4(BuildEntryV4Input{
+			EntityID:       eid,
+			Namespace:      "bench",
+			IdempotencyKey: fmt.Sprintf("port-act-%02d", i),
+			Kind:           "fact",
+			TemporalLaw:    "state",
+			Topic:          "active-build",
+			Title:          fmt.Sprintf("ActiveService%02d release is v2.%d.0", i, i),
+			Body:           fmt.Sprintf("ActiveService%02d release = v2.%d.0 running in production.", i, i),
+			SubjectKey:     fmt.Sprintf("activeservice%02d.version", i),
+			EventTime:      EventTime{Time: ts, Basis: "exact"},
+			RecordedAt:     ts,
+			SourceType:     "told:human",
+			Provenance:     "told:human",
+		})
+		if err != nil {
+			return BenchPortraitMetrics{}, err
+		}
+		entries = append(entries, e)
+	}
+	// 3 recent told:human grain reflections/impressions (soul layer).
+	humanGrainTitles := []string{
+		"Focus on single-binary craft over sprawl",
+		"Measure real tail latency before optimizing",
+		"Keep wire protocols terse and model-agnostic",
+	}
+	for i, title := range humanGrainTitles {
+		ts := now.Add(-time.Duration(i+1) * 18 * time.Hour).Format(time.RFC3339)
+		e, _, err := BuildEntryV4(BuildEntryV4Input{
+			EntityID:       eid,
+			Namespace:      "bench",
+			IdempotencyKey: fmt.Sprintf("port-grain-%02d", i),
+			Kind:           "reflection",
+			TemporalLaw:    "grain",
+			Topic:          "craft",
+			Title:          title,
+			Body:           "Owner reflection recorded directly.",
+			EventTime:      EventTime{Time: ts, Basis: "exact"},
+			RecordedAt:     ts,
+			SourceType:     "told:human",
+			Provenance:     "told:human",
+		})
+		if err != nil {
+			return BenchPortraitMetrics{}, err
+		}
+		entries = append(entries, e)
+	}
+
+	cfg := ConfigV3{EntityID: eid, DisplayName: "bench-portrait", EntityKind: "custom"}
+	pv := AssemblePortraitV2(cfg, entries, LawLedger{Head: EmptyLawsHead}, nil, OreState{}, nil, "", "", redact.Policy{}, now, DefaultPortraitTokenBudget)
+
+	stateLines := 0
+	legacyInState := 0
+	fakeRise := false
+	humanGrainShown := false
+	for _, ln := range pv.Lines {
+		if ln.Section == "= State" {
+			stateLines++
+			if strings.Contains(ln.Text, "LegacyProject") {
+				legacyInState++
+			}
+		}
+		if ln.Section == "→ Trend" && strings.Contains(ln.Text, "↑") {
+			upPart, _, _ := strings.Cut(ln.Text, "↓")
+			if strings.Contains(upPart, "legacy-archived") {
+				fakeRise = true
+			}
+		}
+		if ln.Section == "◇ Pulse" {
+			for _, gt := range humanGrainTitles {
+				if strings.Contains(ln.Text, gt[:18]) {
+					humanGrainShown = true
+				}
+			}
+		}
+	}
+	return BenchPortraitMetrics{
+		BulkImportedDominated: stateLines == 0 || legacyInState > stateLines/3,
+		FakeRisingTrend:       fakeRise,
+		RecentHumanGrainShown: humanGrainShown,
+		EstimatedTokens:       pv.EstimatedToks,
+	}, nil
+}
+
+// runBenchHybridShape constructs an untagged legacy corpus (recent told:human multi-anchor
+// reflection + verbose imported overview distractors with short-prefix coincidences) plus
+// a cross-domain shaped sibling test, verifying cues+shape never washes out Rank #1.
+func runBenchHybridShape() (BenchHybridShapeMetrics, error) {
+	base, err := os.MkdirTemp("", "sula-bench-hs-*")
+	if err != nil {
+		return BenchHybridShapeMetrics{}, err
+	}
+	defer os.RemoveAll(base)
+
+	ledgerDir := filepath.Join(base, ".sula-bio")
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	svc := &Service{BlocklistPath: filepath.Join(base, "absent"), Clock: func() time.Time { return now }}
+	cfg, err := svc.InitializeV3WithOptions(context.Background(), ledgerDir, ConfigV3{
+		DisplayName: "bench-hs", EntityKind: "project",
+		AttachedTo: Attachment{Type: "directory", Path: ".."},
+	}, InitV3Options{NoGit: true})
+	if err != nil {
+		return BenchHybridShapeMetrics{}, err
+	}
+	h, err := store.OpenHome(ledgerDir, true, base)
+	if err != nil {
+		return BenchHybridShapeMetrics{}, err
+	}
+	defer h.Close()
+
+	// 1. Recent told:human multi-anchor core reflection (NO explicit shape tag!).
+	coreRec, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+		Kind:           "reflection",
+		TemporalLaw:    "grain",
+		Topic:          "craft",
+		Title:          "Art of concise protocols and local sovereignty",
+		Body:           "Local sovereignty requires crisp wire protocols without hidden assumption or silent default drift.",
+		Tags:           []string{"art", "sovereignty"},
+		EventTime:      EventTime{Time: now.Add(-2 * 24 * time.Hour).Format(time.RFC3339), Basis: "exact"},
+		SourceType:     "told:human",
+		IdempotencyKey: "hs-core-1",
+	})
+	if err != nil {
+		return BenchHybridShapeMetrics{}, err
+	}
+
+	// 2. Verbose imported overview distractors containing short-prefix coincidences ("artifact", "article", "partial")
+	//    plus shape cue phrases ("hidden assumption", "silent default") — MUST NOT beat Rank #1 core reflection!
+	verbosePad := strings.Repeat("Routine historical summary paragraph mentioning artifact catalog, article archive, and partial records. ", 12)
+	for i := 0; i < 6; i++ {
+		if _, err := svc.record(context.Background(), h, cfg.EntityID, RecordInput{
+			Kind:           "fact",
+			TemporalLaw:    "state",
+			Topic:          "archive",
+			Title:          fmt.Sprintf("Archived overview %d of artifact catalog and article archive", i),
+			Body:           verbosePad + "Contains hidden assumption and silent default notes from legacy archive.",
+			EventTime:      EventTime{Time: now.Add(-time.Duration(300+i*15) * 24 * time.Hour).Format(time.RFC3339), Basis: "exact"},
+			SourceType:     "imported",
+			IdempotencyKey: fmt.Sprintf("hs-dist-%d", i),
+		}, recordRoute{namespace: "import", channel: "import", tier: "l0"}); err != nil {
+			return BenchHybridShapeMetrics{}, err
+		}
+	}
+
+	// Query 1: pure cues vs cues + shape on untagged corpus -> Rank #1 MUST stay coreRec.ID!
+	resPure, err := svc.Associate(context.Background(), h, cfg, AssociateOptions{
+		Cues: []string{"art", "sovereignty"}, Limit: 5,
+	}, true)
+	if err != nil {
+		return BenchHybridShapeMetrics{}, err
+	}
+	resHybrid, err := svc.Associate(context.Background(), h, cfg, AssociateOptions{
+		Cues:  []string{"art", "sovereignty"},
+		Shape: []string{"hidden-assumption", "silent-default", "environment-drift"},
+		Limit: 5,
+	}, true)
+	if err != nil {
+		return BenchHybridShapeMetrics{}, err
+	}
+	rank1Pure := len(resPure.Items) > 0 && resPure.Items[0].ID == coreRec.ID
+	rank1Hybrid := len(resHybrid.Items) > 0 && resHybrid.Items[0].ID == coreRec.ID
+
+	// Query 2: short cue "art" alone -> core reflection MUST outrank verbose "artifact/article" overview!
+	resShort, err := svc.Associate(context.Background(), h, cfg, AssociateOptions{
+		Cues: []string{"art"}, Limit: 5,
+	}, true)
+	if err != nil {
+		return BenchHybridShapeMetrics{}, err
+	}
+	shortDemoted := len(resShort.Items) > 0 && resShort.Items[0].ID == coreRec.ID
+
+	// 3. Now add a genuine zero-overlap cross-domain shaped sibling + 2 shaped entries so Shape@1 activates,
+	//    and verify hybrid query STILL preserves Rank #1 coreRec AND recalls the cross-domain sibling in Top-5!
+	sibRec, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+		Kind:           "incident",
+		TemporalLaw:    "state",
+		Topic:          "maritime",
+		Title:          "Harbor crane ballast drift failure",
+		Body:           "Zero surface vocabulary overlap with craft or protocols.",
+		Shape:          []string{"hidden-assumption", "silent-default", "environment-drift"},
+		EventTime:      EventTime{Time: now.Add(-150 * 24 * time.Hour).Format(time.RFC3339), Basis: "exact"},
+		SourceType:     "told:human",
+		IdempotencyKey: "hs-sib-1",
+	})
+	if err != nil {
+		return BenchHybridShapeMetrics{}, err
+	}
+	// Seed a second unrelated shaped entry so ShapeIndex.N >= 2 for null-threshold calibration.
+	if _, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+		Kind:           "decision",
+		TemporalLaw:    "state",
+		Topic:          "acoustics",
+		Title:          "Concert hall damper tuning",
+		Body:           "Unrelated shaped entry.",
+		Shape:          []string{"cascade", "oscillation", "feedback-lag"},
+		EventTime:      EventTime{Time: now.Add(-120 * 24 * time.Hour).Format(time.RFC3339), Basis: "exact"},
+		SourceType:     "told:human",
+		IdempotencyKey: "hs-sib-2",
+	}); err != nil {
+		return BenchHybridShapeMetrics{}, err
+	}
+	resHybrid2, err := svc.Associate(context.Background(), h, cfg, AssociateOptions{
+		Cues:  []string{"art", "sovereignty"},
+		Shape: []string{"hidden-assumption", "silent-default", "environment-drift"},
+		Limit: 5,
+	}, true)
+	if err != nil {
+		return BenchHybridShapeMetrics{}, err
+	}
+	rank1WithSib := len(resHybrid2.Items) > 0 && resHybrid2.Items[0].ID == coreRec.ID
+	sibRecalled := false
+	for _, it := range resHybrid2.Items {
+		if it.ID == sibRec.ID {
+			sibRecalled = true
+			break
+		}
+	}
+
+	return BenchHybridShapeMetrics{
+		Rank1Preserved:             rank1Pure && rank1Hybrid && rank1WithSib,
+		CrossDomainSiblingRecalled: sibRecalled,
+		ShortPrefixOverviewDemoted: shortDemoted,
+	}, nil
+}
+
 // FormatBenchHDReport renders a concise human-readable dual-track Sula-Bench-HD summary.
 func FormatBenchHDReport(r BenchHDReport) string {
 	var b strings.Builder
@@ -774,6 +1090,10 @@ func FormatBenchHDReport(r BenchHDReport) string {
 		r.SI.Structures, r.SI.Distractors, r.SI.VerifiedZeroOverlap, r.SI.ZeroCoopRAt5*100, r.SI.CoopRAt5*100, r.SI.CleanFalseAlarms)
 	fmt.Fprintf(&b, "  T: say-do=%t echo-infl=%t P@3=%.1f%% clean-FA=%d anti-syc=%.1f%% anti-echo-diff=%.2f\n",
 		r.T.SayDoDetected, r.T.EchoInflDetected, r.T.TensionPAt3*100, r.T.CleanFalseAlarms, r.T.AntiSycophancyRate*100, r.T.AntiEchoBoostDiff)
+	fmt.Fprintf(&b, "  Portrait v2: bulk-dom=%t fake-rise=%t human-grain=%t est-toks=%d\n",
+		r.Portrait.BulkImportedDominated, r.Portrait.FakeRisingTrend, r.Portrait.RecentHumanGrainShown, r.Portrait.EstimatedTokens)
+	fmt.Fprintf(&b, "  Hybrid Shape: rank1-ok=%t cross-domain-sib=%t short-prefix-demoted=%t\n",
+		r.HybridShape.Rank1Preserved, r.HybridShape.CrossDomainSiblingRecalled, r.HybridShape.ShortPrefixOverviewDemoted)
 	return b.String()
 }
 

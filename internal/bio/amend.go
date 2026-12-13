@@ -535,7 +535,7 @@ func FormatRecordEcho(entry EntryV4, foldedPrevTitle, foldedPrevID string, keyCo
 			pShort = pShort[:12]
 		}
 		if foldedPrevTitle != "" {
-			fmt.Fprintf(&line, " ⊃%s「%s」", pShort, truncateRunes(foldedPrevTitle, 24))
+			fmt.Fprintf(&line, " ⊃%s %q", pShort, truncateRunes(foldedPrevTitle, 24))
 		} else {
 			fmt.Fprintf(&line, " ⊃%s", pShort)
 		}
@@ -550,12 +550,12 @@ func FormatRecordEcho(entry EntryV4, foldedPrevTitle, foldedPrevID string, keyCo
 	var hint string
 	if entry.KeyBy == "infer@1" {
 		if len(altKeys) > 0 {
-			hint = fmt.Sprintf("↳ 误判则: bio_record{amend:[{t:\"%s\",key:\"%s\"}]} (备选: %s)", shortID, altKeys[0], strings.Join(altKeys, ", "))
+			hint = fmt.Sprintf("↳ wrong key? bio_record{amend:[{t:%q,key:%q}]} (alt: %s)", shortID, altKeys[0], strings.Join(altKeys, ", "))
 		} else {
-			hint = fmt.Sprintf("↳ 误判则: bio_record{amend:[{t:\"%s\",key:\"<正确键>\"}]}", shortID)
+			hint = fmt.Sprintf("↳ wrong key? bio_record{amend:[{t:%q,key:\"<key>\"}]}", shortID)
 		}
 	} else if len(entry.Shape) == 0 && len(weakShapes) > 0 {
-		hint = fmt.Sprintf("↳ 确认形码: bio_record{amend:[{t:\"%s\",shape:[%q]}]}", shortID, weakShapes[0])
+		hint = fmt.Sprintf("↳ confirm shape: bio_record{amend:[{t:%q,shape:[%q]}]}", shortID, weakShapes[0])
 	}
 	if hint != "" {
 		return line.String() + "\n" + hint

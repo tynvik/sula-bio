@@ -216,7 +216,7 @@ func ScoreCorpus(q SearchQuery, docs []SearchDocument) []SearchMatch {
 		prepped[i] = pd
 		sumLen += pd.total
 		for _, tok := range q.AllTokens {
-			allowSubstr := !containsUnspacedOrHangul(tok) && countBaseClusters(tok) >= 3
+			allowSubstr := !containsUnspacedOrHangul(tok) && countBaseClusters(tok) >= 4
 			for _, f := range pd.fields {
 				if f.tokens[tok] > 0 || (allowSubstr && strings.Contains(f.text, tok)) {
 					df[tok]++
@@ -234,7 +234,7 @@ func ScoreCorpus(q SearchQuery, docs []SearchDocument) []SearchMatch {
 	}
 
 	const k1 = 1.2
-	const b = 0.5
+	const b = 0.65
 
 	phraseMeaningful := utf8.RuneCountInString(q.RawPhrase) >= 2
 
@@ -248,8 +248,15 @@ func ScoreCorpus(q SearchQuery, docs []SearchDocument) []SearchMatch {
 
 		for _, clause := range q.Clauses {
 			clauseExact := false
+			shortASCII := !clause.IsCJK && !containsNonASCII(clause.Raw) && len(clause.Raw) <= 4
 			for _, f := range pd.fields {
-				if strings.Contains(f.text, clause.Raw) {
+				hit := false
+				if shortASCII {
+					hit = hasASCIIWord(f.text, clause.Raw)
+				} else {
+					hit = strings.Contains(f.text, clause.Raw)
+				}
+				if hit {
 					clauseExact = true
 					rawScore += 2.5 * f.weight
 				}
@@ -262,12 +269,12 @@ func ScoreCorpus(q SearchQuery, docs []SearchDocument) []SearchMatch {
 			}
 			for _, tok := range clause.Tokens {
 				tokWeightedTF := 0.0
-				allowSubstr := !containsUnspacedOrHangul(tok) && countBaseClusters(tok) >= 3
+				allowSubstr := !containsUnspacedOrHangul(tok) && countBaseClusters(tok) >= 4
 				for _, f := range pd.fields {
 					if tf := f.tokens[tok]; tf > 0 {
 						tokWeightedTF += float64(tf) * f.weight
 					} else if allowSubstr && strings.Contains(f.text, tok) {
-						tokWeightedTF += 0.7 * f.weight
+						tokWeightedTF += 0.40 * f.weight
 					}
 				}
 				if tokWeightedTF > 0 {

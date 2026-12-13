@@ -80,7 +80,7 @@ func renderPortraitV2Spotlighted(nonce, entityID, roleKind string, pv bio.Portra
 	w.writeTrusted(pv.Header)
 	curSec := ""
 	for _, ln := range pv.Lines {
-		if ln.Section != "" && ln.Section != "☰" && ln.Section != "→ 轨迹" && ln.Section != "? 未决" && ln.Section != curSec {
+		if ln.Section != "" && ln.Section != "☰" && ln.Section != "→ Trend" && ln.Section != "? Open" && ln.Section != curSec {
 			w.writeTrusted(ln.Section)
 			curSec = ln.Section
 		}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,52 @@ import (
 
 	"github.com/tynvik/sula-bio/internal/bio"
 )
+
+const (
+	// DefaultConnectTimeout caps TCP dial setup for fast failure on unreachable endpoints.
+	DefaultConnectTimeout = 15 * time.Second
+	// DefaultTLSHandshakeTimeout caps TLS negotiation.
+	DefaultTLSHandshakeTimeout = 15 * time.Second
+	// DefaultResponseHeaderTimeout caps time-to-first-header while allowing large body streams.
+	DefaultResponseHeaderTimeout = 30 * time.Second
+	// DefaultManifestTimeout keeps release manifest fetch + verification fast.
+	DefaultManifestTimeout = 15 * time.Second
+	// DefaultDownloadTimeout relaxes binary stream download to 180s for high-latency cross-border links.
+	DefaultDownloadTimeout = 180 * time.Second
+)
+
+var (
+	manifestTimeoutOverride time.Duration
+	downloadTimeoutOverride time.Duration
+)
+
+func effectiveManifestTimeout() time.Duration {
+	if manifestTimeoutOverride > 0 {
+		return manifestTimeoutOverride
+	}
+	return DefaultManifestTimeout
+}
+
+func effectiveDownloadTimeout() time.Duration {
+	if downloadTimeoutOverride > 0 {
+		return downloadTimeoutOverride
+	}
+	return DefaultDownloadTimeout
+}
+
+func newDefaultUpgradeHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   DefaultConnectTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = dialer.DialContext
+	tr.TLSHandshakeTimeout = DefaultTLSHandshakeTimeout
+	tr.ResponseHeaderTimeout = DefaultResponseHeaderTimeout
+	// Leave Client.Timeout == 0 so per-request contexts enforce fast manifest fetch (15s)
+	// and relaxed streaming binary download (180s) independently.
+	return &http.Client{Transport: tr}
+}
 
 // Options configures a Standard 1.0 SSHSIG-verified, zero-execution atomic self-upgrade.
 type Options struct {
@@ -89,7 +136,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = newDefaultUpgradeHTTPClient()
 	} else {
 		cloned := *client
 		client = &cloned
@@ -233,7 +280,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 }
 
 func fetchManifestRaw(ctx context.Context, client *http.Client, manifestURL string) (Manifest, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, effectiveManifestTimeout())
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, manifestURL, nil)
 	if err != nil {
@@ -296,7 +343,7 @@ func randomUpgradeTempName() (string, error) {
 }
 
 func downloadAndStage(ctx context.Context, client *http.Client, art PlatformArtifact, targetDir string) (string, error) {
-	dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	dlCtx, cancel := context.WithTimeout(ctx, effectiveDownloadTimeout())
 	defer cancel()
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, art.URL, nil)
 	if err != nil {

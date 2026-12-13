@@ -335,28 +335,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		lawByID[r.ID] = r
 	}
 
-	// Build case-insensitive anchor lookup table and unified lexical degree map
-	// across symbol:/term: variants so capitalization splits (e.g. macOS vs MacOS
-	// vs term:macos) neither bypass hub attenuation nor inflate channel counts.
-	anchorByLower := make(map[string][]int, len(idx.Anchors))
-	lexCombinedDeg := map[string]int{}
-	var allPathAnchorIDs []int
-	for aid, a := range idx.Anchors {
-		low := strings.ToLower(a)
-		anchorByLower[low] = append(anchorByLower[low], aid)
-		if strings.HasPrefix(a, "path:") {
-			allPathAnchorIDs = append(allPathAnchorIDs, aid)
-		} else if v, ok := strings.CutPrefix(low, "symbol:"); ok {
-			lexCombinedDeg[v] += len(idx.AnchorNodes[aid])
-		} else if v, ok := strings.CutPrefix(low, "term:"); ok {
-			lexCombinedDeg[v] += len(idx.AnchorNodes[aid])
-		}
-	}
-
 	// Build compact integer-indexed heterogeneous graph (zero full-session scan).
 	// T2: Always pass fold.Canonical so graph node keying matches index.go's canonical set.
-	// Cache the read-only *splatGraph in-process keyed by exact immutable index heads so warm
-	// associate calls on 60k-turn ledgers skip rebuilding 100k+ graph nodes.
+	// Cache the read-only *splatGraph (including anchorByLower/lexCombinedDeg/allPathAnchorIDs)
+	// in-process keyed by exact immutable index heads so warm associate calls on 60k-turn
+	// ledgers skip rebuilding 100k+ graph nodes and anchor tables.
 	graphKey := ""
 	if idx.EntityID != "" && idx.LedgerHead != "" && s.policyOverride == nil {
 		graphKey = idx.EntityID + "|" + idx.LedgerHead + "|" + idx.LawsHead + "|" + idx.SessionsDigest + "|" + idx.GovDigest + "|" + s.BlocklistPath
@@ -380,6 +363,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			splatGraphMemMu.Unlock()
 		}
 	}
+	anchorByLower := graph.anchorByLower
+	lexCombinedDeg := graph.lexCombinedDeg
+	allPathAnchorIDs := graph.allPathAnchorIDs
 
 	// Detect multi-term queries and whether all cues are purely technical
 	// (paths, error codes, or code identifiers) for dual-frequency grain gating.
@@ -425,6 +411,13 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return false
 	}
 	excludeLowTrust := opts.ExcludeLowTrust && !opts.IncludeLowTrust
+	skipUnverifiedSessionOpens := false
+	if excludeLowTrust && cat != nil && len(cat.Sessions) > 16 {
+		pubkeys := mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(h.Root()))
+		if len(pubkeys) == 0 {
+			skipUnverifiedSessionOpens = true
+		}
+	}
 	entryFilteredOut := func(e EntryV3) bool {
 		law := e.EffectiveTemporalLaw()
 		if !matchesLayerFilter(law, opts.Layer) {
@@ -783,7 +776,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					rootAnchor: anchor,
 				}, true)
 			case NodeKindSession:
-				if restrictSessionsByPlan || opts.Layer == "grain" {
+				if restrictSessionsByPlan || opts.Layer == "grain" || skipUnverifiedSessionOpens {
 					continue
 				}
 				// S1-5/S1-7: Under ExcludeLowTrust, verify cryptographic signature BEFORE injecting
@@ -920,7 +913,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			// Sessions under QueryPlan admission gate with cross-lingual preselect,
 			// bounded backfill beyond initial 96-SID window (R4/Q1), and strict pre-scoring
 			// low-trust & signature verification (I3).
-			if cat != nil && len(cat.Sessions) > 0 && opts.Layer != "grain" && qp.HasContentTargets() {
+			if cat != nil && len(cat.Sessions) > 0 && opts.Layer != "grain" && !skipUnverifiedSessionOpens && qp.HasContentTargets() {
 				preQ := ExpandQueryForSessionPreselect(qp)
 				if len(preQ.Clauses) == 0 {
 					continue
@@ -1134,7 +1127,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 
 		// Shortlist top candidate sessions via merged catalog or fast binary postings cache.
-		if cat != nil && len(cat.Sessions) > 0 && opts.Layer != "grain" {
+		if cat != nil && len(cat.Sessions) > 0 && opts.Layer != "grain" && !skipUnverifiedSessionOpens {
 			candEntries, _, cErr := candidateSessionsWithCatalog(s, h, cfg, cat, q, SessionSearchOptions{
 				Query:     pc.lexicalPhrase,
 				Scope:     opts.Scope,
@@ -1280,8 +1273,18 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	}
 	var shapeMatches []ShapeMatch
 	if !queryShape.IsEmpty() && shapeIdx != nil {
+		// Record which nodes already received lexical/anchor seeds so hybrid cues+shape
+		// acts strictly as additive structural resonance without washing out Rank #1 cues.
+		cueSeededNodes := make(map[int32]bool, len(seeds))
+		for _, sd := range seeds {
+			cueSeededNodes[sd.nodeID] = true
+		}
+		hasLexCues := len(cleanCues) > 0
+
 		shapeMatches = shapeIdx.QueryResonance(queryShape, fold.Canonical, nil, max(limit, 5))
+		matchedIDs := make(map[string]bool, len(shapeMatches))
 		for _, sm := range shapeMatches {
+			matchedIDs[sm.EntryID] = true
 			e, ok := entryByNodeRef[sm.EntryID]
 			if !ok || entryFilteredOut(e) {
 				continue
@@ -1291,8 +1294,16 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			if !ok {
 				continue
 			}
-			// Inject structural wave at 0.5x normalized amplitude relative to 20.0 anchor wave.
-			amp := 7.0 + 5.0*sm.NormScore
+			var amp float64
+			if !hasLexCues {
+				amp = 7.0 + 5.0*sm.NormScore
+			} else if cueSeededNodes[nid] {
+				amp = 4.0 + 3.0*sm.NormScore
+			} else {
+				// True cross-domain explicit Shape@1 sibling: strong enough to surface in Top-5
+				// (> MinAssociationScore=6.0), never enough to wash out a multi-anchor Rank #1 cue hit.
+				amp = 6.5 + 3.0*sm.NormScore
+			}
 			addOrBoostSeed("shape:"+strings.Join(sm.SharedSlugs, "+"), splatSeed{
 				channelKey:   "shape:" + sm.EntryID,
 				nodeID:       nid,
@@ -1301,6 +1312,39 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				rootAnchor:   strings.Join(sm.SharedSlugs, "+"),
 				isStructural: true,
 			}, true)
+		}
+
+		// Cold-start soft Shape@1 fallback on untagged legacy ledgers:
+		// when explicit cues exist, ONLY reinforce already cue-seeded entries (additive positive resonance)
+		// so unlabelled/distractor entries never knock a told:human Rank #1 off the top!
+		if !explicitQueryShape.IsEmpty() && len(shapeMatches) < max(limit, 5) {
+			softMatches := QuerySoftResonance(queryShape, fold.Canonical, matchedIDs, max(limit, 5))
+			for _, sm := range softMatches {
+				e, ok := entryByNodeRef[sm.EntryID]
+				if !ok || entryFilteredOut(e) {
+					continue
+				}
+				nref := entryNodeRef(e, multiSeal)
+				nid, ok := graph.lookupNodeID("entry:" + nref)
+				if !ok {
+					continue
+				}
+				if hasLexCues && len(cueSeededNodes) > 0 && !cueSeededNodes[nid] {
+					continue
+				}
+				amp := 2.0 + 2.5*sm.NormScore
+				if !hasLexCues || len(cueSeededNodes) == 0 {
+					amp = 6.2 + 2.5*sm.NormScore
+				}
+				addOrBoostSeed("shape-soft:"+strings.Join(sm.SharedSlugs, "+"), splatSeed{
+					channelKey:   "shape-soft:" + sm.EntryID,
+					nodeID:       nid,
+					energy:       amp,
+					cueRaw:       strings.Join(sm.SharedSlugs, "+"),
+					rootAnchor:   strings.Join(sm.SharedSlugs, "+"),
+					isStructural: true,
+				}, true)
+			}
 		}
 	}
 
@@ -1461,7 +1505,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					mult = 0.50
 				}
 				hShort := headID[:min(len(headID), 12)]
-				cand.Snippet = fmt.Sprintf("~被 %s 取代 · %s", hShort, cand.Snippet)
+				cand.Snippet = fmt.Sprintf("~superseded by %s · %s", hShort, cand.Snippet)
 			} else if cand.Superseded {
 				mult = 0.30
 			} else if e.Kind == "observation" {
@@ -1478,6 +1522,13 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					mult = 1.05
 				default:
 					mult = 1.00
+				}
+				// Provenance & overview-density calibration:
+				// elevate human-direct curated entries and damp long low-density bulk-imported overviews.
+				if strings.HasPrefix(e.Provenance, "told:human") || e.SourceType == "told:human" {
+					mult *= 1.18
+				} else if e.SourceType == "imported" && isArchivedOrOverviewEntry(e) && len(e.Body) > 400 {
+					mult *= 0.70
 				}
 			}
 		case "session":
@@ -1655,7 +1706,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				if !refTS.IsZero() && !mTS.IsZero() {
 					spanDays := int(math.Abs(refTS.Sub(mTS).Hours()) / 24.0)
 					if spanDays > 90 && anchorJaccard(refAnchors, ExtractEntryAnchors(me)) < 0.1 {
-						res.MirrorLine = fmt.Sprintf("↻ 同形 %s(%s)：%s，表面零重合", me.ID[:min(len(me.ID), 12)], mTS.Format("2006-01"), strings.Join(sm.SharedSlugs, "·"))
+						res.MirrorLine = fmt.Sprintf("↻ iso %s(%s): %s (0-overlap)", me.ID[:min(len(me.ID), 12)], mTS.Format("2006-01"), strings.Join(sm.SharedSlugs, "·"))
 						break
 					}
 				}
@@ -1671,7 +1722,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				Kind:       "fresh-tail",
 				ObjectID:   sm.Slot.Key,
 				EVI:        9.0,
-				PromptLine: fmt.Sprintf("↳ %s 鲜尾变更(%s)，若生效请 bio_record 更新", sm.Slot.Key, sm.Slot.Challenger.Ref),
+				PromptLine: fmt.Sprintf("↳ fresh tail %s (%s): bio_record if active", sm.Slot.Key, sm.Slot.Challenger.Ref),
 			})
 		} else if sm.Slot.Implicit && sm.Slot.Head != "" {
 			short := sm.Slot.Head[:min(len(sm.Slot.Head), 12)]
@@ -1679,7 +1730,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				Kind:       "unkeyed-slot",
 				ObjectID:   sm.Slot.Head,
 				EVI:        6.5,
-				PromptLine: fmt.Sprintf("↳ 隐式槽 %s 可补键: bio_record{amend:[{t:%q,key:\"<键>\"}]}", short, short),
+				PromptLine: fmt.Sprintf("↳ key implicit slot %s: bio_record{amend:[{t:%q,key:\"<key>\"}]}", short, short),
 			})
 		}
 	}
@@ -1691,7 +1742,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					Kind:       "unshaped-entry",
 					ObjectID:   it.ID,
 					EVI:        5.0,
-					PromptLine: fmt.Sprintf("↳ %s 未标形码: bio_record{amend:[{t:%q,shape:[...]}]}", short, short),
+					PromptLine: fmt.Sprintf("↳ tag shape %s: bio_record{amend:[{t:%q,shape:[...]}]}", short, short),
 				})
 				break
 			}

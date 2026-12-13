@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	PortraitCacheVersion  = "sula-bio/portrait-v2@1"
+	PortraitCacheVersion  = "sula-bio/portrait-v2@2"
 	PortraitCacheFileName = "portrait.cache"
 	maxPortraitCacheBytes = 1 << 20
 
@@ -400,13 +400,14 @@ func AssemblePortraitV2(
 	}
 
 	fold := FoldEntriesV4(entries)
+	bulkBuckets := detectBulkImportBuckets(fold.ActiveEntries)
 	aliases := ExtractTrustedConceptAliases(fold)
 	amend := ApplyAmendments(fold.Canonical)
 	slots := BuildSlotIndex(fold.Canonical, amend, aliases)
 	shapes := BuildShapeIndex(cfg.EntityID, fold.Canonical, amend.ShapeByTarget)
 	tensions := DetectTensions(cfg.EntityID, fold.Canonical, laws, amend, slots, shapes, cat, now)
 
-	// 1. ◎ 本体 (max ~45 tokens)
+	// 1. ◎ Header (max ~45 tokens)
 	var minTS, maxTS time.Time
 	activeCount := 0
 	for _, e := range fold.ActiveEntries {
@@ -414,7 +415,7 @@ func AssemblePortraitV2(
 			continue
 		}
 		activeCount++
-		ts := entryEffectiveTime(e)
+		ts := entryActivityTimeForPortrait(e, bulkBuckets)
 		if !ts.IsZero() {
 			if minTS.IsZero() || ts.Before(minTS) {
 				minTS = ts
@@ -426,14 +427,14 @@ func AssemblePortraitV2(
 	}
 	spanStr := ""
 	if !minTS.IsZero() {
-		spanStr = fmt.Sprintf(" · %s→今", minTS.Format("2006-01"))
+		spanStr = fmt.Sprintf(" · %s→now", minTS.Format("2006-01"))
 	}
 	scaleParts := []string{}
 	if activeCount > 0 {
-		scaleParts = append(scaleParts, fmt.Sprintf("%d条", activeCount))
+		scaleParts = append(scaleParts, fmt.Sprintf("%de", activeCount))
 	}
 	if sessions != nil && sessions.TotalSessions > 0 {
-		scaleParts = append(scaleParts, fmt.Sprintf("%d会话/%d轮", sessions.TotalSessions, sessions.TotalTurns))
+		scaleParts = append(scaleParts, fmt.Sprintf("%ds/%dt", sessions.TotalSessions, sessions.TotalTurns))
 	}
 	hiddenTag := ""
 	if cfg.Hidden {
@@ -443,7 +444,7 @@ func AssemblePortraitV2(
 	if len(scaleParts) > 0 {
 		scaleStr = " · " + strings.Join(scaleParts, " · ")
 	}
-	header := fmt.Sprintf("◎ %s｜%s%s%s%s", red(cfg.DisplayName), cfg.EntityKind, hiddenTag, spanStr, scaleStr)
+	header := fmt.Sprintf("◎ %s | %s%s%s%s", red(cfg.DisplayName), cfg.EntityKind, hiddenTag, spanStr, scaleStr)
 	if liveOne := compactLiveOneLiner(liveCompact); liveOne != "" {
 		header += " · " + red(liveOne)
 	}
@@ -461,7 +462,7 @@ func AssemblePortraitV2(
 
 	var hookLine string
 	if len(ore.Veins) > 0 || len(ore.OrphanDirectives) > 0 {
-		hookLine = fmt.Sprintf("☰ %d 矿脉待结晶（孤儿指令 %d）→ bio_recall{ore:\"top\"}", len(ore.Veins), len(ore.OrphanDirectives))
+		hookLine = fmt.Sprintf("☰ Ore: %d veins (%d directives) -> bio_recall{ore:\"top\"}", len(ore.Veins), len(ore.OrphanDirectives))
 	}
 	hookTokens := 0
 	if hookLine != "" {
@@ -519,7 +520,7 @@ func AssemblePortraitV2(
 		// Verified controller or non-contested enforced core laws are trusted when not from untrusted proposal.
 		lawCands = append(lawCands, portraitCandidate{
 			id:         "law:" + r.ID,
-			section:    "§ 铁律",
+			section:    "§ Laws",
 			text:       txt,
 			provenance: "law",
 			sourceType: "law",
@@ -542,7 +543,7 @@ func AssemblePortraitV2(
 		txt := fmt.Sprintf(" [%s] %s%s", e.Kind, truncateTokensConservative(red(e.Title), 26), avoidSuffix)
 		lawCands = append(lawCands, portraitCandidate{
 			id:         "entry:" + e.ID,
-			section:    "§ 铁律",
+			section:    "§ Laws",
 			text:       txt,
 			provenance: e.Provenance,
 			sourceType: e.SourceType,
@@ -555,22 +556,80 @@ func AssemblePortraitV2(
 	}
 	appendLines(submodularSelect(lawCands, min(170, budgetLeft()), 5))
 
-	// 3. = 现状 (budget <= 140 tokens; <= 8 hot folded slots + fallback recent active facts)
+	// 3. = State (budget <= 125 tokens when grain Pulse exists, else <= 140; <= 6..8 hot folded slots)
 	var slotCands []portraitCandidate
 	entryByID := make(map[string]EntryV4, len(fold.Canonical))
 	for _, e := range fold.Canonical {
 		entryByID[e.ID] = e
 	}
+	// Pre-scan grain Pulse candidates so = State and ◇ Pulse share balanced dual-timeline seats.
+	var pulseCands []portraitCandidate
+	for _, e := range fold.ActiveEntries {
+		if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.Kind == "ethos" || e.Kind == "boundary" {
+			continue
+		}
+		if e.EffectiveTemporalLaw() != "grain" {
+			continue
+		}
+		actTS := entryActivityTimeForPortrait(e, bulkBuckets)
+		recency := 0.20
+		dateTag := ""
+		if !actTS.IsZero() {
+			ageDays := max(0.0, now.Sub(actTS).Hours()/24.0)
+			recency = 0.30 + 2.20*math.Exp(-ageDays/21.0)
+			if ageDays <= 45 {
+				dateTag = " " + actTS.Format("2006-01-02")
+			} else {
+				dateTag = " " + actTS.Format("2006-01")
+			}
+		}
+		provW := 1.0
+		isHuman := strings.HasPrefix(e.Provenance, "told:human") || e.SourceType == "told:human"
+		if isHuman {
+			provW = 2.6
+		} else if e.SourceType == "told:agent" || strings.HasPrefix(e.Provenance, "told:agent") {
+			provW = 1.2
+		} else if e.SourceType == "imported" {
+			provW = 0.55
+			if actTS.IsZero() {
+				provW *= 0.40
+			}
+		}
+		if isArchivedOrOverviewEntry(e) {
+			provW *= 0.35
+		}
+		kindW := 1.0
+		if e.Kind == "reflection" || e.Kind == "impression" || e.Kind == "decision" {
+			kindW = 1.2
+		}
+		txt := fmt.Sprintf(" [%s%s] %s", e.Kind, dateTag, truncateTokensConservative(red(e.Title), 22))
+		sc := shapes.Entries[e.ID]
+		pulseCands = append(pulseCands, portraitCandidate{
+			id:         "pulse:" + e.ID,
+			section:    "◇ Pulse",
+			text:       txt,
+			provenance: e.Provenance,
+			sourceType: e.SourceType,
+			trusted:    isHuman,
+			value:      recency * provW * kindW,
+			cost:       EstimateConservativeTokens(txt),
+			anchors:    ExtractEntryAnchors(e),
+			shapeBits:  sc.Has | sc.Avoid,
+		})
+	}
+
 	slotHeadIDs := make(map[string]bool)
+	var archivedFallbackCands []portraitCandidate
 	for _, sl := range slots.Slots {
 		if sl.Head == "" {
 			continue
 		}
 		slotHeadIDs[sl.Head] = true
 		headEntry := entryByID[sl.Head]
+		actTS := entryActivityTimeForPortrait(headEntry, bulkBuckets)
 		asOf := ""
-		if !sl.AsOf.IsZero() {
-			asOf = fmt.Sprintf(" (%s)", sl.AsOf.Format("2006-01"))
+		if !actTS.IsZero() {
+			asOf = fmt.Sprintf(" (%s)", actTS.Format("2006-01"))
 		}
 		valDisplay := sl.HeadValue
 		if sl.HeadTitle != "" && (valDisplay == "" || !strings.Contains(strings.ToLower(sl.HeadTitle), strings.ToLower(valDisplay))) {
@@ -591,64 +650,134 @@ func AssemblePortraitV2(
 			fmt.Fprintf(&sb, " [⊃%d]", len(sl.Chain))
 		}
 		if sl.Split {
-			sb.WriteString(" ⟂分裂")
+			sb.WriteString(" ⟂split")
 		}
 		if sl.Challenger != nil {
-			fmt.Fprintf(&sb, " ⟂ %s 提及「%s」未入账", sl.Challenger.Ref, truncateTokensConservative(red(sl.Challenger.Quote), 10))
+			fmt.Fprintf(&sb, " ⟂ challenger %s: %q (unrecorded)", sl.Challenger.Ref, truncateTokensConservative(red(sl.Challenger.Quote), 10))
 		}
-		recency := 1.0
-		if !sl.AsOf.IsZero() {
-			ageDays := max(0.0, now.Sub(sl.AsOf).Hours()/24.0)
-			recency = 0.5 + 0.5*math.Exp(-ageDays/180.0)
+		// Never grant undated bulk-imported entries false recent recency!
+		recency := 0.20
+		if !actTS.IsZero() {
+			ageDays := max(0.0, now.Sub(actTS).Hours()/24.0)
+			recency = 0.35 + 0.65*math.Exp(-ageDays/120.0)
 		}
-		v := float64(1+len(sl.Chain))*recency + 0.5
+		v := float64(1+min(len(sl.Chain), 4))*recency + 0.4
 		if !sl.Implicit {
 			v += 1.0
 		}
 		if sl.Split || sl.Challenger != nil {
 			v += 3.0
 		}
+		isHuman := strings.HasPrefix(headEntry.Provenance, "told:human") || headEntry.SourceType == "told:human"
+		if isHuman {
+			v *= 1.55
+		} else if strings.HasPrefix(headEntry.Provenance, "observed") || headEntry.SourceType == "observed" || headEntry.SourceType == "told:agent" {
+			v *= 1.20
+		} else if headEntry.SourceType == "imported" {
+			if actTS.IsZero() {
+				v *= 0.40
+			} else {
+				v *= 0.85
+			}
+		}
+		isArchOverview := isArchivedOrOverviewEntry(headEntry)
+		if isArchOverview {
+			if headEntry.SourceType == "imported" && !sl.Split && sl.Challenger == nil {
+				v *= 0.05
+			} else if headEntry.SourceType == "imported" {
+				v *= 0.15
+			} else {
+				v *= 0.35
+			}
+		}
 		txt := sb.String()
-		slotCands = append(slotCands, portraitCandidate{
+		cand := portraitCandidate{
 			id:         "slot:" + sl.Key,
-			section:    "= 现状",
+			section:    "= State",
 			text:       txt,
 			provenance: headEntry.Provenance,
 			sourceType: headEntry.SourceType,
-			trusted:    strings.HasPrefix(headEntry.Provenance, "told:human") || strings.HasPrefix(headEntry.Provenance, "observed:"),
+			trusted:    isHuman || strings.HasPrefix(headEntry.Provenance, "observed:"),
 			value:      v,
 			cost:       EstimateConservativeTokens(txt),
 			anchors:    sl.CoreAnchors,
-		})
+		}
+		if isArchOverview && headEntry.SourceType == "imported" && !sl.Split && sl.Challenger == nil {
+			archivedFallbackCands = append(archivedFallbackCands, cand)
+			continue
+		}
+		slotCands = append(slotCands, cand)
 	}
-	// Backfill with recent active non-slot entries (e.g. facts/decisions without slot assignment) when < 4 slots exist.
-	if len(slotCands) < 4 {
+	stateBudget, stateMax := 140, 8
+	if len(pulseCands) > 0 {
+		stateBudget, stateMax = 125, 6
+	}
+	// Backfill with recent active non-slot, non-archived state entries when fewer than stateMax active slots exist.
+	if len(slotCands) < stateMax {
 		recent := slices.Clone(fold.ActiveEntries)
-		slices.SortFunc(recent, func(a, b EntryV4) int { return CompareEntries(a, b, "event") })
+		slices.SortFunc(recent, func(a, b EntryV4) int {
+			ta := entryActivityTimeForPortrait(a, bulkBuckets)
+			tb := entryActivityTimeForPortrait(b, bulkBuckets)
+			if !ta.Equal(tb) {
+				if ta.After(tb) {
+					return -1
+				}
+				return 1
+			}
+			return CompareEntries(a, b, "event")
+		})
 		added := 0
+		need := stateMax - len(slotCands)
 		for _, e := range recent {
 			if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.Kind == "ethos" || e.Kind == "boundary" || e.Kind == "question" || slotHeadIDs[e.ID] {
 				continue
 			}
+			if e.EffectiveTemporalLaw() == "grain" && len(pulseCands) > 0 {
+				continue
+			}
+			if isArchivedOrOverviewEntry(e) && e.SourceType == "imported" {
+				continue
+			}
+			actTS := entryActivityTimeForPortrait(e, bulkBuckets)
+			if e.SourceType == "imported" && actTS.IsZero() && len(slotCands) >= 3 {
+				continue
+			}
+			val := 1.2
+			if strings.HasPrefix(e.Provenance, "told:human") || e.SourceType == "told:human" {
+				val *= 1.55
+			} else if e.SourceType == "imported" && actTS.IsZero() {
+				val *= 0.35
+			}
+			if isArchivedOrOverviewEntry(e) {
+				val *= 0.25
+			}
 			txt := fmt.Sprintf(" [%s] %s", e.Kind, truncateTokensConservative(red(e.Title), 22))
 			slotCands = append(slotCands, portraitCandidate{
 				id:         "rec:" + e.ID,
-				section:    "= 现状",
+				section:    "= State",
 				text:       txt,
 				provenance: e.Provenance,
 				sourceType: e.SourceType,
 				trusted:    strings.HasPrefix(e.Provenance, "told:human") || strings.HasPrefix(e.Provenance, "observed:"),
-				value:      1.2,
+				value:      val,
 				cost:       EstimateConservativeTokens(txt),
 				anchors:    ExtractEntryAnchors(e),
 			})
 			added++
-			if added >= 4 {
+			if added >= need {
 				break
 			}
 		}
 	}
-	appendLines(submodularSelect(slotCands, min(140, budgetLeft()), 8))
+	if len(slotCands) == 0 && len(archivedFallbackCands) > 0 {
+		slotCands = append(slotCands, archivedFallbackCands...)
+	}
+	appendLines(submodularSelect(slotCands, min(stateBudget, budgetLeft()), stateMax))
+
+	// 3b. ◇ Pulse (dual-timeline grain seat: 2–3 highest-gain recent reflections/impressions/decisions, <= 125 tokens)
+	if len(pulseCands) > 0 && budgetLeft() >= 24 {
+		appendLines(submodularSelect(pulseCands, min(125, budgetLeft()), 3))
+	}
 
 	// 4. ⚠ 访客陷阱 (budget <= 100 tokens; <= 3 traps with >= 2 sessions)
 	var trapCands []portraitCandidate
@@ -658,12 +787,12 @@ func AssemblePortraitV2(
 		}
 		modInfo := ""
 		if len(tr.Models) > 0 {
-			modInfo = fmt.Sprintf(" / %d 模型", len(tr.Models))
+			modInfo = fmt.Sprintf("/%dm", len(tr.Models))
 		}
-		txt := fmt.Sprintf(" T%d 「%s」纠正 %d×%s", i+1, truncateTokensConservative(red(tr.Quote), 20), tr.Count, modInfo)
+		txt := fmt.Sprintf(" T%d %q %dx%s", i+1, truncateTokensConservative(red(tr.Quote), 20), tr.Count, modInfo)
 		trapCands = append(trapCands, portraitCandidate{
 			id:         "trap:" + tr.ID,
-			section:    "⚠ 访客陷阱",
+			section:    "⚠ Traps",
 			text:       txt,
 			provenance: "sessions/",
 			sourceType: "session",
@@ -681,13 +810,13 @@ func AssemblePortraitV2(
 		if i >= 2 {
 			break
 		}
-		txt := fmt.Sprintf(" R%d %s：%s(%s) / %s(%s) — 表面零重合",
+		txt := fmt.Sprintf(" R%d %s: %s(%s) / %s(%s) (0-overlap)",
 			i+1, strings.Join(m.SharedSlugs, "·"),
 			truncateTokensConservative(red(m.TitleA), 10), m.TimeA,
 			truncateTokensConservative(red(m.TitleB), 10), m.TimeB)
 		loopCands = append(loopCands, portraitCandidate{
 			id:         "mirror:" + m.EntryA + ":" + m.EntryB,
-			section:    "↻ 回路",
+			section:    "↻ Loops",
 			text:       txt,
 			provenance: "derived",
 			sourceType: "derived",
@@ -701,10 +830,10 @@ func AssemblePortraitV2(
 		for _, bs := range tensions.Blindspots {
 			parts = append(parts, fmt.Sprintf("%s ×%.1f", bs.Primitive, bs.Lift))
 		}
-		txt := " 盲点指纹 " + strings.Join(parts, " · ")
+		txt := " blindspots: " + strings.Join(parts, " · ")
 		loopCands = append(loopCands, portraitCandidate{
 			id:      "blindspot:0",
-			section: "↻ 回路",
+			section: "↻ Loops",
 			text:    txt,
 			trusted: true,
 			value:   5.0,
@@ -719,7 +848,7 @@ func AssemblePortraitV2(
 		txt := fmt.Sprintf(" X%d %s", i+1, truncateTokensConservative(red(t.Summary), 28))
 		tensCands = append(tensCands, portraitCandidate{
 			id:         "tension:" + t.ID,
-			section:    "⚡ 张力",
+			section:    "⚡ Tension",
 			text:       txt,
 			provenance: "derived",
 			sourceType: "derived",
@@ -730,17 +859,17 @@ func AssemblePortraitV2(
 	}
 	appendLines(submodularSelect(tensCands, min(100, budgetLeft()), 3))
 
-	// 7. → 轨迹 / ? 未决 (budget <= 70 tokens)
-	trajLine := computeTopicTrajectoryLine(fold.ActiveEntries, now)
+	// 7. → Trend / ? Open (budget <= 70 tokens)
+	trajLine := computeTopicTrajectoryLine(fold.ActiveEntries, bulkBuckets, now)
 	if trajLine != "" && budgetLeft() >= EstimateConservativeTokens(trajLine) {
-		lines = append(lines, PortraitLine{Section: "→ 轨迹", Text: trajLine, Trusted: true})
+		lines = append(lines, PortraitLine{Section: "→ Trend", Text: trajLine, Trusted: true})
 		used += EstimateConservativeTokens(trajLine) + 1
 	}
 	if len(tensions.AgedQuestions) > 0 {
 		q := tensions.AgedQuestions[0]
-		qLine := fmt.Sprintf("? %s（已开放 %d 天，近月提及 %d 次）", truncateTokensConservative(red(q.Title), 22), q.AgeDays, q.RecentMentions)
+		qLine := fmt.Sprintf("? %s (open %dd, %dx/30d)", truncateTokensConservative(red(q.Title), 22), q.AgeDays, q.RecentMentions)
 		if budgetLeft() >= EstimateConservativeTokens(qLine) {
-			lines = append(lines, PortraitLine{Section: "? 未决", Text: qLine, Provenance: entryByID[q.EntryID].Provenance, Trusted: strings.HasPrefix(entryByID[q.EntryID].Provenance, "told:human")})
+			lines = append(lines, PortraitLine{Section: "? Open", Text: qLine, Provenance: entryByID[q.EntryID].Provenance, Trusted: strings.HasPrefix(entryByID[q.EntryID].Provenance, "told:human")})
 			used += EstimateConservativeTokens(qLine) + 1
 		}
 	}
@@ -753,7 +882,7 @@ func AssemblePortraitV2(
 			Kind:       "tension",
 			ObjectID:   t0.ID,
 			EVI:        8.0,
-			PromptLine: fmt.Sprintf("↳ 裁决张力 %s: bio_record{amend:[{t:%q,verdict:\"real|false\"}]}", t0.ID, t0.ID),
+			PromptLine: fmt.Sprintf("↳ adjudicate %s: bio_record{amend:[{t:%q,verdict:\"real|false\"}]}", t0.ID, t0.ID),
 		})
 	}
 	hitch := SelectTopEVIPrompt(eviCands, 30)
@@ -805,7 +934,91 @@ func compactLiveOneLiner(live string) string {
 	return strings.Join(parts, " ")
 }
 
-func computeTopicTrajectoryLine(active []EntryV4, now time.Time) string {
+// detectBulkImportBuckets identifies 10-minute recorded_at windows where imported entries
+// were batch-ingested together (so their recorded_at is never mistaken for real event recency).
+func detectBulkImportBuckets(entries []EntryV4) map[string]bool {
+	counts := map[string]int{}
+	totalImp := 0
+	for _, e := range entries {
+		if e.Erased || e.SourceType != "imported" || len(e.RecordedAt) < 15 {
+			continue
+		}
+		totalImp++
+		counts[e.RecordedAt[:15]]++
+	}
+	bulk := map[string]bool{}
+	for b, n := range counts {
+		if n >= 10 || (totalImp >= 10 && n >= 5 && n*5 >= totalImp*2) {
+			bulk[b] = true
+		}
+	}
+	return bulk
+}
+
+// entryActivityTimeForPortrait returns the true event/validity timestamp for Portrait v2
+// recency and trajectory calculations. Undated bulk-imported entries strictly return zero
+// time instead of falling back to their batch import recorded_at.
+func entryActivityTimeForPortrait(e EntryV4, bulkBuckets map[string]bool) time.Time {
+	if e.ValidFrom != "" {
+		if t, err := parseFlexibleTime(e.ValidFrom); err == nil {
+			return t
+		}
+	}
+	if e.EventTime.Time != "" && e.EventTime.Precision != "unknown" && e.EventTime.Basis != "unknown" {
+		if t, err := parseFlexibleTime(e.EventTime.Time); err == nil {
+			// Guard against bulk-import scripts that stamp recorded_at verbatim into event_time without an explicit basis.
+			if e.SourceType == "imported" && len(e.RecordedAt) >= 15 && bulkBuckets[e.RecordedAt[:15]] && e.EventTime.Basis == "" {
+				if rt, rErr := parseFlexibleTime(e.RecordedAt); rErr == nil && math.Abs(t.Sub(rt).Seconds()) <= 60 {
+					return time.Time{}
+				}
+			}
+			return t
+		}
+	}
+	if e.SourceType == "imported" {
+		return time.Time{}
+	}
+	if e.RecordedAt != "" {
+		if t, err := parseFlexibleTime(e.RecordedAt); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+var (
+	archivedOverviewEN = []string{
+		"archived", "archive", "ended", "paused", "shelved", "deprecated",
+		"retired", "sunset", "discontinued", "inactive", "overview", "summary", "recap",
+	}
+	archivedOverviewZH = []string{
+		"已结束", "已归档", "归档", "搁置", "暂停", "废弃", "停用", "下线",
+		"概览", "总览", "汇总", "历史总结", "阶段总结", "完结",
+	}
+)
+
+// isArchivedOrOverviewEntry detects historical overview / ended / shelved / archived
+// records that should not dominate active = State slots or trigger fake ↑ rising trends.
+func isArchivedOrOverviewEntry(e EntryV4) bool {
+	head := e.Title + " " + strings.Join(e.Tags, " ")
+	if len(e.Body) > 0 {
+		head += " " + LimitUTF8(e.Body, 200)
+	}
+	low := strings.ToLower(head)
+	for _, w := range archivedOverviewEN {
+		if hasASCIIWord(low, w) {
+			return true
+		}
+	}
+	for _, zh := range archivedOverviewZH {
+		if strings.Contains(head, zh) {
+			return true
+		}
+	}
+	return false
+}
+
+func computeTopicTrajectoryLine(active []EntryV4, bulkBuckets map[string]bool, now time.Time) string {
 	if len(active) < 6 {
 		return ""
 	}
@@ -817,8 +1030,8 @@ func computeTopicTrajectoryLine(active []EntryV4, now time.Time) string {
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.Topic == "" || e.Topic == "unsorted" {
 			continue
 		}
-		ts := entryEffectiveTime(e)
-		if !ts.IsZero() && !ts.Before(cutoff) {
+		ts := entryActivityTimeForPortrait(e, bulkBuckets)
+		if !ts.IsZero() && !ts.Before(cutoff) && !isArchivedOrOverviewEntry(e) {
 			recent[e.Topic]++
 			totalRecent++
 		} else {
@@ -897,7 +1110,7 @@ func (p PortraitV2) RenderPlain() string {
 	b.WriteByte('\n')
 	curSec := ""
 	for _, ln := range p.Lines {
-		if ln.Section != "" && ln.Section != "☰" && ln.Section != "→ 轨迹" && ln.Section != "? 未决" && ln.Section != curSec {
+		if ln.Section != "" && ln.Section != "☰" && ln.Section != "→ Trend" && ln.Section != "? Open" && ln.Section != curSec {
 			b.WriteString(ln.Section)
 			b.WriteByte('\n')
 			curSec = ln.Section

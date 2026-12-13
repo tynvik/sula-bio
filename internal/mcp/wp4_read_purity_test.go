@@ -81,11 +81,14 @@ func TestWP4ReadPathZeroWriteAndCaptureHealthDeadMansSwitch(t *testing.T) {
 	// Lock the entire project ledger read-only (0500) to prove kernel-enforced zero writes too!
 	ledgerDir := filepath.Join(e.project, ".sula-bio")
 	privateDir := filepath.Join(ledgerDir, "private")
-	os.Chmod(privateDir, 0o500)
-	os.Chmod(ledgerDir, 0o500)
+	localDir := filepath.Join(privateDir, "local")
+	_ = os.Chmod(localDir, 0o500)
+	_ = os.Chmod(privateDir, 0o500)
+	_ = os.Chmod(ledgerDir, 0o500)
 	t.Cleanup(func() {
 		_ = os.Chmod(ledgerDir, 0o700)
 		_ = os.Chmod(privateDir, 0o700)
+		_ = os.Chmod(localDir, 0o700)
 	})
 
 	writesBefore := store.WriteCount()
@@ -127,6 +130,7 @@ func TestWP4ReadPathZeroWriteAndCaptureHealthDeadMansSwitch(t *testing.T) {
 	// Restore writable mode for subsequent setup helpers.
 	_ = os.Chmod(ledgerDir, 0o700)
 	_ = os.Chmod(privateDir, 0o700)
+	_ = os.Chmod(localDir, 0o700)
 
 	// --- capture_health Dead-Man's Switch Proofs ---
 	callContext := func() map[string]any {
