@@ -287,8 +287,17 @@ func ListSpoolRecords(sp SpoolPaths) ([]SpoolRecord, error) {
 	return out, nil
 }
 
-// SaveSpoolRecord atomically persists rec to $SULA_BIO_DATA/spool/records/<spool_ref>.json.
+// SaveSpoolRecord atomically persists rec to $SULA_BIO_DATA/spool/records/<spool_ref>.json
+// and invalidates spool_index.json so standalone mutations are always observed.
 func SaveSpoolRecord(sp SpoolPaths, rec SpoolRecord) error {
+	if err := saveSpoolRecordRaw(sp, rec); err != nil {
+		return err
+	}
+	invalidateSpoolIndex(sp)
+	return nil
+}
+
+func saveSpoolRecordRaw(sp SpoolPaths, rec SpoolRecord) error {
 	if err := sp.ensureDirs(); err != nil {
 		return err
 	}
@@ -318,17 +327,32 @@ func EnqueueTurns(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile s
 	if len(turns) == 0 {
 		return nil, 0, 0, nil
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	existing, err := ListSpoolRecords(sp)
+	idx, err := loadOrBuildSpoolIndex(sp, false)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	seen := make(map[string]bool, len(existing))
-	for _, rec := range existing {
-		seen[TurnDedupKey(rec.Turn)] = true
+	added, skipped, redactions, err = enqueueTurnsWithIndex(sp, turns, tier, adapterName, sourceFile, pol, now, dryRun, idx)
+	if err == nil && !dryRun && len(added) > 0 {
+		_ = saveSpoolIndex(sp, idx)
 	}
+	return added, skipped, redactions, err
+}
+
+func enqueueTurnsWithIndex(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile string, pol redact.Policy, now time.Time, dryRun bool, idx *spoolIndex) (added []SpoolRecord, skipped int, redactions int, err error) {
+	if len(turns) == 0 {
+		return nil, 0, 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if idx == nil {
+		var lErr error
+		idx, lErr = loadOrBuildSpoolIndex(sp, false)
+		if lErr != nil {
+			return nil, 0, 0, lErr
+		}
+	}
+	idx.ensureDedup()
 
 	for _, rawTurn := range turns {
 		pathProof := buildSpoolPathProof(rawTurn)
@@ -342,11 +366,11 @@ func EnqueueTurns(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile s
 			cleanTurn.ConversationID = "conv-default"
 		}
 		dkey := TurnDedupKey(cleanTurn)
-		if seen[dkey] {
+		if idx.hasDedup(dkey) {
 			skipped++
 			continue
 		}
-		seen[dkey] = true
+		idx.dedup[dkey] = true
 
 		spoolRef, rngErr := csprngHex(16)
 		if rngErr != nil {
@@ -369,9 +393,10 @@ func EnqueueTurns(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile s
 			Turn:           cleanTurn,
 		}
 		if !dryRun {
-			if err := SaveSpoolRecord(sp, rec); err != nil {
+			if err := saveSpoolRecordRaw(sp, rec); err != nil {
 				return added, skipped, redactions, err
 			}
+			idx.putRecord(rec)
 		}
 		added = append(added, rec)
 	}
@@ -390,6 +415,18 @@ type InboxReport struct {
 // ProcessInbox drains Tier A atomic drop-in files from $SULA_BIO_DATA/spool/inbox/
 // (supporting turn@1 JSON/JSONL and OTLP-JSON, skipping *.tmp and dotfiles).
 func ProcessInbox(sp SpoolPaths, pol redact.Policy, now time.Time, dryRun bool) (InboxReport, []SpoolRecord, error) {
+	idx, err := loadOrBuildSpoolIndex(sp, false)
+	if err != nil {
+		return InboxReport{}, nil, err
+	}
+	rep, added, err := processInboxWithIndex(sp, pol, now, dryRun, idx)
+	if err == nil && !dryRun && len(added) > 0 {
+		_ = saveSpoolIndex(sp, idx)
+	}
+	return rep, added, err
+}
+
+func processInboxWithIndex(sp SpoolPaths, pol redact.Policy, now time.Time, dryRun bool, idx *spoolIndex) (InboxReport, []SpoolRecord, error) {
 	var rep InboxReport
 	entries, err := os.ReadDir(sp.Inbox)
 	if errors.Is(err, os.ErrNotExist) {
@@ -428,7 +465,7 @@ func ProcessInbox(sp SpoolPaths, pol redact.Policy, now time.Time, dryRun bool) 
 			rep.FilesSkipped++
 			continue
 		}
-		added, dupes, redCount, eErr := EnqueueTurns(sp, turns, "tier-a", kind, fullPath, pol, now, dryRun)
+		added, dupes, redCount, eErr := enqueueTurnsWithIndex(sp, turns, "tier-a", kind, fullPath, pol, now, dryRun, idx)
 		if eErr != nil {
 			return rep, allAdded, eErr
 		}
@@ -454,31 +491,47 @@ type PruneReport struct {
 //   - Projected raw spool turns older than 7 days are pruned.
 //   - Unattributed spool turns older than 90 days are pruned.
 func PruneSpool(sp SpoolPaths, now time.Time, dryRun bool) (PruneReport, error) {
+	idx, err := loadOrBuildSpoolIndex(sp, false)
+	if err != nil {
+		return PruneReport{}, err
+	}
+	rep, changed, err := pruneSpoolWithIndex(sp, now, dryRun, idx)
+	if err == nil && !dryRun && changed {
+		_ = saveSpoolIndex(sp, idx)
+	}
+	return rep, err
+}
+
+func pruneSpoolWithIndex(sp SpoolPaths, now time.Time, dryRun bool, idx *spoolIndex) (PruneReport, bool, error) {
 	var rep PruneReport
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	recs, err := ListSpoolRecords(sp)
-	if err != nil {
-		return rep, err
+	if idx == nil {
+		var lErr error
+		idx, lErr = loadOrBuildSpoolIndex(sp, false)
+		if lErr != nil {
+			return rep, false, lErr
+		}
 	}
 	projCutoff := now.Add(-time.Duration(DefaultProjectedRetentionDays) * 24 * time.Hour)
 	unattribCutoff := now.Add(-time.Duration(DefaultUnattributedRetentionDays) * 24 * time.Hour)
 
 	prunedRefs := make(map[string]bool)
-	for _, rec := range recs {
+	changed := false
+	for ref, ie := range idx.Entries {
 		var ts time.Time
-		if rec.Status == SpoolStatusProjected && rec.ProjectedAt != "" {
-			ts, _ = time.Parse(time.RFC3339, rec.ProjectedAt)
+		if ie.Status == SpoolStatusProjected && ie.ProjectedAt != "" {
+			ts, _ = time.Parse(time.RFC3339, ie.ProjectedAt)
 		}
 		if ts.IsZero() {
-			ts, _ = time.Parse(time.RFC3339, rec.SpooledAt)
+			ts, _ = time.Parse(time.RFC3339, ie.SpooledAt)
 		}
 		if ts.IsZero() {
 			continue
 		}
 		shouldPrune := false
-		switch rec.Status {
+		switch ie.Status {
 		case SpoolStatusProjected:
 			if ts.Before(projCutoff) {
 				shouldPrune = true
@@ -488,12 +541,14 @@ func PruneSpool(sp SpoolPaths, now time.Time, dryRun bool) (PruneReport, error) 
 			if ts.Before(unattribCutoff) {
 				shouldPrune = true
 				rep.PrunedUnattributed++
-				prunedRefs[rec.SpoolRef] = true
+				prunedRefs[ref] = true
 			}
 		}
 		if shouldPrune && !dryRun {
-			_ = os.Remove(filepath.Join(sp.Records, rec.SpoolRef+".json"))
-			_ = os.Remove(filepath.Join(sp.Unattributed, rec.SpoolRef+".json"))
+			_ = os.Remove(filepath.Join(sp.Records, ref+".json"))
+			_ = os.Remove(filepath.Join(sp.Unattributed, ref+".json"))
+			idx.deleteRef(ref)
+			changed = true
 		}
 	}
 
@@ -505,11 +560,14 @@ func PruneSpool(sp SpoolPaths, now time.Time, dryRun bool) (PruneReport, error) 
 			if !pd.IsDir() {
 				continue
 			}
-			extra, _ := pruneHostUnattributedInboxInternal(filepath.Join(dataPrivateRoot, pd.Name()), now, dryRun, prunedRefs)
-			rep.PrunedUnattributed += extra
+			extra, _ := pruneHostUnattributedInboxWithIndex(filepath.Join(dataPrivateRoot, pd.Name()), now, dryRun, idx)
+			// Only add count for items not already counted in prunedRefs.
+			if extra > 0 && len(prunedRefs) == 0 {
+				rep.PrunedUnattributed += extra
+			}
 		}
 	}
-	return rep, nil
+	return rep, changed, nil
 }
 
 // PruneHostUnattributedInbox enforces the 90-day retention cap (SPEC-1.0 §7.4.6)

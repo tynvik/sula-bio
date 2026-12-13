@@ -119,10 +119,21 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		Adapters: make(map[string]AdapterRunReport),
 	}
 
-	// 1. Tier A: Process host spool/inbox/.
-	inboxRep, _, err := ProcessInbox(sp, pol, now, opts.DryRun)
+	// Load disposable spool index ONCE for the entire harvest run so dedup,
+	// incremental attribution, and retention pruning avoid O(N) repeated JSON scans.
+	idx, err := loadOrBuildSpoolIndex(sp, !opts.DryRun)
 	if err != nil {
 		return rep, err
+	}
+	idxDirty := false
+
+	// 1. Tier A: Process host spool/inbox/.
+	inboxRep, inboxAdded, err := processInboxWithIndex(sp, pol, now, opts.DryRun, idx)
+	if err != nil {
+		return rep, err
+	}
+	if len(inboxAdded) > 0 {
+		idxDirty = true
 	}
 	rep.Inbox = inboxRep
 	rep.FilesScanned += inboxRep.FilesProcessed
@@ -197,9 +208,12 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 			if len(turns) > 0 {
 				aRep.FilesUpdated++
 				rep.FilesMatched++
-				added, dupes, rCount, enqErr := EnqueueTurns(sp, turns, "tier-c", desc.Name, fp, pol, now, opts.DryRun)
+				added, dupes, rCount, enqErr := enqueueTurnsWithIndex(sp, turns, "tier-c", desc.Name, fp, pol, now, opts.DryRun, idx)
 				if enqErr != nil {
 					return rep, enqErr
+				}
+				if len(added) > 0 {
+					idxDirty = true
 				}
 				aRep.TurnsSpooled += len(added)
 				aRep.TurnsDuplicate += dupes
@@ -249,7 +263,7 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 
 	if opts.DryRun {
 		// Score both existing pending spool records and newly extracted dry-run records.
-		aRep, aErr := AttributeSpool(ctx, svc, sp, cat, now, true)
+		aRep, _, aErr := attributeSpoolWithOptions(ctx, svc, sp, cat, now, true, opts.DueOnly, idx)
 		if aErr != nil {
 			return rep, aErr
 		}
@@ -277,9 +291,12 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		slices.Sort(aRep.Sessions)
 		rep.Attribution = aRep
 	} else {
-		aRep, aErr := AttributeSpool(ctx, svc, sp, cat, now, false)
+		aRep, aChanged, aErr := attributeSpoolWithOptions(ctx, svc, sp, cat, now, false, opts.DueOnly, idx)
 		if aErr != nil {
 			return rep, aErr
+		}
+		if aChanged {
+			idxDirty = true
 		}
 		rep.Attribution = aRep
 	}
@@ -289,12 +306,18 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 	rep.Sessions = rep.Attribution.Sessions
 
 	// 4. Spool retention pruning (7d projected / 90d unattributed, including @host unattributed_inbox).
-	pruneRep, pErr := PruneSpool(sp, now, opts.DryRun)
+	pruneRep, pChanged, pErr := pruneSpoolWithIndex(sp, now, opts.DryRun, idx)
 	if pErr != nil {
 		return rep, pErr
 	}
+	if pChanged {
+		idxDirty = true
+	}
 	if cat != nil && cat.HostEntity != nil && cat.HostEntity.PrivatePath != "" {
-		_, _ = PruneHostUnattributedInbox(cat.HostEntity.PrivatePath, now, opts.DryRun)
+		_, _ = pruneHostUnattributedInboxWithIndex(cat.HostEntity.PrivatePath, now, opts.DryRun, idx)
+	}
+	if !opts.DryRun && idxDirty {
+		_ = saveSpoolIndex(sp, idx)
 	}
 	rep.Prune = pruneRep
 	return rep, nil

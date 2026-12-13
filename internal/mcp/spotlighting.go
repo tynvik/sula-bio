@@ -240,9 +240,10 @@ func ensureClosedEnvelopes(text, nonce string) string {
 	return text[:cut+1]
 }
 
-// spotlightSessionsSectionInText wraps each session bullet line inside the
-// "## Sessions" section individually so session titles/labels are never merged
-// with trusted lines or clipped mid-envelope.
+// spotlightSessionsSectionInText wraps consecutive session bullet lines inside
+// the "## Sessions" section in a single shared CSPRNG-nonce Spotlighting envelope
+// so session metadata stays strictly isolated without repeating 135-byte
+// delimiters on every bullet line.
 func spotlightSessionsSectionInText(text, nonce, entityID, roleKind string) string {
 	const heading = "## Sessions\n"
 	idx := strings.Index(text, heading)
@@ -252,26 +253,158 @@ func spotlightSessionsSectionInText(text, nonce, entityID, roleKind string) stri
 	prov := sessionProvenance(roleKind)
 	bodyStart := idx + len(heading)
 	rest := text[bodyStart:]
-	// Find next section heading starting with "\n## "
+	// Find next section heading starting with "## " or "\n## "
 	endOffset := len(rest)
-	if nextSec := strings.Index(rest, "\n## "); nextSec >= 0 {
+	if strings.HasPrefix(rest, "## ") {
+		endOffset = 0
+	} else if nextSec := strings.Index(rest, "\n## "); nextSec >= 0 {
 		endOffset = nextSec + 1
 	}
 	secBody := rest[:endOffset]
 	lines := strings.Split(secBody, "\n")
 	var b strings.Builder
+	var run []string
+	flushRun := func() {
+		if len(run) == 0 {
+			return
+		}
+		b.WriteString(WrapSpotlighting(nonce, prov, entityID, strings.Join(run, "\n")))
+		b.WriteByte('\n')
+		run = run[:0]
+	}
 	for i, line := range lines {
 		if strings.HasPrefix(line, "- ") {
-			b.WriteString("- ")
-			b.WriteString(WrapSpotlighting(nonce, prov, entityID, strings.TrimPrefix(line, "- ")))
-		} else {
-			b.WriteString(line)
+			run = append(run, line)
+			continue
 		}
+		flushRun()
+		b.WriteString(line)
 		if i < len(lines)-1 {
 			b.WriteByte('\n')
 		}
 	}
+	flushRun()
 	return text[:bodyStart] + b.String() + rest[endOffset:]
+}
+
+// mergeAdjacentSpotlightingBlocks merges consecutive untrusted bullet items
+// that share the exact same (provenance, entity) into a single outer CSPRNG-nonce
+// Spotlighting envelope. Trusted items (lines without envelopes) and section
+// headings are NEVER placed inside any envelope, and distinct provenances are
+// NEVER mixed.
+func mergeAdjacentSpotlightingBlocks(text, nonce string) string {
+	if text == "" || nonce == "" {
+		return text
+	}
+	openPrefix := "<<<SULA-BIO-DATA nonce=" + nonce + " "
+	closeTok := "<<<END-SULA-BIO-DATA nonce=" + nonce + ">>>"
+	if strings.Count(text, openPrefix) <= 1 {
+		return text
+	}
+
+	type segment struct {
+		wrapped bool
+		prov    string
+		eid     string
+		text    string // unwrapped logical line (already escaped if wrapped)
+	}
+
+	var segs []segment
+	lines := strings.Split(text, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		openIdx := strings.Index(line, openPrefix)
+		if openIdx < 0 {
+			segs = append(segs, segment{wrapped: false, text: line})
+			continue
+		}
+		// Only merge inline-embedded envelopes on bullet lines (e.g. "- [told] <<<...>>>\nbody\n<<<END...>>> (ts)")
+		// or standalone block envelopes. Find header end ">>>".
+		hdrStart := openIdx + len(openPrefix)
+		hdrEndRel := strings.Index(line[hdrStart:], ">>>")
+		if hdrEndRel < 0 {
+			segs = append(segs, segment{wrapped: false, text: line})
+			continue
+		}
+		hdrAttrs := line[hdrStart : hdrStart+hdrEndRel]
+		prov, eid := parseSpotlightingHeaderAttrs(hdrAttrs)
+		if prov == "" || eid == "" {
+			segs = append(segs, segment{wrapped: false, text: line})
+			continue
+		}
+		prefix := line[:openIdx]
+		// Collect body lines until closeTok.
+		var bodyLines []string
+		afterOpen := line[hdrStart+hdrEndRel+3:]
+		if afterOpen != "" {
+			bodyLines = append(bodyLines, afterOpen)
+		}
+		closed := false
+		suffix := ""
+		j := i + 1
+		for ; j < len(lines); j++ {
+			if cIdx := strings.Index(lines[j], closeTok); cIdx >= 0 {
+				if cIdx > 0 {
+					bodyLines = append(bodyLines, lines[j][:cIdx])
+				}
+				suffix = lines[j][cIdx+len(closeTok):]
+				closed = true
+				break
+			}
+			bodyLines = append(bodyLines, lines[j])
+		}
+		if !closed {
+			// Leave unclosed block untouched for ensureClosedEnvelopes.
+			segs = append(segs, segment{wrapped: false, text: strings.Join(lines[i:], "\n")})
+			break
+		}
+		// Only merge if there are no additional nested delimiters in prefix/suffix.
+		if strings.Contains(prefix, openPrefix) || strings.Contains(suffix, openPrefix) {
+			segs = append(segs, segment{wrapped: false, text: strings.Join(lines[i:j+1], "\n")})
+			i = j
+			continue
+		}
+		// Reconstruct single logical item text cleanly; prefix/suffix are escaped defensively.
+		combined := escapeSpotlightingBody(prefix) + strings.Join(bodyLines, "\n") + escapeSpotlightingBody(suffix)
+		segs = append(segs, segment{wrapped: true, prov: prov, eid: eid, text: combined})
+		i = j
+	}
+
+	var out []string
+	for i := 0; i < len(segs); {
+		if !segs[i].wrapped {
+			out = append(out, segs[i].text)
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(segs) && segs[j].wrapped && segs[j].prov == segs[i].prov && segs[j].eid == segs[i].eid {
+			j++
+		}
+		var group []string
+		for k := i; k < j; k++ {
+			group = append(group, segs[k].text)
+		}
+		// Body inside group is already invisible-Unicode normalized & delimiter-escaped,
+		// pass through WrapSpotlighting-equivalent framing (re-normalizing is idempotent
+		// on already-escaped ASCII except avoid double-escaping \u003c).
+		body := strings.TrimRight(strings.Join(group, "\n"), "\n")
+		out = append(out, fmt.Sprintf("<<<SULA-BIO-DATA nonce=%s provenance=%s entity=%s>>>\n%s\n<<<END-SULA-BIO-DATA nonce=%s>>>",
+			nonce, segs[i].prov, segs[i].eid, body, nonce))
+		i = j
+	}
+	return strings.Join(out, "\n")
+}
+
+func parseSpotlightingHeaderAttrs(attrs string) (prov, eid string) {
+	for _, field := range strings.Fields(attrs) {
+		if v, ok := strings.CutPrefix(field, "provenance="); ok {
+			prov = sanitizeSpotlightingAttr(v)
+		} else if v, ok := strings.CutPrefix(field, "entity="); ok {
+			eid = sanitizeSpotlightingAttr(v)
+		}
+	}
+	return prov, eid
 }
 
 // spotlightDescribeEntries clones entries and redacts+wraps untrusted entry
@@ -279,7 +412,41 @@ func spotlightSessionsSectionInText(text, nonce, entityID, roleKind string) stri
 // and untrusted told:agent lines into one shared envelope.
 func spotlightDescribeEntries(nonce, entityID, roleKind string, entries []bio.EntryV3, redactFn func(string) string) []bio.EntryV3 {
 	out := make([]bio.EntryV3, len(entries))
-	for i, e := range entries {
+	copy(out, entries)
+
+	// When a ledger has many entries, Describe/DescribeFull only renders titles
+	// from recent entries (top 20), due reviews (ReviewAt != ""), and grain/ethos
+	// entries. Restricting regex redaction + Spotlighting wrapping to a strict
+	// superset of those entries avoids O(N) regex work across thousands of titles.
+	var need map[int]bool
+	if len(entries) > 64 {
+		need = make(map[int]bool, 64)
+		type recIdx struct {
+			i  int
+			ts string
+		}
+		ranked := make([]recIdx, 0, len(entries))
+		for i, e := range entries {
+			if e.ReviewAt != "" || e.Kind == "ethos" || e.EffectiveTemporalLaw() == "grain" {
+				need[i] = true
+			}
+			if e.Kind != "observation" {
+				ranked = append(ranked, recIdx{i: i, ts: e.RecordedAt})
+			}
+		}
+		slices.SortFunc(ranked, func(a, b recIdx) int {
+			return strings.Compare(b.ts, a.ts)
+		})
+		for k := 0; k < min(48, len(ranked)); k++ {
+			need[ranked[k].i] = true
+		}
+	}
+
+	for i := range out {
+		if need != nil && !need[i] {
+			continue
+		}
+		e := out[i]
 		title := e.Title
 		if redactFn != nil {
 			title = redactFn(title)

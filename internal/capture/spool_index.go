@@ -1,0 +1,394 @@
+package capture
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tynvik/sula-bio/internal/store"
+)
+
+const (
+	spoolIndexFormat   = "sula-bio/spool-index@1"
+	spoolIndexFileName = "spool_index.json"
+	maxSpoolIndexBytes = 64 << 20
+)
+
+type spoolIndexEntry struct {
+	Status      string `json:"s"`
+	SpooledAt   string `json:"sa"`
+	ProjectedAt string `json:"pa,omitempty"`
+	DedupKey    string `json:"dk"`
+	AttribRule  string `json:"ar,omitempty"`
+	AttribFP    string `json:"af,omitempty"`
+	CWD         string `json:"cwd,omitempty"`
+}
+
+// spoolIndex is a disposable, rebuildable metadata index of
+// $SULA_BIO_DATA/spool/records/*.json stored at $SULA_BIO_DATA/spool/spool_index.json (0600).
+// It eliminates O(N) re-opening/JSON-parsing of thousands of historical projected
+// and unattributed spool files during incremental `harvest --due`, deduplication,
+// and retention pruning.
+type spoolIndex struct {
+	Format                 string                     `json:"format"`
+	RecordsDirMtime        int64                      `json:"records_dir_mtime_nano"`
+	RecordCount            int                        `json:"record_count"`
+	LastAttribRule         string                     `json:"last_attrib_rule,omitempty"`
+	LastAttribFP           string                     `json:"last_attrib_fingerprint,omitempty"`
+	LastUnattribDirProbeFP string                     `json:"last_unattrib_dir_probe_fp,omitempty"`
+	Entries                map[string]spoolIndexEntry `json:"entries"`
+
+	dedup map[string]bool // lazily populated in-memory TurnDedupKey lookup
+}
+
+func spoolIndexPath(sp SpoolPaths) string {
+	if sp.Root == "" {
+		return ""
+	}
+	return filepath.Join(sp.Root, spoolIndexFileName)
+}
+
+func invalidateSpoolIndex(sp SpoolPaths) {
+	if p := spoolIndexPath(sp); p != "" {
+		_ = os.Remove(p)
+	}
+}
+
+func indexEntryFromRecord(rec SpoolRecord) spoolIndexEntry {
+	cwd := strings.TrimSpace(rec.Turn.CWD)
+	if strings.Contains(cwd, "[REDACTED") || !filepath.IsAbs(cwd) {
+		cwd = ""
+	}
+	return spoolIndexEntry{
+		Status:      rec.Status,
+		SpooledAt:   rec.SpooledAt,
+		ProjectedAt: rec.ProjectedAt,
+		DedupKey:    TurnDedupKey(rec.Turn),
+		AttribRule:  rec.LastAttribRule,
+		AttribFP:    rec.LastAttribFingerprint,
+		CWD:         cwd,
+	}
+}
+
+func (idx *spoolIndex) ensureDedup() {
+	if idx.dedup != nil {
+		return
+	}
+	idx.dedup = make(map[string]bool, len(idx.Entries))
+	for _, e := range idx.Entries {
+		if e.DedupKey != "" {
+			idx.dedup[e.DedupKey] = true
+		}
+	}
+}
+
+func (idx *spoolIndex) hasDedup(key string) bool {
+	if idx == nil {
+		return false
+	}
+	idx.ensureDedup()
+	return idx.dedup[key]
+}
+
+func (idx *spoolIndex) putRecord(rec SpoolRecord) {
+	if idx == nil || rec.SpoolRef == "" {
+		return
+	}
+	if idx.Entries == nil {
+		idx.Entries = make(map[string]spoolIndexEntry)
+	}
+	ie := indexEntryFromRecord(rec)
+	idx.Entries[rec.SpoolRef] = ie
+	if idx.dedup != nil && ie.DedupKey != "" {
+		idx.dedup[ie.DedupKey] = true
+	}
+}
+
+func (idx *spoolIndex) deleteRef(ref string) {
+	if idx == nil || idx.Entries == nil {
+		return
+	}
+	delete(idx.Entries, ref)
+}
+
+func scanRecordsDirMeta(recordsDir string) (mtimeNano int64, refs []string, exists bool, err error) {
+	st, err := os.Stat(recordsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil, false, nil
+	}
+	if err != nil {
+		return 0, nil, false, err
+	}
+	dirEntries, err := os.ReadDir(recordsDir)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	refs = make([]string, 0, len(dirEntries))
+	for _, e := range dirEntries {
+		name := e.Name()
+		if e.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		refs = append(refs, strings.TrimSuffix(name, ".json"))
+	}
+	return st.ModTime().UnixNano(), refs, true, nil
+}
+
+// loadOrBuildSpoolIndex returns an up-to-date spoolIndex for sp.Records.
+// On a warm hit (matching directory mtime, file count, and complete filename set),
+// ZERO individual spool record JSON files are opened.
+func loadOrBuildSpoolIndex(sp SpoolPaths, persist bool) (*spoolIndex, error) {
+	mtimeNano, refs, exists, err := scanRecordsDirMeta(sp.Records)
+	if err != nil {
+		return nil, err
+	}
+	if !exists || len(refs) == 0 {
+		idx := &spoolIndex{
+			Format:          spoolIndexFormat,
+			RecordsDirMtime: mtimeNano,
+			RecordCount:     0,
+			Entries:         map[string]spoolIndexEntry{},
+		}
+		return idx, nil
+	}
+
+	var prev *spoolIndex
+	if idxPath := spoolIndexPath(sp); idxPath != "" {
+		if raw, rErr := store.ReadRegular(idxPath); rErr == nil && len(raw) <= maxSpoolIndexBytes {
+			var parsed spoolIndex
+			if json.Unmarshal(raw, &parsed) == nil && parsed.Format == spoolIndexFormat && parsed.Entries != nil {
+				prev = &parsed
+			}
+		}
+	}
+
+	if prev != nil && prev.RecordsDirMtime == mtimeNano && prev.RecordCount == len(refs) && len(prev.Entries) == len(refs) {
+		allPresent := true
+		for _, ref := range refs {
+			if _, ok := prev.Entries[ref]; !ok {
+				allPresent = false
+				break
+			}
+		}
+		if allPresent {
+			return prev, nil
+		}
+	}
+
+	// Incremental or full rebuild from spool/records/.
+	// When prev exists, preserve metadata only when records dir wasn't modified in-place;
+	// since dir mtime changed, reload any missing refs and drop removed refs. If count
+	// matches (meaning an in-place overwrite occurred), do a full clean rebuild so no
+	// mutated record is ever missed.
+	idx := &spoolIndex{
+		Format:          spoolIndexFormat,
+		RecordsDirMtime: mtimeNano,
+		RecordCount:     len(refs),
+		Entries:         make(map[string]spoolIndexEntry, len(refs)),
+	}
+	if prev != nil {
+		idx.LastAttribRule = prev.LastAttribRule
+		idx.LastAttribFP = prev.LastAttribFP
+		idx.LastUnattribDirProbeFP = prev.LastUnattribDirProbeFP
+	}
+
+	recordsRoot, err := store.OpenDirPinned(sp.Records)
+	if err != nil {
+		return nil, err
+	}
+	defer recordsRoot.Close()
+
+	for _, ref := range refs {
+		raw, rErr := store.ReadRegularBounded(recordsRoot, ref+".json", maxSpoolInboxFileBytes)
+		if rErr != nil {
+			continue
+		}
+		var rec SpoolRecord
+		if json.Unmarshal(raw, &rec) != nil || rec.SpoolRef == "" {
+			continue
+		}
+		idx.Entries[rec.SpoolRef] = indexEntryFromRecord(rec)
+	}
+	idx.RecordCount = len(idx.Entries)
+
+	if persist {
+		_ = saveSpoolIndex(sp, idx)
+	}
+	return idx, nil
+}
+
+func saveSpoolIndex(sp SpoolPaths, idx *spoolIndex) error {
+	if idx == nil || sp.Root == "" {
+		return nil
+	}
+	if err := sp.ensureDirs(); err != nil {
+		return err
+	}
+	if st, err := os.Stat(sp.Records); err == nil {
+		idx.RecordsDirMtime = st.ModTime().UnixNano()
+	}
+	idx.Format = spoolIndexFormat
+	idx.RecordCount = len(idx.Entries)
+	raw, err := json.Marshal(idx)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return store.WriteFileAtomic(spoolIndexPath(sp), raw, 0o600)
+}
+
+// loadSpoolRecordsByRefs reads and sorts only the requested spool record files.
+func loadSpoolRecordsByRefs(sp SpoolPaths, refs []string) ([]SpoolRecord, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	recordsRoot, err := store.OpenDirPinned(sp.Records)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer recordsRoot.Close()
+
+	out := make([]SpoolRecord, 0, len(refs))
+	for _, ref := range refs {
+		raw, rErr := store.ReadRegularBounded(recordsRoot, ref+".json", maxSpoolInboxFileBytes)
+		if rErr != nil {
+			continue
+		}
+		var rec SpoolRecord
+		if json.Unmarshal(raw, &rec) != nil || rec.SpoolRef == "" {
+			continue
+		}
+		out = append(out, rec)
+	}
+	sortSpoolRecords(out)
+	return out, nil
+}
+
+func sortSpoolRecords(out []SpoolRecord) {
+	slices.SortFunc(out, func(a, b SpoolRecord) int {
+		if n := strings.Compare(a.SpooledAt, b.SpooledAt); n != 0 {
+			return n
+		}
+		if n := strings.Compare(a.Turn.TS, b.Turn.TS); n != 0 {
+			return n
+		}
+		if a.Turn.TurnIndex != b.Turn.TurnIndex {
+			if a.Turn.TurnIndex < b.Turn.TurnIndex {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.SpoolRef, b.SpoolRef)
+	})
+}
+
+// computeUnattributedDirProbeFP hashes the Lstat probe state (.sula-bio and
+// .sula-bio-link presence + mtime) across the deduplicated set of unique CWDs
+// among historical unattributed spool records (typically a handful of dirs, <1ms).
+// Comparing this fingerprint against idx.LastUnattribDirProbeFP detects any newly
+// created or edited ledger/link immediately without ever looping forever when an
+// unattributed CWD already contains an unrelated or tenant-conflicting ledger.
+func computeUnattributedDirProbeFP(idx *spoolIndex) string {
+	if idx == nil || len(idx.Entries) == 0 {
+		return ""
+	}
+	seenDirs := make(map[string]struct{}, 32)
+	for _, e := range idx.Entries {
+		if (e.Status != SpoolStatusUnattributed && e.Status != SpoolStatusUnattributedTenantConflict) || e.CWD == "" {
+			continue
+		}
+		seenDirs[e.CWD] = struct{}{}
+	}
+	if len(seenDirs) == 0 {
+		return "none"
+	}
+	dirs := make([]string, 0, len(seenDirs))
+	for d := range seenDirs {
+		dirs = append(dirs, d)
+	}
+	slices.Sort(dirs)
+	h := sha256.New()
+	for _, dir := range dirs {
+		var linkSig, bioSig string
+		if st, err := os.Lstat(filepath.Join(dir, ".sula-bio-link")); err == nil {
+			linkSig = fmt.Sprintf("L:%d:%d", st.Size(), st.ModTime().UnixNano())
+		}
+		if st, err := os.Lstat(filepath.Join(dir, ".sula-bio")); err == nil && st.IsDir() {
+			bioSig = fmt.Sprintf("B:%d", st.ModTime().UnixNano())
+		}
+		fmt.Fprintf(h, "%s|%s|%s\n", dir, linkSig, bioSig)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+// pruneHostUnattributedInboxWithIndex enforces the 90-day retention cap on
+// @host/private/unattributed_inbox/ while skipping JSON reads for files whose
+// SpooledAt is already known fresh in idx.
+func pruneHostUnattributedInboxWithIndex(hostPrivatePath string, now time.Time, dryRun bool, idx *spoolIndex) (int, error) {
+	if strings.TrimSpace(hostPrivatePath) == "" {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	inboxDir := filepath.Join(hostPrivatePath, "unattributed_inbox")
+	entries, err := os.ReadDir(inboxDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	root, err := store.OpenDirPinned(inboxDir)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+
+	unattribCutoff := now.Add(-time.Duration(DefaultUnattributedRetentionDays) * 24 * time.Hour)
+	pruned := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".json") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		ref := strings.TrimSuffix(name, ".json")
+		if idx != nil && idx.Entries != nil {
+			if ie, ok := idx.Entries[ref]; ok {
+				if ts, pErr := time.Parse(time.RFC3339, ie.SpooledAt); pErr == nil && !ts.Before(unattribCutoff) {
+					// Already verified within 90-day retention window -> 0 file reads!
+					continue
+				}
+			}
+		}
+		raw, rErr := store.ReadRegularBounded(root, name, maxSpoolInboxFileBytes)
+		if rErr != nil {
+			continue
+		}
+		var rec SpoolRecord
+		if json.Unmarshal(raw, &rec) != nil {
+			continue
+		}
+		ts, pErr := time.Parse(time.RFC3339, rec.SpooledAt)
+		if pErr != nil || ts.IsZero() {
+			continue
+		}
+		if ts.Before(unattribCutoff) {
+			pruned++
+			if !dryRun {
+				_ = os.Remove(filepath.Join(inboxDir, name))
+			}
+		}
+	}
+	return pruned, nil
+}

@@ -204,22 +204,24 @@ func EvaluateCaptureHealth(hostConfigDir, hostDataDir, userHome string, now time
 		}
 	}
 
-	// Trigger 2: Check unattributed spool backlog age (>72h or >45d half-retention).
-	recs, _ := ListSpoolRecords(sp)
+	// Trigger 2: Check unattributed spool backlog age (>72h or >45d half-retention)
+	// via disposable spool_index.json strictly read-only (zero writes, O(1) warm read).
 	var oldestUnattrib time.Duration
 	unattribCount := 0
-	for _, rec := range recs {
-		if rec.Status != SpoolStatusUnattributed && rec.Status != SpoolStatusUnattributedTenantConflict && rec.Status != SpoolStatusPending {
-			continue
-		}
-		unattribCount++
-		ts, err := time.Parse(time.RFC3339, rec.SpooledAt)
-		if err != nil {
-			continue
-		}
-		age := now.Sub(ts)
-		if age > oldestUnattrib {
-			oldestUnattrib = age
+	if idx, iErr := loadOrBuildSpoolIndex(sp, false); iErr == nil && idx != nil {
+		for _, ie := range idx.Entries {
+			if ie.Status != SpoolStatusUnattributed && ie.Status != SpoolStatusUnattributedTenantConflict && ie.Status != SpoolStatusPending {
+				continue
+			}
+			unattribCount++
+			ts, err := time.Parse(time.RFC3339, ie.SpooledAt)
+			if err != nil {
+				continue
+			}
+			age := now.Sub(ts)
+			if age > oldestUnattrib {
+				oldestUnattrib = age
+			}
 		}
 	}
 	if unattribCount > 0 {

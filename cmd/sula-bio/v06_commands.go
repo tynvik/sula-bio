@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -10,7 +9,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/tynvik/sula-bio/internal/store"
 	"github.com/tynvik/sula-bio/internal/upgrade"
@@ -27,11 +25,7 @@ func (c *cli) cmdUpgrade(args []string) (any, error) {
 	if err := c.parse(fs, args); err != nil {
 		return nil, err
 	}
-	timeout := c.g.timeout
-	if !c.g.timeoutSet {
-		timeout = 60 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+	ctx, cancel := c.timeoutCtx()
 	defer cancel()
 
 	curSeq, _ := strconv.ParseInt(strings.TrimSpace(releaseSeq), 10, 64)

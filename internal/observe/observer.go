@@ -425,6 +425,76 @@ func SummarizeSample(sample Sample) string {
 	return b.String()
 }
 
+// SummarizeSampleCompact renders a high-signal, low-noise live summary for
+// compact entity portraits: drops verbose 64-hex digest hashes and ephemeral
+// high-port listeners (>=32768) while preserving branch/head/dirty/host/tool state.
+func SummarizeSampleCompact(sample Sample) string {
+	var stable, incomplete, transient []string
+	values := map[string]string{}
+	for name, g := range sample.Groups {
+		if !g.Complete {
+			incomplete = append(incomplete, name)
+			values["~"+name] = "incomplete:" + g.Reason
+			continue
+		}
+		for k, v := range g.Values {
+			if isCompactNoisyLiveKey(k) {
+				continue
+			}
+			if k == "git.head" && len(v) > 12 {
+				v = v[:12]
+			}
+			stable = append(stable, k)
+			values[k] = v
+		}
+	}
+	for k, v := range sample.Transient {
+		if isEphemeralListenerKey(k) || k == "host.uptime" {
+			continue
+		}
+		transient = append(transient, "*"+k)
+		values["*"+k] = v
+	}
+	slices.Sort(stable)
+	slices.Sort(incomplete)
+	slices.Sort(transient)
+	var b strings.Builder
+	fmt.Fprintf(&b, "adapter %s\n", sample.Adapter)
+	for _, k := range stable {
+		fmt.Fprintf(&b, "- %s=%s\n", k, values[k])
+	}
+	for _, k := range incomplete {
+		fmt.Fprintf(&b, "- %s=%s\n", k, values["~"+k])
+	}
+	for _, k := range transient {
+		fmt.Fprintf(&b, "- %s=%s\n", k, values[k])
+	}
+	return b.String()
+}
+
+func isCompactNoisyLiveKey(k string) bool {
+	if strings.HasPrefix(k, "manifests.") || strings.HasPrefix(k, "host.mount.") || strings.HasPrefix(k, "network.") {
+		return true
+	}
+	return k == "git.tags_sha256" || k == "tree.top_sha256" || isEphemeralListenerKey(k)
+}
+
+func isEphemeralListenerKey(k string) bool {
+	portStr, ok := strings.CutPrefix(k, "host.listen.")
+	if !ok {
+		return false
+	}
+	port := 0
+	for i := 0; i < len(portStr); i++ {
+		c := portStr[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		port = port*10 + int(c-'0')
+	}
+	return port >= 32768
+}
+
 // RedactSample applies the ledger's redaction policy to every sample value.
 func RedactSample(s *bio.Service, h *store.Home, sample Sample) (Sample, error) {
 	p, err := s.PolicyFor(h)

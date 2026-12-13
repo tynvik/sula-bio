@@ -137,7 +137,7 @@ func (s *Service) TraceCached(h *store.Home, cfg ConfigV3, opts TraceOptions, al
 	if err != nil {
 		return TraceResult{}, err
 	}
-	entries, err := EnumerateEntries(h.Root(), cfg)
+	entries, err := LoadEntriesCataloged(h, cfg, allowWriteCache)
 	if err != nil {
 		return TraceResult{}, err
 	}

@@ -1054,6 +1054,7 @@ func harnessStatus(env harness.Env, fix bool, advisory *[]string) []harness.Adap
 type Status struct {
 	EntityID    string         `json:"entity_id"`
 	Writable    bool           `json:"writable"`
+	Hidden      bool           `json:"hidden,omitempty"`
 	Structure   StructureState `json:"structure"`
 	Maintenance Maintenance    `json:"maintenance"`
 	Persistence Persistence    `json:"persistence"`
@@ -1156,6 +1157,7 @@ func BuildStatus(ctx context.Context, o Options) (Status, error) {
 	}
 	st.EntityID = cfg.EntityID
 	st.Writable = fmtAccess.CanWrite() && cfg.RoleKind != "backup_readonly" && h.PotentiallyWritable()
+	st.Hidden = cfg.Hidden
 	legacy := false
 	m.LegacyReadOnly = fmtAccess.ReadOnly
 	now := o.now()

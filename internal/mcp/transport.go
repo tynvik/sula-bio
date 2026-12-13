@@ -521,6 +521,14 @@ func (e *Engine) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 			text = string(v)
 		case string:
 			text = v
+		case bio.AssociateResult:
+			// Eliminate redundant JSON+Markdown double payload on MCP wire.
+			v.Text = ""
+			text = string(bytes.TrimSpace(encode(v)))
+		case bio.WorldSnapshot:
+			// Eliminate redundant JSON+Markdown double payload on MCP wire.
+			v.Text = ""
+			text = string(bytes.TrimSpace(encode(v)))
 		default:
 			text = string(bytes.TrimSpace(encode(v)))
 		}

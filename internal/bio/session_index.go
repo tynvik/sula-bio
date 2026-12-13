@@ -670,6 +670,15 @@ func writeCachedSessionCatalogWithWriter(cachePath string, cat *SessionCatalog, 
 	if err := writeFn(sessionCatalogFileName, data); err != nil {
 		return err
 	}
+	binData := encodeSessionPostingsBin(cat)
+	if len(binData) > maxSessionCatalogBytes {
+		return fail("E_BUDGET", "session_postings.bin exceeds 128 MiB limit")
+	}
+	if len(binData) > 0 {
+		if err := writeFn(sessionPostingsBinFileName, binData); err != nil {
+			return err
+		}
+	}
 	metaSessions := make([]SessionCatalogEntry, len(cat.Sessions))
 	for i, se := range cat.Sessions {
 		se.TurnAnchors = nil
@@ -686,17 +695,10 @@ func writeCachedSessionCatalogWithWriter(cachePath string, cat *SessionCatalog, 
 	if mErr != nil {
 		return mErr
 	}
+	// Publish session_meta.json LAST so fast-path readers only observe the new
+	// metadata after both session_catalog.json and session_postings.bin are on disk.
 	if err := writeFn(sessionMetaFileName, metaData); err != nil {
 		return err
-	}
-	binData := encodeSessionPostingsBin(cat)
-	if len(binData) > maxSessionCatalogBytes {
-		return fail("E_BUDGET", "session_postings.bin exceeds 128 MiB limit")
-	}
-	if len(binData) > 0 {
-		if err := writeFn(sessionPostingsBinFileName, binData); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -716,7 +718,7 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 	if err != nil {
 		return nil, err
 	}
-	govDigest, gErr := indexGovDigestStrict(h, cfg)
+	govDigest, gErr := sessionGovDigestStrict(h, cfg)
 	if gErr != nil {
 		return nil, gErr
 	}
@@ -731,13 +733,25 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 		return empty, nil
 	}
 
+	// Legacy pre-v1.0.2 caches omitted GovDigest (""). When no controllers and no
+	// session erasures are active, allow reusing structurally verified entries
+	// (still checked by rel_path/size/mtime) and upgrade+self-heal metadata in O(N_stat)
+	// instead of re-parsing thousands of unchanged JSONL files. Non-empty mismatched
+	// GovDigest is ALWAYS rejected strictly.
+	noSessionGovActive := len(cfg.ActiveControllers()) == 0 && strings.HasSuffix(govDigest, "|")
+
 	var cached *SessionCatalog
+	legacyUpgraded := false
 	if c, cErr := readCachedSessionCatalog(h); cErr == nil &&
 		c.CatalogVersion == SessionCatalogVersion &&
 		c.EntityID == cfg.EntityID &&
-		c.GovDigest == govDigest &&
 		c.validStructure() {
-		cached = c
+		if c.GovDigest == govDigest {
+			cached = c
+		} else if c.GovDigest == "" && noSessionGovActive {
+			cached = c
+			legacyUpgraded = true
+		}
 	}
 
 	var cachedBuiltAt time.Time
@@ -752,13 +766,27 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 		allMatch := true
 		for i, df := range diskFiles {
 			ce := cached.Sessions[i]
-			if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano || isRacyMtimeForCaps(now, cachedBuiltAt, df.MtimeNano, privCaps) {
+			if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano || (!legacyUpgraded && isRacyMtimeForCaps(now, cachedBuiltAt, df.MtimeNano, privCaps)) {
 				allMatch = false
 				break
 			}
 		}
 		if allMatch {
-			// B1: Read-only catalog loaders must NEVER perform bare non-tx cache writes.
+			if legacyUpgraded {
+				cached.GovDigest = govDigest
+				cached.BuiltAt = now.UTC().Format(time.RFC3339Nano)
+				trySelfHealDerivedCache(h, cfg, allowWriteCache, func(writeFn func(string, []byte) error) error {
+					return writeCachedSessionCatalogWithWriter(h.CachePath(), cached, writeFn)
+				})
+			} else if allowWriteCache {
+				// If session_meta.json or session_postings.bin is missing/stale while
+				// session_catalog.json is warm, self-heal derived companions atomically.
+				if mc, mErr := readCachedSessionMeta(h); mErr != nil || mc.GovDigest != govDigest || mc.SessionsDigest != cached.SessionsDigest {
+					trySelfHealDerivedCache(h, cfg, allowWriteCache, func(writeFn func(string, []byte) error) error {
+						return writeCachedSessionCatalogWithWriter(h.CachePath(), cached, writeFn)
+					})
+				}
+			}
 			return cached, nil
 		}
 	}
@@ -933,8 +961,11 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 		Postings:       postings,
 	}
 
-	// B1: Persist session catalog strictly inside locked tx writers (never bare h.WriteCacheFile here).
-	_ = allowWriteCache
+	// Atomically self-heal disposable derived session caches under PrivateRoot/local/
+	// when permitted by the caller (silently degrades to in-memory if read-only or busy).
+	trySelfHealDerivedCache(h, cfg, allowWriteCache, func(writeFn func(string, []byte) error) error {
+		return writeCachedSessionCatalogWithWriter(h.CachePath(), cat, writeFn)
+	})
 	return cat, nil
 }
 
@@ -1034,6 +1065,116 @@ func (c *SessionCatalog) Overview(entries []EntryV3, policy redact.Policy, recen
 	return overview, list
 }
 
+// OverviewRecentOnly computes total session/turn counts and redacts ONLY the
+// top recentLimit sessions (avoiding O(N) regex redaction across thousands of
+// historical titles when callers like bio_describe only render the recent 3).
+func (c *SessionCatalog) OverviewRecentOnly(entries []EntryV3, policy redact.Policy, recentLimit int) SessionOverview {
+	overview := SessionOverview{Recent: []SessionSummary{}}
+	if c == nil || len(c.Sessions) == 0 {
+		return overview
+	}
+	if recentLimit <= 0 {
+		recentLimit = 3
+	}
+	linked := linkedEntryCountsBySession(entries)
+	type timedRef struct {
+		idx int
+		ts  time.Time
+	}
+	top := make([]timedRef, 0, recentLimit+1)
+	for i := range c.Sessions {
+		se := &c.Sessions[i]
+		if se.TurnCount == 0 {
+			continue
+		}
+		overview.TotalSessions++
+		overview.TotalTurns += se.TurnCount
+		lt, _ := time.Parse(time.RFC3339Nano, se.LastTS)
+		pos := len(top)
+		for pos > 0 {
+			prev := top[pos-1]
+			cmp := lt.Compare(prev.ts)
+			if cmp < 0 || (cmp == 0 && se.SessionID >= c.Sessions[prev.idx].SessionID) {
+				break
+			}
+			pos--
+		}
+		if pos < recentLimit {
+			if len(top) < recentLimit {
+				top = append(top, timedRef{})
+			}
+			copy(top[pos+1:], top[pos:])
+			top[pos] = timedRef{idx: i, ts: lt}
+		}
+	}
+	overview.Recent = make([]SessionSummary, 0, len(top))
+	for _, tr := range top {
+		se := c.Sessions[tr.idx]
+		title := se.Title
+		if title != "" {
+			title = policy.Redact(title).Text
+		}
+		overview.Recent = append(overview.Recent, SessionSummary{
+			SessionID:     se.SessionID,
+			Title:         title,
+			Topic:         se.Topic,
+			Month:         se.Month,
+			TurnCount:     se.TurnCount,
+			StartedAt:     se.FirstTS,
+			LastAt:        se.LastTS,
+			LinkedEntries: linked[se.SessionID],
+			Harness:       se.Harness,
+			Machine:       se.Machine,
+			Scope:         se.Scope,
+			Models:        se.Models,
+		})
+	}
+	return overview
+}
+
+// ListSessionsOverviewCached returns ONLY the SessionOverview (totals + top
+// recentLimit recent sessions) using session_meta.json and redacting ONLY those
+// recentLimit titles.
+func ListSessionsOverviewCached(h *store.Home, cfg ConfigV3, entries []EntryV3, policy redact.Policy, recentLimit int, allowWriteCache bool) SessionOverview {
+	if diskFiles, err := scanSessionFilesMeta(h.SessionsRoot()); err == nil {
+		if len(diskFiles) == 0 {
+			return SessionOverview{Recent: []SessionSummary{}}
+		}
+		wantGov, gErr := sessionGovDigestStrict(h, cfg)
+		if gErr == nil && wantGov != "" {
+			if mc, mErr := readCachedSessionMeta(h); mErr == nil &&
+				mc.CatalogVersion == SessionCatalogVersion &&
+				mc.EntityID == cfg.EntityID &&
+				mc.GovDigest != "" && mc.GovDigest == wantGov &&
+				len(mc.Sessions) == len(diskFiles) {
+				now := time.Now().UTC()
+				var builtAt time.Time
+				if mc.BuiltAt != "" {
+					builtAt, _ = time.Parse(time.RFC3339Nano, mc.BuiltAt)
+				}
+				privCaps := h.PrivateCaps()
+				allMatch := true
+				for i, df := range diskFiles {
+					ce := mc.Sessions[i]
+					if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano || isRacyMtimeForCaps(now, builtAt, df.MtimeNano, privCaps) {
+						allMatch = false
+						break
+					}
+				}
+				if allMatch {
+					tmp := &SessionCatalog{Sessions: mc.Sessions}
+					return tmp.OverviewRecentOnly(entries, policy, recentLimit)
+				}
+			}
+		}
+	}
+	cat, err := loadOrBuildSessionCatalog(h, cfg, time.Now().UTC(), allowWriteCache)
+	if err != nil || cat == nil {
+		return SessionOverview{Recent: []SessionSummary{}}
+	}
+	return cat.OverviewRecentOnly(entries, policy, recentLimit)
+}
+
 // ListSessionsCached returns session summaries using the lightweight
 // session_meta.json / session_catalog@1 cache instead of parsing every JSONL
 // file on disk. When allowWriteCache is false, it never writes to disk.
@@ -1042,7 +1183,7 @@ func ListSessionsCached(h *store.Home, cfg ConfigV3, entries []EntryV3, policy r
 		if len(diskFiles) == 0 {
 			return SessionOverview{Recent: []SessionSummary{}}, nil
 		}
-		wantGov, gErr := indexGovDigestStrict(h, cfg)
+		wantGov, gErr := sessionGovDigestStrict(h, cfg)
 		if gErr == nil && wantGov != "" {
 			if mc, mErr := readCachedSessionMeta(h); mErr == nil &&
 				mc.CatalogVersion == SessionCatalogVersion &&
@@ -1070,7 +1211,7 @@ func ListSessionsCached(h *store.Home, cfg ConfigV3, entries []EntryV3, policy r
 			}
 		}
 	}
-	cat, err := loadOrBuildSessionCatalog(h, cfg, time.Now().UTC(), false)
+	cat, err := loadOrBuildSessionCatalog(h, cfg, time.Now().UTC(), allowWriteCache)
 	if err != nil || cat == nil {
 		return SessionOverview{Recent: []SessionSummary{}}, nil
 	}
@@ -1317,7 +1458,7 @@ func loadSessionMetaIfFresh(h *store.Home, cfg ConfigV3) (*SessionCatalog, bool)
 	if err != nil {
 		return nil, false
 	}
-	govDigest, gErr := indexGovDigestStrict(h, cfg)
+	govDigest, gErr := sessionGovDigestStrict(h, cfg)
 	if gErr != nil {
 		return nil, false
 	}
@@ -1381,7 +1522,7 @@ func candidateSessionsWithCatalog(
 			cands, total := cat.CandidateSessions(q, opts, since, until, anchorTime, maxCandidates)
 			return cands, total, nil
 		}
-		if wantGov, gErr := indexGovDigestStrict(h, cfg); gErr == nil && wantGov != "" {
+		if wantGov, gErr := sessionGovDigestStrict(h, cfg); gErr == nil && wantGov != "" {
 			if view, err := readCachedSessionPostingsBin(h, cfg.EntityID, cat.SessionsDigest, wantGov); err == nil {
 				cands, total := view.candidateSessions(cat.Sessions, q, opts, since, until, anchorTime, maxCandidates)
 				return cands, total, nil
@@ -1421,7 +1562,7 @@ func (s *Service) candidateSessionsFastStrict(
 			}
 		}
 	}
-	cat, err := s.LoadOrBuildSessionCatalog(h, cfg, false)
+	cat, err := s.LoadOrBuildSessionCatalog(h, cfg, allowWriteCache)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1761,7 +1902,7 @@ func SummarizeSessionsFast(h *store.Home, cfg ConfigV3, now time.Time, allowWrit
 		}, nil
 	}
 
-	wantGov, govErr := indexGovDigestStrict(h, cfg)
+	wantGov, govErr := sessionGovDigestStrict(h, cfg)
 	if govErr != nil {
 		return SessionFastSummary{TempResidue: tempCount}, govErr
 	}
@@ -1873,8 +2014,25 @@ func SummarizeSessionsFast(h *store.Home, cfg ConfigV3, now time.Time, allowWrit
 	}
 
 	sessDigest := SessionsDigestFromCatalog(updated)
-	// B1: Read-only summary helpers never write caches outside an active tx.
-	_ = allowWriteCache
+	trySelfHealDerivedCache(h, cfg, allowWriteCache, func(writeFn func(string, []byte) error) error {
+		metaSessions := make([]SessionCatalogEntry, len(updated))
+		for i, se := range updated {
+			se.TurnAnchors = nil
+			metaSessions[i] = se
+		}
+		metaData, mErr := json.Marshal(sessionMetaCache{
+			CatalogVersion: SessionCatalogVersion,
+			EntityID:       cfg.EntityID,
+			SessionsDigest: sessDigest,
+			GovDigest:      wantGov,
+			BuiltAt:        now.UTC().Format(time.RFC3339Nano),
+			Sessions:       metaSessions,
+		})
+		if mErr != nil {
+			return mErr
+		}
+		return writeFn(sessionMetaFileName, metaData)
+	})
 
 	sessCount, turnCount := 0, 0
 	for _, se := range updated {

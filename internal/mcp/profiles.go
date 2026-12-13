@@ -15,6 +15,17 @@ type toolSpec struct {
 	Description string
 }
 
+// coreTools is the default lean 6-tool MCP profile (--profile core) designed
+// to keep tools/list schema overhead <= 3.5 KB while covering all daily workflows.
+var coreTools = []toolSpec{
+	{"bio_describe", false, nil, []string{"entity", "cwd", "mode", "budget_bytes"}, "Entity portrait (live state, recent, core & @host laws)."},
+	{"bio_associate", false, []string{"cues"}, []string{"entity", "cwd", "cues", "layer", "scope", "limit", "include_low_trust"}, "Associate paths, symbols, errors, or topics."},
+	{"bio_recall", false, nil, []string{"entity", "cwd", "id", "query", "topic", "layer", "scope", "include_superseded", "include_sessions", "limit", "cursor", "budget_bytes"}, "Search entries & sessions; entity=\"*\" merges same-tenant."},
+	{"bio_trace", false, []string{"target"}, []string{"entity", "cwd", "target", "context_turns"}, "Trace entry:<id>, law:<id>, or session:<id>#turn:<n>."},
+	{"bio_record", true, []string{"entity", "idempotency_key", "source_type", "title", "body"}, []string{"entity", "cwd", "kind", "source_type", "topic", "title", "body", "subject_key", "supersedes", "evidence_refs", "temporal_law", "tags", "scope", "idempotency_key"}, "Record durable decision, fact, correction, or ethos."},
+	{"bio_laws", false, nil, []string{"entity", "cwd", "scopes"}, "Standing laws and laws_head."},
+}
+
 // fullTools is the single capability registry for full and readonly.
 var fullTools = []toolSpec{
 	{"bio_context", false, nil, []string{"cwd", "workspace"}, "List authorized entities, handles, roots, tiers and writability."},
@@ -57,6 +68,14 @@ func profileTool(profile route.Profile, name string) (toolSpec, bool) {
 		}
 		return toolSpec{}, false
 	}
+	if profile == route.Core {
+		for _, t := range coreTools {
+			if t.Name == name {
+				return t, true
+			}
+		}
+		return toolSpec{}, false
+	}
 	if name == "bio_probe" {
 		name = "bio_live"
 	}
@@ -93,8 +112,10 @@ var (
 )
 
 const (
-	descEntity         = "@here, @host, @root:<n>, @id:<eid>, or alias"
-	descEntityWildcard = "@here, @host, @root:<n>, @id:<eid>, alias, or * (* merges same-tenant entities)"
+	descEntity         = "@here, @host, @root:<n>, @id:<eid>, alias, or dir path"
+	descEntityWildcard = "@here, @host, @root:<n>, @id:<eid>, alias, dir path, or *"
+	descEntityCore     = "@here, @host, or dir path (read-only)"
+	descEntityCoreWild = "@here, @host, dir path, or *"
 	descRFC3339        = "RFC 3339 UTC timestamp (e.g. 2026-12-09T00:00:00Z); bare YYYY-MM-DD rejected"
 	descScope          = "self | ops | project:<slug>"
 	descLawScope       = "core or topic slug (default core)"
@@ -131,7 +152,11 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 			shape["minimum"], shape["maximum"] = 0, 8
 		}
 		if !isGuard {
-			applyBioFieldSchema(spec.Name, field, profile, shape)
+			if profile == route.Core {
+				applyCoreFieldSchema(spec.Name, field, shape)
+			} else {
+				applyBioFieldSchema(spec.Name, field, profile, shape)
+			}
 		}
 		properties[field] = shape
 	}
@@ -257,11 +282,39 @@ func applyBioFieldSchema(toolName, field string, profile route.Profile, shape ma
 	}
 }
 
+func applyCoreFieldSchema(toolName, field string, shape map[string]any) {
+	switch field {
+	case "entity":
+		if toolName == "bio_recall" {
+			shape["description"] = descEntityCoreWild
+		} else {
+			shape["description"] = descEntityCore
+		}
+	case "mode":
+		if toolName == "bio_describe" {
+			shape["enum"] = enumDescribeMode
+		}
+	case "layer":
+		shape["enum"] = enumLayer
+	case "temporal_law":
+		shape["enum"] = enumTemporalLaw
+	case "source_type":
+		shape["enum"] = enumRecordSource
+	case "target":
+		if toolName == "bio_trace" {
+			shape["description"] = "entry:<id>, law:<id>, or session:<id>#turn:<n>"
+		}
+	}
+}
+
 func registryDefinitions(profile route.Profile) []map[string]any {
 	defs := []map[string]any{}
 	list := fullTools
-	if profile == route.Guard {
+	switch profile {
+	case route.Guard:
 		list = guardTools
+	case route.Core:
+		list = coreTools
 	}
 	for _, spec := range list {
 		if adapted, ok := profileTool(profile, spec.Name); ok {

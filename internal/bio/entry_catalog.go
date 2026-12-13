@@ -392,13 +392,25 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 		}
 	}
 
-	if dirty && allowWriteCache && writeFn != nil && catPath != "" {
-		cat.BuiltAtNano = time.Now().UTC().UnixNano()
-		cat.EntityID = cfg.EntityID
-		cat.GovDigest = govDigest
-		if raw, ok := encodeEntryCatalogBinary(&cat); ok {
-			if wErr := writeFn(EntryCatalogFileName, raw); wErr != nil {
-				return nil, false, wErr
+	if dirty && allowWriteCache && catPath != "" {
+		totalRecs := 0
+		for i := 0; i < 256; i++ {
+			totalRecs += len(cat.Shards[i].Records)
+		}
+		if writeFn != nil || totalRecs >= 32 {
+			cat.BuiltAtNano = time.Now().UTC().UnixNano()
+			cat.EntityID = cfg.EntityID
+			cat.GovDigest = govDigest
+			if raw, ok := encodeEntryCatalogBinary(&cat); ok {
+				if writeFn != nil {
+					if wErr := writeFn(EntryCatalogFileName, raw); wErr != nil {
+						return nil, false, wErr
+					}
+				} else {
+					trySelfHealDerivedCache(h, cfg, allowWriteCache, func(w func(string, []byte) error) error {
+						return w(EntryCatalogFileName, raw)
+					})
+				}
 			}
 		}
 	}

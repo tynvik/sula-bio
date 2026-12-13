@@ -1004,12 +1004,13 @@ func (s *Service) loadOrBuildWorldIndexFast(
 		}
 		// 2. Verified manifest + bounded delta segments covering the exact current heads & GovDigest.
 		if m, deltas, reasons := verifyManifestAndLoadDeltas(h, cfg, wantLedger, wantLaws, metaCat.SessionsDigest); m != nil && len(reasons) == 0 {
+			wantSessGov, sgErr := sessionGovDigestStrict(h, cfg)
 			if baseCat, cErr := readCachedSessionCatalog(h); cErr == nil &&
 				baseCat.validStructure() &&
 				baseCat.CatalogVersion == SessionCatalogVersion &&
 				baseCat.EntityID == cfg.EntityID &&
 				baseCat.SessionsDigest == m.BaseSessionsDigest &&
-				baseCat.GovDigest != "" && baseCat.GovDigest == wantGov {
+				(sgErr == nil && baseCat.GovDigest != "" && baseCat.GovDigest == wantSessGov) {
 				mergedCat := applySessionDeltasToCatalog(h, cfg, baseCat, deltas)
 				if mergedCat != nil && mergedCat.SessionsDigest == metaCat.SessionsDigest {
 					telDeltaHits.Add(1)
@@ -1021,25 +1022,49 @@ func (s *Service) loadOrBuildWorldIndexFast(
 		}
 	}
 
-	// 3. Incremental catalog fallback (always read-only; never bare cache write or unverified enum, B1/B2/I3).
-	cat, catErr := s.LoadOrBuildSessionCatalog(h, cfg, false)
+	// 3. Incremental catalog fallback (self-heals disposable caches under PrivateRoot/local/ when permitted).
+	cat, catErr := s.LoadOrBuildSessionCatalog(h, cfg, allowWriteCache)
 	if catErr != nil {
 		sessions, sErr := EnumerateSessionFilesWithOptions(h.SessionsRoot(), cfg, sessionVerifyOptsForConfig(h, cfg))
 		if sErr != nil {
 			return WorldIndex{}, false, nil, catErr
 		}
+		wantSessGov, _ := sessionGovDigestStrict(h, cfg)
 		var bErr error
-		cat, bErr = buildSessionCatalogFromRecordsStrict(h, cfg, sessions, wantGov, s.now())
+		cat, bErr = buildSessionCatalogFromRecordsStrict(h, cfg, sessions, wantSessGov, s.now())
 		if bErr != nil {
 			return WorldIndex{}, false, nil, bErr
 		}
+		trySelfHealDerivedCache(h, cfg, allowWriteCache, func(writeFn func(string, []byte) error) error {
+			return writeCachedSessionCatalogWithWriter(h.CachePath(), cat, writeFn)
+		})
 	}
 	idx, rebuilt, err := s.LoadOrBuildWorldIndexFromCatalog(h, cfg, entries, laws, cat, false)
-	if err == nil && rebuilt && allowWriteCache && cfg.FormatAccess.CanWrite() && h.CachePath() != "" && h.PotentiallyWritable() && cfg.RoleKind != "backup_readonly" {
-		// Persist upgraded/rebuilt caches strictly through the locked tx-fenced compactor (B1).
-		if compacted, cErr := s.compactIndexLocked(context.Background(), h, cfg, false); cErr == nil {
-			idx = compacted
-		}
+	if err == nil && rebuilt && allowWriteCache {
+		// Atomically self-heal world_index.json, world_index.bin, and index_manifest.json
+		// under PrivateRoot/local/ without touching any truth-layer files.
+		trySelfHealDerivedCache(h, cfg, allowWriteCache, func(writeFn func(string, []byte) error) error {
+			if wErr := writeCachedWorldIndexWithWriter(h.CachePath(), idx, writeFn); wErr != nil {
+				return wErr
+			}
+			manifest := IndexManifest{
+				Format:                  indexManifestVersion,
+				IndexVersion:            WorldIndexVersion,
+				EntityID:                cfg.EntityID,
+				WorktreeKey:             worktreeKeyForHome(h),
+				GovDigest:               wantGov,
+				BaseLedgerHead:          idx.LedgerHead,
+				BaseLawsHead:            idx.LawsHead,
+				BaseSessionsDigest:      idx.SessionsDigest,
+				BaseBuiltAt:             idx.BuiltAt,
+				EffectiveLedgerHead:     idx.LedgerHead,
+				EffectiveLawsHead:       idx.LawsHead,
+				EffectiveSessionsDigest: idx.SessionsDigest,
+				Stats:                   idx.Stats,
+				UpdatedAt:               s.now().UTC().Format(time.RFC3339Nano),
+			}
+			return writeIndexManifestWithWriter(manifest, writeFn)
+		})
 	}
 	return idx, rebuilt, cat, err
 }

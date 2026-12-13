@@ -93,6 +93,7 @@ type Config struct {
 	UnapprovedPeers          []Peer           `json:"-"`
 	IdentityCopied           bool             `json:"identity_copied,omitempty"`
 	IdentityCopiedWarning    string           `json:"identity_copied_warning,omitempty"`
+	Hidden                   bool             `json:"hidden,omitempty"`
 	Governance               *ControllerState `json:"-"`
 	GovernanceErr            error            `json:"-"`
 	GovernanceUnapprovedBoot bool             `json:"-"`
@@ -445,6 +446,7 @@ func OpenConfig(h *store.Home) (Config, error) {
 			cfg.UnapprovedPeers = unapproved
 			cfg.TrustDiagnostics = append(cfg.TrustDiagnostics, diags...)
 		}
+		cfg.Hidden = IsHidden(h)
 	}
 	// Evaluate authoritative controller governance DAG (genesis.inception + controllers/events/ + honored/ + pubkeys.json).
 	if govState, govErr := EvaluateControllers(h, cfg); govErr == nil {

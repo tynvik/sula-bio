@@ -293,7 +293,7 @@ func (s *Service) RecallV3(h *store.Home, cfg ConfigV3, query RecallOptions) (Re
 }
 
 func (s *Service) RecallV3Cached(h *store.Home, cfg ConfigV3, query RecallOptions, allowWriteCache bool) (RecallPage, error) {
-	entries, err := EnumerateEntries(h.Root(), cfg)
+	entries, err := LoadEntriesCataloged(h, cfg, allowWriteCache)
 	if err != nil {
 		return RecallPage{}, err
 	}
@@ -467,11 +467,9 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 				continue
 			}
 		}
-		e.Title = policy.Redact(e.Title).Text
-		e.Actor = policy.Redact(e.Actor).Text
 		hit := RecallHit{
 			EntryV3:      e,
-			Body:         policy.Redact(e.Body).Text,
+			Body:         e.Body,
 			MatchedVia:   via,
 			Score:        score,
 			MatchedTerms: matchedTerms,
@@ -501,6 +499,9 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 	take := min(query.Limit, len(hits))
 	for i := 0; i < take; i++ {
 		hit := hits[i]
+		hit.Title = policy.Redact(hit.Title).Text
+		hit.Actor = policy.Redact(hit.Actor).Text
+		hit.Body = policy.Redact(hit.Body).Text
 		if query.Budget > 0 {
 			tentative := page
 			tentative.Entries = append(slices.Clone(page.Entries), hit)
@@ -865,7 +866,11 @@ func DescribeWithNow(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host
 	if live != "" {
 		live = "## Live\n" + live
 	}
-	header := fmt.Sprintf("# %s\n%s · %s · %s · laws %s\n", cfg.DisplayName, cfg.EntityKind, cfg.EntityID, cfg.RoleKind, laws.Head[:min(len(laws.Head), 17)])
+	hiddenTag := ""
+	if cfg.Hidden {
+		hiddenTag = " · hidden"
+	}
+	header := fmt.Sprintf("# %s\n%s · %s · %s%s · laws %s\n", cfg.DisplayName, cfg.EntityKind, cfg.EntityID, cfg.RoleKind, hiddenTag, laws.Head[:min(len(laws.Head), 17)])
 	dueBlock := renderDueReviewsBlock(CollectDueReviews(entries, superseded, now, "", "", "", redact.Policy{}), 3)
 	grainBlock := renderGrainBlock(sorted, superseded, 3, 3)
 	sessBlock := renderSessionsBlock(sessions, 3)
@@ -891,16 +896,34 @@ func DescribeWithNow(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host
 	if dueBlock == "" && grainBlock == "" && sessBlock == "" {
 		alloc = []int{200, 700, 650, 950, 320, 252}
 	}
+	// Reserve space for the final @host block so project sections never crowd out
+	// standing host constraints (SPEC-1.0: @here never hides @host).
+	hostReserve := 0
+	if host != "" {
+		hostReserve = min(len(host), 340)
+	}
 	carry := max(0, budget-3072)
 	var b strings.Builder
 	for i, block := range blocks {
-		available := min(budget-b.Len(), alloc[i]+carry)
+		isLast := i == len(blocks)-1
+		remaining := budget - b.Len()
+		if !isLast && hostReserve > 0 {
+			remaining -= hostReserve
+		}
+		available := min(remaining, alloc[i]+carry)
+		if isLast && host != "" {
+			available = min(budget-b.Len(), max(alloc[i]+carry, hostReserve))
+		}
 		if available <= 0 {
-			break
+			continue
 		}
 		text := limitBlockLines(block, available)
+		// Drop a section that got clipped down to a bare "## Heading\n" with zero content lines.
+		if strings.HasPrefix(text, "## ") && strings.Count(text, "\n") <= 1 && strings.Count(block, "\n") > 1 {
+			continue
+		}
 		b.WriteString(text)
-		carry = available - len(text)
+		carry = max(0, alloc[i]+carry-len(text))
 	}
 	return b.String()
 }
@@ -911,13 +934,24 @@ func limitBlockLines(block string, available int) string {
 	}
 	trimmed := LimitUTF8(block, available)
 	if idx := strings.LastIndexByte(trimmed, '\n'); idx >= 0 {
-		return trimmed[:idx+1]
-	}
-	if available >= 1 && len(trimmed) > 0 {
+		trimmed = trimmed[:idx+1]
+	} else if available >= 1 && len(trimmed) > 0 {
 		if len(trimmed) == available {
 			trimmed = LimitUTF8(block, available-1)
 		}
-		return trimmed + "\n"
+		trimmed += "\n"
+	}
+	// Never leave an unclosed Spotlighting delimiter envelope after line truncation.
+	const openMarker = "<<<SULA-BIO-DATA "
+	const closeMarker = "<<<END-SULA-BIO-DATA "
+	if lastOpen := strings.LastIndex(trimmed, openMarker); lastOpen >= 0 {
+		if !strings.Contains(trimmed[lastOpen:], closeMarker) {
+			cut := strings.LastIndexByte(trimmed[:lastOpen], '\n')
+			if cut < 0 {
+				return ""
+			}
+			return trimmed[:cut+1]
+		}
 	}
 	return trimmed
 }
@@ -945,7 +979,11 @@ func DescribeFull(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host st
 	superseded := fold.SupersededSet
 
 	var header strings.Builder
-	fmt.Fprintf(&header, "# %s\n%s · %s · %s · laws %s\n", cfg.DisplayName, cfg.EntityKind, cfg.EntityID, cfg.RoleKind, laws.Head[:min(len(laws.Head), 17)])
+	hiddenTag := ""
+	if cfg.Hidden {
+		hiddenTag = " · hidden"
+	}
+	fmt.Fprintf(&header, "# %s\n%s · %s · %s%s · laws %s\n", cfg.DisplayName, cfg.EntityKind, cfg.EntityID, cfg.RoleKind, hiddenTag, laws.Head[:min(len(laws.Head), 17)])
 	if extra.LedgerRoot != "" {
 		fmt.Fprintf(&header, "ledger: %s\n", extra.LedgerRoot)
 	}
@@ -1096,6 +1134,10 @@ func DescribeFull(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host st
 			break
 		}
 		text := limitBlockLines(block, available)
+		// Drop a section that got clipped down to a bare "## Heading\n" with zero content lines.
+		if strings.HasPrefix(text, "## ") && strings.Count(text, "\n") <= 1 && strings.Count(block, "\n") > 1 {
+			continue
+		}
 		b.WriteString(text)
 		carry = available - len(text)
 	}

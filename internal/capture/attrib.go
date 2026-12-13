@@ -65,13 +65,19 @@ type DiscoverOptions struct {
 	ExtraWorkspace []string // explicit workspace dirs to inspect
 }
 
+type discoverResult struct {
+	linkedEID string
+	linkPath  string
+}
+
 // EntityCatalog holds discovered entities indexed for fast per-turn attribution.
 type EntityCatalog struct {
-	ByID        map[string]CandidateEntity
-	List        []CandidateEntity
-	HostEntity  *CandidateEntity
-	Fingerprint string
-	opts        DiscoverOptions
+	ByID          map[string]CandidateEntity
+	List          []CandidateEntity
+	HostEntity    *CandidateEntity
+	Fingerprint   string
+	opts          DiscoverOptions
+	discoverCache map[string]discoverResult
 }
 
 // DiscoverEntities builds an EntityCatalog from registry.json, active workspaces,
@@ -188,8 +194,8 @@ func (c *EntityCatalog) loadCandidate(ledgerPath string, isHostHint bool) (Candi
 		return CandidateEntity{}, false
 	}
 	// Hydrate mutable entity.* state attributes (including entity.tenant for
-	// SPEC-1.0 §7.4 cross-tenant isolation) strictly read-only.
-	if entries, eErr := bio.EnumerateEntries(h.Root(), cfg); eErr == nil {
+	// SPEC-1.0 §7.4 cross-tenant isolation) strictly read-only via incremental catalog.
+	if entries, eErr := bio.LoadEntriesCataloged(h, cfg, false); eErr == nil {
 		bio.HydrateConfigFromEntries(&cfg, entries)
 	}
 
@@ -227,6 +233,18 @@ func (c *EntityCatalog) discoverFromPath(p string) (linkedEID string, linkPath s
 	if p == "" {
 		return "", ""
 	}
+	cleanP := filepath.Clean(p)
+	if c.discoverCache != nil {
+		if res, ok := c.discoverCache[cleanP]; ok {
+			return res.linkedEID, res.linkPath
+		}
+	}
+	defer func() {
+		if c.discoverCache == nil {
+			c.discoverCache = make(map[string]discoverResult, 32)
+		}
+		c.discoverCache[cleanP] = discoverResult{linkedEID: linkedEID, linkPath: linkPath}
+	}()
 	// If p is a file (or doesn't exist yet), walk up to existing directory.
 	dir := p
 	if st, err := os.Stat(dir); err == nil {
@@ -658,6 +676,18 @@ type AttributionReport struct {
 // spool using sula-bio/attrib@1, multi-projecting turns into each matched
 // entity's PrivateRoot(eid)/sessions/ with an independent fresh salt_i per entity.
 func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *EntityCatalog, now time.Time, dryRun bool) (AttributionReport, error) {
+	idx, err := loadOrBuildSpoolIndex(sp, false)
+	if err != nil {
+		return AttributionReport{}, err
+	}
+	rep, _, err := attributeSpoolWithOptions(ctx, svc, sp, cat, now, dryRun, false, idx)
+	if err == nil && !dryRun {
+		_ = saveSpoolIndex(sp, idx)
+	}
+	return rep, err
+}
+
+func attributeSpoolWithOptions(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *EntityCatalog, now time.Time, dryRun, dueOnly bool, idx *spoolIndex) (AttributionReport, bool, error) {
 	var rep AttributionReport
 	if svc == nil {
 		svc = &bio.Service{}
@@ -665,11 +695,66 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	recs, err := ListSpoolRecords(sp)
-	if err != nil {
-		return rep, err
+	initialCatFP := ""
+	if cat != nil {
+		initialCatFP = cat.Fingerprint
+	}
+	if idx == nil {
+		var lErr error
+		idx, lErr = loadOrBuildSpoolIndex(sp, false)
+		if lErr != nil {
+			return rep, false, lErr
+		}
 	}
 
+	// Incremental --due fast path: when initial routing topology (initialCatFP),
+	// rule version, and the Lstat probe fingerprint of unattributed CWDs are all
+	// unchanged, skip opening and re-scoring historical unattributed records
+	// entirely — evaluate ONLY newly spooled pending records (O(new)).
+	// Note: ScoreTurnWithProof may dynamically add ad-hoc entities via discoverFromPath
+	// and mutate cat.Fingerprint during a full pass, so we watermark against
+	// initialCatFP (the pre-scan DiscoverEntities topology) + dirProbeFP (the
+	// on-disk .sula-bio / .sula-bio-link state of unattributed CWDs).
+	dirProbeFP := computeUnattributedDirProbeFP(idx)
+	skipHistoricalUnattrib := dueOnly &&
+		idx.LastAttribRule == AttribRuleVersion &&
+		idx.LastAttribFP != "" &&
+		idx.LastAttribFP == initialCatFP &&
+		idx.LastUnattribDirProbeFP != "" &&
+		idx.LastUnattribDirProbeFP == dirProbeFP
+
+	var toLoad []string
+	for ref, ie := range idx.Entries {
+		if ie.Status == SpoolStatusProjected {
+			continue
+		}
+		if skipHistoricalUnattrib && ie.Status != SpoolStatusPending {
+			rep.Unattributed++
+			if ie.Status == SpoolStatusUnattributedTenantConflict {
+				rep.TenantConflicts++
+			}
+			continue
+		}
+		toLoad = append(toLoad, ref)
+	}
+	if len(toLoad) == 0 {
+		// Nothing pending to evaluate; ensure watermark is recorded on first empty pass.
+		changed := false
+		if idx.LastAttribRule != AttribRuleVersion || idx.LastAttribFP != initialCatFP || idx.LastUnattribDirProbeFP != dirProbeFP {
+			idx.LastAttribRule = AttribRuleVersion
+			idx.LastAttribFP = initialCatFP
+			idx.LastUnattribDirProbeFP = dirProbeFP
+			changed = true
+		}
+		return rep, changed, nil
+	}
+
+	recs, err := loadSpoolRecordsByRefs(sp, toLoad)
+	if err != nil {
+		return rep, false, err
+	}
+
+	idxChanged := false
 	sessionSet := make(map[string]bool)
 	entitySet := make(map[string]bool)
 	touchedEntities := make(map[string]CandidateEntity)
@@ -715,10 +800,14 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 			rec.LastAttribFingerprint == cat.Fingerprint &&
 			len(dec.Matched) == 0 {
 			rep.Unattributed++
+			if rec.Status == SpoolStatusUnattributedTenantConflict {
+				rep.TenantConflicts++
+			}
 			continue
 		}
 		rep.RecordsEvaluated++
 
+		prevStatus := rec.Status
 		rec.LastAttribRule = AttribRuleVersion
 		rec.LastAttribFingerprint = cat.Fingerprint
 
@@ -749,9 +838,11 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 			} else {
 				rec.CandidateEntities = matchedEntityIDs(dec.Matched)
 			}
-			if !dryRun {
-				_ = SaveSpoolRecord(sp, rec)
+			if !dryRun && prevStatus != SpoolStatusUnattributedTenantConflict {
+				_ = saveSpoolRecordRaw(sp, rec)
 				writeHostUnattributedInbox(cat, rec)
+				idx.putRecord(rec)
+				idxChanged = true
 			}
 			continue
 		}
@@ -762,9 +853,13 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 			rec.ConflictCode = ""
 			rec.ConflictTenants = nil
 			rec.CandidateEntities = nil
-			if !dryRun {
-				_ = SaveSpoolRecord(sp, rec)
+			// Avoid rewriting thousands of already-unattributed JSON files on disk when
+			// only the catalog fingerprint changed; spool_index.json tracks the watermark.
+			if !dryRun && prevStatus != SpoolStatusUnattributed {
+				_ = saveSpoolRecordRaw(sp, rec)
 				writeHostUnattributedInbox(cat, rec)
+				idx.putRecord(rec)
+				idxChanged = true
 			}
 			continue
 		}
@@ -801,7 +896,7 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 				if errors.As(pErr, &be) && be.Code == bio.ErrErased {
 					continue
 				}
-				return rep, pErr
+				return rep, idxChanged, pErr
 			}
 			if receipt.Replayed {
 				rep.ReplayedTurns++
@@ -821,11 +916,21 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 			rec.ConflictCode = ""
 			rec.ConflictTenants = nil
 			rec.CandidateEntities = nil
-			if err := SaveSpoolRecord(sp, rec); err != nil {
-				return rep, err
+			if err := saveSpoolRecordRaw(sp, rec); err != nil {
+				return rep, idxChanged, err
 			}
 			removeHostUnattributedInbox(cat, rec.SpoolRef)
+			idx.putRecord(rec)
+			idxChanged = true
 		}
+	}
+
+	postProbeFP := computeUnattributedDirProbeFP(idx)
+	if idx.LastAttribRule != AttribRuleVersion || idx.LastAttribFP != initialCatFP || idx.LastUnattribDirProbeFP != postProbeFP {
+		idx.LastAttribRule = AttribRuleVersion
+		idx.LastAttribFP = initialCatFP
+		idx.LastUnattribDirProbeFP = postProbeFP
+		idxChanged = true
 	}
 
 	for s := range sessionSet {
@@ -836,7 +941,7 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 		rep.EntityIDs = append(rep.EntityIDs, eid)
 	}
 	slices.Sort(rep.EntityIDs)
-	return rep, nil
+	return rep, idxChanged, nil
 }
 
 func projectTurnToEntity(ctx context.Context, svc *bio.Service, ent CandidateEntity, t TurnV1, spoolRef, sid string, attribEvidence map[string]any, opts DiscoverOptions) (bio.SessionAppendReceipt, error) {
@@ -940,6 +1045,10 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+	initialCatFP := ""
+	if cat != nil {
+		initialCatFP = cat.Fingerprint
 	}
 
 	affected := make(map[string]bool)
@@ -1284,6 +1393,15 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 			return rep, pErr
 		}
 		rep.PurgedProjections += len(pRes.PurgedTurns)
+	}
+
+	if !dryRun {
+		if idx, iErr := loadOrBuildSpoolIndex(sp, false); iErr == nil && idx != nil {
+			idx.LastAttribRule = AttribRuleVersion
+			idx.LastAttribFP = initialCatFP
+			idx.LastUnattribDirProbeFP = computeUnattributedDirProbeFP(idx)
+			_ = saveSpoolIndex(sp, idx)
+		}
 	}
 
 	for eid := range affected {

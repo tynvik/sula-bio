@@ -62,11 +62,15 @@ func BuildTimerPlan(targetOS, binaryPath, userHome string) (TimerPlan, error) {
   <key>ProgramArguments</key>
   <array>
     <string>%s</string>
+    <string>--timeout</string>
+    <string>5m</string>
     <string>harvest</string>
     <string>--due</string>
   </array>
   <key>StartInterval</key>
   <integer>3600</integer>
+  <key>TimeOut</key>
+  <integer>300</integer>
   <key>RunAtLoad</key>
   <false/>
   <key>KeepAlive</key>
@@ -80,7 +84,7 @@ func BuildTimerPlan(targetOS, binaryPath, userHome string) (TimerPlan, error) {
 			OS:         "darwin",
 			Mechanism:  "launchd",
 			BinaryPath: binaryPath,
-			Command:    binaryPath + " harvest --due",
+			Command:    binaryPath + " --timeout 5m harvest --due",
 			Artifacts: []TimerArtifact{
 				{Path: plistPath, Content: plist, Mode: 0o644},
 			},
@@ -96,7 +100,8 @@ Description=Sula Bio non-daemon session harvest (Standard 1.0)
 
 [Service]
 Type=oneshot
-ExecStart=%s harvest --due
+TimeoutStartSec=5min
+ExecStart=%s --timeout 5m harvest --due
 `, binaryPath)
 		timer := `[Unit]
 Description=Hourly Sula Bio non-daemon session harvest timer
@@ -113,7 +118,7 @@ WantedBy=timers.target
 			OS:         "linux",
 			Mechanism:  "systemd-user",
 			BinaryPath: binaryPath,
-			Command:    binaryPath + " harvest --due",
+			Command:    binaryPath + " --timeout 5m harvest --due",
 			Artifacts: []TimerArtifact{
 				{Path: servicePath, Content: service, Mode: 0o644},
 				{Path: timerPath, Content: timer, Mode: 0o644},
@@ -144,7 +149,7 @@ WantedBy=timers.target
   <Actions Context="Author">
     <Exec>
       <Command>%s</Command>
-      <Arguments>harvest --due</Arguments>
+      <Arguments>--timeout 5m harvest --due</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -153,22 +158,22 @@ WantedBy=timers.target
 			OS:         "windows",
 			Mechanism:  "schtasks",
 			BinaryPath: binaryPath,
-			Command:    fmt.Sprintf(`"%s" harvest --due`, binaryPath),
+			Command:    fmt.Sprintf(`"%s" --timeout 5m harvest --due`, binaryPath),
 			Artifacts: []TimerArtifact{
 				{Path: xmlPath, Content: xmlDoc, Mode: 0o644},
 			},
-			InstallHint: fmt.Sprintf(`schtasks /Create /TN "SulaBioHarvest" /SC HOURLY /TR "\"%s\" harvest --due" /F`, binaryPath),
+			InstallHint: fmt.Sprintf(`schtasks /Create /TN "SulaBioHarvest" /SC HOURLY /TR "\"%s\" --timeout 5m harvest --due" /F`, binaryPath),
 		}, nil
 
 	default:
 		// Portable cron fallback for *BSD.
 		cronPath := filepath.Join(userHome, ".config", "sula-bio", "harvest.cron")
-		cronLine := fmt.Sprintf("0 * * * * %s harvest --due\n", binaryPath)
+		cronLine := fmt.Sprintf("0 * * * * %s --timeout 5m harvest --due\n", binaryPath)
 		return TimerPlan{
 			OS:         targetOS,
 			Mechanism:  "cron",
 			BinaryPath: binaryPath,
-			Command:    binaryPath + " harvest --due",
+			Command:    binaryPath + " --timeout 5m harvest --due",
 			Artifacts: []TimerArtifact{
 				{Path: cronPath, Content: cronLine, Mode: 0o644},
 			},

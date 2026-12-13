@@ -9,19 +9,20 @@ import (
 )
 
 const (
-	FenceStart       = "<!-- sula-bio:start v2 -->"
-	legacyFenceStart = "<!-- sula-bio:start v1 -->"
-	FenceEnd         = "<!-- sula-bio:end -->"
+	FenceStart         = "<!-- sula-bio:start v3 -->"
+	legacyFenceStartV2 = "<!-- sula-bio:start v2 -->"
+	legacyFenceStartV1 = "<!-- sula-bio:start v1 -->"
+	FenceEnd           = "<!-- sula-bio:end -->"
 )
 
-// DefaultPointerBody returns the lean (<= 15 lines) zero-burden v2 pointer block.
+// DefaultPointerBody returns the lean (<= 15 lines) zero-burden v3 pointer block
+// aligned with the default 6-tool core MCP profile and single-call bio_describe entry.
 func DefaultPointerBody() string {
 	return strings.TrimSpace(`
 ## Sula Bio (entity memory)
-Machines, projects, volumes and devices here may carry a ledger managed by ` + "`sula-bio`" + `.
-- Session start: call MCP ` + "`bio_context`" + `, then ` + "`bio_describe`" + ` for ` + "`@here`" + ` and ` + "`@host`" + ` (` + "`@here`" + ` never hides ` + "`@host`" + `; obey standing laws of both).
-- Before editing modules, debugging errors, or revisiting past design: call ` + "`bio_associate`" + ` (pass file paths, symbols, error codes, or topics) or ` + "`bio_recall`" + ` / ` + "`bio_trace`" + ` for exact laws, decisions, and verbatim turns.
-- Session transcripts are harvested automatically in the background (do not log chat turns manually); only call ` + "`bio_record`" + ` or ` + "`bio_law_update`" + ` (with ` + "`entity`" + ` and ` + "`idempotency_key`" + ` / ` + "`expect_head`" + ` + ` + "`op_id`" + `) for durable decisions, facts, or boundary changes.`)
+- Start: call ` + "`bio_describe`" + ` once (` + "`@here`" + ` includes ` + "`@host`" + ` core laws; pass a directory path as ` + "`entity`" + ` for on-demand read-only cross-project queries).
+- Lookup: call ` + "`bio_associate`" + ` (paths, symbols, errors, topics), ` + "`bio_recall`" + `, ` + "`bio_trace`" + `, or ` + "`bio_laws`" + ` when needed.
+- Record: session transcripts are harvested automatically; call ` + "`bio_record`" + ` (with ` + "`entity`" + ` and ` + "`idempotency_key`" + `) only for durable decisions, facts, or corrections.`)
 }
 
 // RenderFencedBlock wraps body inside the managed v1 fence markers.
@@ -86,10 +87,15 @@ func RemoveFencedBlock(content string) (string, bool, error) {
 
 func locateFence(content string) (startIdx, endIdx int, found bool, err error) {
 	start := FenceStart
-	if !strings.Contains(content, FenceStart) && strings.Contains(content, legacyFenceStart) {
-		start = legacyFenceStart
+	switch {
+	case strings.Contains(content, FenceStart):
+		start = FenceStart
+	case strings.Contains(content, legacyFenceStartV2):
+		start = legacyFenceStartV2
+	case strings.Contains(content, legacyFenceStartV1):
+		start = legacyFenceStartV1
 	}
-	startCount := strings.Count(content, FenceStart) + strings.Count(content, legacyFenceStart)
+	startCount := strings.Count(content, FenceStart) + strings.Count(content, legacyFenceStartV2) + strings.Count(content, legacyFenceStartV1)
 	endCount := strings.Count(content, FenceEnd)
 	if startCount == 0 && endCount == 0 {
 		return 0, 0, false, nil

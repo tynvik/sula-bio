@@ -62,9 +62,6 @@ func (a hostObserver) Sample(ctx context.Context, env SubjectEnv) (Sample, error
 		if n < 1024 {
 			listeners["host.listen."+port] = listener.Process
 		}
-		if n >= 32768 {
-			sample.Transient["host.listen."+port] = listener.Process
-		}
 	}
 	listenersGroup := Group{Complete: complete && len(report.Warnings) == 0, Values: listeners}
 	if !listenersGroup.Complete {

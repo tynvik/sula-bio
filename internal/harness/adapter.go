@@ -131,7 +131,7 @@ func (a agyAdapter) legacyMCPPath(env Env) string {
 }
 
 func (a agyAdapter) expectedFiles(env Env) map[string]string {
-	pluginJSON := "{\n  \"name\": \"sula-bio\",\n  \"version\": \"1.0.2\",\n  \"description\": \"Plain-text entity biography: universal filesystem engine, state and grain dual time, model/role lineage, target-verified peer federation, MCP workspace roots, passive session harvest, interned multilingual splatting association, trace, live observer, and standing laws.\"\n}\n"
+	pluginJSON := "{\n  \"name\": \"sula-bio\",\n  \"version\": \"1.0.3\",\n  \"description\": \"Plain-text entity biography: universal filesystem engine, state and grain dual time, model/role lineage, target-verified peer federation, MCP workspace roots, passive session harvest, interned multilingual splatting association, trace, live observer, and standing laws.\"\n}\n"
 	rulesMD := "# Sula Bio\n\n" + RenderFencedBlock(DefaultPointerBody()) + "\n"
 	return map[string]string{
 		"plugin.json":     pluginJSON,

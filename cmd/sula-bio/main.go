@@ -89,8 +89,22 @@ func (u usageError) Error() string { return u.msg }
 
 func usage(format string, args ...any) error { return usageError{fmt.Sprintf(format, args...)} }
 
+const (
+	defaultInteractiveTimeout = 5 * time.Second
+	defaultBatchTimeout       = 5 * time.Minute
+)
+
+func defaultTimeoutForCommand(sub string) time.Duration {
+	switch sub {
+	case "harvest", "ingest", "reattribute", "index", "doctor", "purge", "bundle", "upgrade", "recover", "archaeology", "views", "migrate":
+		return defaultBatchTimeout
+	default:
+		return defaultInteractiveTimeout
+	}
+}
+
 func extractGlobals(args []string) (globals, []string, error) {
-	g := globals{timeout: 5 * time.Second}
+	g := globals{timeout: defaultInteractiveTimeout}
 	var rest []string
 	value := func(i *int, name string) (string, error) {
 		a := args[*i]
@@ -160,8 +174,13 @@ func runWithTTY(args []string, stdin io.Reader, stdout, stderr io.Writer, isTTY 
 	defer stop()
 	c := &cli{g: g, stdin: stdin, stdout: stdout, stderr: stderr, svc: &bio.Service{}, ctx: ctx, stdinIsTTY: isTTY}
 	sub, subArgs := rest[0], rest[1:]
+	if !g.timeoutSet {
+		g.timeout = defaultTimeoutForCommand(sub)
+		c.g.timeout = g.timeout
+	}
 	commands := map[string]func([]string) (any, error){
 		"init": c.cmdInit, "context": c.cmdContext, "register": c.cmdRegister, "unregister": c.cmdUnregister,
+		"hide": c.cmdHide, "unhide": c.cmdUnhide,
 		"rebind": c.cmdRebind, "peer": c.cmdPeer, "link-workspace": c.cmdLinkWorkspace,
 		"describe": c.cmdDescribe, "live": c.cmdLive, "probe": c.cmdLive,
 		"observe": c.cmdObserve, "archaeology": c.cmdArchaeology, "tell": c.cmdTell, "note": c.cmdNote,
@@ -286,7 +305,7 @@ func exitCode(code string) int {
 	case "E_ENTITY_REQUIRED", "E_INVALID_REQUEST", "E_INVALID_URI", "E_PROVENANCE", "E_INVALID_TIME", "E_BUDGET",
 		"E_GUARD_SCHEMA", "E_GUARD_CHOICE", "E_ENTITY_NOT_FOUND", "E_ENTITY_AMBIGUOUS", "E_HERE_AMBIGUOUS", "E_TENANT_ISOLATION",
 		"E_PROFILE_FORBIDDEN", "E_GUARD_FORBIDDEN",
-		"E_PEER_UNAUTHORIZED", "E_PEER_READONLY",
+		"E_PEER_UNAUTHORIZED", "E_PEER_READONLY", "E_READONLY_CROSS_ENTITY",
 		"E_INSECURE_UPGRADE_URL", "E_UNSUPPORTED_PLATFORM", "E_INVALID_MANIFEST":
 		return 2
 	case "E_IDEMPOTENCY_CONFLICT", "E_IDEMPOTENCY_VERSION", "E_EXPECT_HEAD", "E_EXPECT_REV", "E_LAWS_FORK", "E_LAWS_CYCLE", "E_LAWS_CONTESTED", "E_SUPERSEDE_FORK", "E_CURSOR_STALE",
@@ -2005,14 +2024,92 @@ func (c *cli) target() (string, error) {
 	return h.Path(), nil
 }
 
+func (c *cli) cmdHide(args []string) (any, error) {
+	return c.setVisibility(args, true)
+}
+
+func (c *cli) cmdUnhide(args []string) (any, error) {
+	return c.setVisibility(args, false)
+}
+
+func (c *cli) setVisibility(args []string, hidden bool) (any, error) {
+	cmdName := "unhide"
+	if hidden {
+		cmdName = "hide"
+	}
+	if err := c.parse(c.flags(cmdName), args); err != nil {
+		return nil, err
+	}
+	if route.IsPathSelector(c.g.entity) {
+		return nil, &bio.Error{Code: bio.ErrReadOnlyCrossEntity, Message: fmt.Sprintf("%s must be executed inside the target entity directory itself", cmdName)}
+	}
+	s, err := c.session(route.Full)
+	if err != nil {
+		return nil, err
+	}
+	target := c.g.entity
+	if target == "" {
+		target = s.DefaultRead()
+	}
+	h, bound, err := s.BindRead(target)
+	if err != nil {
+		return nil, err
+	}
+	defer h.Close()
+	if bound.RoleKind == "peer" || bound.CrossEntity {
+		return nil, &bio.Error{Code: bio.ErrReadOnlyCrossEntity, Message: fmt.Sprintf("%s operates only on the current workspace entity; cd into the target directory first", cmdName)}
+	}
+	isSelf := bound.Handle == "@here" || slices.Contains(bound.Aliases, "@here") ||
+		bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host")
+	if !isSelf {
+		cwd, _ := os.Getwd()
+		entRoot := h.Path()
+		if filepath.Base(filepath.Clean(entRoot)) == ".sula-bio" {
+			entRoot = filepath.Dir(filepath.Clean(entRoot))
+		}
+		if !store.IsSameOrDescendant(store.CanonicalPath(entRoot), store.CanonicalPath(cwd)) &&
+			!store.SameGitCommonDir(filepath.Join(cwd, ".sula-bio"), h.Path()) {
+			return nil, &bio.Error{Code: bio.ErrReadOnlyCrossEntity, Message: fmt.Sprintf("%s must be executed inside the target entity directory itself", cmdName)}
+		}
+	}
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return nil, err
+	}
+	st, changed, err := bio.SetVisibility(h, hidden, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	action := "unhidden"
+	if hidden {
+		action = "hidden"
+	}
+	payload := map[string]any{
+		"ok":              true,
+		"entity_id":       cfg.EntityID,
+		"display_name":    cfg.DisplayName,
+		"hidden":          st.Hidden,
+		"changed":         changed,
+		"updated_at":      st.UpdatedAt,
+		"visibility_path": bio.VisibilityPath(h),
+	}
+	note := ""
+	if !changed {
+		note = " (unchanged)"
+	}
+	return humanText{fmt.Sprintf("%s %s (%s)%s\n", action, cfg.DisplayName, cfg.EntityID, note), payload}, nil
+}
+
 func (c *cli) cmdStatus(args []string) (any, error) {
 	if err := c.parse(c.flags("status"), args); err != nil {
 		return nil, err
 	}
-	path, err := c.target()
+	h, bound, _, err := c.bindRead()
 	if err != nil {
 		return nil, err
 	}
+	path := h.Path()
+	h.Close()
 	cwd, _ := os.Getwd()
 	st, err := doctor.BuildStatus(c.ctx, doctor.Options{
 		Path:         path,
@@ -2022,8 +2119,15 @@ func (c *cli) cmdStatus(args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if bound.RoleKind == "peer" || bound.CrossEntity {
+		st.Hidden = false
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "entity %s\nstructure: %s\n", st.EntityID, st.Structure.Status)
+	hiddenTag := ""
+	if st.Hidden {
+		hiddenTag = " (hidden)"
+	}
+	fmt.Fprintf(&b, "entity %s%s\nstructure: %s\n", st.EntityID, hiddenTag, st.Structure.Status)
 	for _, ch := range st.Structure.Checks {
 		fmt.Fprintf(&b, "  %-15s %-6s %s\n", ch.Name, ch.Status, ch.Summary)
 	}
@@ -2117,7 +2221,9 @@ func (c *cli) cmdDoctor(args []string) (any, error) {
 			opts.Env = env
 		}
 	}
-	rep := doctor.Run(c.ctx, opts)
+	ctx, cancel := c.timeoutCtx()
+	defer cancel()
+	rep := doctor.Run(ctx, opts)
 	var b strings.Builder
 	for _, ch := range rep.Checks {
 		fmt.Fprintf(&b, "%-15s %-6s %s\n", ch.Name, ch.Status, ch.Summary)
@@ -2167,14 +2273,14 @@ func (c *cli) cmdDetach(args []string) (any, error) { return c.attachDetach(args
 
 func (c *cli) cmdMCP(args []string) error {
 	fs := c.flags("mcp")
-	profile := fs.String("profile", "full", "full|readonly|guard")
+	profile := fs.String("profile", "core", "core|full|readonly|guard")
 	workspace := fs.String("workspace", "", "workspace directory bound at startup")
 	if err := c.parse(fs, args); err != nil {
 		return err
 	}
 	p := route.Profile(*profile)
-	if !slices.Contains([]route.Profile{route.Full, route.Readonly, route.Guard}, p) {
-		return usage("--profile must be full, readonly or guard")
+	if !slices.Contains([]route.Profile{route.Core, route.Full, route.Readonly, route.Guard}, p) {
+		return usage("--profile must be core, full, readonly or guard")
 	}
 	s, err := route.OpenSession(route.SessionOptions{Profile: p, WorkspaceCWD: *workspace, FlagHome: c.g.home, FlagHere: c.g.here,
 		ExtraRoots: c.g.roots, SystemRoot: os.Getenv("SULA_BIO_SYSTEM_ROOT")})
@@ -2227,6 +2333,7 @@ Entities and routing
   peer            target-verified peer authorization (link --from A --as B --to P [--back-as A] [--access readonly|readwrite], list, revoke --target T)
   link-workspace  manage 0600 .sula-bio-link pointer (--workspace DIR --home LEDGER | --unlink)
   register        register --alias A --home P;  unregister --alias A
+  hide | unhide   toggle local private visibility (blocks external discovery & cross-directory queries)
   rebind          same entity, new path, subject, policy or role (--new-home, --subject, --trusted-git, --read-refresh, --mark-primary|--mark-backup, --why)
 
 Read & retrieval
@@ -2260,7 +2367,7 @@ Maintenance
 
 Integration & release
   setup [--dry-run] [--only CSV] [--detach] [--init-host] [--timer [--print]]  auto-detect harnesses or generate non-daemon OS timer
-  attach|detach <agy|claude|codex|hermes>   mcp [--profile full|readonly|guard] [--workspace DIR]   version
+  attach|detach <agy|claude|codex|hermes>   mcp [--profile core|full|readonly|guard] [--workspace DIR]   version
   upgrade [--check] [--url URL] [--target PATH] [--pubkey HEX] [--force]   verified atomic self-upgrade
   release-manifest --dist DIR --version V --base-url URL --out FILE [--sign-key K]   release-keygen
 `)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -181,6 +182,10 @@ func (e *Engine) resolveCallSession(cwdArg, workspaceArg string) (*route.Session
 				return nil, false, cands, "", domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); per-call cwd/workspace outside locked workspace is forbidden")
 			}
 		}
+		// Prevent bypassing a hidden entity's visibility boundary via per-call cwd/workspace switch.
+		if err := sess.CheckHiddenWorkspaceSwitch(dir); err != nil {
+			return nil, false, cands, "", err
+		}
 		opts := sess.Options()
 		opts.WorkspaceCWD = dir
 		opts.DisableImplicitHere = false
@@ -264,10 +269,24 @@ func ParseEntityURI(raw string) (handle, path, argument string, err error) {
 
 func (e *Engine) Profile() route.Profile { return e.session().Options().Profile }
 
-// Read Purity (SPEC-1.0 §7.3): MCP read handlers MUST NEVER mutate ledger files
-// or trigger harvesting; cache writes and background refreshes are disabled on reads.
-func (e *Engine) allowCacheWrite(_ route.BoundEntity) bool {
-	return false
+// Truth-Layer Read Purity vs Disposable Derived-Cache Self-Healing:
+// Read handlers NEVER mutate ledger truth files (entries/, laws/, bio.json,
+// FORMAT, erasures/, journal/, sessions/) or trigger harvesting. Disposable
+// local derived caches under PrivateRoot/local/ may self-heal atomically ONLY
+// for writable local non-peer, non-cross-entity ledgers in core/full profiles
+// unless SULA_BIO_READONLY_CACHE=1 is set.
+func (e *Engine) allowCacheWrite(bound route.BoundEntity) bool {
+	prof := e.Profile()
+	if prof == route.Readonly || prof == route.Guard {
+		return false
+	}
+	if !bound.Writable || bound.RoleKind == "peer" || bound.CrossEntity {
+		return false
+	}
+	if os.Getenv("SULA_BIO_READONLY_CACHE") == "1" {
+		return false
+	}
+	return true
 }
 
 func (e *Engine) now() time.Time {
@@ -339,8 +358,16 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 	if budget != 0 && (budget < 512 || budget > 16384) {
 		return nil, domainError("E_BUDGET", "describe budget must be 512..16384")
 	}
+	if bound.RoleKind == "peer" || bound.CrossEntity {
+		// Hidden visibility state is strictly private to the entity itself.
+		cfg.Hidden = false
+	}
+	healthLine := ""
+	if health := e.evaluateCaptureHealth(); !health.Healthy && health.Line != "" {
+		healthLine = health.Line
+	}
 	refresh := "skipped:read-purity"
-	entries, err := bio.EnumerateEntries(h.Root(), cfg)
+	entries, err := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +375,11 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 	live := ""
 	var incomplete []string
 	if sample, err := observe.SampleSubjectAt(ctx, cfg, h.Path()); err == nil {
-		live = observe.SummarizeSample(sample)
+		if mode == "compact" {
+			live = observe.SummarizeSampleCompact(sample)
+		} else {
+			live = observe.SummarizeSample(sample)
+		}
 		for gName, g := range sample.Groups {
 			if !g.Complete {
 				incomplete = append(incomplete, gName+":"+g.Reason)
@@ -385,7 +416,7 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 	if mode == "full" {
 		recentSess = 5
 	}
-	sessOverview, _ := bio.ListSessionsCached(h, cfg, entries, p, recentSess, e.allowCacheWrite(bound))
+	sessOverview := bio.ListSessionsOverviewCached(h, cfg, entries, p, recentSess, e.allowCacheWrite(bound))
 	var sessPtr *bio.SessionOverview
 	if sessOverview.TotalSessions > 0 {
 		sessPtr = &sessOverview
@@ -418,6 +449,9 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 			text = gitBanner + "\n" + text
 		}
 		redText := WrapSpotlighting(nonce, "peer:told:agent", cfg.EntityID, redactFn(text))
+		if healthLine != "" {
+			redText = healthLine + "\n" + redText
+		}
 		if sessPtr != nil {
 			for i := range sessOverview.Recent {
 				if sessOverview.Recent[i].Title != "" {
@@ -456,15 +490,19 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		renderSessPtr = &cp
 	}
 	renderBudget := budget
+	headroom := 2048
 	if renderBudget == 0 {
 		if mode == "full" {
 			renderBudget = 16384
+		} else if e.Profile() == route.Core {
+			renderBudget = DefaultMCPCoreDescribeBudgetBytes
+			headroom = 512
 		} else {
 			renderBudget = 3072
 		}
 	}
-	// Allow headroom for per-item spotlighting delimiter framing when untrusted items exist.
-	effectiveBudget := renderBudget + 2048
+	// Allow bounded headroom for spotlighting delimiter framing when untrusted items exist.
+	effectiveBudget := renderBudget + headroom
 	if mode == "full" {
 		openArch := readOpenArchaeology(h)
 		text = bio.DescribeFull(cfg, spotEntries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, bio.DescribeExtra{
@@ -478,10 +516,14 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		text = bio.DescribeWithNow(cfg, spotEntries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, renderSessPtr, now)
 	}
 	text = spotlightSessionsSectionInText(text, nonce, cfg.EntityID, bound.RoleKind)
+	text = mergeAdjacentSpotlightingBlocks(text, nonce)
 	text = ensureClosedEnvelopes(text, nonce)
 	gitBanner := h.GitState().Banner()
 	if gitBanner != "" {
 		text = gitBanner + "\n" + text
+	}
+	if healthLine != "" {
+		text = healthLine + "\n" + text
 	}
 	redText := p.Redact(text).Text
 	if sessPtr != nil {
@@ -639,6 +681,20 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		}
 		return nil, domainError("E_ENTITY_NOT_FOUND", "\"*\" is only valid for bio_recall and bio_session_search")
 	}
+	if e.WorkspaceLocked && route.IsPathSelector(common.Entity) {
+		lockedDir := store.CanonicalPath(sess.Options().WorkspaceCWD)
+		if lp, rErr := route.ResolvePathLedger(common.Entity, sess.Options().WorkspaceCWD, sess.Options().UserHome); rErr == nil {
+			targetDir := lp
+			if filepath.Base(filepath.Clean(lp)) == ".sula-bio" {
+				targetDir = filepath.Dir(filepath.Clean(lp))
+			}
+			if lockedDir != "" && !store.IsSameOrDescendant(lockedDir, store.CanonicalPath(targetDir)) {
+				return nil, domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
+			}
+		} else {
+			return nil, domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
+		}
+	}
 	bind := sess.BindRead
 	if write {
 		bind = sess.BindWrite
@@ -673,7 +729,14 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		if args.Mode == "full" && args.Budget == 0 {
 			args.Budget = 16384
 		}
-		return e.DescribeWithMode(ctx, h, bound, cfg, args.Mode, args.Budget)
+		out, err := e.DescribeWithMode(ctx, h, bound, cfg, args.Mode, args.Budget)
+		if err != nil {
+			return nil, err
+		}
+		if e.Profile() == route.Core {
+			return out["text"].(string), nil
+		}
+		return out, nil
 	case "bio_live":
 		sample, err := observe.SampleSubjectAt(ctx, cfg, h.Path())
 		if err != nil {
@@ -710,8 +773,19 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		}
 		spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, laws, func(s string) string { return p.Redact(s).Text })
 		text, fallback := bio.RenderLawsV4(spotLaws, args.Scopes, args.Budget)
+		text = mergeAdjacentSpotlightingBlocks(text, nonce)
 		text = ensureClosedEnvelopes(text, nonce)
-		out := map[string]any{"text": p.Redact(text).Text, "laws_head": laws.Head, "rules": len(laws.Rules)}
+		redText := p.Redact(text).Text
+		if e.Profile() == route.Core {
+			var b strings.Builder
+			fmt.Fprintf(&b, "laws_head: %s (%d rules)\n", laws.Head, len(laws.Rules))
+			if fallback != "" {
+				fmt.Fprintf(&b, "fallback: %s\n", fallback)
+			}
+			b.WriteString(redText)
+			return b.String(), nil
+		}
+		out := map[string]any{"text": redText, "laws_head": laws.Head, "rules": len(laws.Rules)}
 		if fallback != "" {
 			out["fallback"] = fallback
 		}
@@ -744,7 +818,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		if err != nil {
 			return nil, err
 		}
-		entries, _ := bio.EnumerateEntries(h.Root(), cfg)
+		entries, _ := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
 		laws, _ := bio.ReadLawsTolerant(h, cfg)
 		nonce, err := GenerateSpotlightingNonce()
 		if err != nil {
@@ -779,6 +853,10 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		if err != nil {
 			return nil, err
 		}
+		if e.Profile() == route.Core {
+			e.emitTrace("bio_associate", bound.EntityID, "ok", "core")
+			return renderCoreAssociate(nonce, cfg.EntityID, bound.RoleKind, res), nil
+		}
 		spotlightAssociateResult(nonce, cfg.EntityID, bound.RoleKind, &res)
 		e.emitTrace("bio_associate", bound.EntityID, "ok", "")
 		return res, nil
@@ -792,7 +870,11 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		}
 		effectiveBudget := filter.Budget
 		if effectiveBudget == 0 {
-			effectiveBudget = DefaultMCPRecallBudgetBytes
+			if e.Profile() == route.Core {
+				effectiveBudget = DefaultMCPCoreRecallBudgetBytes
+			} else {
+				effectiveBudget = DefaultMCPRecallBudgetBytes
+			}
 		}
 		fetchFilter := filter
 		fetchFilter.Budget = 0
@@ -817,6 +899,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		nonce, err := GenerateSpotlightingNonce()
 		if err != nil {
 			return nil, err
+		}
+		if e.Profile() == route.Core {
+			return renderCoreRecall(nonce, cfg.EntityID, bound.RoleKind, page, filter, origSeals, effectiveBudget), nil
 		}
 		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
 		applyPostSpotlightingRecallBudget(&page, refresh, cfg.EntityID, filter, origSeals, effectiveBudget)
@@ -932,11 +1017,14 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		if err != nil {
 			return nil, err
 		}
-		entries, _ := bio.EnumerateEntries(h.Root(), cfg)
+		entries, _ := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
 		laws, _ := bio.ReadLawsTolerant(h, cfg)
 		nonce, err := GenerateSpotlightingNonce()
 		if err != nil {
 			return nil, err
+		}
+		if e.Profile() == route.Core {
+			return renderCoreTrace(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, res), nil
 		}
 		spotlightTraceResult(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, &res)
 		return res, nil
@@ -1298,23 +1386,27 @@ func applyPostSpotlightingRecallBudget(page *bio.RecallPage, refresh, entityID s
 	}
 }
 
-func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte) (bio.RecallPage, error) {
+func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte) (any, error) {
 	var filter bio.RecallOptions
 	if err := json.Unmarshal(raw, &filter); err != nil {
-		return bio.RecallPage{}, err
+		return nil, err
 	}
 	if filter.Budget < 0 || filter.Budget > 1<<20 {
-		return bio.RecallPage{}, domainError(bio.ErrBudget, "invalid recall budget")
+		return nil, domainError(bio.ErrBudget, "invalid recall budget")
 	}
 	if filter.Cursor != "" {
-		return bio.RecallPage{}, domainError("E_CURSOR_MISMATCH", "cross-entity queries do not support cursors")
+		return nil, domainError("E_CURSOR_MISMATCH", "cross-entity queries do not support cursors")
 	}
 	if filter.Limit == 0 {
 		filter.Limit = 20
 	}
 	effectiveBudget := filter.Budget
 	if effectiveBudget == 0 {
-		effectiveBudget = DefaultMCPRecallBudgetBytes
+		if e.Profile() == route.Core {
+			effectiveBudget = DefaultMCPCoreRecallBudgetBytes
+		} else {
+			effectiveBudget = DefaultMCPRecallBudgetBytes
+		}
 	}
 	fetchFilter := filter
 	fetchFilter.Budget = 0
@@ -1329,12 +1421,12 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 			}
 		}
 		if len(seenTenants) >= 2 {
-			return bio.RecallPage{}, domainError(bio.ErrTenantIsolation, "wildcard recall across multiple distinct non-empty tenants is forbidden; pass cwd, workspace, or an explicit entity handle")
+			return nil, domainError(bio.ErrTenantIsolation, "wildcard recall across multiple distinct non-empty tenants is forbidden; pass cwd, workspace, or an explicit entity handle")
 		}
 	}
 	nonce, err := GenerateSpotlightingNonce()
 	if err != nil {
-		return bio.RecallPage{}, err
+		return nil, err
 	}
 	out := bio.RecallPage{Entries: []bio.RecallHit{}}
 	for _, bound := range entities {
@@ -1366,9 +1458,14 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 		for i := range page.Entries {
 			compactRecallHitForWire(&page.Entries[i], includeSeal)
 		}
-		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
+		if e.Profile() != route.Core {
+			spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
+		}
 		for _, hit := range page.Entries {
 			hit.EntityHandle = bound.Handle
+			if hit.EntityID == "" {
+				hit.EntityID = cfg.EntityID
+			}
 			out.Entries = append(out.Entries, hit)
 		}
 		out.SessionHitsCount += page.SessionHitsCount
@@ -1401,6 +1498,9 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 	if len(out.SessionHits) > 0 {
 		slices.SortFunc(out.SessionHits, bio.CompareSessionHits)
 		out.SessionHits = out.SessionHits[:min(len(out.SessionHits), filter.Limit)]
+	}
+	if e.Profile() == route.Core {
+		return renderCoreRecall(nonce, "", "primary", out, filter, nil, effectiveBudget), nil
 	}
 	applyPostSpotlightingRecallBudget(&out, "", "", filter, nil, effectiveBudget)
 	return out, nil
@@ -1589,7 +1689,7 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		if err != nil {
 			return "", "", err
 		}
-		entries, _ := bio.EnumerateEntries(h.Root(), cfg)
+		entries, _ := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
 		laws, _ := bio.ReadLawsTolerant(h, cfg)
 		nonce, err := GenerateSpotlightingNonce()
 		if err != nil {
@@ -1598,7 +1698,7 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, 4096, &snap)
 		return snap.Text, md, nil
 	case "sessions":
-		entries, _ := bio.EnumerateEntries(h.Root(), cfg)
+		entries, _ := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
 		overview, list := bio.ListSessionsCached(h, cfg, entries, p, 20, e.allowCacheWrite(bound))
 		if len(list) > 0 {
 			nonce, nErr := GenerateSpotlightingNonce()
@@ -1632,7 +1732,7 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		raw, err := json.Marshal(st)
 		return string(raw), js, err
 	case "topics", "brief":
-		entries, err := bio.EnumerateEntries(h.Root(), cfg)
+		entries, err := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
 		if err != nil {
 			return "", "", err
 		}
@@ -1683,6 +1783,7 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, entries, redactFn)
 		spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, ledger, redactFn)
 		briefText := bio.DescribeWithNow(cfg, spotEntries, spotLaws, "", "", -1, 5500, nil, e.now())
+		briefText = mergeAdjacentSpotlightingBlocks(briefText, nonce)
 		briefText = ensureClosedEnvelopes(briefText, nonce)
 		return redactFn(briefText), md, nil
 	}

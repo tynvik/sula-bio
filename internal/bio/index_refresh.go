@@ -247,6 +247,72 @@ func indexGovDigestStrict(h *store.Home, cfg ConfigV3) (string, error) {
 	return cfg.ControllerFrontierDigest() + "|" + erasureDigest, nil
 }
 
+// sessionGovDigestStrict computes the session-surface governance + erasure
+// digest decoupled from entry-only erasures and entry/law heads. Adding,
+// editing, or erasing entries/laws never invalidates session_catalog.json,
+// session_meta.json, or session_postings.bin; only controller frontier changes
+// or session/turn erasures invalidate session caches.
+func sessionGovDigestStrict(h *store.Home, cfg ConfigV3) (string, error) {
+	if h == nil || h.Root() == nil {
+		return "", errors.New("storage root unavailable for session governance digest")
+	}
+	root := h.Root()
+	hasErasuresDir := false
+	if st, err := root.Lstat("erasures"); err == nil {
+		if !st.IsDir() {
+			return "", errors.New("shared erasures path is not a directory")
+		}
+		hasErasuresDir = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if h.PrivateRoot() != nil {
+		if st, err := h.PrivateRoot().Lstat("erasures"); err == nil {
+			if !st.IsDir() {
+				return "", errors.New("private erasures path is not a directory")
+			}
+			hasErasuresDir = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+	erasureDigest := ""
+	if hasErasuresDir {
+		ctrls := cfg.ActiveControllers()
+		pubkeys := mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(root))
+		tombstones, err := LoadErasuresForEntity(root, h.PrivateRoot(), cfg.EntityID, ctrls, pubkeys)
+		if err != nil {
+			return "", err
+		}
+		var seals []string
+		for _, ts := range tombstones {
+			if tombstoneAffectsSessions(ts) {
+				seals = append(seals, ts.Seal)
+			}
+		}
+		if len(seals) > 0 {
+			slices.Sort(seals)
+			erasureDigest = DomainSHA256Hex(DomainErasure, []byte(strings.Join(seals, "\n")))
+		}
+	}
+	return cfg.ControllerFrontierDigest() + "|" + erasureDigest, nil
+}
+
+func tombstoneAffectsSessions(ts ErasureV1) bool {
+	if len(ts.Erases) == 0 {
+		return true
+	}
+	for _, target := range ts.Erases {
+		t := strings.TrimSpace(target)
+		// Entry-only targets ("k-..." or "entry:...") do not affect session JSONL files.
+		if strings.HasPrefix(t, "k-") || strings.HasPrefix(t, "entry:") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func indexGovDigest(h *store.Home, cfg ConfigV3) string {
 	d, err := indexGovDigestStrict(h, cfg)
 	if err != nil {
@@ -551,6 +617,10 @@ func (s *Service) compactIndexWithTx(
 	if err != nil {
 		return WorldIndex{}, err
 	}
+	sessGovDig, err := sessionGovDigestStrict(h, cfg)
+	if err != nil {
+		return WorldIndex{}, err
+	}
 	prevManifest, _ := readIndexManifest(h)
 
 	var entries []EntryV4
@@ -577,7 +647,7 @@ func (s *Service) compactIndexWithTx(
 		if sErr != nil {
 			return WorldIndex{}, sErr
 		}
-		cat, err = buildSessionCatalogFromRecordsStrict(h, cfg, sessions, govDig, s.now())
+		cat, err = buildSessionCatalogFromRecordsStrict(h, cfg, sessions, sessGovDig, s.now())
 		if err != nil {
 			return WorldIndex{}, err
 		}
@@ -585,13 +655,13 @@ func (s *Service) compactIndexWithTx(
 			return WorldIndex{}, err
 		}
 	} else {
-		cat, err = loadOrBuildSessionCatalogWithWriter(h, cfg, govDig, s.now(), true, tx.WriteCacheFile)
+		cat, err = loadOrBuildSessionCatalogWithWriter(h, cfg, sessGovDig, s.now(), true, tx.WriteCacheFile)
 		if err != nil {
 			sessions, sErr := EnumerateSessionFilesWithOptions(h.SessionsRoot(), cfg, verifyOpts)
 			if sErr != nil {
 				return WorldIndex{}, err
 			}
-			cat, sErr = buildSessionCatalogFromRecordsStrict(h, cfg, sessions, govDig, s.now())
+			cat, sErr = buildSessionCatalogFromRecordsStrict(h, cfg, sessions, sessGovDig, s.now())
 			if sErr != nil {
 				return WorldIndex{}, sErr
 			}
@@ -766,9 +836,13 @@ func (s *Service) appendDeltaSegmentWithTx(
 	nextSessCnt := m.Stats.IndexedSessions
 	nextTurnCnt := m.Stats.IndexedTurns
 	if len(cs.Sessions) > 0 {
+		sessGovDig, sgErr := sessionGovDigestStrict(h, cfg)
+		if sgErr != nil {
+			return sgErr
+		}
 		mc, mErr := readCachedSessionMeta(h)
 		if mErr != nil || mc.EntityID != cfg.EntityID || mc.CatalogVersion != SessionCatalogVersion ||
-			mc.GovDigest != govDig || mc.SessionsDigest != preSessions {
+			mc.GovDigest != sessGovDig || mc.SessionsDigest != preSessions {
 			// Prior meta diverged from committed manifest (e.g. crashed prior publish); compact to recover cleanly.
 			_, cErr := s.compactIndexWithTx(h, tx, cfg, false)
 			return cErr
@@ -801,7 +875,7 @@ func (s *Service) appendDeltaSegmentWithTx(
 			return strings.Compare(a.SessionID, b.SessionID)
 		})
 		mc.SessionsDigest = SessionsDigestFromCatalog(mc.Sessions)
-		mc.GovDigest = govDig
+		mc.GovDigest = sessGovDig
 		mc.BuiltAt = now.Format(time.RFC3339Nano)
 		var jErr error
 		nextMetaRaw, jErr = json.Marshal(mc)
@@ -1060,6 +1134,7 @@ func verifyManifestAndLoadDeltas(
 		reasons = append(reasons, "worktree_mismatch")
 	}
 	wantGov, gErr := indexGovDigestStrict(h, cfg)
+	wantSessGov, sgErr := sessionGovDigestStrict(h, cfg)
 	if gErr != nil {
 		reasons = append(reasons, "gov_digest_unreadable")
 	} else if m.GovDigest != wantGov {
@@ -1080,13 +1155,13 @@ func verifyManifestAndLoadDeltas(
 	// contiguous Pre/Post head chain, and recomputed session digest from base+deltas (I1/B2).
 	var deltas []IndexDeltaSegment
 	if len(m.DeltaSegments) > 0 {
-		// Delta application requires a recoverable base session_catalog matching m.BaseSessionsDigest & GovDigest (I1/B2).
+		// Delta application requires a recoverable base session_catalog matching m.BaseSessionsDigest & session GovDigest (I1/B2).
 		baseCat, cErr := readCachedSessionCatalog(h)
 		if cErr != nil || !baseCat.validStructure() ||
 			baseCat.CatalogVersion != SessionCatalogVersion ||
 			baseCat.EntityID != cfg.EntityID ||
 			baseCat.SessionsDigest != m.BaseSessionsDigest ||
-			(gErr == nil && (baseCat.GovDigest == "" || baseCat.GovDigest != wantGov)) {
+			(sgErr == nil && (baseCat.GovDigest == "" || baseCat.GovDigest != wantSessGov)) {
 			reasons = append(reasons, "session_catalog_missing")
 		}
 		root, oErr := store.OpenDirPinned(h.CachePath())
@@ -1155,9 +1230,9 @@ func verifyManifestAndLoadDeltas(
 				}
 			}
 		}
-	} else if gErr == nil && m.Stats.IndexedSessions > 0 {
-		// Base-only compacted state with sessions: verify SBSP03 session_postings.bin matches GovDigest (B2/I1).
-		if _, pErr := readCachedSessionPostingsBin(h, cfg.EntityID, m.BaseSessionsDigest, wantGov); pErr != nil {
+	} else if sgErr == nil && m.Stats.IndexedSessions > 0 {
+		// Base-only compacted state with sessions: verify SBSP03 session_postings.bin matches session GovDigest (B2/I1).
+		if _, pErr := readCachedSessionPostingsBin(h, cfg.EntityID, m.BaseSessionsDigest, wantSessGov); pErr != nil {
 			reasons = append(reasons, "session_postings_mismatch")
 		}
 	}
