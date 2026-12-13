@@ -129,7 +129,9 @@ func InspectCaps(root *os.Root) (FSCaps, error) {
 	if err != nil {
 		return FSCaps{}, err
 	}
-	caps.RootIno = m.ino
+	if caps.RootIno == 0 {
+		caps.RootIno = m.ino
+	}
 	return caps, nil
 }
 
@@ -252,8 +254,18 @@ func (h *Home) getCaps(forWrite bool) error {
 	return nil
 }
 
+func isKnownFileSyncCapableFS(fsType string) bool {
+	switch strings.ToLower(strings.TrimSpace(fsType)) {
+	case "apfs", "hfs", "hfs+", "ext4", "ext3", "xfs", "btrfs", "zfs", "ntfs", "refs", "fat", "fat32", "exfat", "tmpfs":
+		return true
+	default:
+		return false
+	}
+}
+
 // mergeObservedCaps applies previously discovered reactive flags from src into dst
-// while strictly protecting PermAuthoritativePOSIX against any downgrade.
+// while strictly protecting PermAuthoritativePOSIX against any downgrade and
+// refusing to carry over historically poisoned FileSync=false on standard writable FSs.
 func mergeObservedCaps(dst *FSCaps, src FSCaps) {
 	if !src.HardLink {
 		dst.HardLink = false
@@ -261,7 +273,7 @@ func mergeObservedCaps(dst *FSCaps, src FSCaps) {
 	if !src.Flock {
 		dst.Flock = false
 	}
-	if !src.FileSync {
+	if !src.FileSync && !isKnownFileSyncCapableFS(dst.FSType) {
 		dst.FileSync = false
 	}
 	if !src.DirSync {
@@ -282,18 +294,25 @@ func (h *Home) rememberCaps() {
 	if h == nil {
 		return
 	}
+	h.capsMu.Lock()
 	if h.caps.PermClass == PermAuthoritativePOSIX {
 		h.caps.POSIXPerms = true
 	}
-	capsMemo.Store(capsMemoKey{path: h.path, fstype: h.caps.FSType, dev: h.caps.Dev}, h.caps)
+	c := h.caps
+	h.capsMu.Unlock()
+	capsMemo.Store(capsMemoKey{path: h.path, fstype: c.FSType, dev: c.Dev}, c)
 }
 
 func (h *Home) persistCapsBestEffort() {
-	if h == nil || h.cachePath == "" || h.caps.ReadOnly {
+	if h == nil || h.cachePath == "" {
+		return
+	}
+	c := h.Caps()
+	if c.ReadOnly {
 		return
 	}
 	h.rememberCaps()
-	out := h.caps
+	out := h.Caps()
 	out.Format = fscapsCacheFormat
 	data, err := json.Marshal(out)
 	if err != nil {
@@ -323,11 +342,20 @@ func probePOSIXPermsOnFile(f *os.File) bool {
 // convergeDynamicPOSIX probes POSIX permission persistence on f once for a
 // DynamicVFS home and memoizes the result.
 func (h *Home) convergeDynamicPOSIX(f *os.File) {
-	if h == nil || h.caps.PermClass != PermDynamicVFS || h.caps.Probed {
+	if h == nil {
 		return
 	}
-	h.caps.POSIXPerms = probePOSIXPermsOnFile(f)
-	h.caps.Probed = true
+	cur := h.Caps()
+	if cur.PermClass != PermDynamicVFS || cur.Probed {
+		return
+	}
+	probed := probePOSIXPermsOnFile(f)
+	h.capsMu.Lock()
+	if h.caps.PermClass == PermDynamicVFS && !h.caps.Probed {
+		h.caps.POSIXPerms = probed
+		h.caps.Probed = true
+	}
+	h.capsMu.Unlock()
 	h.rememberCaps()
 }
 
@@ -345,7 +373,7 @@ func SyncFile(f *os.File, caps *FSCaps) error {
 		return err
 	}
 	nonPOSIX := caps != nil && !caps.POSIXPerms
-	if isUnsupportedSyncErr(err, nonPOSIX) {
+	if isUnsupportedFileSyncErr(err, nonPOSIX) {
 		if caps != nil {
 			caps.FileSync = false
 		}
@@ -368,7 +396,7 @@ func SyncDir(root *os.Root, caps *FSCaps) error {
 		return err
 	}
 	nonPOSIX := caps != nil && !caps.POSIXPerms
-	if isUnsupportedSyncErr(err, nonPOSIX) {
+	if isUnsupportedDirSyncErr(err, nonPOSIX) {
 		if caps != nil {
 			caps.DirSync = false
 		}

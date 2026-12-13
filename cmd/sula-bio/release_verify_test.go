@@ -15,9 +15,27 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tynvik/sula-bio/internal/safeexec"
 )
 
 var releaseTargets = []struct{ goos, goarch string }{{"darwin", "arm64"}, {"darwin", "amd64"}, {"linux", "amd64"}, {"linux", "arm64"}}
+
+func goBinaryPath() string {
+	name := "go"
+	if runtime.GOOS == "windows" {
+		name = "go.exe"
+	}
+	return filepath.Join(runtime.GOROOT(), "bin", name)
+}
+
+func releaseBinaryName(goos, goarch string) string {
+	name := "sula-bio-" + goos + "-" + goarch
+	if goos == "windows" {
+		name += ".exe"
+	}
+	return name
+}
 
 var (
 	distOnce sync.Once
@@ -79,10 +97,21 @@ func releaseDist(t *testing.T) string {
 			distErr = err
 			return
 		}
-		goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
-		for _, target := range releaseTargets {
+		goBin := goBinaryPath()
+		targets := append([]struct{ goos, goarch string }(nil), releaseTargets...)
+		hostIncluded := false
+		for _, tgt := range targets {
+			if tgt.goos == runtime.GOOS && tgt.goarch == runtime.GOARCH {
+				hostIncluded = true
+				break
+			}
+		}
+		if !hostIncluded {
+			targets = append(targets, struct{ goos, goarch string }{runtime.GOOS, runtime.GOARCH})
+		}
+		for _, target := range targets {
 			env := append(os.Environ(), "CGO_ENABLED=0", "GOOS="+target.goos, "GOARCH="+target.goarch, "GOFLAGS=")
-			out := filepath.Join(dir, "sula-bio-"+target.goos+"-"+target.goarch)
+			out := filepath.Join(dir, releaseBinaryName(target.goos, target.goarch))
 			if msg, err := startProcess(t, ".", env, nil, goBin, "build", "-trimpath", "-ldflags=-s -w -X main.version=0.3.0-test", "-o", out, "."); err != nil {
 				distErr = fmt.Errorf("build %s/%s: %v %s", target.goos, target.goarch, err, msg)
 				return
@@ -238,11 +267,27 @@ func (m *mcpProc) call(name string, args map[string]any) (string, string) {
 // eight-step product acceptance story over the CLI and stdio MCP.
 func TestReleaseAcceptanceStory(t *testing.T) {
 	dist := releaseDist(t)
-	bin := filepath.Join(dist, "sula-bio-"+runtime.GOOS+"-"+runtime.GOARCH)
+	bin := filepath.Join(dist, releaseBinaryName(runtime.GOOS, runtime.GOARCH))
 	base := t.TempDir()
 	home := filepath.Join(base, "home")
 	os.MkdirAll(home, 0o700)
-	env := []string{"HOME=" + home, "PATH=/usr/bin:/bin", "SULA_BIO_SYSTEM_ROOT=" + filepath.Join(base, "no-system"), "TZ=UTC"}
+	env := []string{
+		"HOME=" + home,
+		"USERPROFILE=" + home,
+		"APPDATA=" + filepath.Join(home, "AppData", "Roaming"),
+		"LOCALAPPDATA=" + filepath.Join(home, "AppData", "Local"),
+		"SULA_BIO_SYSTEM_ROOT=" + filepath.Join(base, "no-system"),
+		"TZ=UTC",
+	}
+	if runtime.GOOS == "windows" {
+		for _, key := range []string{"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "TEMP", "TMP"} {
+			if v := os.Getenv(key); v != "" {
+				env = append(env, key+"="+v)
+			}
+		}
+	} else {
+		env = append(env, "PATH=/usr/bin:/bin")
+	}
 	sb := func(dir string, stdin io.Reader, args ...string) string {
 		t.Helper()
 		out, err := startProcess(t, dir, env, stdin, bin, args...)
@@ -255,9 +300,13 @@ func TestReleaseAcceptanceStory(t *testing.T) {
 	// Step 1: host, project (@here, trusted Git) and a local proxy for a volume.
 	proj := filepath.Join(base, "telemetry")
 	os.MkdirAll(proj, 0o700)
-	gitEnv := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.invalid", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.invalid")
+	gitPath, err := safeexec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git unavailable: %v", err)
+	}
+	gitEnv := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.invalid", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.invalid")
 	git := func(args ...string) {
-		if out, err := startProcess(t, proj, gitEnv, nil, "/usr/bin/git", args...); err != nil {
+		if out, err := startProcess(t, proj, gitEnv, nil, gitPath, args...); err != nil {
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}
 	}
@@ -265,7 +314,7 @@ func TestReleaseAcceptanceStory(t *testing.T) {
 	os.WriteFile(filepath.Join(proj, "go.mod"), []byte("module telemetry\n"), 0o600)
 	git("add", ".")
 	gitEnvDated := append(gitEnv, "GIT_COMMITTER_DATE=2025-06-14T09:12:44Z", "GIT_AUTHOR_DATE=2025-06-14T09:12:44Z")
-	if out, err := startProcess(t, proj, gitEnvDated, nil, "/usr/bin/git", "commit", "-q", "-m", "Initial telemetry module"); err != nil {
+	if out, err := startProcess(t, proj, gitEnvDated, nil, gitPath, "commit", "-q", "-m", "Initial telemetry module"); err != nil {
 		t.Fatalf("commit %v %s", err, out)
 	}
 	sb(base, nil, "init", "--kind", "machine", "--name", "bench-host", "--no-archaeology")

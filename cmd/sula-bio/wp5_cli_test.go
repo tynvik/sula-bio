@@ -53,12 +53,12 @@ func TestCLIWP5TrustControllersAndBundleE2E(t *testing.T) {
 		k3 := filepath.Join(keyDir, "k3")
 		runner := safeexec.SystemRunner{}
 		for _, kp := range []string{k1, k2, k3} {
-			if _, err := runner.Run(context.Background(), safeexec.Request{
+			if out, err := runner.Run(context.Background(), safeexec.Request{
 				Op:      safeexec.OpSSHKeygenGenKey,
 				Args:    []string{kp, "wp5-cli@sula-bio.invalid"},
 				Timeout: 10 * time.Second,
 			}); err != nil {
-				t.Fatalf("ssh-keygen: %v", err)
+				t.Fatalf("ssh-keygen: %v (exit=%d stdout=%q stderr=%q)", err, out.ExitCode, string(out.Stdout), out.Stderr)
 			}
 		}
 		pub2Raw, _ := os.ReadFile(k2 + ".pub")

@@ -116,8 +116,8 @@ func TestWP4ReadPathZeroWriteAndCaptureHealthDeadMansSwitch(t *testing.T) {
 	if gotWrites := store.WriteCount() - writesBefore; gotWrites != 0 {
 		t.Fatalf("READ PURITY VIOLATION: %d store write(s) occurred during MCP read calls!", gotWrites)
 	}
-	if tree(t, ledgerDir) != treeBefore {
-		t.Fatal("READ PURITY VIOLATION: ledger directory bytes changed during MCP read calls!")
+	if after := tree(t, ledgerDir); after != treeBefore {
+		t.Fatalf("READ PURITY VIOLATION: ledger directory bytes changed during MCP read calls!\n%s", diffTree(treeBefore, after))
 	}
 	// Pending inbox file MUST still sit untouched in spool/inbox/!
 	if _, err := os.Stat(filepath.Join(sp.Inbox, "pending.jsonl")); err != nil {

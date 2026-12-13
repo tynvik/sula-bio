@@ -434,9 +434,14 @@ func TestUniversalFS_FutureClockAntiPoisoning(t *testing.T) {
 	h, cfg, svc := freshLedger(t, "clockguard")
 	ctx := context.Background()
 
-	// Seed a far-future timestamp directly via noteRecordedClock (+365 days).
+	// Seed a far-future timestamp directly via noteRecordedClock (+365 days) under an active fenced tx.
 	farFuture := time.Now().UTC().Add(365 * 24 * time.Hour).Format(time.RFC3339)
-	noteRecordedClock(h, farFuture)
+	if err := h.Update(ctx, func(tx *store.Tx) error {
+		noteRecordedClock(h, tx, farFuture)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Verify clock.json did NOT store the +1y poisoned timestamp.
 	if raw, err := os.ReadFile(filepath.Join(h.CachePath(), "clock.json")); err == nil {
@@ -539,8 +544,13 @@ func TestUniversalFS_PureReadOnlyContainerEndToEnd(t *testing.T) {
 	}
 
 	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("APPDATA", "")
+	t.Setenv("LOCALAPPDATA", "")
 	t.Setenv("XDG_CACHE_HOME", "")
 	t.Setenv("TMPDIR", roTmp)
+	t.Setenv("TEMP", roTmp)
+	t.Setenv("TMP", roTmp)
 
 	roHome, err := store.OpenHome(ledgerPath, false, "")
 	if err != nil {

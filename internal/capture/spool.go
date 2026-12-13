@@ -1,17 +1,21 @@
 package capture
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/bio"
 	"github.com/tynvik/sula-bio/internal/redact"
+	"github.com/tynvik/sula-bio/internal/route"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
@@ -35,6 +39,21 @@ const (
 	SpoolStatusUnattributedTenantConflict = "unattributed_tenant_conflict"
 )
 
+// SpoolPathProof stores non-reversible SHA-256 ancestor/worktree path hashes
+// computed from raw turn paths BEFORE per-segment secret redaction (S0-2).
+// This keeps persisted CWD/WorkspaceURIs/PathsTouched 100% redacted while
+// preserving exact attrib@1 matching even when workspace paths contain
+// high-entropy directory names (e.g. macOS /var/folders/... or UUID folders).
+type SpoolPathProof struct {
+	CWDHashes                   []string `json:"cwd_hashes,omitempty"`
+	CWDGitCommonHash            string   `json:"cwd_git_common_hash,omitempty"`
+	WorkspaceHashes             []string `json:"workspace_hashes,omitempty"`
+	WorkspaceGitCommonHashes    []string `json:"workspace_git_common_hashes,omitempty"`
+	PathsTouchedHashes          []string `json:"paths_touched_hashes,omitempty"`
+	PathsTouchedGitCommonHashes []string `json:"paths_touched_git_common_hashes,omitempty"`
+	LinkedEntityIDs             []string `json:"linked_entity_ids,omitempty"`
+}
+
 // SpoolRecord wraps one sanitized TurnV1 in the host-level spool ($SULA_BIO_DATA/spool/records/).
 // SpoolRef is ALWAYS a fresh 128-bit CSPRNG hex string — NEVER a hash of raw content.
 type SpoolRecord struct {
@@ -53,7 +72,121 @@ type SpoolRecord struct {
 	ConflictTenants       []string          `json:"conflict_tenants,omitempty"`
 	CandidateEntities     []string          `json:"candidate_entities,omitempty"`
 	RedactionCount        int               `json:"redaction_count,omitempty"`
+	PathProof             *SpoolPathProof   `json:"path_proof,omitempty"`
 	Turn                  TurnV1            `json:"turn"`
+}
+
+func pathMatchHash(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	canon := filepath.Clean(store.CanonicalPath(p))
+	if runtime.GOOS == "windows" {
+		canon = strings.ToLower(canon)
+	}
+	sum := sha256.Sum256([]byte("sula-bio:path-match@1:" + canon))
+	return hex.EncodeToString(sum[:16])
+}
+
+func collectPathProofHashes(resolved string) ([]string, string, string) {
+	if resolved == "" {
+		return nil, "", ""
+	}
+	var hashes []string
+	cur := filepath.Clean(resolved)
+	for depth := 0; depth < 32; depth++ {
+		if h := pathMatchHash(cur); h != "" {
+			hashes = append(hashes, h)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	probe := resolved
+	if st, err := os.Stat(probe); err != nil || !st.IsDir() {
+		probe = filepath.Dir(probe)
+	}
+	gitHash := ""
+	gs := store.InspectGitWorktreeState(probe)
+	if gs.IsGit && gs.GitCommonDir != "" {
+		gitHash = pathMatchHash(gs.GitCommonDir)
+	}
+	linkedEID := ""
+	if linkDir, _, found := route.FindWorkspaceLink(probe, ""); found {
+		if link, _, err := route.VerifyWorkspaceLink(linkDir, ""); err == nil && link.EntityID != "" {
+			linkedEID = link.EntityID
+		}
+	}
+	return dedupeStrings(hashes), gitHash, linkedEID
+}
+
+func buildSpoolPathProof(rawTurn TurnV1) *SpoolPathProof {
+	var proof SpoolPathProof
+	var linked []string
+
+	resolvedCWD := ""
+	if strings.TrimSpace(rawTurn.CWD) != "" {
+		resolvedCWD = resolveWorkspacePath(rawTurn.CWD)
+		if resolvedCWD != "" {
+			h, gh, le := collectPathProofHashes(resolvedCWD)
+			proof.CWDHashes = h
+			proof.CWDGitCommonHash = gh
+			if le != "" {
+				linked = append(linked, le)
+			}
+		}
+	}
+	for _, rawURI := range rawTurn.WorkspaceURIs {
+		if wp := resolveWorkspacePath(rawURI); wp != "" {
+			h, gh, le := collectPathProofHashes(wp)
+			proof.WorkspaceHashes = append(proof.WorkspaceHashes, h...)
+			if gh != "" {
+				proof.WorkspaceGitCommonHashes = append(proof.WorkspaceGitCommonHashes, gh)
+			}
+			if le != "" {
+				linked = append(linked, le)
+			}
+		}
+	}
+	for _, pt := range rawTurn.PathsTouched {
+		pt = strings.TrimSpace(pt)
+		if pt == "" {
+			continue
+		}
+		var rp string
+		if strings.HasPrefix(strings.ToLower(pt), "file://") {
+			rp = resolveWorkspacePath(pt)
+		} else if filepath.IsAbs(pt) || store.HasWindowsDrivePrefix(pt) {
+			rp = store.CanonicalPath(pt)
+		} else if resolvedCWD != "" {
+			rp = store.CanonicalPath(filepath.Join(resolvedCWD, filepath.FromSlash(pt)))
+		}
+		if rp != "" {
+			h, gh, le := collectPathProofHashes(rp)
+			proof.PathsTouchedHashes = append(proof.PathsTouchedHashes, h...)
+			if gh != "" {
+				proof.PathsTouchedGitCommonHashes = append(proof.PathsTouchedGitCommonHashes, gh)
+			}
+			if le != "" {
+				linked = append(linked, le)
+			}
+		}
+	}
+	proof.WorkspaceHashes = dedupeStrings(proof.WorkspaceHashes)
+	proof.WorkspaceGitCommonHashes = dedupeStrings(proof.WorkspaceGitCommonHashes)
+	proof.PathsTouchedHashes = dedupeStrings(proof.PathsTouchedHashes)
+	proof.PathsTouchedGitCommonHashes = dedupeStrings(proof.PathsTouchedGitCommonHashes)
+	proof.LinkedEntityIDs = dedupeStrings(linked)
+	if len(proof.CWDHashes) == 0 && proof.CWDGitCommonHash == "" &&
+		len(proof.WorkspaceHashes) == 0 && len(proof.WorkspaceGitCommonHashes) == 0 &&
+		len(proof.PathsTouchedHashes) == 0 && len(proof.PathsTouchedGitCommonHashes) == 0 &&
+		len(proof.LinkedEntityIDs) == 0 {
+		return nil
+	}
+	return &proof
 }
 
 // SpoolPaths resolves standard host-level spool subdirectories under hostDataDir.
@@ -198,6 +331,7 @@ func EnqueueTurns(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile s
 	}
 
 	for _, rawTurn := range turns {
+		pathProof := buildSpoolPathProof(rawTurn)
 		cleanTurn, rCount := SanitizeTurn(rawTurn, pol, now)
 		redactions += rCount
 		if strings.TrimSpace(cleanTurn.PlainText()) == "" && len(cleanTurn.ToolCalls) == 0 {
@@ -218,15 +352,20 @@ func EnqueueTurns(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile s
 		if rngErr != nil {
 			return added, skipped, redactions, rngErr
 		}
+		cleanSourceFile := ""
+		if sourceFile != "" {
+			cleanSourceFile = cursorFileKey(sourceFile)
+		}
 		rec := SpoolRecord{
 			Format:         SpoolRecordFormat,
 			SpoolRef:       spoolRef,
 			SpooledAt:      now.UTC().Format(time.RFC3339),
 			SourceTier:     tier,
 			Adapter:        adapterName,
-			SourceFile:     sourceFile,
+			SourceFile:     cleanSourceFile,
 			Status:         SpoolStatusPending,
 			RedactionCount: rCount,
+			PathProof:      pathProof,
 			Turn:           cleanTurn,
 		}
 		if !dryRun {

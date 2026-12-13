@@ -4,15 +4,16 @@ on:
   push:
     tags:
       - "v*"
+      - "standard-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Exact release tag matching the checked-out ref (e.g. v1.0.2)"
         required: true
         type: string
       release_seq:
-        description: "Monotonic release sequence integer (> previous release_seq)"
-        required: true
+        description: "Optional monotonic release sequence integer (must match scripts/release-seq.json if set)"
+        required: false
         type: string
       base_url:
         description: "Public HTTPS base URL where release artifacts will be hosted"
@@ -20,68 +21,238 @@ on:
         default: "https://bio.sula.page/releases/latest"
         type: string
       channel:
-        description: "Release channel"
+        description: "Release channel (stable|beta|nightly)"
         required: false
         default: "stable"
         type: string
 
+concurrency:
+  group: release-publish
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Build, Repro-Verify, Sign & Publish (10 Platforms)
+  validate:
+    name: Validate Tag, Annotated OID, Peeled Commit & Monotonic release_seq
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      tag_oid: ${{ steps.meta.outputs.tag_oid }}
+      version: ${{ steps.meta.outputs.version }}
+      release_seq: ${{ steps.meta.outputs.release_seq }}
+      base_url: ${{ steps.meta.outputs.base_url }}
+      channel: ${{ steps.meta.outputs.channel }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
     steps:
-      - name: Checkout
+      - name: Checkout (read-only, no persisted credentials)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify exact tag ref, annotated OID, peeled commit SHA, channel & live signed release_seq
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_DELETED: ${{ github.event.deleted }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_RELEASE_SEQ: ${{ github.event.inputs.release_seq }}
+          INPUT_BASE_URL: ${{ github.event.inputs.base_url }}
+          INPUT_CHANNEL: ${{ github.event.inputs.channel }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, re, struct, subprocess, sys, tempfile, urllib.error, urllib.request
+
+          def require(cond, msg):
+              if not cond:
+                  sys.exit(f"ERROR: {msg}")
+
+          event = os.environ["EVENT_NAME"]
+          deleted = os.environ.get("EVENT_DELETED", "").strip().lower()
+          ref = os.environ["GITHUB_REF"]
+          sha = os.environ["GITHUB_SHA"]
+          ref_name = os.environ["REF_NAME"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          input_seq = os.environ.get("INPUT_RELEASE_SEQ", "").strip()
+          base_url = (os.environ.get("INPUT_BASE_URL") or "https://bio.sula.page/releases/latest").strip()
+          channel = (os.environ.get("INPUT_CHANNEL") or "stable").strip()
+
+          require(deleted != "true", "tag deletion event cannot trigger a release")
+
+          tag = input_tag or ref_name
+          if event == "workflow_dispatch":
+              require(bool(input_tag), "workflow_dispatch requires explicit inputs.tag")
+              require(ref == f"refs/tags/{tag}", f"workflow_dispatch must run on refs/tags/{tag}, got {ref}")
+          else:
+              require(ref.startswith("refs/tags/"), f"release workflow requires a tag ref, got {ref}")
+
+          require(bool(re.match(r"^(standard-)?v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$", tag)), f"invalid release tag format: {tag!r}")
+          version = tag.removeprefix("standard-").removeprefix("v")
+
+          # S1-9: Strict channel <-> tag namespace & pre-release binding.
+          require(channel in ("stable", "beta", "nightly"), f"invalid release channel: {channel!r}")
+          is_prerelease = "-" in version
+          if channel == "stable":
+              require(not is_prerelease, f"stable channel forbids pre-release tag {tag!r}")
+          elif channel == "beta":
+              require(bool(re.search(r"-(alpha|beta|rc)\b", version)), f"beta channel requires -alpha/-beta/-rc tag, got {tag!r}")
+          elif channel == "nightly":
+              require("-nightly" in version, f"nightly channel requires -nightly tag, got {tag!r}")
+
+          allowed_url_prefixes = {
+              "stable": ("https://bio.sula.page/releases/latest", "https://github.com/tynvik/sula-bio/releases/"),
+              "beta": ("https://bio.sula.page/releases/beta", "https://github.com/tynvik/sula-bio/releases/"),
+              "nightly": ("https://bio.sula.page/releases/nightly", "https://github.com/tynvik/sula-bio/releases/"),
+          }
+          require(bool(re.match(r"^https://[^\s\"'`\\]+$", base_url)) and base_url.startswith(allowed_url_prefixes[channel]),
+                  f"base_url {base_url!r} not allowed for channel {channel!r}")
+
+          # S0-5: Bind BOTH annotated tag object OID and peeled commit SHA locally & via authenticated GitHub API.
+          tag_oid = subprocess.check_output(["git", "rev-parse", f"refs/tags/{tag}"], text=True).strip()
+          peeled = subprocess.check_output(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"], text=True).strip()
+          head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          require(peeled == sha and peeled == head_sha, f"peeled tag commit {peeled} != GITHUB_SHA={sha} / HEAD={head_sha}")
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          ref_raw = subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"], text=True)
+          ref_obj = json.loads(ref_raw).get("object") or {}
+          rem_oid = ref_obj.get("sha", "")
+          require(rem_oid == tag_oid, f"remote tag OID {rem_oid} != local tag OID {tag_oid}")
+          if ref_obj.get("type") == "tag":
+              rem_peel = (json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/tags/{rem_oid}"], text=True)).get("object") or {}).get("sha", "")
+          else:
+              rem_peel = rem_oid
+          require(rem_peel == peeled, f"remote peeled commit {rem_peel} != local peeled {peeled}")
+
+          with open("scripts/release-seq.json", "r", encoding="utf-8") as f:
+              seq_doc = json.load(f)
+          chan_cfg = seq_doc.get("channels", {}).get(channel)
+          require(isinstance(chan_cfg, dict), f"channel {channel!r} missing from scripts/release-seq.json")
+          raw_seq = chan_cfg.get("release_seq")
+          raw_prev = chan_cfg.get("previous_release_seq")
+          cfg_ver = chan_cfg.get("version")
+          require(type(raw_seq) is int and type(raw_prev) is int, f"release_seq/previous_release_seq must be strict JSON ints, got {raw_seq!r}/{raw_prev!r}")
+          require(cfg_ver == version, f"scripts/release-seq.json version {cfg_ver!r} != tag version {version!r}")
+          expected_seq = raw_seq
+          prev_seq = raw_prev
+          MAX_SAFE_INT = 9007199254740991
+          require(0 < expected_seq <= MAX_SAFE_INT and expected_seq > prev_seq, f"non-monotonic or out-of-range release_seq {expected_seq} (prev={prev_seq})")
+          if input_seq:
+              require(bool(re.match(r"^[1-9][0-9]*$", input_seq)), f"release_seq must be a positive decimal integer, got {input_seq!r}")
+              require(int(input_seq) == expected_seq, f"input release_seq={input_seq} != scripts/release-seq.json ({expected_seq})")
+          seq = expected_seq
+
+          # S1-9: Verify live signed channel manifest against EmbeddedReleaseRootPubKey using a
+          # canonical channel URL decoupled from arbitrary download base_url. When previous_release_seq > 0,
+          # HTTP 404 fails closed so an already-established channel can never silently skip monotonicity checks.
+          manifest_src = open("internal/upgrade/manifest.go", "r", encoding="utf-8").read()
+          pk_m = re.search(r'EmbeddedReleaseRootPubKey\s*=\s*"([^"]+)"', manifest_src)
+          require(bool(pk_m), "failed to parse EmbeddedReleaseRootPubKey from internal/upgrade/manifest.go")
+          pk_parts = pk_m.group(1).strip().split()
+          expected_fp = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(pk_parts[1])).digest()).decode("ascii").rstrip("=")
+          live_url = chan_cfg.get("channel_manifest_url") or f"https://bio.sula.page/releases/{channel}/latest.json"
+          try:
+              with urllib.request.urlopen(live_url, timeout=15) as resp:
+                  live_raw = resp.read()
+              lm = json.loads(live_raw)
+              require(isinstance(lm, dict) and lm.get("format") == "sula-bio/release@1" and bool(lm.get("sig")), f"live manifest at {live_url} malformed or unsigned")
+              require(lm.get("signer") == expected_fp, f"live manifest signer {lm.get('signer')!r} != embedded root {expected_fp}")
+              require(lm.get("channel") == channel, f"live manifest channel {lm.get('channel')!r} != expected {channel!r}")
+              env_obj = {k: v for k, v in lm.items() if k not in ("sig", "signer")}
+              jcs = json.dumps(env_obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+              dom = b"sula-bio/release@1"
+              framed = struct.pack(">Q", len(dom)) + dom + struct.pack(">Q", len(jcs)) + jcs
+              digest = ("sha256:" + hashlib.sha256(framed).hexdigest()).encode("ascii")
+              with tempfile.TemporaryDirectory() as td:
+                  allowed = os.path.join(td, "allowed_signers")
+                  sig_file = os.path.join(td, "live.sig")
+                  with open(allowed, "w", encoding="utf-8") as af:
+                      af.write(f"release-root@sula-bio.org {pk_parts[0]} {pk_parts[1]}\n")
+                  with open(sig_file, "w", encoding="utf-8") as sf:
+                      sf.write(lm["sig"])
+                  subprocess.run(
+                      ["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", "release-root@sula-bio.org", "-n", "sula-bio-release@1", "-s", sig_file],
+                      input=digest, check=True,
+                  )
+              live_seq = lm.get("release_seq")
+              require(type(live_seq) is int, f"live signed manifest release_seq is not int: {live_seq!r}")
+              require(live_seq == prev_seq, f"live signed release_seq={live_seq} != scripts/release-seq.json previous_release_seq={prev_seq}")
+              require(seq > live_seq, f"new release_seq={seq} must be strictly greater than live signed release_seq={live_seq} (live version={lm.get('version')!r})")
+              print(f"Verified live signed channel manifest at {live_url}: live_seq={live_seq} < new_seq={seq}")
+          except urllib.error.HTTPError as he:
+              require(he.code == 404 and prev_seq == 0, f"failed fetching live manifest {live_url}: HTTP {he.code} (prev_seq={prev_seq})")
+              print(f"No prior live manifest at {live_url} (HTTP 404 initial bootstrap with prev_seq=0)")
+          except urllib.error.URLError as ue:
+              sys.exit(f"ERROR: failed reaching live manifest {live_url}: {ue}")
+
+          for val in (tag, tag_oid, version, str(seq), base_url, channel, peeled):
+              require("\n" not in val and "\r" not in val, "newline forbidden in release metadata")
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"tag_oid={tag_oid}\n")
+              out.write(f"version={version}\n")
+              out.write(f"release_seq={seq}\n")
+              out.write(f"base_url={base_url}\n")
+              out.write(f"channel={channel}\n")
+              out.write(f"commit_sha={peeled}\n")
+          print(f"Validated tag={tag} tag_oid={tag_oid} version={version} release_seq={seq} channel={channel} sha={peeled}")
+          PY
+
+  ci:
+    name: Full Same-Commit CI Gate
+    needs: [validate]
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  build:
+    name: Read-Only 10-Platform Reproducible Build & Unsigned Manifest
+    needs: [validate, ci]
+    if: needs.validate.result == 'success' && needs.ci.result == 'success'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pinned SHA (read-only, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Re-verify tag points to validated commit SHA
+        env:
+          META_TAG: ${{ needs.validate.outputs.tag }}
+          META_SHA: ${{ needs.validate.outputs.commit_sha }}
+        run: |
+          CUR_SHA=$(git rev-parse "refs/tags/${META_TAG}^{commit}")
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [ "$CUR_SHA" != "$META_SHA" ] || [ "$HEAD_SHA" != "$META_SHA" ]; then
+            echo "ERROR: tag $META_TAG drifted (expected $META_SHA, got tag=$CUR_SHA head=$HEAD_SHA)" >&2
+            exit 1
+          fi
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: "go.mod"
-
-      - name: Resolve version and monotonic release_seq
-        id: meta
-        env:
-          INPUT_TAG: ${{ github.event.inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_RELEASE_SEQ: ${{ github.event.inputs.release_seq }}
-          INPUT_BASE_URL: ${{ github.event.inputs.base_url }}
-          INPUT_CHANNEL: ${{ github.event.inputs.channel }}
-        run: |
-          TAG="${INPUT_TAG:-$REF_NAME}"
-          VERSION="${TAG#v}"
-          SEQ="$INPUT_RELEASE_SEQ"
-          if [ -z "$SEQ" ]; then
-            SEQ=$(git tag -l 'v*' | wc -l | tr -d '[:space:]')
-            if [ "$SEQ" -le 0 ]; then SEQ=1; fi
-          fi
-          BASE_URL="${INPUT_BASE_URL:-https://bio.sula.page/releases/latest}"
-          CHANNEL="${INPUT_CHANNEL:-stable}"
-          case "$TAG$VERSION$SEQ$BASE_URL$CHANNEL" in
-            *$'\n'*|*$'\r'*)
-              echo "ERROR: newline forbidden in release metadata inputs" >&2
-              exit 1
-              ;;
-          esac
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "release_seq=$SEQ" >> "$GITHUB_OUTPUT"
-          echo "base_url=$BASE_URL" >> "$GITHUB_OUTPUT"
-          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
-
-      - name: Run unit tests, golden vectors, and Python Reader-L1 verifier
-        run: |
-          go test -count=1 -race ./...
-          make vectors
+          cache: false
 
       - name: Build all 10 platforms twice and assert byte-identical reproducibility
         env:
-          META_VERSION: ${{ steps.meta.outputs.version }}
-          META_RELEASE_SEQ: ${{ steps.meta.outputs.release_seq }}
+          META_VERSION: ${{ needs.validate.outputs.version }}
+          META_RELEASE_SEQ: ${{ needs.validate.outputs.release_seq }}
         run: |
           mkdir -p dist dist-check
           LDFLAGS="-s -w -X main.version=${META_VERSION} -X main.releaseSeq=${META_RELEASE_SEQ}"
@@ -104,27 +275,30 @@ jobs:
           rm -rf dist-check
           (cd dist && sha256sum sula-bio-* > SHA256SUMS)
 
-      - name: Generate embedded Go buildinfo SBOM
+      - name: Generate and verify embedded Go buildinfo SBOM (0 deps, CGO=0, Go version, VCS)
         run: |
+          EXPECTED_GO=$(awk '$1 == "go" { print "go"$2 }' go.mod)
           : > dist/SBOM.txt
           for f in dist/sula-bio-*; do
             echo "=== $f ===" >> dist/SBOM.txt
-            go version -m "$f" >> dist/SBOM.txt
+            INFO=$(go version -m "$f")
+            printf '%s\n' "$INFO" >> dist/SBOM.txt
+            printf '%s\n' "$INFO" | grep -q ": ${EXPECTED_GO}$"
+            printf '%s\n' "$INFO" | grep -q "CGO_ENABLED=0"
+            printf '%s\n' "$INFO" | grep -q "vcs.revision="
           done
           if grep -E '^[[:space:]]+dep[[:space:]]+' dist/SBOM.txt; then
             echo "ERROR: third-party dependency detected in release SBOM" >&2
             exit 1
           fi
 
-      - name: Generate and SSHSIG-sign sula-bio/release@1 manifest
+      - name: Generate unsigned sula-bio/release@1 manifest and copy installer scripts
         env:
-          RELEASE_SSH_KEY: ${{ secrets.SULA_BIO_RELEASE_SSH_KEY }}
-          RELEASE_SSH_PUB: ${{ secrets.SULA_BIO_RELEASE_SSH_PUB }}
-          META_VERSION: ${{ steps.meta.outputs.version }}
-          META_TAG: ${{ steps.meta.outputs.tag }}
-          META_RELEASE_SEQ: ${{ steps.meta.outputs.release_seq }}
-          META_CHANNEL: ${{ steps.meta.outputs.channel }}
-          META_BASE_URL: ${{ steps.meta.outputs.base_url }}
+          META_VERSION: ${{ needs.validate.outputs.version }}
+          META_TAG: ${{ needs.validate.outputs.tag }}
+          META_RELEASE_SEQ: ${{ needs.validate.outputs.release_seq }}
+          META_CHANNEL: ${{ needs.validate.outputs.channel }}
+          META_BASE_URL: ${{ needs.validate.outputs.base_url }}
         run: |
           ./dist/sula-bio-linux-amd64 release-manifest \
             --dist dist \
@@ -134,18 +308,143 @@ jobs:
             --channel "$META_CHANNEL" \
             --base-url "$META_BASE_URL" \
             --out dist/latest.json
+          cp scripts/install.sh dist/install.sh
+          cp scripts/install.ps1 dist/install.ps1
+          chmod 0755 dist/install.sh
+          python3 - <<'PY'
+          import hashlib, json, os
+          aux = {}
+          for fn in ("SHA256SUMS", "SBOM.txt", "install.sh", "install.ps1"):
+              raw = open(os.path.join("dist", fn), "rb").read()
+              aux[fn] = {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+          os.makedirs("aux-meta", exist_ok=True)
+          with open("aux-meta/aux-sha256.json", "w", encoding="utf-8") as f:
+              json.dump(aux, f, indent=2, sort_keys=True)
+              f.write("\n")
+          PY
 
-          if [ -n "$RELEASE_SSH_KEY" ]; then
-            TMPKEY=$(mktemp -d)
-            trap 'rm -rf "$TMPKEY"' EXIT
-            printf '%s\n' "$RELEASE_SSH_KEY" > "$TMPKEY/release_ed25519"
-            chmod 0600 "$TMPKEY/release_ed25519"
-            if [ -n "$RELEASE_SSH_PUB" ]; then
-              printf '%s\n' "$RELEASE_SSH_PUB" > "$TMPKEY/release_ed25519.pub"
-            else
-              ssh-keygen -y -f "$TMPKEY/release_ed25519" > "$TMPKEY/release_ed25519.pub"
-            fi
-            python3 - dist/latest.json "$TMPKEY/release_ed25519" "$TMPKEY/release_ed25519.pub" <<'PY'
+      - name: Upload unsigned dist bundle for isolated signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist-unsigned-${{ needs.validate.outputs.commit_sha }}
+          path: dist/
+          retention-days: 3
+
+      - name: Upload locked auxiliary asset checksums (S0-4)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-aux-hashes-${{ needs.validate.outputs.commit_sha }}
+          path: aux-meta/aux-sha256.json
+          retention-days: 3
+
+  sign-and-verify:
+    name: Isolated Sign & Embedded Production Trust-Root Verification
+    needs: [validate, ci, build]
+    if: needs.validate.result == 'success' && needs.ci.result == 'success' && needs.build.result == 'success'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pinned SHA (read-only, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: "go.mod"
+          cache: false
+
+      - name: Re-verify local & remote tag OID and peeled SHA before signing (S0-5)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          META_TAG: ${{ needs.validate.outputs.tag }}
+          META_TAG_OID: ${{ needs.validate.outputs.tag_oid }}
+          META_SHA: ${{ needs.validate.outputs.commit_sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          def require(cond, msg):
+              if not cond:
+                  sys.exit(f"ERROR: {msg}")
+          tag = os.environ["META_TAG"]
+          want_oid = os.environ["META_TAG_OID"]
+          want_sha = os.environ["META_SHA"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          loc_oid = subprocess.check_output(["git", "rev-parse", f"refs/tags/{tag}"], text=True).strip()
+          loc_peel = subprocess.check_output(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"], text=True).strip()
+          loc_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          require(loc_oid == want_oid and loc_peel == want_sha and loc_head == want_sha,
+                  f"local tag drift before sign: oid={loc_oid}/{want_oid} peel={loc_peel}/{want_sha} head={loc_head}")
+          ref_raw = subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"], text=True)
+          ref_obj = json.loads(ref_raw).get("object") or {}
+          rem_oid = ref_obj.get("sha", "")
+          require(rem_oid == want_oid, f"remote tag OID drifted before sign: {rem_oid} != {want_oid}")
+          if ref_obj.get("type") == "tag":
+              rem_peel = (json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/tags/{rem_oid}"], text=True)).get("object") or {}).get("sha", "")
+          else:
+              rem_peel = rem_oid
+          require(rem_peel == want_sha, f"remote peeled commit drifted before sign: {rem_peel} != {want_sha}")
+          print(f"Pre-sign verified local+remote tag_oid={want_oid} commit_sha={want_sha}")
+          PY
+
+      - name: Download unsigned dist bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist-unsigned-${{ needs.validate.outputs.commit_sha }}
+          path: dist/
+
+      - name: Verify downloaded 10-platform filenames & SHA256SUMS after artifact round-trip
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, sys
+          def require(cond, msg):
+              if not cond:
+                  sys.exit(f"ERROR: {msg}")
+          expected = {
+              "sula-bio-darwin-arm64", "sula-bio-darwin-amd64",
+              "sula-bio-linux-amd64", "sula-bio-linux-arm64", "sula-bio-linux-riscv64",
+              "sula-bio-windows-amd64.exe", "sula-bio-windows-arm64.exe",
+              "sula-bio-freebsd-amd64", "sula-bio-openbsd-amd64", "sula-bio-netbsd-amd64",
+          }
+          sums = {}
+          with open("dist/SHA256SUMS", "r", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line:
+                      continue
+                  parts = line.split()
+                  require(len(parts) == 2, f"malformed SHA256SUMS line: {line!r}")
+                  h, fn = parts[0], parts[1].lstrip("*")
+                  require("/" not in fn and "\\" not in fn and ".." not in fn, f"unsafe filename in SHA256SUMS: {fn!r}")
+                  sums[fn] = h
+          require(set(sums.keys()) == expected, f"SHA256SUMS platform mismatch: {sorted(sums.keys())}")
+          for fn, want_h in sorted(sums.items()):
+              p = os.path.join("dist", fn)
+              require(os.path.isfile(p) and not os.path.islink(p), f"missing or non-regular binary {p}")
+              got_h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+              require(got_h == want_h, f"SHA-256 mismatch on {fn}: got={got_h} want={want_h}")
+          print("Verified 10/10 downloaded platform binaries against dist/SHA256SUMS")
+          PY
+
+      - name: SSHSIG-sign dist/latest.json (only step with signing key; fail-closed if absent)
+        env:
+          RELEASE_SSH_KEY: ${{ secrets.SULA_BIO_RELEASE_SSH_KEY }}
+        run: |
+          if [ -z "$RELEASE_SSH_KEY" ]; then
+            echo "ERROR: SULA_BIO_RELEASE_SSH_KEY secret not configured; refusing unsigned public release (unsigned artifact retained in build job)." >&2
+            exit 1
+          fi
+          TMPKEY=$(mktemp -d)
+          trap 'rm -rf "$TMPKEY"' EXIT
+          printf '%s\n' "$RELEASE_SSH_KEY" > "$TMPKEY/release_ed25519"
+          chmod 0600 "$TMPKEY/release_ed25519"
+          ssh-keygen -y -f "$TMPKEY/release_ed25519" > "$TMPKEY/release_ed25519.pub"
+          python3 - dist/latest.json "$TMPKEY/release_ed25519" "$TMPKEY/release_ed25519.pub" <<'PY'
           import base64, hashlib, json, struct, subprocess, sys
           mpath, keypath, pubpath = sys.argv[1:4]
           with open(mpath, "r", encoding="utf-8") as f:
@@ -167,35 +466,280 @@ jobs:
               f.write("\n")
           with open(mpath + ".sig", "wb") as f:
               f.write(res.stdout)
-          # Self-verify with ssh-keygen -Y verify before publishing.
-          allowed = keypath + ".allowed"
-          with open(allowed, "w", encoding="utf-8") as f:
-              f.write(f"release-root@sula-bio.org {pk_parts[0]} {pk_parts[1]}\n")
-          subprocess.run(["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", "release-root@sula-bio.org", "-n", "sula-bio-release@1", "-s", mpath + ".sig"], input=digest, check=True)
-          print(f"Signed and verified dist/latest.json with {fp}")
+          print(f"Signed dist/latest.json with {fp}")
           PY
-          else
-            echo "NOTE: SULA_BIO_RELEASE_SSH_KEY secret not configured; dist/latest.json left unsigned for offline hardware signing."
-          fi
 
-      - name: Copy installer scripts into dist/
+      - name: Verify signed manifest against EmbeddedReleaseRootPubKey (S0-4, zero assert, zero private-key access)
+        env:
+          META_VERSION: ${{ needs.validate.outputs.version }}
+          META_TAG: ${{ needs.validate.outputs.tag }}
+          META_RELEASE_SEQ: ${{ needs.validate.outputs.release_seq }}
+          META_CHANNEL: ${{ needs.validate.outputs.channel }}
+          META_BASE_URL: ${{ needs.validate.outputs.base_url }}
         run: |
-          cp scripts/install.sh dist/install.sh
-          cp scripts/install.ps1 dist/install.ps1
-          chmod 0755 dist/install.sh
+          python3 - <<'PY'
+          import base64, datetime, hashlib, json, os, re, struct, subprocess, sys, tempfile
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+          def require(cond, msg):
+              if not cond:
+                  sys.exit(f"ERROR: {msg}")
+
+          manifest_src = open("internal/upgrade/manifest.go", "r", encoding="utf-8").read()
+          pk_m = re.search(r'EmbeddedReleaseRootPubKey\s*=\s*"([^"]+)"', manifest_src)
+          nd_m = re.search(r'EmbeddedReleaseNextDigest\s*=\s*"([^"]+)"', manifest_src)
+          require(bool(pk_m and nd_m), "failed to parse EmbeddedReleaseRootPubKey / EmbeddedReleaseNextDigest from internal/upgrade/manifest.go")
+          embedded_pub = pk_m.group(1).strip()
+          embedded_next = nd_m.group(1).strip()
+          pk_parts = embedded_pub.split()
+          expected_fp = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(pk_parts[1])).digest()).decode("ascii").rstrip("=")
+
+          with open("dist/latest.json", "r", encoding="utf-8") as f:
+              m = json.load(f)
+
+          require(m.get("format") == "sula-bio/release@1", f"bad format: {m.get('format')!r}")
+          require(m.get("version") == os.environ["META_VERSION"], f"version mismatch: {m.get('version')!r}")
+          require(m.get("tag") == os.environ["META_TAG"], f"tag mismatch: {m.get('tag')!r}")
+          require(type(m.get("release_seq")) is int and m.get("release_seq") == int(os.environ["META_RELEASE_SEQ"]), f"release_seq mismatch: {m.get('release_seq')!r}")
+          require(m.get("channel") == os.environ["META_CHANNEL"], f"channel mismatch: {m.get('channel')!r}")
+          require(m.get("next_digest") == embedded_next, f"next_digest mismatch: {m.get('next_digest')!r} != {embedded_next!r}")
+          require(m.get("signer") == expected_fp, f"signer {m.get('signer')!r} does not match EmbeddedReleaseRootPubKey {expected_fp}")
+          exp = datetime.datetime.fromisoformat(m["expires"].replace("Z", "+00:00"))
+          require(exp > datetime.datetime.now(datetime.timezone.utc), f"manifest already expired: {m['expires']}")
+
+          expected_platforms = {
+              "darwin/arm64": "sula-bio-darwin-arm64",
+              "darwin/amd64": "sula-bio-darwin-amd64",
+              "linux/amd64": "sula-bio-linux-amd64",
+              "linux/arm64": "sula-bio-linux-arm64",
+              "linux/riscv64": "sula-bio-linux-riscv64",
+              "windows/amd64": "sula-bio-windows-amd64.exe",
+              "windows/arm64": "sula-bio-windows-arm64.exe",
+              "freebsd/amd64": "sula-bio-freebsd-amd64",
+              "openbsd/amd64": "sula-bio-openbsd-amd64",
+              "netbsd/amd64": "sula-bio-netbsd-amd64",
+          }
+          plats = m.get("platforms", {})
+          require(isinstance(plats, dict) and set(plats.keys()) == set(expected_platforms.keys()),
+                  f"missing/extra platforms: {set(plats.keys()) ^ set(expected_platforms.keys()) if isinstance(plats, dict) else plats}")
+          base_url = os.environ["META_BASE_URL"].rstrip("/")
+          for plat, want_fn in sorted(expected_platforms.items()):
+              art = plats[plat]
+              fn = art.get("filename", "")
+              require(fn == want_fn and "/" not in fn and "\\" not in fn and ".." not in fn, f"{plat} filename invalid: {fn!r} (want {want_fn!r})")
+              fpath = os.path.join("dist", fn)
+              require(os.path.isfile(fpath) and not os.path.islink(fpath), f"{plat} artifact missing or symlink: {fpath}")
+              raw = open(fpath, "rb").read()
+              require(art.get("size") == len(raw), f"{plat} size mismatch")
+              require(art.get("sha256") == "sha256:" + hashlib.sha256(raw).hexdigest(), f"{plat} sha256 mismatch")
+              require(art.get("url") == f"{base_url}/{fn}", f"{plat} URL mismatch: {art.get('url')!r}")
+
+          env_obj = {k: v for k, v in m.items() if k not in ("sig", "signer")}
+          jcs = json.dumps(env_obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+          dom = b"sula-bio/release@1"
+          framed = struct.pack(">Q", len(dom)) + dom + struct.pack(">Q", len(jcs)) + jcs
+          digest = ("sha256:" + hashlib.sha256(framed).hexdigest()).encode("ascii")
+
+          with tempfile.TemporaryDirectory() as td:
+              allowed = os.path.join(td, "allowed_signers")
+              sig_file = os.path.join(td, "latest.sig")
+              with open(allowed, "w", encoding="utf-8") as af:
+                  af.write(f"release-root@sula-bio.org {pk_parts[0]} {pk_parts[1]}\n")
+              with open(sig_file, "w", encoding="utf-8") as sf:
+                  sf.write(m["sig"])
+              subprocess.run(
+                  ["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", "release-root@sula-bio.org", "-n", "sula-bio-release@1", "-s", sig_file],
+                  input=digest,
+                  check=True,
+              )
+          print(f"Verified dist/latest.json against EmbeddedReleaseRootPubKey ({expected_fp}) across 10/10 platforms")
+          PY
+
+      - name: Verify signed release bundle in isolated temp copy with restored +x (Artifact v4 ZIP 0644 round-trip fix)
+        run: |
+          VERIFY_DIST="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIST"' EXIT
+          cp -a dist/. "$VERIFY_DIST/"
+          chmod 0755 "$VERIFY_DIST/sula-bio-linux-amd64" "$VERIFY_DIST/install.sh"
+          SULA_BIO_DIST="$VERIFY_DIST" go test -count=1 -v -run '^TestRelease' ./cmd/sula-bio
+
+      - name: Upload verified signed dist bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist-signed-${{ needs.validate.outputs.commit_sha }}
+          path: dist/
+          retention-days: 3
+
+  publish:
+    name: Publish Verified GitHub Release
+    needs: [validate, ci, sign-and-verify]
+    if: needs.validate.result == 'success' && needs.ci.result == 'success' && needs.sign-and-verify.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pinned SHA (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download verified signed dist bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist-signed-${{ needs.validate.outputs.commit_sha }}
+          path: dist/
+
+      - name: Download locked build auxiliary checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: release-aux-hashes-${{ needs.validate.outputs.commit_sha }}
+          path: aux-meta/
+
+      - name: Final local/remote tag OID + SHA + 10-platform signed bundle verification (S0-4/S0-5)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          META_TAG: ${{ steps.meta.outputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          META_TAG: ${{ needs.validate.outputs.tag }}
+          META_TAG_OID: ${{ needs.validate.outputs.tag_oid }}
+          META_SHA: ${{ needs.validate.outputs.commit_sha }}
+          META_VERSION: ${{ needs.validate.outputs.version }}
+          META_RELEASE_SEQ: ${{ needs.validate.outputs.release_seq }}
+          META_CHANNEL: ${{ needs.validate.outputs.channel }}
+          META_BASE_URL: ${{ needs.validate.outputs.base_url }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, re, struct, subprocess, sys, tempfile
+
+          def require(cond, msg):
+              if not cond:
+                  sys.exit(f"ERROR: {msg}")
+
+          tag = os.environ["META_TAG"]
+          want_oid = os.environ["META_TAG_OID"]
+          want_sha = os.environ["META_SHA"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          loc_oid = subprocess.check_output(["git", "rev-parse", f"refs/tags/{tag}"], text=True).strip()
+          loc_peel = subprocess.check_output(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"], text=True).strip()
+          loc_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          require(loc_oid == want_oid and loc_peel == want_sha and loc_head == want_sha,
+                  f"local tag drift before publish: oid={loc_oid}/{want_oid} peel={loc_peel}/{want_sha} head={loc_head}")
+
+          ref_raw = subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"], text=True)
+          ref_obj = json.loads(ref_raw).get("object") or {}
+          rem_oid = ref_obj.get("sha", "")
+          require(rem_oid == want_oid, f"remote tag OID drifted before publish: {rem_oid} != {want_oid}")
+          if ref_obj.get("type") == "tag":
+              rem_peel = (json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/tags/{rem_oid}"], text=True)).get("object") or {}).get("sha", "")
+          else:
+              rem_peel = rem_oid
+          require(rem_peel == want_sha, f"remote peeled commit drifted before publish: {rem_peel} != {want_sha}")
+
+          manifest_src = open("internal/upgrade/manifest.go", "r", encoding="utf-8").read()
+          pk_m = re.search(r'EmbeddedReleaseRootPubKey\s*=\s*"([^"]+)"', manifest_src)
+          require(bool(pk_m), "missing EmbeddedReleaseRootPubKey")
+          pk_parts = pk_m.group(1).strip().split()
+          expected_fp = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(pk_parts[1])).digest()).decode("ascii").rstrip("=")
+
+          m = json.load(open("dist/latest.json", "r", encoding="utf-8"))
+          require(m.get("version") == os.environ["META_VERSION"] and m.get("tag") == tag, "manifest version/tag mismatch")
+          require(m.get("channel") == os.environ["META_CHANNEL"] and type(m.get("release_seq")) is int and m.get("release_seq") == int(os.environ["META_RELEASE_SEQ"]), "manifest channel/seq mismatch")
+          require(m.get("signer") == expected_fp, f"manifest signer mismatch: {m.get('signer')!r}")
+          require(open("dist/latest.json.sig", "r", encoding="utf-8").read() == m.get("sig"), "latest.json.sig mismatch")
+
+          expected_platforms = {
+              "darwin/arm64": "sula-bio-darwin-arm64",
+              "darwin/amd64": "sula-bio-darwin-amd64",
+              "linux/amd64": "sula-bio-linux-amd64",
+              "linux/arm64": "sula-bio-linux-arm64",
+              "linux/riscv64": "sula-bio-linux-riscv64",
+              "windows/amd64": "sula-bio-windows-amd64.exe",
+              "windows/arm64": "sula-bio-windows-arm64.exe",
+              "freebsd/amd64": "sula-bio-freebsd-amd64",
+              "openbsd/amd64": "sula-bio-openbsd-amd64",
+              "netbsd/amd64": "sula-bio-netbsd-amd64",
+          }
+          plats = m.get("platforms", {})
+          require(isinstance(plats, dict) and set(plats.keys()) == set(expected_platforms.keys()), "platform map mismatch")
+          for plat, want_fn in sorted(expected_platforms.items()):
+              art = plats[plat]
+              fn = art.get("filename", "")
+              require(fn == want_fn and "/" not in fn and "\\" not in fn and ".." not in fn, f"bad filename {fn!r}")
+              fpath = os.path.join("dist", fn)
+              require(os.path.isfile(fpath) and not os.path.islink(fpath), f"missing artifact {fpath}")
+              raw = open(fpath, "rb").read()
+              require(art.get("size") == len(raw) and art.get("sha256") == "sha256:" + hashlib.sha256(raw).hexdigest(), f"{plat} hash/size mismatch before publish")
+
+          # S0-4: Verify auxiliary files (SHA256SUMS, SBOM.txt, install.sh, install.ps1) match exact
+          # build-locked SHA-256 digests, unique complete 10-platform SHA256SUMS set, and locked checkout.
+          aux_locked = json.load(open("aux-meta/aux-sha256.json", "r", encoding="utf-8"))
+          for fn in ("SHA256SUMS", "SBOM.txt", "install.sh", "install.ps1"):
+              fpath = os.path.join("dist", fn)
+              require(os.path.isfile(fpath) and not os.path.islink(fpath), f"missing {fpath}")
+              raw = open(fpath, "rb").read()
+              want_aux = aux_locked.get(fn) or {}
+              require(len(raw) == want_aux.get("size") and hashlib.sha256(raw).hexdigest() == want_aux.get("sha256"), f"{fpath} drifted from build-locked SHA-256")
+          for aux_src, aux_dst in (("scripts/install.sh", "dist/install.sh"), ("scripts/install.ps1", "dist/install.ps1")):
+              require(open(aux_src, "rb").read() == open(aux_dst, "rb").read(), f"{aux_dst} drifted from locked repo commit {aux_src}")
+          sum_lines = [ln.strip() for ln in open("dist/SHA256SUMS", "r", encoding="utf-8") if ln.strip()]
+          require(len(sum_lines) == len(expected_platforms), f"SHA256SUMS count mismatch: {len(sum_lines)}")
+          seen_sum_files = set()
+          for ln in sum_lines:
+              parts = ln.split()
+              require(len(parts) == 2 and parts[1] in expected_platforms.values(), f"unexpected SHA256SUMS line: {ln!r}")
+              require(parts[1] not in seen_sum_files, f"duplicate SHA256SUMS entry: {parts[1]!r}")
+              seen_sum_files.add(parts[1])
+              raw = open(os.path.join("dist", parts[1]), "rb").read()
+              require(parts[0] == hashlib.sha256(raw).hexdigest(), f"SHA256SUMS digest mismatch for {parts[1]}")
+          require(seen_sum_files == set(expected_platforms.values()), f"SHA256SUMS missing platforms: {set(expected_platforms.values()) - seen_sum_files}")
+          sbom_txt = open("dist/SBOM.txt", "r", encoding="utf-8").read()
+          require("dep\t" not in sbom_txt and "CGO_ENABLED=0" in sbom_txt, "SBOM.txt integrity check failed")
+          for want_fn in expected_platforms.values():
+              require(f"=== dist/{want_fn} ===" in sbom_txt, f"SBOM.txt missing buildinfo header for {want_fn}")
+          allowed_dist_files = set(expected_platforms.values()) | {"SHA256SUMS", "SBOM.txt", "latest.json", "latest.json.sig", "install.sh", "install.ps1"}
+          actual_dist_files = set(os.listdir("dist"))
+          require(actual_dist_files == allowed_dist_files, f"unexpected files in dist/: extra={actual_dist_files - allowed_dist_files} missing={allowed_dist_files - actual_dist_files}")
+
+          env_obj = {k: v for k, v in m.items() if k not in ("sig", "signer")}
+          jcs = json.dumps(env_obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+          dom = b"sula-bio/release@1"
+          framed = struct.pack(">Q", len(dom)) + dom + struct.pack(">Q", len(jcs)) + jcs
+          digest = ("sha256:" + hashlib.sha256(framed).hexdigest()).encode("ascii")
+          with tempfile.TemporaryDirectory() as td:
+              allowed = os.path.join(td, "allowed_signers")
+              sig_file = os.path.join(td, "latest.sig")
+              open(allowed, "w", encoding="utf-8").write(f"release-root@sula-bio.org {pk_parts[0]} {pk_parts[1]}\n")
+              open(sig_file, "w", encoding="utf-8").write(m["sig"])
+              subprocess.run(
+                  ["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", "release-root@sula-bio.org", "-n", "sula-bio-release@1", "-s", sig_file],
+                  input=digest, check=True,
+              )
+          print(f"Pre-publish verified remote tag_oid={want_oid}, sha={want_sha}, and all 16/16 explicit release assets")
+          PY
+
+      - name: Publish GitHub Release (--verify-tag, explicit asset list)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          META_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           gh release create "$META_TAG" \
+            --verify-tag \
             --title "Sula Bio $META_TAG" \
             --generate-notes \
-            dist/sula-bio-* \
+            dist/sula-bio-darwin-arm64 \
+            dist/sula-bio-darwin-amd64 \
+            dist/sula-bio-linux-amd64 \
+            dist/sula-bio-linux-arm64 \
+            dist/sula-bio-linux-riscv64 \
+            dist/sula-bio-windows-amd64.exe \
+            dist/sula-bio-windows-arm64.exe \
+            dist/sula-bio-freebsd-amd64 \
+            dist/sula-bio-openbsd-amd64 \
+            dist/sula-bio-netbsd-amd64 \
             dist/SHA256SUMS \
             dist/SBOM.txt \
             dist/latest.json \
+            dist/latest.json.sig \
             dist/install.sh \
             dist/install.ps1

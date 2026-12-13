@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -67,20 +68,22 @@ func TestDoctorSessionsQuarantinePermissionsAndStatusMetrics(t *testing.T) {
 	// 2. Permissions hard constraint: even with local_attachment=true, sessions/ MUST stay 0700/0600.
 	sessFullPath := filepath.Join(h.PrivatePath(), ps.RelPath)
 	os.Chmod(filepath.Join(h.PrivatePath(), "sessions"), 0o755)
-	os.Chmod(sessFullPath, 0o644)
-	badPerm := Run(ctx, Options{Path: path, Service: svc})
-	if badPerm.Healthy || check(badPerm, "permissions").Status != "error" {
-		t.Fatalf("world-readable sessions/ must fail doctor even when local_attachment=true: %+v", check(badPerm, "permissions"))
-	}
-	fixedPerm := Run(ctx, Options{Path: path, Service: svc, Fix: true})
-	if !fixedPerm.Healthy || check(fixedPerm, "permissions").Status != "fixed" {
-		t.Fatalf("doctor --fix failed to tighten sessions/: %+v", fixedPerm.Checks)
-	}
-	if info, _ := os.Stat(filepath.Join(h.PrivatePath(), "sessions")); info.Mode().Perm() != 0o700 {
-		t.Fatalf("sessions/ perm = %o want 0700", info.Mode().Perm())
-	}
-	if info, _ := os.Stat(sessFullPath); info.Mode().Perm() != 0o600 {
-		t.Fatalf("session file perm = %o want 0600", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		os.Chmod(sessFullPath, 0o644)
+		badPerm := Run(ctx, Options{Path: path, Service: svc})
+		if badPerm.Healthy || check(badPerm, "permissions").Status != "error" {
+			t.Fatalf("world-readable sessions/ must fail doctor even when local_attachment=true: %+v", check(badPerm, "permissions"))
+		}
+		fixedPerm := Run(ctx, Options{Path: path, Service: svc, Fix: true})
+		if !fixedPerm.Healthy || check(fixedPerm, "permissions").Status != "fixed" {
+			t.Fatalf("doctor --fix failed to tighten sessions/: %+v", fixedPerm.Checks)
+		}
+		if info, _ := os.Stat(filepath.Join(h.PrivatePath(), "sessions")); info.Mode().Perm() != 0o700 {
+			t.Fatalf("sessions/ perm = %o want 0700", info.Mode().Perm())
+		}
+		if info, _ := os.Stat(sessFullPath); info.Mode().Perm() != 0o600 {
+			t.Fatalf("session file perm = %o want 0600", info.Mode().Perm())
+		}
 	}
 
 	// 3. Torn tail corruption -> doctor reports error, doctor --fix quarantines raw bytes at 0600 and truncates cleanly.
@@ -107,7 +110,7 @@ func TestDoctorSessionsQuarantinePermissionsAndStatusMetrics(t *testing.T) {
 	}
 	qBytes, _ := os.ReadFile(matches[0])
 	qStat, _ := os.Stat(matches[0])
-	if string(qBytes) != string(torn) || qStat.Mode().Perm() != 0o600 {
+	if string(qBytes) != string(torn) || (runtime.GOOS != "windows" && qStat.Mode().Perm() != 0o600) {
 		t.Fatalf("quarantine file bytes or perm mismatch: perm=%o", qStat.Mode().Perm())
 	}
 

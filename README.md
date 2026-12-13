@@ -43,7 +43,7 @@ It ships as a single static binary (`CGO_ENABLED=0`, zero external Go dependenci
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.0.1 -X main.releaseSeq=2" \
+  -ldflags="-s -w -X main.version=1.0.2 -X main.releaseSeq=3" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 

@@ -285,9 +285,12 @@ func TestDarwinUniversalFiveVolumes(t *testing.T) {
 					for j := 0; j < 3; j++ {
 						rel := fmt.Sprintf("entries/conc-%d-%d.md", idx, j)
 						op := fmt.Sprintf("conc-%d-%d", idx, j)
-						if err := h.Update(context.Background(), func(tx *Tx) error {
+						opCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+						err := h.Update(opCtx, func(tx *Tx) error {
 							return tx.PublishNew(rel, []byte(fmt.Sprintf("w=%d,%d\n", idx, j)), op)
-						}); err != nil {
+						})
+						cancel()
+						if err != nil {
 							errCh <- err
 							return
 						}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -76,7 +77,7 @@ func TestWriteAtomicAndConcurrentFlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600, got %o", info.Mode().Perm())
 	}
 
@@ -108,6 +109,9 @@ func TestWriteAtomicAndConcurrentFlock(t *testing.T) {
 }
 
 func TestSystemPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shared group mode permissions are not supported on Windows")
+	}
 	root := filepath.Join(t.TempDir(), "sys")
 	perms := PermsForMode(ModeSystem)
 	if err := EnsureDir(root, perms.Dir); err != nil {
@@ -126,6 +130,9 @@ func TestSystemPermissions(t *testing.T) {
 }
 
 func TestSupplementaryGroupPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX supplementary groups are not supported on Windows")
+	}
 	groups, err := os.Getgroups()
 	if err != nil {
 		t.Fatal(err)
@@ -260,6 +267,9 @@ func TestSetgidStrippedIsReported(t *testing.T) {
 // T22: System-mode Home with a real supplementary group under umask 0022 and
 // 0077: root, shard, lock and record carry the target gid and 0775/0660.
 func TestSystemHomeGroupInheritance(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shared group inheritance is not supported on Windows")
+	}
 	groups, _ := os.Getgroups()
 	gid := -1
 	for _, g := range groups {

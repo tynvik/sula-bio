@@ -142,12 +142,13 @@ type sessionNodeSpan struct {
 }
 
 type splatGraph struct {
-	idx            WorldIndex
-	nodes          []splatNodeMeta
-	curatedID      map[string]int32 // "law:..." or "entry:..." -> nodeID
-	sessionSpans   map[string]sessionNodeSpan
-	extraSessionID map[string]int32
-	direct         map[int32][]splatDirectEdge
+	idx                WorldIndex
+	nodes              []splatNodeMeta
+	curatedID          map[string]int32 // "law:..." or "entry:..." -> nodeID
+	sessionSpans       map[string]sessionNodeSpan
+	sessionFirstActive map[string][]int32
+	extraSessionID     map[string]int32
+	direct             map[int32][]splatDirectEdge
 }
 
 type splatSeed struct {
@@ -423,9 +424,18 @@ func buildSplatGraph(
 	laws LawLedger,
 	redactFn func(string) string,
 ) *splatGraph {
-	entryByID := make(map[string]EntryV3, len(entries))
+	multiSeal := multiSealEntryIDs(entries)
+	entryByNodeRef := make(map[string]EntryV3, len(entries))
 	for _, e := range entries {
-		entryByID[e.ID] = e
+		if e.Erased {
+			continue
+		}
+		nref := entryNodeRef(e, multiSeal)
+		entryByNodeRef[nref] = e
+		// Fallback key by bare ID only when unambiguous.
+		if !multiSeal[e.ID] {
+			entryByNodeRef[e.ID] = e
+		}
 	}
 	lawByID := make(map[string]StandingLaw, len(laws.Rules))
 	for _, r := range laws.Rules {
@@ -433,12 +443,14 @@ func buildSplatGraph(
 	}
 
 	g := &splatGraph{
-		idx:          idx,
-		nodes:        make([]splatNodeMeta, len(idx.Nodes)),
-		curatedID:    make(map[string]int32, len(entries)+len(laws.Rules)),
-		sessionSpans: make(map[string]sessionNodeSpan, idx.Stats.IndexedSessions+1),
-		direct:       map[int32][]splatDirectEdge{},
+		idx:                idx,
+		nodes:              make([]splatNodeMeta, len(idx.Nodes)),
+		curatedID:          make(map[string]int32, len(entries)+len(laws.Rules)),
+		sessionSpans:       make(map[string]sessionNodeSpan, idx.Stats.IndexedSessions+1),
+		sessionFirstActive: make(map[string][]int32, idx.Stats.IndexedSessions+1),
+		direct:             map[int32][]splatDirectEdge{},
 	}
+	entryNodesByBareID := make(map[string][]int32, len(entries))
 
 	// Single linear pass over compact interned Nodes — zero per-session heap allocs.
 	for i, n := range idx.Nodes {
@@ -457,7 +469,7 @@ func buildSplatGraph(
 				label:     formatNodeLabel("law", r.ID, ""),
 			}
 		case NodeKindEntry:
-			e, ok := entryByID[n.Ref]
+			e, ok := entryByNodeRef[n.Ref]
 			if !ok {
 				continue
 			}
@@ -470,6 +482,7 @@ func buildSplatGraph(
 				title = redactFn(title)
 			}
 			g.curatedID["entry:"+n.Ref] = nid
+			entryNodesByBareID[e.ID] = append(entryNodesByBareID[e.ID], nid)
 			g.nodes[nid] = splatNodeMeta{
 				kind:        NodeKindEntry,
 				entryKind:   e.Kind,
@@ -484,8 +497,12 @@ func buildSplatGraph(
 				kind:     NodeKindSession,
 				canRelay: true,
 			}
-			// Track contiguous turn spans per session for O(1) lookup & turn±1 traversal.
+			// Track contiguous turn spans per session for O(1) lookup & turn±1 traversal,
+			// plus first 2 active node IDs per SID so whole-SID evidence still links even if turn 1 was erased (S2-3).
 			if sr, ok := ParseSessionRef(n.Ref); ok && sr.StartTurn > 0 {
+				if len(g.sessionFirstActive[sr.SessionID]) < 2 {
+					g.sessionFirstActive[sr.SessionID] = append(g.sessionFirstActive[sr.SessionID], nid)
+				}
 				sp, exists := g.sessionSpans[sr.SessionID]
 				if !exists && sr.StartTurn == 1 {
 					g.sessionSpans[sr.SessionID] = sessionNodeSpan{startID: nid, count: 1}
@@ -503,6 +520,8 @@ func buildSplatGraph(
 	}
 
 	// Wire direct causal edges from laws and entries only (~1,000 items max).
+	// Bare entry:<id> references wire to all variant nodes for <id> (preserving ambiguity, T2),
+	// while each entry's outgoing edges originate strictly from its own ID#Seal node!
 	for _, r := range laws.Rules {
 		lID, ok := g.curatedID["law:"+r.ID]
 		if !ok {
@@ -510,7 +529,7 @@ func buildSplatGraph(
 		}
 		for _, sref := range r.SourceRefs {
 			if eid, ok := strings.CutPrefix(sref, "entry:"); ok {
-				if eID, exists := g.curatedID["entry:"+eid]; exists {
+				for _, eID := range entryNodesByBareID[eid] {
 					g.addDirectEdge(lID, eID, edgeCausalSource, "source_ref")
 					g.addDirectEdge(eID, lID, edgeCausalSource, "source_ref")
 				}
@@ -521,13 +540,16 @@ func buildSplatGraph(
 	}
 
 	for _, e := range entries {
-		eID, ok := g.curatedID["entry:"+e.ID]
+		if e.Erased {
+			continue
+		}
+		eID, ok := g.curatedID["entry:"+entryNodeRef(e, multiSeal)]
 		if !ok {
 			continue
 		}
 		for _, eref := range e.EvidenceRefs {
 			if eid, ok := strings.CutPrefix(eref, "entry:"); ok {
-				if tID, exists := g.curatedID["entry:"+eid]; exists {
+				for _, tID := range entryNodesByBareID[eid] {
 					g.addDirectEdge(eID, tID, edgeCausalEvidence, "evidence")
 					g.addDirectEdge(tID, eID, edgeCausalEvidence, "evidence")
 				}
@@ -536,13 +558,13 @@ func buildSplatGraph(
 			}
 		}
 		for _, p := range e.parents() {
-			if pID, exists := g.curatedID["entry:"+p]; exists {
+			for _, pID := range entryNodesByBareID[p] {
 				g.addDirectEdge(eID, pID, edgeCausalSupersedes, "supersedes")
 				g.addDirectEdge(pID, eID, edgeCausalSupersedes, "superseded_by")
 			}
 		}
 		for _, c := range e.ConflictsWith {
-			if cID, exists := g.curatedID["entry:"+c]; exists {
+			for _, cID := range entryNodesByBareID[c] {
 				g.addDirectEdge(eID, cID, edgeCausalConflict, "conflicts")
 				g.addDirectEdge(cID, eID, edgeCausalConflict, "conflicts")
 			}
@@ -586,6 +608,13 @@ func (g *splatGraph) wireSessionRefEdges(nodeID int32, sr SessionRef, kind splat
 				g.addDirectEdge(nodeID, tID, kind, label)
 				g.addDirectEdge(tID, nodeID, kind, label)
 			}
+		}
+		return
+	}
+	if firstActive := g.sessionFirstActive[sr.SessionID]; len(firstActive) > 0 {
+		for _, tID := range firstActive {
+			g.addDirectEdge(nodeID, tID, kind, label)
+			g.addDirectEdge(tID, nodeID, kind, label)
 		}
 		return
 	}

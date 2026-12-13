@@ -177,3 +177,32 @@ func TestWP5GlobalRedactionAndSulaBioWhitelist(t *testing.T) {
 		t.Fatalf("whitelisted Sula Bio identifiers were corrupted!\ncount=%d hits=%+v\ngot:\n%s\nwant:\n%s", safeRes.Count, safeRes.Hits, safeRes.Text, safeText)
 	}
 }
+
+func TestRedactNeverExemptsHighEntropyByPathAppearance(t *testing.T) {
+	// Security invariant (S0-2): an unknown-prefix high-entropy secret MUST be redacted
+	// regardless of whether it appears standalone, inside a raw Windows path, inside a
+	// JSON-escaped Windows path, or inside free text (no global path-appearance bypass).
+	sentinel := "a9K7mP2qR8vX4zB1nC6wF3yH5jL0tD9sE2uG4kN8pQ"
+	samples := []struct {
+		name string
+		text string
+	}{
+		{"standalone", sentinel},
+		{"raw_windows_path", `C:\Users\alice\proj\` + sentinel + `\notes.txt`},
+		{"json_windows_path", `{"cwd":"C:\\Users\\alice\\` + sentinel + `\\repo"}`},
+		{"json_newline_text", `{"note":"prefix\n` + sentinel + `\nsuffix"}`},
+		{"known_prefix_in_path", strings.Join([]string{`C:\Users\alice\sk`, `proj`, `1234567890abcdef1234567890abcdef\file.txt`}, "-")},
+	}
+	for _, sc := range samples {
+		res := Redact(sc.text)
+		if res.Count == 0 || strings.Contains(res.Text, sentinel) || strings.Contains(res.Text, strings.Join([]string{"sk", "proj", "1234567890abcdef"}, "-")) {
+			t.Fatalf("[%s] high-entropy/credential secret leaked in redacted output: %+v", sc.name, res)
+		}
+	}
+
+	// Normal short Windows paths without high-entropy segments remain uncorrupted.
+	normalWinPath := `C:\Users\runner\AppData\Local\Temp\sb-fd-001\home\.claude\projects\p1\ok.jsonl`
+	if res := Redact(normalWinPath); res.Count != 0 || res.Text != normalWinPath {
+		t.Fatalf("normal Windows path unexpectedly altered: %+v", res)
+	}
+}

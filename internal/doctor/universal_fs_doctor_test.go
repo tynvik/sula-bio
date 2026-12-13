@@ -238,8 +238,13 @@ func TestDoctorUniversalFS_PureReadOnlyContainerZeroProblems(t *testing.T) {
 	})
 
 	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("APPDATA", "")
+	t.Setenv("LOCALAPPDATA", "")
 	t.Setenv("XDG_CACHE_HOME", "")
 	t.Setenv("TMPDIR", roTmp)
+	t.Setenv("TEMP", roTmp)
+	t.Setenv("TMP", roTmp)
 
 	rep := Run(ctx, Options{Path: path, Service: svc})
 	if !rep.Healthy {
@@ -254,6 +259,7 @@ func TestDoctorUniversalFS_PureReadOnlyContainerZeroProblems(t *testing.T) {
 	roFile := filepath.Join(t.TempDir(), "ro-snap.md")
 	_ = os.WriteFile(roFile, []byte("ok\n"), 0o444)
 	_ = os.Chmod(roFile, 0o444)
+	t.Cleanup(func() { _ = os.Chmod(roFile, 0o600) })
 	st, err := os.Lstat(roFile)
 	if err != nil {
 		t.Fatal(err)

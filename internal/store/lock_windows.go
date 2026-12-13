@@ -62,6 +62,17 @@ func isLocalProcessAlive(pid int) bool {
 	return code == winStillActive
 }
 
+// isTransientLockErr identifies transient Windows NTFS sharing/delete-pending
+// contention errors during concurrent lock/lease operations (never read-only errors).
+func isTransientLockErr(err error) bool {
+	if err == nil || isReadOnlyErr(err) {
+		return false
+	}
+	return errors.Is(err, winErrSharingViol) ||
+		errors.Is(err, winErrLockViol) ||
+		errors.Is(err, winErrAccessDenied)
+}
+
 func releaseAdvisoryLock(f *os.File) {
 	if f == nil {
 		return
@@ -82,7 +93,8 @@ func acquireFlockLayer(ctx context.Context, locks *os.Root, caps *FSCaps, permsF
 		f   *os.File
 		err error
 	)
-	for attempt := 0; attempt < 4; attempt++ {
+	openWait := 5 * time.Millisecond
+	for attempt := 0; attempt < 8; attempt++ {
 		f, err = locks.OpenFile(flockFileName, os.O_RDWR|os.O_CREATE|os.O_EXCL, permsFile)
 		if err == nil {
 			break
@@ -95,6 +107,21 @@ func acquireFlockLayer(ctx context.Context, locks *os.Root, caps *FSCaps, permsF
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
+		}
+		if isTransientLockErr(err) && !try && attempt < 7 {
+			jitter := openWait / 2
+			if jitter < time.Millisecond {
+				jitter = time.Millisecond
+			}
+			timer := time.NewTimer(openWait/2 + time.Duration(rand.Int64N(int64(jitter))))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, false, &Error{"E_LOCKED", ctx.Err().Error()}
+			case <-timer.C:
+			}
+			openWait = min(50*time.Millisecond, 2*openWait)
+			continue
 		}
 		break
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -19,8 +20,8 @@ const (
 	worldIndexBinFileName      = "world_index.bin"
 	sessionPostingsBinFileName = "session_postings.bin"
 
-	worldIndexBinMagic      = "SBWI04\x00\x01"
-	sessionPostingsBinMagic = "SBSP02\x00\x01"
+	worldIndexBinMagic      = "SBWI06\x00\x01"
+	sessionPostingsBinMagic = "SBSP03\x00\x01"
 	binChecksumBytes        = sha256.Size
 )
 
@@ -125,6 +126,7 @@ func encodeWorldIndexBin(idx WorldIndex, jsonSize, jsonMtimeNano int64) []byte {
 	w.putString(idx.LawsHead)
 	w.putString(idx.SessionsDigest)
 	w.putString(idx.BuiltAt)
+	w.putString(idx.GovDigest)
 
 	st := idx.Stats
 	for _, v := range []int{
@@ -211,6 +213,9 @@ func decodeWorldIndexBin(data []byte, expectJSONSize, expectJSONMtime int64, che
 		return WorldIndex{}, err
 	}
 	if idx.BuiltAt, err = r.str(); err != nil {
+		return WorldIndex{}, err
+	}
+	if idx.GovDigest, err = r.str(); err != nil {
 		return WorldIndex{}, err
 	}
 
@@ -330,12 +335,7 @@ func decodeWorldIndexBin(data []byte, expectJSONSize, expectJSONMtime int64, che
 	return idx, nil
 }
 
-func decodeWorldIndexBinHeader(data []byte, expectJSONSize, expectJSONMtime int64, checkJSONMeta bool) (WorldIndex, error) {
-	payload, err := verifyAndStripBinChecksum(data)
-	if err != nil {
-		return WorldIndex{}, err
-	}
-	data = payload
+func decodeWorldIndexBinHeaderPrefix(data []byte, expectJSONSize, expectJSONMtime int64, checkJSONMeta bool) (WorldIndex, error) {
 	if len(data) < len(worldIndexBinMagic)+16 || string(data[:len(worldIndexBinMagic)]) != worldIndexBinMagic {
 		return WorldIndex{}, errors.New("bad world_index.bin magic")
 	}
@@ -370,6 +370,9 @@ func decodeWorldIndexBinHeader(data []byte, expectJSONSize, expectJSONMtime int6
 	if idx.BuiltAt, err = r.str(); err != nil {
 		return WorldIndex{}, err
 	}
+	if idx.GovDigest, err = r.str(); err != nil {
+		return WorldIndex{}, err
+	}
 	var sv [14]int
 	for i := range sv {
 		v, err := r.uvarint()
@@ -395,11 +398,42 @@ func readCachedWorldIndexBinHeader(root *os.Root) (WorldIndex, error) {
 		jSize = jInfo.Size()
 		jMtime = jInfo.ModTime().UnixNano()
 	}
-	raw, err := store.ReadRegularBounded(root, worldIndexBinFileName, maxWorldIndexBytes)
+	f, err := root.Open(worldIndexBinFileName)
 	if err != nil {
 		return WorldIndex{}, err
 	}
-	return decodeWorldIndexBinHeader(raw, jSize, jMtime, checkJSON)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() < int64(len(worldIndexBinMagic)+16+binChecksumBytes) || st.Size() > maxWorldIndexBytes {
+		return WorldIndex{}, errors.New("world_index.bin invalid or truncated")
+	}
+	bodyLen := st.Size() - binChecksumBytes
+	hdrLen := min(int64(4096), bodyLen)
+	hdrBuf := make([]byte, hdrLen)
+	if _, err := io.ReadFull(f, hdrBuf); err != nil {
+		return WorldIndex{}, err
+	}
+	idx, err := decodeWorldIndexBinHeaderPrefix(hdrBuf, jSize, jMtime, checkJSON)
+	if err != nil {
+		return WorldIndex{}, err
+	}
+	// I1: Verify full SBWI05 SHA-256 tail checksum without deserializing full graph arrays
+	// so a valid header with a corrupted body/tail can never report stale=false.
+	h := sha256.New()
+	_, _ = h.Write(hdrBuf)
+	if rem := bodyLen - hdrLen; rem > 0 {
+		if _, err := io.CopyN(h, f, rem); err != nil {
+			return WorldIndex{}, errors.New("world_index.bin truncated body")
+		}
+	}
+	var wantSum [binChecksumBytes]byte
+	if _, err := io.ReadFull(f, wantSum[:]); err != nil {
+		return WorldIndex{}, errors.New("world_index.bin truncated checksum")
+	}
+	if !bytes.Equal(h.Sum(nil), wantSum[:]) {
+		return WorldIndex{}, errors.New("world_index.bin checksum mismatch")
+	}
+	return idx, nil
 }
 
 func readCachedWorldIndexBin(root *os.Root) (WorldIndex, error) {
@@ -417,16 +451,17 @@ func readCachedWorldIndexBin(root *os.Root) (WorldIndex, error) {
 	return decodeWorldIndexBin(raw, jSize, jMtime, checkJSON)
 }
 
-func writeCachedWorldIndexBin(h *store.Home, idx WorldIndex) {
+func writeCachedWorldIndexBinWithWriter(cachePath string, idx WorldIndex, writeFn func(string, []byte) error) error {
 	var jSize, jMtime int64
-	if jInfo, err := os.Lstat(filepath.Join(h.CachePath(), worldIndexFileName)); err == nil && jInfo.Mode().IsRegular() {
+	if jInfo, err := os.Lstat(filepath.Join(cachePath, worldIndexFileName)); err == nil && jInfo.Mode().IsRegular() {
 		jSize = jInfo.Size()
 		jMtime = jInfo.ModTime().UnixNano()
 	}
 	bin := encodeWorldIndexBin(idx, jSize, jMtime)
-	if len(bin) <= maxWorldIndexBytes {
-		_ = h.WriteCacheFile(worldIndexBinFileName, bin)
+	if len(bin) > maxWorldIndexBytes {
+		return fail("E_BUDGET", "world_index.bin exceeds 128 MiB limit")
 	}
+	return writeFn(worldIndexBinFileName, bin)
 }
 
 // --- Session Postings direct-lookup binary sidecar (local/session_postings.bin) ---
@@ -484,12 +519,14 @@ func encodeSessionPostingsBin(cat *SessionCatalog) []byte {
 	}
 
 	var w binWriter
-	w.buf = make([]byte, 0, 32+len(cat.EntityID)+len(cat.SessionsDigest)+len(table)+tokPool.Len()+postPool.Len())
+	w.buf = make([]byte, 0, 40+len(cat.EntityID)+len(cat.SessionsDigest)+len(cat.GovDigest)+len(table)+tokPool.Len()+postPool.Len())
 	w.buf = append(w.buf, sessionPostingsBinMagic...)
 	w.putUint32LE(uint32(len(cat.EntityID)))
 	w.buf = append(w.buf, cat.EntityID...)
 	w.putUint32LE(uint32(len(cat.SessionsDigest)))
 	w.buf = append(w.buf, cat.SessionsDigest...)
+	w.putUint32LE(uint32(len(cat.GovDigest)))
+	w.buf = append(w.buf, cat.GovDigest...)
 	w.putUint32LE(uint32(numTok))
 	w.putUint32LE(uint32(tokPool.Len()))
 	w.buf = append(w.buf, table...)
@@ -501,6 +538,7 @@ func encodeSessionPostingsBin(cat *SessionCatalog) []byte {
 type binaryPostingsView struct {
 	entityID       string
 	sessionsDigest string
+	govDigest      string
 	numTokens      int
 	table          []byte
 	tokPool        []byte
@@ -539,6 +577,13 @@ func openBinaryPostingsView(raw []byte) (*binaryPostingsView, error) {
 	dig := string(raw[pos : pos+int(digLen)])
 	pos += int(digLen)
 
+	govLen, err := readU32()
+	if err != nil || uint64(govLen) > uint64(len(raw)-pos) {
+		return nil, errors.New("truncated gov_digest")
+	}
+	govDig := string(raw[pos : pos+int(govLen)])
+	pos += int(govLen)
+
 	numTok, err := readU32()
 	if err != nil {
 		return nil, err
@@ -559,6 +604,7 @@ func openBinaryPostingsView(raw []byte) (*binaryPostingsView, error) {
 	return &binaryPostingsView{
 		entityID:       eid,
 		sessionsDigest: dig,
+		govDigest:      govDig,
 		numTokens:      int(numTok),
 		table:          table,
 		tokPool:        tokPool,
@@ -786,9 +832,12 @@ func (v *binaryPostingsView) candidateSessions(
 	return out, totalMatched
 }
 
-func readCachedSessionPostingsBin(h *store.Home, entityID, sessionsDigest string) (*binaryPostingsView, error) {
+func readCachedSessionPostingsBin(h *store.Home, entityID, sessionsDigest, govDigest string) (*binaryPostingsView, error) {
 	if h.CachePath() == "" {
 		return nil, os.ErrNotExist
+	}
+	if govDigest == "" {
+		return nil, errors.New("session_postings.bin requires non-empty gov_digest")
 	}
 	root, err := store.OpenDirPinned(h.CachePath())
 	if err != nil {
@@ -803,8 +852,8 @@ func readCachedSessionPostingsBin(h *store.Home, entityID, sessionsDigest string
 	if err != nil {
 		return nil, err
 	}
-	if view.entityID != entityID || view.sessionsDigest != sessionsDigest {
-		return nil, errors.New("session_postings.bin digest mismatch")
+	if view.entityID != entityID || view.sessionsDigest != sessionsDigest || view.govDigest != govDigest {
+		return nil, errors.New("session_postings.bin digest/governance mismatch")
 	}
 	return view, nil
 }

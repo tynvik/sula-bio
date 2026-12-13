@@ -79,43 +79,12 @@ type Runner interface {
 
 type SystemRunner struct{}
 
-var systemDirs = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/opt/homebrew/bin", "/usr/local/bin"}
-
-// LookPath checks fixed system directories. Only Run can execute a command.
+// LookPath checks fixed trusted system directories. Only Run can execute a command.
 func LookPath(name string) (string, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
 		return "", errors.New("invalid executable name")
 	}
-	for _, dir := range systemDirs {
-		path := filepath.Join(dir, name)
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil || !protectedExecutable(path, resolved) {
-			continue
-		}
-		return path, nil
-	}
-	return "", fmt.Errorf("%s executable unavailable", name)
-}
-
-func protectedExecutable(path, resolved string) bool {
-	file, err := os.Lstat(resolved)
-	if err != nil || !file.Mode().IsRegular() || file.Mode().Perm()&0111 == 0 || file.Mode().Perm()&0002 != 0 {
-		return false
-	}
-	for _, parent := range []string{filepath.Dir(path), filepath.Dir(resolved)} {
-		for {
-			st, err := os.Stat(parent)
-			if err != nil || !st.IsDir() || st.Mode().Perm()&0002 != 0 {
-				return false
-			}
-			next := filepath.Dir(parent)
-			if next == parent {
-				break
-			}
-			parent = next
-		}
-	}
-	return true
+	return lookPathOS(name)
 }
 
 var toolVersions = map[string]string{"go": "version", "git": "--version", "python3": "--version", "node": "--version", "rustc": "--version", "docker": "--version"}
@@ -180,9 +149,7 @@ func operation(req Request) (string, []string, error) {
 			return "git", append(slices.Clone(gitPrefix), "log", "--all", "-n", "1", "--no-show-signature", "--format=%H", "--", req.Args[0]), nil
 		}
 	case OpVerifyBinary:
-		if len(req.Args) == 1 && validVerifyBinaryPath(req.Args[0]) {
-			return req.Args[0], []string{"version"}, nil
-		}
+		return "", nil, errors.New("OpVerifyBinary disabled: upgrade verifies staged binaries statically without execution")
 	case OpSQLiteAgySummaries:
 		if args, ok := buildSQLiteAgySummariesArgs(req.Args); ok {
 			return "sqlite3", args, nil
@@ -280,7 +247,7 @@ func validVerifyBinaryPath(p string) bool {
 		return false
 	}
 	st, err := os.Lstat(p)
-	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 || st.Mode().Perm()&0002 != 0 {
+	if err != nil || !validVerifyBinaryMode(st) {
 		return false
 	}
 	return true
@@ -478,7 +445,7 @@ func (SystemRunner) Run(ctx context.Context, req Request) (Output, error) {
 		return Output{}, err
 	}
 	if req.WorkDir == "" && (bin != "git" || req.Op == OpToolVersion || req.Op == OpVerifyBinary) {
-		req.WorkDir = "/"
+		req.WorkDir = defaultWorkDir()
 	}
 	if err := validateWorkDir(req.WorkDir); err != nil {
 		return Output{}, err

@@ -170,7 +170,7 @@ func TestSSHSIGAll7NamespacesInteropWithSSHKeygen(t *testing.T) {
 		Args:    []string{keyPath, "wp5-interop@sula-bio.invalid"},
 		Timeout: 10 * time.Second,
 	}); err != nil {
-		t.Fatalf("generate ssh key: %v (%s)", err, out.Stderr)
+		t.Fatalf("generate ssh key: %v (exit=%d stdout=%q stderr=%q)", err, out.ExitCode, string(out.Stdout), out.Stderr)
 	}
 	pubRaw, err := os.ReadFile(keyPath + ".pub")
 	if err != nil {

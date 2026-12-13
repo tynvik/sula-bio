@@ -310,7 +310,54 @@ func TestSpecVectorsPythonVerifierAndRegistries(t *testing.T) {
 		}
 	}
 
-	// 3. Execute independent Python Reader-L1 verifier against all >=320 golden vectors.
+	// 3. Discover all golden vector IDs in Go (asserting >=349 unique IDs and zero duplicates)
+	// and execute independent Python Reader-L1 verifier, asserting 100% pass count == Go count.
+	var vectorFiles []string
+	if wErr := filepath.WalkDir(vectorsDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".json") {
+			vectorFiles = append(vectorFiles, p)
+		}
+		return nil
+	}); wErr != nil || len(vectorFiles) == 0 {
+		t.Fatalf("discover spec/vectors/**/*.json: %v (count=%d)", wErr, len(vectorFiles))
+	}
+	seenIDs := make(map[string]string, 360)
+	for _, vf := range vectorFiles {
+		raw, rErr := os.ReadFile(vf)
+		if rErr != nil {
+			t.Fatalf("read %s: %v", vf, rErr)
+		}
+		var items []struct {
+			ID string `json:"id"`
+		}
+		if jErr := json.Unmarshal(raw, &items); jErr != nil {
+			var wrapped struct {
+				Vectors []struct {
+					ID string `json:"id"`
+				} `json:"vectors"`
+			}
+			if wErr := json.Unmarshal(raw, &wrapped); wErr != nil {
+				t.Fatalf("parse %s: %v", vf, jErr)
+			}
+			items = wrapped.Vectors
+		}
+		for _, v := range items {
+			if strings.TrimSpace(v.ID) == "" {
+				t.Fatalf("empty vector id in %s", vf)
+			}
+			if prev, dup := seenIDs[v.ID]; dup {
+				t.Fatalf("duplicate vector id %q across %s and %s", v.ID, prev, vf)
+			}
+			seenIDs[v.ID] = filepath.Base(vf)
+		}
+	}
+	if len(seenIDs) < 349 {
+		t.Fatalf("expected >= 349 unique golden vectors in spec/vectors, found %d", len(seenIDs))
+	}
+
 	runner := safeexec.SystemRunner{}
 	out, err := runner.Run(context.Background(), safeexec.Request{
 		Op:      safeexec.OpPythonVerifier,
@@ -331,8 +378,8 @@ func TestSpecVectorsPythonVerifierAndRegistries(t *testing.T) {
 		t.Fatalf("sbverify did not pass 100%% of vectors: %q", summary)
 	}
 	total, err := strconv.Atoi(counts[1])
-	if err != nil || total < 320 {
-		t.Fatalf("expected >= 320 vectors, got %d (%q)", total, summary)
+	if err != nil || total < 349 || total != len(seenIDs) {
+		t.Fatalf("expected sbverify total == Go discovered %d (>= 349), got %d (%q)", len(seenIDs), total, summary)
 	}
 
 	// 4. Cross-check Go-minted Standard 1.0 FORMAT + bio.json via sbverify.py --ledger.

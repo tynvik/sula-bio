@@ -216,13 +216,26 @@ func ParseFileURIForOS(rawURI, targetOS string) (string, error) {
 			if !strings.HasPrefix(p, "/") || len(p) < 2 {
 				return "", &Error{Code: "E_INVALID_URI", Message: "UNC file URI requires share path"}
 			}
-			return `\\` + u.Host + strings.ReplaceAll(p, "/", `\`), nil
+			// Reject drive-letter paths attached to a non-localhost authority (e.g. file://remote/C:/...).
+			share, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/")
+			if share == "" || strings.ContainsRune(share, ':') {
+				return "", &Error{Code: "E_INVALID_URI", Message: "invalid UNC share name in file URI"}
+			}
+			unc := `\\` + u.Host + strings.ReplaceAll(p, "/", `\`)
+			if err := ValidateWindowsPathSegments(unc); err != nil {
+				return "", &Error{Code: "E_INVALID_URI", Message: err.Error()}
+			}
+			return unc, nil
 		}
 		// Local Windows file URI must have /<Drive>:/...
 		if len(p) < 4 || p[0] != '/' || !HasWindowsDrivePrefix(p[1:3]) || p[3] != '/' {
 			return "", &Error{Code: "E_INVALID_URI", Message: "Windows local file URI requires /<Drive>:/ prefix"}
 		}
-		return strings.ReplaceAll(p[1:], "/", `\`), nil
+		localWin := strings.ReplaceAll(p[1:], "/", `\`)
+		if err := ValidateWindowsPathSegments(localWin); err != nil {
+			return "", &Error{Code: "E_INVALID_URI", Message: err.Error()}
+		}
+		return localWin, nil
 	}
 
 	// POSIX target.
@@ -334,4 +347,97 @@ func (c FSCaps) PermWarning(mode string) string {
 		return WarnFSNoPOSIXPerms
 	}
 	return ""
+}
+
+// IsWindowsAbsolutePath reports whether p is a true Windows absolute path
+// (`C:\...`, `C:/...`, or valid UNC `\\host\share\...`), explicitly rejecting
+// drive-relative paths (`C:foo`), Win32 device namespaces (`\\?\`, `\\.\`),
+// and control/NUL characters.
+func IsWindowsAbsolutePath(p string) bool {
+	if p == "" || containsControlOrNul(p) {
+		return false
+	}
+	// Reject Win32 device namespaces (\\?\, \\.\, //?/, //./).
+	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\\.\`) ||
+		strings.HasPrefix(p, `//?/`) || strings.HasPrefix(p, `//./`) {
+		return false
+	}
+	// Drive-rooted absolute path: requires separator immediately after `X:`.
+	if len(p) >= 3 && HasWindowsDrivePrefix(p[:2]) && (p[2] == '\\' || p[2] == '/') {
+		return true
+	}
+	// Valid UNC path: \\host\share or //host/share.
+	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`) {
+		rest := strings.ReplaceAll(p[2:], `\`, `/`)
+		parts := strings.Split(rest, "/")
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			return false
+		}
+		if !isValidWindowsUNCHost(parts[0]) || strings.ContainsRune(parts[1], ':') {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// ValidateWindowsPathSegments validates every path segment after the Windows
+// drive root or UNC share, rejecting ADS colons, reserved DOS device names,
+// trailing dots/spaces, control/NUL bytes, and `..` traversal.
+func ValidateWindowsPathSegments(p string) error {
+	if p == "" || containsControlOrNul(p) {
+		return &Error{Code: "E_FS_UNSAFE", Message: "empty or control-byte Windows path"}
+	}
+	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\\.\`) ||
+		strings.HasPrefix(p, `//?/`) || strings.HasPrefix(p, `//./`) {
+		return &Error{Code: "E_FS_UNSAFE", Message: "Windows device namespace path rejected"}
+	}
+	rest := ""
+	switch {
+	case len(p) >= 3 && HasWindowsDrivePrefix(p[:2]) && (p[2] == '\\' || p[2] == '/'):
+		rest = p[3:]
+	case strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`):
+		norm := strings.ReplaceAll(p[2:], `\`, `/`)
+		parts := strings.SplitN(norm, "/", 3)
+		if len(parts) < 2 || !isValidWindowsUNCHost(parts[0]) || parts[1] == "" || strings.ContainsRune(parts[1], ':') {
+			return &Error{Code: "E_FS_UNSAFE", Message: "invalid UNC share in Windows path"}
+		}
+		if len(parts) == 3 {
+			rest = parts[2]
+		}
+	default:
+		return &Error{Code: "E_FS_UNSAFE", Message: "Windows path must be drive-rooted or UNC absolute"}
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(rest, `\`, `/`), "/") {
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." {
+			return &Error{Code: "E_FS_UNSAFE", Message: "relative traversal segment rejected in Windows path"}
+		}
+		if strings.ContainsRune(seg, ':') {
+			return &Error{Code: "E_FS_UNSAFE", Message: "alternate data stream or colon rejected in Windows path segment"}
+		}
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return &Error{Code: "E_FS_UNSAFE", Message: "trailing dot or space rejected in Windows path segment"}
+		}
+		if isWindowsReservedDeviceName(seg) {
+			return &Error{Code: "E_FS_UNSAFE", Message: "reserved Windows device name rejected in path segment"}
+		}
+	}
+	return nil
+}
+
+func isWindowsReservedDeviceName(seg string) bool {
+	base := seg
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
 }

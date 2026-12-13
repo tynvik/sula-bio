@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -188,6 +189,9 @@ func buildScale(cfg ConfigV3, root string, count int) error {
 		}
 	}
 	workers := 16
+	if runtime.GOOS == "windows" {
+		workers = min(max(runtime.NumCPU(), 2), 4)
+	}
 	errs := make(chan error, workers)
 	for w := 0; w < workers; w++ {
 		go func(w int) {

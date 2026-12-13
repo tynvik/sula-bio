@@ -508,6 +508,12 @@ func spotlightTraceResult(nonce, entityID, roleKind string, cfg bio.ConfigV3, en
 	for i := range res.DerivedEntries {
 		wrapSummary(&res.DerivedEntries[i])
 	}
+	for i := range res.SourceEntries {
+		wrapSummary(&res.SourceEntries[i])
+	}
+	for i := range res.MentionedBy {
+		wrapSummary(&res.MentionedBy[i])
+	}
 	for i := range res.RelatedEntries {
 		wrapSummary(&res.RelatedEntries[i])
 	}
@@ -555,14 +561,40 @@ func spotlightTraceResult(nonce, entityID, roleKind string, cfg bio.ConfigV3, en
 	if res.Session != nil && res.Session.Title != "" {
 		res.Session.Title = WrapSpotlighting(nonce, sessProv, entityID, res.Session.Title)
 	}
-	for i := range res.SessionEvidence {
-		if res.SessionEvidence[i].Title != "" {
-			res.SessionEvidence[i].Title = WrapSpotlighting(nonce, sessProv, entityID, res.SessionEvidence[i].Title)
+	wrapSessEv := func(ev *bio.TraceSessionEvidence) {
+		if ev.Title != "" {
+			ev.Title = WrapSpotlighting(nonce, sessProv, entityID, ev.Title)
 		}
-		for j := range res.SessionEvidence[i].Turns {
-			if res.SessionEvidence[i].Turns[j].Content != "" {
-				res.SessionEvidence[i].Turns[j].Content = WrapSpotlighting(nonce, sessProv, entityID, res.SessionEvidence[i].Turns[j].Content)
+		if len(ev.Turns) > 0 {
+			// Clone turns slice before wrapping so aliased slices are never double-wrapped (SPEC-1.0 §9.4).
+			cloned := slices.Clone(ev.Turns)
+			for j := range cloned {
+				if cloned[j].Content != "" {
+					cloned[j].Content = WrapSpotlighting(nonce, sessProv, entityID, cloned[j].Content)
+				}
 			}
+			ev.Turns = cloned
+		}
+	}
+	wrappedByRef := make(map[string]bio.TraceSessionEvidence, len(res.SessionEvidence))
+	for i := range res.SessionEvidence {
+		wrapSessEv(&res.SessionEvidence[i])
+		if res.SessionEvidence[i].Ref != "" {
+			wrappedByRef[res.SessionEvidence[i].Ref] = res.SessionEvidence[i]
+		}
+	}
+	for i := range res.DirectSessionEvidence {
+		if w, ok := wrappedByRef[res.DirectSessionEvidence[i].Ref]; ok {
+			res.DirectSessionEvidence[i] = w
+		} else {
+			wrapSessEv(&res.DirectSessionEvidence[i])
+		}
+	}
+	for i := range res.ViaEntrySessionEvidence {
+		if w, ok := wrappedByRef[res.ViaEntrySessionEvidence[i].Ref]; ok {
+			res.ViaEntrySessionEvidence[i] = w
+		} else {
+			wrapSessEv(&res.ViaEntrySessionEvidence[i])
 		}
 	}
 	for i := range res.SessionTurns {

@@ -2,6 +2,13 @@
 
 All notable changes to **Sula Bio** (`sula-bio`) are documented in this file.
 
+## [v1.0.2] (Standard Edition 1.0) — 2026-12-13
+
+- **Memory recall & association accuracy (`internal/bio/query_plan.go`, `intent_rank.go`, `associate.go`, `search.go`)**: Shared bilingual intent query planning with exact literal/version boundary protection, structured current-state & version-transition scoring, cross-lingual session pre-selection, dual-frozen `asOf` pagination cursors, and shared 512 unique-SID open budget + trust cache across all `Associate` branches.
+- **Index freshness, lock fencing & erasure isolation (`internal/bio/index_refresh.go`, `erasure.go`, `session_index.go`, `internal/store/journal.go`, `private_root.go`)**: Zero-plaintext `SBID02` delta segments with bounded auto-compaction at 64 segments / 4 MiB, strict `GovDigest` cache binding, fail-closed `purge_in_progress.json` dual-plane recovery with exact target-set equality, semantic `JournalRecord` scrub/verification, pinned `LoadEntityConfig` + single-handle `placement.json` + strict Git `commondir` host inbox discovery, and lock-atomic write preconditions (`--expect-ledger-head`, `--expect-gov-digest`, `--require-active-entries`, `--require-active-sources`).
+- **Windows native reliability, Go `1.27.5` & CI/release hardening (`internal/store/`, `internal/safeexec/`, `.github/workflows/`)**: Native Windows NTFS read-write capability detection, 8.3 short-path & handle-based volume identity verification (`sameDeviceRoot`), Win32 `GetSystemWindowsDirectoryW` + DACL-checked `safeexec` trust boundary, Go `1.27.5` (`govulncheck` 0 vulnerabilities), complete `bio_trace` MCP Spotlighting, and fail-closed `workflow_call` CI + monotonic `release_seq` release pipeline.
+- **`harness`**: Sync Antigravity `plugin.json` manifest version to `1.0.2`.
+
 ## [v1.0.1] (Standard Edition 1.0) — 2026-12-11
 
 - **`trace`**: Bidirectional `law:<id>` / `L-<id>` provenance tracing (causal `laws/events/` DAG history, related entries/laws, session evidence, and controller-aware MCP Spotlighting) plus `entry:<id>` target prefix support matching `associate` refs.

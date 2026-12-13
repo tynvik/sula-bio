@@ -44,7 +44,7 @@ func TestCLIV06UpgradeManifestAndInstallScriptE2E(t *testing.T) {
 		t.Fatalf("release-keygen failed: code=%d out=%q err=%q", code, kgOut, kgErr)
 	}
 	st, err := os.Stat(privPath)
-	if err != nil || st.Mode().Perm() != 0o600 {
+	if err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
 		t.Fatalf("private key mode = %o, want 0600 (err=%v)", st.Mode().Perm(), err)
 	}
 	var kg struct {
@@ -72,7 +72,7 @@ func TestCLIV06UpgradeManifestAndInstallScriptE2E(t *testing.T) {
 		hostBinName += ".exe"
 	}
 	hostBinPath := filepath.Join(latestDir, hostBinName)
-	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
+	goBin := goBinaryPath()
 	buildEnv := append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=")
 	if msg, err := startProcess(t, ".", buildEnv, nil, goBin, "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -X main.version=0.6.0 -X main.releaseSeq=2", "-o", hostBinPath, "."); err != nil {
 		t.Fatalf("build host sula-bio binary: %v\n%s", err, msg)

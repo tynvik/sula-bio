@@ -140,12 +140,12 @@ func TestHP3NonTTYProvenanceChannelStamping(t *testing.T) {
 	var signedFP string
 	if _, err := safeexec.LookPath("ssh-keygen"); err == nil {
 		keyPath := filepath.Join(base, "human_ed25519")
-		if _, err := (safeexec.SystemRunner{}).Run(context.Background(), safeexec.Request{
+		if out, err := (safeexec.SystemRunner{}).Run(context.Background(), safeexec.Request{
 			Op:      safeexec.OpSSHKeygenGenKey,
 			Args:    []string{keyPath, "human-test@sula-bio.invalid"},
 			Timeout: 10 * time.Second,
 		}); err != nil {
-			t.Fatalf("ssh-keygen generate: %v", err)
+			t.Fatalf("ssh-keygen generate: %v (exit=%d stdout=%q stderr=%q)", err, out.ExitCode, string(out.Stdout), out.Stderr)
 		}
 		rawPub, err := os.ReadFile(keyPath + ".pub")
 		if err != nil {

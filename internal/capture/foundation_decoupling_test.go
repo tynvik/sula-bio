@@ -2,6 +2,7 @@ package capture
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,7 +27,13 @@ import (
 //     JSON pointer + JSON-string tool arg descent + embedded file:// URI attribution),
 //  4. Host-approved override/disable of stale built-in descriptors clearing capture_health.
 func TestFoundationDecouplingShardedDriftZeroCodeChange(t *testing.T) {
-	base := t.TempDir()
+	// Use a short isolated temp root so the test fixture path itself never collides
+	// with high-entropy secret detection on Windows backslash-delimited paths (S0-2).
+	base, err := os.MkdirTemp("", "sb-fd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
 	fakeHome := filepath.Join(base, "home")
 	cfgDir := filepath.Join(base, "config")
 	dataDir := filepath.Join(base, "data")
@@ -452,5 +459,93 @@ func TestFoundationDecouplingShardedDriftZeroCodeChange(t *testing.T) {
 	healthAfterRedirect := EvaluateCaptureHealth(cfgDir, dataDir, fakeHome, now)
 	if !healthAfterRedirect.Healthy {
 		t.Fatalf("expected healthy capture_health after redirecting agy-jsonl away from stale dir, got %+v", healthAfterRedirect)
+	}
+}
+
+// TestCaptureNoHighEntropySecretLeakInSpoolCursorOrSession verifies S0-2 end-to-end:
+// an unknown-prefix high-entropy sentinel embedded in standalone text, raw/JSON Windows
+// paths, tool args, or transcript filenames is 100% absent from spool, cursors, and
+// persisted session files while legitimate project attribution succeeds.
+func TestCaptureNoHighEntropySecretLeakInSpoolCursorOrSession(t *testing.T) {
+	base, err := os.MkdirTemp("", "sb-s02-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+
+	fakeHome := filepath.Join(base, "home")
+	cfgDir := filepath.Join(base, "cfg")
+	dataDir := filepath.Join(base, "data")
+	projDir := filepath.Join(base, "proj-alpha")
+	for _, d := range []string{fakeHome, cfgDir, dataDir, projDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := &bio.Service{}
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+
+	ledger := filepath.Join(projDir, ".sula-bio")
+	if _, err := svc.InitializeV3(ctx, ledger, bio.ConfigV3{
+		DisplayName: "proj-alpha",
+		EntityKind:  "project",
+		AttachedTo:  bio.Attachment{Type: "directory", Path: ".."},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	sentinel := "a9K7mP2qR8vX4zB1nC6wF3yH5jL0tD9sE2uG4kN8pQ"
+	claudeDir := filepath.Join(fakeHome, ".claude", "projects", "p-"+sentinel)
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(claudeDir, "s1.jsonl")
+	line := map[string]any{
+		"type":      "user",
+		"sessionId": "conv-s02-test",
+		"cwd":       projDir,
+		"timestamp": now.Format(time.RFC3339),
+		"message": map[string]any{
+			"role":    "user",
+			"content": `Check C:\Users\alice\` + sentinel + `\secret.txt and raw ` + sentinel,
+		},
+	}
+	rawLine, _ := json.Marshal(line)
+	if err := os.WriteFile(transcript, append(rawLine, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Harvest(ctx, svc, HarvestOptions{
+		UserHome:      fakeHome,
+		HostConfigDir: cfgDir,
+		HostDataDir:   dataDir,
+		Source:        "claude-jsonl",
+		ExtraLedgers:  []string{ledger},
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Harvest failed: %v", err)
+	}
+	if rep.TurnsAppended != 1 {
+		t.Fatalf("legitimate project attribution failed: expected 1 turn appended, got %+v", rep)
+	}
+
+	// Scan EVERY persisted file under dataDir (spool + cursors + health) and ledger (sessions + local)
+	// and assert the raw high-entropy sentinel NEVER appears anywhere on disk!
+	for _, root := range []string{dataDir, ledger} {
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			b, rErr := os.ReadFile(p)
+			if rErr != nil {
+				return nil
+			}
+			if strings.Contains(string(b), sentinel) {
+				t.Fatalf("S0-2 LEAK: raw high-entropy sentinel persisted in %s", p)
+			}
+			return nil
+		})
 	}
 }

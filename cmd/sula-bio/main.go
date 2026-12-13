@@ -917,7 +917,7 @@ type recordFlags struct {
 	fs                                                       *flag.FlagSet
 	kind, topic, title, text, textFile, tags, actor          *string
 	concepts                                                 *repeatFlag
-	key, evidence, subjectKey, eventTime, precision          *string
+	key, expectLedgerHead, expectGovDigest, requireActiveEntries, evidence, subjectKey, eventTime, precision *string
 	eventEnd, basis, relayed, conflicts, source, super       *string
 	temporalLaw, reviewAt, role, model, harness, machine     *string
 	voice, scope                                             *string
@@ -936,6 +936,9 @@ func (c *cli) recordFlags(name string) recordFlags {
 		textFile: fs.String("text-file", "", "body file or - for stdin"), tags: fs.String("tags", "", "comma separated"),
 		concepts: &concepts,
 		actor: fs.String("actor", "", "actor"), key: fs.String("idempotency-key", "", "client idempotency key"),
+		expectLedgerHead: fs.String("expect-ledger-head", "", "optional atomic CAS precondition on current ledger_head for first write"),
+		expectGovDigest: fs.String("expect-gov-digest", "", "optional atomic precondition on current governance/erasure digest"),
+		requireActiveEntries: fs.String("require-active-entries", "", "comma-separated entry IDs (optional id@sha256:seal) required active and unique in lock"),
 		evidence: fs.String("evidence", "", "comma separated evidence refs"), subjectKey: fs.String("subject-key", "", "subject key"),
 		eventTime: fs.String("event-time", "", "RFC 3339 event time"), precision: fs.String("precision", "", "event time precision"),
 		eventEnd: fs.String("event-end", "", "range end"), basis: fs.String("event-basis", "", "event time basis"),
@@ -987,7 +990,7 @@ func (r recordFlags) input(c *cli, dash bool) (bio.RecordInput, error) {
 		sigVal = strings.TrimSpace(*r.sig)
 	}
 	in := bio.RecordInput{Kind: *r.kind, Topic: *r.topic, Title: *r.title, Body: body, Tags: splitList(*r.tags), Concepts: conceptList, Actor: *r.actor,
-		IdempotencyKey: *r.key, EvidenceRefs: splitList(*r.evidence), SubjectKey: *r.subjectKey, RelayedBy: *r.relayed,
+		IdempotencyKey: *r.key, ExpectLedgerHead: strings.TrimSpace(*r.expectLedgerHead), ExpectGovDigest: strings.TrimSpace(*r.expectGovDigest), RequireActiveEntries: splitList(*r.requireActiveEntries), EvidenceRefs: splitList(*r.evidence), SubjectKey: *r.subjectKey, RelayedBy: *r.relayed,
 		ConflictsWith: splitList(*r.conflicts), TemporalLaw: *r.temporalLaw, ReviewAt: *r.reviewAt,
 		ActorRole: *r.role, Model: *r.model, Harness: *r.harness, Machine: machine, Voice: *r.voice, Scope: *r.scope,
 		Signer: signerVal, SignerPubKey: pubKeyText, Sig: sigVal,
@@ -1036,7 +1039,12 @@ func (c *cli) recordWithSignKey(in bio.RecordInput, signKeyPath string) (any, er
 	if receipt.Replayed {
 		state = "replayed"
 	}
-	return humanText{fmt.Sprintf("%s %s (redactions: %d)\n", state, receipt.ID, receipt.RedactionCount), receipt}, nil
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "%s %s (redactions: %d)\n", state, receipt.ID, receipt.RedactionCount)
+	for _, g := range receipt.Guidance {
+		fmt.Fprintf(&msg, "hint: %s\n", g)
+	}
+	return humanText{msg.String(), receipt}, nil
 }
 
 func (c *cli) recordSignedWithSSHKey(ctx context.Context, h *store.Home, cfg bio.ConfigV3, in bio.RecordInput, keyPath string) (any, error) {
@@ -1072,7 +1080,12 @@ func (c *cli) recordSignedWithSSHKey(ctx context.Context, h *store.Home, cfg bio
 	if receipt.Replayed {
 		state = "replayed"
 	}
-	return humanText{fmt.Sprintf("%s %s (redactions: %d, signed: %s)\n", state, receipt.ID, receipt.RedactionCount, fp), receipt}, nil
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "%s %s (redactions: %d, signed: %s)\n", state, receipt.ID, receipt.RedactionCount, fp)
+	for _, g := range receipt.Guidance {
+		fmt.Fprintf(&msg, "hint: %s\n", g)
+	}
+	return humanText{msg.String(), receipt}, nil
 }
 
 func (c *cli) cmdTell(args []string) (any, error) {
@@ -1567,6 +1580,9 @@ Subcommands:
 		fs := c.flags("laws " + action)
 		expectRev := fs.String("expect-rev", "", "per-law CAS token (lr4:...)")
 		expectHead := fs.String("expect-head", "", "deprecated alias for --expect-rev")
+		expectGovDigest := fs.String("expect-gov-digest", "", "optional atomic precondition on current governance/erasure digest")
+		requireActiveSources := fs.Bool("require-active-sources", false, "atomically verify all entry:<id> source refs are active, non-erased, non-contested, and unique in lock")
+		requireActiveEntries := fs.String("require-active-entries", "", "comma-separated entry IDs (optional id@sha256:seal) required active and unique in lock")
 		op := fs.String("op-id", "", "optional operation ID")
 		scope := fs.String("scope", "", "scope (default core)")
 		lawID := fs.String("law-id", "", "law ID (L-...)")
@@ -1605,10 +1621,13 @@ Subcommands:
 		ctx, cancel := c.timeoutCtx()
 		defer cancel()
 		receipt, err := c.svc.ApplyLaw(ctx, h, b.EntityID, bio.LawOp{
-			Action:     action,
-			ExpectRev:  *expectRev,
-			ExpectHead: *expectHead,
-			OpID:       *op,
+			Action:               action,
+			ExpectRev:            *expectRev,
+			ExpectHead:           *expectHead,
+			ExpectGovDigest:      strings.TrimSpace(*expectGovDigest),
+			RequireActiveSources: *requireActiveSources,
+			RequireActiveEntries: splitList(*requireActiveEntries),
+			OpID:                 *op,
 			Scope:      *scope,
 			LawID:      *lawID,
 			Outcome:    *outcome,
@@ -2009,13 +2028,15 @@ func (c *cli) cmdStatus(args []string) (any, error) {
 		fmt.Fprintf(&b, "  %-15s %-6s %s\n", ch.Name, ch.Status, ch.Summary)
 	}
 	m := st.Maintenance
-	fmt.Fprintf(&b, "maintenance: %d entries (%d grounded), %d sessions (%d turns), %d pending proposals, %d unsorted, %d uncatalogued topics, unspecified %.0f%%\n",
-		m.EntryCount, m.GroundedEntriesCount, m.SessionCount, m.SessionTurnCount, m.PendingProposals, m.UnsortedEntries, len(m.UncataloguedTopics), 100*m.UnspecifiedRatio)
+	fmt.Fprintf(&b, "maintenance: %d entries (%d grounded), %d sessions (%d turns), %d pending proposals, %d unsorted (%d active), %d uncatalogued topics, unspecified %.0f%%\n",
+		m.EntryCount, m.GroundedEntriesCount, m.SessionCount, m.SessionTurnCount, m.PendingProposals, m.UnsortedEntries, m.ActiveUnsortedEntries, len(m.UncataloguedTopics), 100*m.UnspecifiedRatio)
 	if m.Index != nil {
 		if m.Index.Present {
 			state := "fresh"
 			if m.Index.Stale {
 				state = "stale"
+			} else if m.Index.DeltaSegments > 0 {
+				state = fmt.Sprintf("fresh+%d delta", m.Index.DeltaSegments)
 			}
 			fmt.Fprintf(&b, "index: %s (%s, %d anchors: paths=%d errors=%d symbols=%d)\n",
 				m.Index.IndexVersion, state, m.Index.Stats.TotalAnchors, m.Index.Stats.PathAnchors, m.Index.Stats.ErrorAnchors, m.Index.Stats.SymbolAnchors)

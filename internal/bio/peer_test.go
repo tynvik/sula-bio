@@ -1,6 +1,7 @@
 package bio
 
 import (
+	"path/filepath"
 	"testing"
 )
 
@@ -22,7 +23,7 @@ func TestPeerValidationAndEffectiveAccess(t *testing.T) {
 	valid := Peer{
 		Alias:          "legal",
 		EntityID:       otherID,
-		Path:           "/tmp/legal/.sula-bio",
+		Path:           filepath.Join(t.TempDir(), "legal", ".sula-bio"),
 		OutboundAccess: PeerAccessReadOnly,
 		InboundGrant:   PeerAccessReadOnly,
 		UpdatedAt:      now,

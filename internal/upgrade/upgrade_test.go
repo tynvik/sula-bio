@@ -341,6 +341,18 @@ func TestWP5UpgradeSignedZeroExecutionAndNegativeSecuritySuite(t *testing.T) {
 		t.Fatalf("(g) target binary was not atomically replaced")
 	}
 	entries, _ := os.ReadDir(targetDir)
+	if runtime.GOOS == "windows" {
+		// SPEC-1.0 §9.5: Windows leaves <exe>.old until next launch calls CleanupOldBinary.
+		if len(entries) != 2 {
+			t.Fatalf("(g) expected target + .old on Windows, got: %v", entries)
+		}
+		oldBytes, err := os.ReadFile(targetPath + ".old")
+		if err != nil || !bytes.Equal(oldBytes, []byte("old-binary-bytes")) {
+			t.Fatalf("(g) expected .old backup with original binary, got err=%v bytes=%q", err, string(oldBytes))
+		}
+		CleanupOldBinary(targetPath)
+		entries, _ = os.ReadDir(targetDir)
+	}
 	if len(entries) != 1 || entries[0].Name() != "sula-bio" {
 		t.Fatalf("(g) unexpected leftover temp files: %v", entries)
 	}

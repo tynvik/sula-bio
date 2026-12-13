@@ -214,14 +214,22 @@ func TestPersistentQuotaAcrossProcesses(t *testing.T) {
 		procs = append(procs, p)
 	}
 	total, rejected := 0, 0
+	var firstFail string
 	for i, p := range procs {
-		if st, err := p.Wait(); err != nil || !st.Success() {
-			t.Fatalf("worker %d %v %v", i, st, err)
+		st, err := p.Wait()
+		if err != nil || !st.Success() {
+			if firstFail == "" {
+				firstFail = fmt.Sprintf("worker %d %v %v", i, st, err)
+			}
+			continue
 		}
 		raw, _ := os.ReadFile(filepath.Join(filepath.Dir(h.Path()), fmt.Sprintf("quota-%d", i)))
 		var ok, q int
 		fmt.Sscanf(string(raw), "%d %d", &ok, &q)
 		total, rejected = total+ok, rejected+q
+	}
+	if firstFail != "" {
+		t.Fatal(firstFail)
 	}
 	if total != 30 || rejected != 5 {
 		t.Fatalf("accepted %d rejected %d", total, rejected)

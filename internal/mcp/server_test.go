@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -108,20 +109,68 @@ func code(t *testing.T, m map[string]any) string {
 
 func tree(t *testing.T, root string) string {
 	t.Helper()
-	h := sha256.New()
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		return "<absent>\n"
+	}
+	var b strings.Builder
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		// Use authoritative os.Lstat rather than cached WalkDir d.Info() (WIN32_FIND_DATA)
+		// so Windows NTFS lazily-flushed directory index timestamps never cause false diffs.
+		info, err := os.Lstat(p)
 		if err != nil {
 			return err
 		}
-		info, _ := d.Info()
-		fmt.Fprintf(h, "%s %v %d %d\n", p, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		var contentHex string
 		if info.Mode().IsRegular() {
-			raw, _ := os.ReadFile(p)
-			h.Write(raw)
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			sum := sha256.Sum256(raw)
+			contentHex = hex.EncodeToString(sum[:])
 		}
+		fmt.Fprintf(&b, "%s\t%v\t%d\t%d\t%s\n", rel, info.Mode(), info.Size(), info.ModTime().UnixNano(), contentHex)
 		return nil
 	})
-	return hex.EncodeToString(h.Sum(nil))
+	if err != nil {
+		t.Fatalf("tree(%s): %v", root, err)
+	}
+	return b.String()
+}
+
+func diffTree(before, after string) string {
+	parse := func(s string) map[string]string {
+		m := map[string]string{}
+		for _, line := range strings.Split(strings.TrimSpace(s), "\n") {
+			if line == "" {
+				continue
+			}
+			k, _, _ := strings.Cut(line, "\t")
+			m[k] = line
+		}
+		return m
+	}
+	bm, am := parse(before), parse(after)
+	var diffs []string
+	for k, bv := range bm {
+		av, ok := am[k]
+		if !ok {
+			diffs = append(diffs, "removed: "+bv)
+		} else if av != bv {
+			diffs = append(diffs, "changed:\n  before: "+bv+"\n  after:  "+av)
+		}
+	}
+	for k, av := range am {
+		if _, ok := bm[k]; !ok {
+			diffs = append(diffs, "added: "+av)
+		}
+	}
+	return strings.Join(diffs, "\n")
 }
 
 func TestFullProfileRoutingAndHostVisibility(t *testing.T) {
@@ -239,8 +288,8 @@ func TestReadonlyAndGuardAreInert(t *testing.T) {
 	if code(t, res[7]) != "E_GUARD_FORBIDDEN" || code(t, res[8]) != "E_GUARD_SCHEMA" {
 		t.Fatalf("guard argument policing %s %s", code(t, res[7]), code(t, res[8]))
 	}
-	if tree(t, e.base) != before {
-		t.Fatal("readonly or guard read requests changed bytes on disk")
+	if after := tree(t, e.base); after != before {
+		t.Fatalf("readonly or guard read requests changed bytes on disk:\n%s", diffTree(before, after))
 	}
 	var big bytes.Buffer
 	big.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"guard_brief","arguments":{"entity":"@here","pad":"` + strings.Repeat("x", 5000) + `"}}}` + "\n")
@@ -248,8 +297,8 @@ func TestReadonlyAndGuardAreInert(t *testing.T) {
 	if err := g.Serve(context.Background(), &big, &out); err == nil {
 		t.Fatal("guard accepted a frame over 4096 bytes")
 	}
-	if tree(t, e.base) != before {
-		t.Fatal("oversized frame changed bytes")
+	if after := tree(t, e.base); after != before {
+		t.Fatalf("oversized frame changed bytes:\n%s", diffTree(before, after))
 	}
 }
 
@@ -467,8 +516,8 @@ func TestMCPSessionsTraceAndThreeProfileIsolation(t *testing.T) {
 	if roRes[4]["error"] != nil {
 		t.Fatalf("readonly sessions resource failed: %v", roRes[4])
 	}
-	if tree(t, e.base) != snapBefore {
-		t.Fatal("readonly session/trace operations mutated disk")
+	if after := tree(t, e.base); after != snapBefore {
+		t.Fatalf("readonly session/trace operations mutated disk:\n%s", diffTree(snapBefore, after))
 	}
 
 	// 3. Guard profile: strictly rejects bio_session_append, bio_session_show, bio_session_search, bio_trace, and sessions resource with E_GUARD_FORBIDDEN; zero disk mutations.
@@ -492,8 +541,8 @@ func TestMCPSessionsTraceAndThreeProfileIsolation(t *testing.T) {
 	if gRes[5]["error"] == nil {
 		t.Fatal("guard allowed bio://entity/@here/sessions resource")
 	}
-	if tree(t, e.base) != snapBefore {
-		t.Fatal("guard session/trace rejections mutated disk")
+	if after := tree(t, e.base); after != snapBefore {
+		t.Fatalf("guard session/trace rejections mutated disk:\n%s", diffTree(snapBefore, after))
 	}
 }
 
@@ -585,8 +634,8 @@ func TestMCPV05WorldAssociateAutoHarvestAndReadonlyZeroWrite(t *testing.T) {
 	if roRes[2]["error"] != nil {
 		t.Fatalf("readonly world resource failed: %v", roRes[2])
 	}
-	if tree(t, e.base) != snapBefore {
-		t.Fatal("readonly bio_world / bio_associate / world resource mutated bytes on disk")
+	if after := tree(t, e.base); after != snapBefore {
+		t.Fatalf("readonly bio_world / bio_associate / world resource mutated bytes on disk:\n%s", diffTree(snapBefore, after))
 	}
 
 	// Guard profile strictly rejects bio_world, bio_associate, and world resource with zero writes!
@@ -603,8 +652,8 @@ func TestMCPV05WorldAssociateAutoHarvestAndReadonlyZeroWrite(t *testing.T) {
 	if code(t, gRes[1]) != "E_GUARD_FORBIDDEN" || code(t, gRes[2]) != "E_GUARD_FORBIDDEN" || gRes[3]["error"] == nil {
 		t.Fatalf("guard escaped boundary: %v", gRes)
 	}
-	if tree(t, e.base) != snapBefore {
-		t.Fatal("guard rejections mutated disk")
+	if after := tree(t, e.base); after != snapBefore {
+		t.Fatalf("guard rejections mutated disk:\n%s", diffTree(snapBefore, after))
 	}
 }
 

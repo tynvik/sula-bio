@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -49,6 +49,7 @@ type SessionCatalogEntry struct {
 	Harness     string   `json:"hr,omitempty"`
 	Machine     string   `json:"mc,omitempty"`
 	Models      []string `json:"md,omitempty"`
+	ErasedSeqs  []int    `json:"es,omitempty"`
 	TurnAnchors []int32  `json:"ta,omitempty"`
 }
 
@@ -58,6 +59,7 @@ type SessionCatalogEntry struct {
 type SessionCatalog struct {
 	CatalogVersion string                `json:"catalog_version"`
 	EntityID       string                `json:"entity_id"`
+	GovDigest      string                `json:"gov_digest,omitempty"`
 	SessionsDigest string                `json:"sessions_digest"`
 	BuiltAt        string                `json:"built_at"`
 	Sessions       []SessionCatalogEntry `json:"sessions"`
@@ -68,8 +70,81 @@ type SessionCatalog struct {
 	byID map[string]int // lazily built in-memory lookup
 }
 
+// validStructure verifies sorted unique SessionIDs, clean RelPath<->SessionID
+// binding, ErasedSeqs bounds, token/postings length parity, and in-bounds
+// session indices on every posting list (S2-4).
 func (c *SessionCatalog) validStructure() bool {
-	return c != nil && len(c.Tokens) == len(c.Postings)
+	if c == nil || len(c.Tokens) != len(c.Postings) {
+		return false
+	}
+	nSess := int32(len(c.Sessions))
+	nAnchors := int32(len(c.Anchors))
+	prevSID := ""
+	for i, se := range c.Sessions {
+		if se.SessionID == "" {
+			return false
+		}
+		if i > 0 && se.SessionID <= prevSID {
+			return false
+		}
+		prevSID = se.SessionID
+		if se.RelPath == "" || strings.HasPrefix(se.RelPath, "/") || strings.Contains(se.RelPath, "..") || strings.ContainsRune(se.RelPath, '\\') {
+			return false
+		}
+		if path.Base(se.RelPath) != se.SessionID+".jsonl" {
+			return false
+		}
+		if se.TurnCount < 0 {
+			return false
+		}
+		if se.TurnCount == 0 && (len(se.ErasedSeqs) > 0 || len(se.TurnAnchors) > 0) {
+			return false
+		}
+		prevSeq := 0
+		for j, seq := range se.ErasedSeqs {
+			if seq < 1 || (se.TurnCount > 0 && seq > se.TurnCount) {
+				return false
+			}
+			if j > 0 && seq <= prevSeq {
+				return false
+			}
+			prevSeq = seq
+		}
+		for p := 0; p < len(se.TurnAnchors); {
+			if p+2 > len(se.TurnAnchors) {
+				return false
+			}
+			seq := int(se.TurnAnchors[p])
+			cnt := int(se.TurnAnchors[p+1])
+			p += 2
+			if seq < 1 || (se.TurnCount > 0 && seq > se.TurnCount) || cnt < 0 || p+cnt > len(se.TurnAnchors) {
+				return false
+			}
+			for k := 0; k < cnt; k++ {
+				aid := se.TurnAnchors[p+k]
+				if aid < 0 || aid >= nAnchors {
+					return false
+				}
+			}
+			p += cnt
+		}
+	}
+	for i, tok := range c.Tokens {
+		if tok == "" {
+			return false
+		}
+		if i > 0 && tok <= c.Tokens[i-1] {
+			return false
+		}
+	}
+	for _, list := range c.Postings {
+		for _, idx := range list {
+			if idx < 0 || idx >= nSess {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (c *SessionCatalog) sessionIndexByID(sessionID string) (int, bool) {
@@ -160,12 +235,14 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 	type monthScan struct {
 		files []diskSessionFile
 		temps int
+		err   error
 	}
 	scanOneMonth := func(name string) monthScan {
 		var ms monthScan
 		monthRel := path.Join("sessions", name)
 		subFiles, err := readShard(root, monthRel)
 		if err != nil {
+			ms.err = err
 			return ms
 		}
 		addFile := func(dirRel string, f os.DirEntry) {
@@ -182,7 +259,11 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 				return
 			}
 			info, err := f.Info()
-			if err != nil || !info.Mode().IsRegular() {
+			if err != nil {
+				ms.err = err
+				return
+			}
+			if !info.Mode().IsRegular() {
 				return
 			}
 			ms.files = append(ms.files, diskSessionFile{
@@ -204,14 +285,23 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 			}
 			if f.IsDir() && shardName.MatchString(fname) {
 				shardRel := path.Join(monthRel, fname)
-				if nested, nErr := readShard(root, shardRel); nErr == nil {
-					for _, nf := range nested {
-						addFile(shardRel, nf)
+				nested, nErr := readShard(root, shardRel)
+				if nErr != nil {
+					ms.err = nErr
+					return ms
+				}
+				for _, nf := range nested {
+					addFile(shardRel, nf)
+					if ms.err != nil {
+						return ms
 					}
 				}
 				continue
 			}
 			addFile(monthRel, f)
+			if ms.err != nil {
+				return ms
+			}
 		}
 		return ms
 	}
@@ -243,6 +333,9 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 
 	totalFiles := 0
 	for _, r := range results {
+		if r.err != nil {
+			return nil, tempCount, r.err
+		}
 		totalFiles += len(r.files)
 		tempCount += r.temps
 	}
@@ -263,15 +356,18 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 	return out, tempCount, nil
 }
 
-// parseSessionFileFast decodes the valid prefix of a session JSONL file for
-// read-side indexing and search without re-running canonical JSON marshaling or
-// SHA-256 hashing on every turn. Authoritative integrity checking remains in
-// ParseSessionFile / EnumerateSessionFiles (used by doctor and all writes).
-func parseSessionFileFast(data []byte, entityID, expectedSessionID string) ParsedSession {
+// parseSessionFileFast decodes a session JSONL file for read-side indexing and
+// search without re-running canonical JSON marshaling or SHA-256 hashing on every
+// turn. Any truncated, malformed, overlong, or inconsistent line returns an
+// explicit E_SESSION_CORRUPT error instead of silently caching a partial prefix (S1-7).
+func parseSessionFileFast(data []byte, entityID, expectedSessionID string) (ParsedSession, error) {
 	hHex := SessionGenesisHashV2(entityID, expectedSessionID)
 	ps := ParsedSession{SessionID: expectedSessionID, Head: "sha256:" + hHex, HeadSHA: hHex}
-	if len(data) == 0 || len(data) > MaxSessionFileBytes {
-		return ps
+	if len(data) == 0 {
+		return ps, nil
+	}
+	if len(data) > MaxSessionFileBytes {
+		return ps, fail(ErrSessionCorrupt, fmt.Sprintf("session %s exceeds max file size", expectedSessionID))
 	}
 	if HasCRLF(data) {
 		data = NormalizeCRLF(data)
@@ -281,11 +377,11 @@ func parseSessionFileFast(data []byte, entityID, expectedSessionID string) Parse
 		endLine := bytes.IndexByte(data[offset:], '\n')
 		if endLine < 0 {
 			ps.RecoverableTail = ps.ValidPrefix == offset
-			break
+			return ps, fail(ErrSessionCorrupt, fmt.Sprintf("session %s has unterminated trailing line at byte %d", expectedSessionID, offset))
 		}
 		line := data[offset : offset+endLine]
 		if len(line) > MaxSessionLineBytes {
-			break
+			return ps, fail(ErrSessionCorrupt, fmt.Sprintf("session %s line %d exceeds max size", expectedSessionID, len(ps.Turns)+1))
 		}
 		var wire struct {
 			ChainHash  string         `json:"chain_hash"`
@@ -293,15 +389,30 @@ func parseSessionFileFast(data []byte, entityID, expectedSessionID string) Parse
 			Env        map[string]any `json:"env"`
 			ContentObj map[string]any `json:"content_obj"`
 		}
-		if json.Unmarshal(line, &wire) != nil || wire.Env == nil {
-			break
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.UseNumber()
+		if err := dec.Decode(&wire); err != nil || wire.Env == nil {
+			return ps, fail(ErrSessionCorrupt, fmt.Sprintf("session %s corrupt JSON at turn %d", expectedSessionID, len(ps.Turns)+1))
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return ps, fail(ErrSessionCorrupt, fmt.Sprintf("session %s trailing JSON tokens at turn %d", expectedSessionID, len(ps.Turns)+1))
 		}
 		if stringField(wire.Env, "entity_id") != entityID || stringField(wire.Env, "format") != SessionTurnV2Format {
-			break
+			return ps, fail(ErrSessionCorrupt, fmt.Sprintf("session %s invalid entity_id/format at turn %d", expectedSessionID, len(ps.Turns)+1))
 		}
-		seqF, _ := wire.Env["turn_seq"].(float64)
-		if int(seqF) != len(ps.Turns)+1 || !strings.HasPrefix(wire.ChainHash, "sha256:") {
-			break
+		seqNum, okSeq := wire.Env["turn_seq"].(json.Number)
+		seqVal, seqErr := parseExactPositiveIntToken(string(seqNum))
+		hexHash, okChain := strings.CutPrefix(wire.ChainHash, "sha256:")
+		turnID := stringField(wire.Env, "turn_id")
+		tidHex, okTID := strings.CutPrefix(turnID, "sk-")
+		if !okSeq || seqErr != nil || seqVal != len(ps.Turns)+1 || !okChain || !hex64.MatchString(hexHash) || !okTID || !hex64.MatchString(tidHex) {
+			return ps, fail(ErrSessionCorrupt, fmt.Sprintf("session %s invalid turn_seq/chain_hash/turn_id at turn %d", expectedSessionID, len(ps.Turns)+1))
+		}
+		if contentDigest := stringField(wire.Env, "content"); contentDigest != "" {
+			cdHex, okCD := strings.CutPrefix(contentDigest, "sha256:")
+			if !okCD || !hex64.MatchString(cdHex) {
+				return ps, fail(ErrSessionCorrupt, fmt.Sprintf("session %s invalid env.content digest at turn %d", expectedSessionID, len(ps.Turns)+1))
+			}
 		}
 		ts := stringField(wire.Env, "recorded_at")
 		var contentText, title, summary, actor, agent string
@@ -317,7 +428,6 @@ func parseSessionFileFast(data []byte, entityID, expectedSessionID string) Parse
 				ts = cts
 			}
 		}
-		hexHash := strings.TrimPrefix(wire.ChainHash, "sha256:")
 		client := stringField(wire.Env, "client")
 		harness := stringField(wire.Env, "harness")
 		if harness == "" {
@@ -356,7 +466,22 @@ func parseSessionFileFast(data []byte, entityID, expectedSessionID string) Parse
 		offset += endLine + 1
 		ps.ValidPrefix = offset
 	}
-	return ps
+	return ps, nil
+}
+
+// parseExactPositiveIntToken accepts only canonical base-10 positive integer
+// JSON tokens (digits '1'..'9' followed by '0'..'9'), rejecting decimals like
+// 1.5, scientific notation like 1e0, leading '+', '-', or leading zeros.
+func parseExactPositiveIntToken(tok string) (int, error) {
+	if len(tok) == 0 || tok[0] < '1' || tok[0] > '9' {
+		return 0, errors.New("not a positive integer token")
+	}
+	for i := 1; i < len(tok); i++ {
+		if tok[i] < '0' || tok[i] > '9' {
+			return 0, errors.New("non-digit in integer token")
+		}
+	}
+	return strconv.Atoi(tok)
 }
 
 func packTurnAnchors(turnAnchors map[int][]string, intern func(string) int32) []int32 {
@@ -506,6 +631,8 @@ type sessionMetaCache struct {
 	CatalogVersion string                `json:"catalog_version"`
 	EntityID       string                `json:"entity_id"`
 	SessionsDigest string                `json:"sessions_digest"`
+	GovDigest      string                `json:"gov_digest,omitempty"`
+	BuiltAt        string                `json:"built_at,omitempty"`
 	Sessions       []SessionCatalogEntry `json:"sessions"`
 }
 
@@ -529,8 +656,8 @@ func readCachedSessionMeta(h *store.Home) (*sessionMetaCache, error) {
 	return &mc, nil
 }
 
-func writeCachedSessionCatalog(h *store.Home, cat *SessionCatalog) error {
-	if h.CachePath() == "" || cat == nil {
+func writeCachedSessionCatalogWithWriter(cachePath string, cat *SessionCatalog, writeFn func(string, []byte) error) error {
+	if cachePath == "" || cat == nil {
 		return errors.New("cache path unavailable")
 	}
 	data, err := json.Marshal(cat)
@@ -540,7 +667,7 @@ func writeCachedSessionCatalog(h *store.Home, cat *SessionCatalog) error {
 	if len(data) > maxSessionCatalogBytes {
 		return fail("E_BUDGET", fmt.Sprintf("session catalog size %d bytes exceeds limit %d bytes", len(data), maxSessionCatalogBytes))
 	}
-	if err := h.WriteCacheFile(sessionCatalogFileName, data); err != nil {
+	if err := writeFn(sessionCatalogFileName, data); err != nil {
 		return err
 	}
 	metaSessions := make([]SessionCatalogEntry, len(cat.Sessions))
@@ -548,16 +675,28 @@ func writeCachedSessionCatalog(h *store.Home, cat *SessionCatalog) error {
 		se.TurnAnchors = nil
 		metaSessions[i] = se
 	}
-	if metaData, mErr := json.Marshal(sessionMetaCache{
+	metaData, mErr := json.Marshal(sessionMetaCache{
 		CatalogVersion: cat.CatalogVersion,
 		EntityID:       cat.EntityID,
 		SessionsDigest: cat.SessionsDigest,
+		GovDigest:      cat.GovDigest,
+		BuiltAt:        cat.BuiltAt,
 		Sessions:       metaSessions,
-	}); mErr == nil {
-		_ = h.WriteCacheFile(sessionMetaFileName, metaData)
+	})
+	if mErr != nil {
+		return mErr
 	}
-	if binData := encodeSessionPostingsBin(cat); len(binData) > 0 && len(binData) <= maxSessionCatalogBytes {
-		_ = h.WriteCacheFile(sessionPostingsBinFileName, binData)
+	if err := writeFn(sessionMetaFileName, metaData); err != nil {
+		return err
+	}
+	binData := encodeSessionPostingsBin(cat)
+	if len(binData) > maxSessionCatalogBytes {
+		return fail("E_BUDGET", "session_postings.bin exceeds 128 MiB limit")
+	}
+	if len(binData) > 0 {
+		if err := writeFn(sessionPostingsBinFileName, binData); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -577,11 +716,16 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 	if err != nil {
 		return nil, err
 	}
+	govDigest, gErr := indexGovDigestStrict(h, cfg)
+	if gErr != nil {
+		return nil, gErr
+	}
 	if len(diskFiles) == 0 {
 		empty := &SessionCatalog{
 			CatalogVersion: SessionCatalogVersion,
 			EntityID:       cfg.EntityID,
 			SessionsDigest: SessionsDigest(nil),
+			GovDigest:      govDigest,
 			BuiltAt:        now.UTC().Format(time.RFC3339Nano),
 		}
 		return empty, nil
@@ -591,29 +735,30 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 	if c, cErr := readCachedSessionCatalog(h); cErr == nil &&
 		c.CatalogVersion == SessionCatalogVersion &&
 		c.EntityID == cfg.EntityID &&
+		c.GovDigest == govDigest &&
 		c.validStructure() {
 		cached = c
 	}
 
+	var cachedBuiltAt time.Time
+	if cached != nil && cached.BuiltAt != "" {
+		cachedBuiltAt, _ = time.Parse(time.RFC3339Nano, cached.BuiltAt)
+	}
+	privCaps := h.PrivateCaps()
+
 	// Ultra-fast warm check: identical file list, sizes, and mtime_nanos (outside
-	// the 4-second coarse-mtime racy window for FAT32/HFS+/NFS) -> 0 JSONL reads!
+	// racy-mtime window per filesystem caps) -> 0 JSONL reads!
 	if cached != nil && len(cached.Sessions) == len(diskFiles) {
 		allMatch := true
 		for i, df := range diskFiles {
 			ce := cached.Sessions[i]
-			if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano || isRacyMtime(now, df.MtimeNano) {
+			if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano || isRacyMtimeForCaps(now, cachedBuiltAt, df.MtimeNano, privCaps) {
 				allMatch = false
 				break
 			}
 		}
 		if allMatch {
-			if allowWriteCache && cfg.FormatAccess.CanWrite() && h.CachePath() != "" && h.PotentiallyWritable() && cfg.RoleKind != "backup_readonly" {
-				if _, sErr := os.Lstat(filepath.Join(h.CachePath(), sessionPostingsBinFileName)); errors.Is(sErr, os.ErrNotExist) {
-					if binData := encodeSessionPostingsBin(cached); len(binData) > 0 && len(binData) <= maxSessionCatalogBytes {
-						_ = h.WriteCacheFile(sessionPostingsBinFileName, binData)
-					}
-				}
-			}
+			// B1: Read-only catalog loaders must NEVER perform bare non-tx cache writes.
 			return cached, nil
 		}
 	}
@@ -646,7 +791,7 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 	for newIdx, df := range diskFiles {
 		if oldIdx, ok := oldByID[df.SessionID]; ok {
 			oldEntry := cached.Sessions[oldIdx]
-			if oldEntry.RelPath == df.RelPath && oldEntry.Size == df.Size && oldEntry.MtimeNano == df.MtimeNano && !isRacyMtime(now, df.MtimeNano) {
+			if oldEntry.RelPath == df.RelPath && oldEntry.Size == df.Size && oldEntry.MtimeNano == df.MtimeNano && !isRacyMtimeForCaps(now, cachedBuiltAt, df.MtimeNano, privCaps) {
 				oldToNew[oldIdx] = newIdx
 				// Remap packed turn anchors into new compact anchor dictionary.
 				repacked := remapPackedAnchors(oldEntry.TurnAnchors, cached.Anchors, internAnchor)
@@ -665,53 +810,77 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 			MtimeNano: df.MtimeNano,
 		}
 		raw, rErr := store.ReadRegularBounded(h.SessionsRoot(), df.RelPath, MaxSessionFileBytes+1)
-		if rErr == nil {
-			ps := parseSessionFileFast(raw, cfg.EntityID, df.SessionID)
-			se.TurnCount = len(ps.Turns)
-			se.HeadSHA = ps.HeadSHA
-			turnAnchors := map[int][]string{}
-			modelSet := map[string]bool{}
-			for _, t := range ps.Turns {
-				if se.FirstTS == "" {
-					se.FirstTS = t.Timestamp
-				}
-				se.LastTS = t.Timestamp
-				if t.Title != "" {
-					se.Title = t.Title
-				}
-				if t.Topic != "" {
-					se.Topic = t.Topic
-				}
-				if t.Scope != "" && se.Scope == "" {
-					se.Scope = t.Scope
-				}
-				if t.Harness != "" && se.Harness == "" {
-					se.Harness = t.Harness
-				} else if t.Agent != "" && se.Harness == "" {
-					se.Harness = t.Agent
-				}
-				if t.Machine != "" && se.Machine == "" {
-					se.Machine = t.Machine
-				}
-				if t.Model != "" {
-					modelSet[t.Model] = true
-				}
-				if ta := ExtractTurnAnchors(t); len(ta) > 0 {
-					turnAnchors[t.TurnSeq] = ta
-				}
+		if rErr != nil {
+			return nil, fmt.Errorf("read session %s: %w", df.RelPath, rErr)
+		}
+		var ps ParsedSession
+		if len(cfg.ActiveControllers()) > 0 {
+			vOpts, voErr := sessionVerifyOptsForConfigStrict(h, cfg)
+			if voErr != nil {
+				return nil, fmt.Errorf("load session verification policy: %w", voErr)
 			}
-			if len(modelSet) > 0 {
-				models := make([]string, 0, len(modelSet))
-				for m := range modelSet {
-					models = append(models, m)
-				}
-				slices.Sort(models)
-				se.Models = models
+			var pErr error
+			ps, pErr = ParseSessionFileWithOptions(raw, cfg.EntityID, df.SessionID, vOpts)
+			if pErr != nil {
+				return nil, fmt.Errorf("verify session %s: %w", df.RelPath, pErr)
 			}
-			se.TurnAnchors = packTurnAnchors(turnAnchors, internAnchor)
-			if toks := extractSessionIndexTokens(ps.Turns); len(toks) > 0 {
-				changedTokens[newIdx] = toks
+		} else {
+			var pErr error
+			ps, pErr = parseSessionFileFast(raw, cfg.EntityID, df.SessionID)
+			if pErr != nil {
+				return nil, fmt.Errorf("parse session %s: %w", df.RelPath, pErr)
 			}
+		}
+		se.TurnCount = len(ps.Turns)
+		se.HeadSHA = ps.HeadSHA
+		turnAnchors := map[int][]string{}
+		modelSet := map[string]bool{}
+		var activeTurns []SessionTurn
+		for _, t := range ps.Turns {
+			if se.FirstTS == "" {
+				se.FirstTS = t.Timestamp
+			}
+			se.LastTS = t.Timestamp
+			if t.Erased {
+				se.ErasedSeqs = append(se.ErasedSeqs, t.TurnSeq)
+				continue
+			}
+			activeTurns = append(activeTurns, t)
+			if t.Title != "" {
+				se.Title = t.Title
+			}
+			if t.Topic != "" {
+				se.Topic = t.Topic
+			}
+			if t.Scope != "" && se.Scope == "" {
+				se.Scope = t.Scope
+			}
+			if t.Harness != "" && se.Harness == "" {
+				se.Harness = t.Harness
+			} else if t.Agent != "" && se.Harness == "" {
+				se.Harness = t.Agent
+			}
+			if t.Machine != "" && se.Machine == "" {
+				se.Machine = t.Machine
+			}
+			if t.Model != "" {
+				modelSet[t.Model] = true
+			}
+			if ta := ExtractTurnAnchors(t); len(ta) > 0 {
+				turnAnchors[t.TurnSeq] = ta
+			}
+		}
+		if len(modelSet) > 0 {
+			models := make([]string, 0, len(modelSet))
+			for m := range modelSet {
+				models = append(models, m)
+			}
+			slices.Sort(models)
+			se.Models = models
+		}
+		se.TurnAnchors = packTurnAnchors(turnAnchors, internAnchor)
+		if toks := extractSessionIndexTokens(activeTurns); len(toks) > 0 {
+			changedTokens[newIdx] = toks
 		}
 		newSessions[newIdx] = se
 	}
@@ -756,16 +925,16 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 		CatalogVersion: SessionCatalogVersion,
 		EntityID:       cfg.EntityID,
 		SessionsDigest: SessionsDigestFromCatalog(newSessions),
-		BuiltAt:        now.UTC().Format(time.RFC3339Nano),
+		GovDigest:      govDigest,
+		BuiltAt:        time.Now().UTC().Format(time.RFC3339Nano),
 		Sessions:       newSessions,
 		Anchors:        newAnchorsList,
 		Tokens:         tokens,
 		Postings:       postings,
 	}
 
-	if allowWriteCache && cfg.FormatAccess.CanWrite() && h.CachePath() != "" && h.PotentiallyWritable() && cfg.RoleKind != "backup_readonly" {
-		_ = writeCachedSessionCatalog(h, cat)
-	}
+	// B1: Persist session catalog strictly inside locked tx writers (never bare h.WriteCacheFile here).
+	_ = allowWriteCache
 	return cat, nil
 }
 
@@ -873,25 +1042,35 @@ func ListSessionsCached(h *store.Home, cfg ConfigV3, entries []EntryV3, policy r
 		if len(diskFiles) == 0 {
 			return SessionOverview{Recent: []SessionSummary{}}, nil
 		}
-		if mc, mErr := readCachedSessionMeta(h); mErr == nil &&
-			mc.CatalogVersion == SessionCatalogVersion &&
-			mc.EntityID == cfg.EntityID &&
-			len(mc.Sessions) == len(diskFiles) {
-			allMatch := true
-			for i, df := range diskFiles {
-				ce := mc.Sessions[i]
-				if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano {
-					allMatch = false
-					break
+		wantGov, gErr := indexGovDigestStrict(h, cfg)
+		if gErr == nil && wantGov != "" {
+			if mc, mErr := readCachedSessionMeta(h); mErr == nil &&
+				mc.CatalogVersion == SessionCatalogVersion &&
+				mc.EntityID == cfg.EntityID &&
+				mc.GovDigest != "" && mc.GovDigest == wantGov &&
+				len(mc.Sessions) == len(diskFiles) {
+				now := time.Now().UTC()
+				var builtAt time.Time
+				if mc.BuiltAt != "" {
+					builtAt, _ = time.Parse(time.RFC3339Nano, mc.BuiltAt)
 				}
-			}
-			if allMatch {
-				tmp := &SessionCatalog{Sessions: mc.Sessions}
-				return tmp.Overview(entries, policy, recentLimit)
+				privCaps := h.PrivateCaps()
+				allMatch := true
+				for i, df := range diskFiles {
+					ce := mc.Sessions[i]
+					if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano || isRacyMtimeForCaps(now, builtAt, df.MtimeNano, privCaps) {
+						allMatch = false
+						break
+					}
+				}
+				if allMatch {
+					tmp := &SessionCatalog{Sessions: mc.Sessions}
+					return tmp.Overview(entries, policy, recentLimit)
+				}
 			}
 		}
 	}
-	cat, err := loadOrBuildSessionCatalog(h, cfg, time.Now().UTC(), allowWriteCache)
+	cat, err := loadOrBuildSessionCatalog(h, cfg, time.Now().UTC(), false)
 	if err != nil || cat == nil {
 		return SessionOverview{Recent: []SessionSummary{}}, nil
 	}
@@ -1065,19 +1244,54 @@ func (c *SessionCatalog) CandidateSessions(
 	return out, totalMatched
 }
 
-// LoadCandidateRecords reads ONLY the specified session files from disk using
-// fast lenient decoding (strict hash-chain validation remains in doctor/writes).
+// LoadCandidateRecords reads ONLY the specified session files from disk.
+// When controllers are active on cfg, runs full cryptographic ParseSessionFileWithOptions
+// (populating verified Sig/Signer and rejecting tampered/revoked turns, I3).
 func LoadCandidateRecords(root *os.Root, cfg ConfigV3, entries []SessionCatalogEntry) []SessionFileRecord {
-	if len(entries) == 0 {
-		return nil
+	ctrls := cfg.ActiveControllers()
+	var verifyOpts VerifySessionV2Options
+	if len(ctrls) > 0 {
+		verifyOpts = VerifySessionV2Options{
+			Controllers: ctrls,
+			PubKeys:     cfg.ControllerPubKeys(),
+		}
+	}
+	return LoadCandidateRecordsWithOptions(root, cfg, entries, verifyOpts)
+}
+
+// LoadCandidateRecordsWithOptions reads ONLY the specified session files from disk,
+// running full ParseSessionFileWithOptions whenever controllers are configured.
+func LoadCandidateRecordsWithOptions(root *os.Root, cfg ConfigV3, entries []SessionCatalogEntry, verifyOpts VerifySessionV2Options) []SessionFileRecord {
+	records, _ := LoadCandidateRecordsStrict(root, cfg, entries, verifyOpts)
+	return records
+}
+
+// LoadCandidateRecordsStrict reads and cryptographically verifies each candidate
+// session file, returning the first read/parse/signature error explicitly (I3).
+func LoadCandidateRecordsStrict(root *os.Root, cfg ConfigV3, entries []SessionCatalogEntry, verifyOpts VerifySessionV2Options) ([]SessionFileRecord, error) {
+	if root == nil || len(entries) == 0 {
+		return nil, nil
 	}
 	records := make([]SessionFileRecord, 0, len(entries))
+	var firstErr error
 	for _, se := range entries {
 		raw, err := store.ReadRegularBounded(root, se.RelPath, MaxSessionFileBytes+1)
 		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("read candidate session %s: %w", se.RelPath, err)
+			}
 			continue
 		}
-		ps := parseSessionFileFast(raw, cfg.EntityID, se.SessionID)
+		telJSONLFilesOpened.Add(1)
+		// Always parse with full chain/signature verification (never silently
+		// truncating corrupt files or dropping Sig via fast parser, I3).
+		ps, vErr := ParseSessionFileWithOptions(raw, cfg.EntityID, se.SessionID, verifyOpts)
+		if vErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("verify candidate session %s: %w", se.RelPath, vErr)
+			}
+			continue
+		}
 		ps.Month = se.Month
 		ps.RelPath = se.RelPath
 		if len(ps.Turns) == 0 {
@@ -1090,7 +1304,7 @@ func LoadCandidateRecords(root *os.Root, cfg ConfigV3, entries []SessionCatalogE
 			Parsed:    ps,
 		})
 	}
-	return records
+	return records, firstErr
 }
 
 // loadSessionMetaIfFresh checks whether session_meta.json matches the current
@@ -1103,21 +1317,31 @@ func loadSessionMetaIfFresh(h *store.Home, cfg ConfigV3) (*SessionCatalog, bool)
 	if err != nil {
 		return nil, false
 	}
+	govDigest, gErr := indexGovDigestStrict(h, cfg)
+	if gErr != nil {
+		return nil, false
+	}
 	if len(diskFiles) == 0 {
 		return &SessionCatalog{
 			CatalogVersion: SessionCatalogVersion,
 			EntityID:       cfg.EntityID,
 			SessionsDigest: SessionsDigest(nil),
+			GovDigest:      govDigest,
 		}, true
 	}
 	mc, mErr := readCachedSessionMeta(h)
-	if mErr != nil || mc.CatalogVersion != SessionCatalogVersion || mc.EntityID != cfg.EntityID || len(mc.Sessions) != len(diskFiles) {
+	if mErr != nil || mc.CatalogVersion != SessionCatalogVersion || mc.EntityID != cfg.EntityID || mc.GovDigest != govDigest || len(mc.Sessions) != len(diskFiles) {
 		return nil, false
 	}
 	now := time.Now().UTC()
+	var builtAt time.Time
+	if mc.BuiltAt != "" {
+		builtAt, _ = time.Parse(time.RFC3339Nano, mc.BuiltAt)
+	}
+	privCaps := h.PrivateCaps()
 	for i, df := range diskFiles {
 		ce := mc.Sessions[i]
-		if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano || isRacyMtime(now, df.MtimeNano) {
+		if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano || isRacyMtimeForCaps(now, builtAt, df.MtimeNano, privCaps) {
 			return nil, false
 		}
 	}
@@ -1125,13 +1349,89 @@ func loadSessionMetaIfFresh(h *store.Home, cfg ConfigV3) (*SessionCatalog, bool)
 		CatalogVersion: mc.CatalogVersion,
 		EntityID:       mc.EntityID,
 		SessionsDigest: mc.SessionsDigest,
+		GovDigest:      mc.GovDigest,
+		BuiltAt:        mc.BuiltAt,
 		Sessions:       mc.Sessions,
 	}, true
+}
+
+func candidateSessionsWithCatalog(
+	s *Service,
+	h *store.Home,
+	cfg ConfigV3,
+	cat *SessionCatalog,
+	q SearchQuery,
+	opts SessionSearchOptions,
+	since, until time.Time,
+	anchorTime *time.Time,
+	maxCandidates int,
+	allowWriteCache bool,
+) ([]SessionCatalogEntry, int, error) {
+	if cat != nil {
+		if len(cat.Sessions) == 0 {
+			return nil, 0, nil
+		}
+		if opts.SessionID != "" {
+			if idx, ok := cat.sessionIndexByID(opts.SessionID); ok && cat.Sessions[idx].TurnCount > 0 {
+				return []SessionCatalogEntry{cat.Sessions[idx]}, 1, nil
+			}
+			return nil, 0, nil
+		}
+		if len(cat.Tokens) > 0 {
+			cands, total := cat.CandidateSessions(q, opts, since, until, anchorTime, maxCandidates)
+			return cands, total, nil
+		}
+		if wantGov, gErr := indexGovDigestStrict(h, cfg); gErr == nil && wantGov != "" {
+			if view, err := readCachedSessionPostingsBin(h, cfg.EntityID, cat.SessionsDigest, wantGov); err == nil {
+				cands, total := view.candidateSessions(cat.Sessions, q, opts, since, until, anchorTime, maxCandidates)
+				return cands, total, nil
+			}
+		}
+	}
+	return s.candidateSessionsFastStrict(h, cfg, q, opts, since, until, anchorTime, maxCandidates, allowWriteCache)
 }
 
 // candidateSessionsFast queries local/session_postings.bin via direct O(log V)
 // binary search over raw bytes when session_meta.json is fresh, completely
 // avoiding JSON unmarshaling of session_catalog.json on warm searches.
+func (s *Service) candidateSessionsFastStrict(
+	h *store.Home,
+	cfg ConfigV3,
+	q SearchQuery,
+	opts SessionSearchOptions,
+	since, until time.Time,
+	anchorTime *time.Time,
+	maxCandidates int,
+	allowWriteCache bool,
+) ([]SessionCatalogEntry, int, error) {
+	if metaCat, ok := loadSessionMetaIfFresh(h, cfg); ok {
+		if len(metaCat.Sessions) == 0 {
+			return nil, 0, nil
+		}
+		if opts.SessionID != "" {
+			if idx, ok := metaCat.sessionIndexByID(opts.SessionID); ok && metaCat.Sessions[idx].TurnCount > 0 {
+				return []SessionCatalogEntry{metaCat.Sessions[idx]}, 1, nil
+			}
+			return nil, 0, nil
+		}
+		if metaCat.GovDigest != "" {
+			if view, err := readCachedSessionPostingsBin(h, cfg.EntityID, metaCat.SessionsDigest, metaCat.GovDigest); err == nil {
+				cands, total := view.candidateSessions(metaCat.Sessions, q, opts, since, until, anchorTime, maxCandidates)
+				return cands, total, nil
+			}
+		}
+	}
+	cat, err := s.LoadOrBuildSessionCatalog(h, cfg, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	if cat == nil || len(cat.Sessions) == 0 {
+		return nil, 0, nil
+	}
+	cands, total := cat.CandidateSessions(q, opts, since, until, anchorTime, maxCandidates)
+	return cands, total, nil
+}
+
 func (s *Service) candidateSessionsFast(
 	h *store.Home,
 	cfg ConfigV3,
@@ -1142,31 +1442,14 @@ func (s *Service) candidateSessionsFast(
 	maxCandidates int,
 	allowWriteCache bool,
 ) ([]SessionCatalogEntry, int) {
-	if metaCat, ok := loadSessionMetaIfFresh(h, cfg); ok {
-		if len(metaCat.Sessions) == 0 {
-			return nil, 0
-		}
-		if opts.SessionID != "" {
-			if idx, ok := metaCat.sessionIndexByID(opts.SessionID); ok && metaCat.Sessions[idx].TurnCount > 0 {
-				return []SessionCatalogEntry{metaCat.Sessions[idx]}, 1
-			}
-			return nil, 0
-		}
-		if view, err := readCachedSessionPostingsBin(h, cfg.EntityID, metaCat.SessionsDigest); err == nil {
-			return view.candidateSessions(metaCat.Sessions, q, opts, since, until, anchorTime, maxCandidates)
-		}
-	}
-	cat, _ := s.LoadOrBuildSessionCatalog(h, cfg, allowWriteCache)
-	if cat == nil || len(cat.Sessions) == 0 {
-		return nil, 0
-	}
-	return cat.CandidateSessions(q, opts, since, until, anchorTime, maxCandidates)
+	cands, total, _ := s.candidateSessionsFastStrict(h, cfg, q, opts, since, until, anchorTime, maxCandidates, allowWriteCache)
+	return cands, total
 }
 
 // searchSessionsFast runs inverted-index shortlisted session search using the
 // direct-lookup binary postings cache when warm, falling back seamlessly to
 // LoadOrBuildSessionCatalog when cold or missing. Zero disk writes when
-// allowWriteCache is false.
+// allowWriteCache is false. Propagates strict read/verify errors explicitly (I3).
 func (s *Service) searchSessionsFast(
 	h *store.Home,
 	cfg ConfigV3,
@@ -1177,25 +1460,83 @@ func (s *Service) searchSessionsFast(
 	anchorTime *time.Time,
 	maxCandidateSessions int,
 	allowWriteCache bool,
-) SessionSearchPage {
+) (SessionSearchPage, error) {
 	page := SessionSearchPage{EntityID: cfg.EntityID, Query: opts.Query, Hits: []SessionSearchHit{}}
+	if hasPurgeInProgressMarker(h) {
+		return page, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before searching sessions")
+	}
+	plan := BuildQueryPlan(opts.Query, nil)
+	if plan.EmptyAfterStrip {
+		return page, nil
+	}
 	q := ParseSearchQuery(opts.Query)
+	if plan.HasContentTargets() {
+		q = ExpandQueryForSessionPreselect(plan)
+	}
 	if len(q.Clauses) == 0 {
-		return page
+		return page, nil
 	}
-	cands, totalMatched := s.candidateSessionsFast(h, cfg, q, opts, since, until, anchorTime, maxCandidateSessions, allowWriteCache)
+	verifyOpts, voErr := sessionVerifyOptsForConfigStrict(h, cfg)
+	if voErr != nil {
+		return page, voErr
+	}
+	if maxCandidateSessions <= 0 {
+		maxCandidateSessions = 96
+	}
+	if maxCandidateSessions > 512 {
+		maxCandidateSessions = 512
+	}
+	cands, totalMatched, cErr := s.candidateSessionsFastStrict(h, cfg, q, opts, since, until, anchorTime, maxCandidateSessions, allowWriteCache)
+	if cErr != nil {
+		return page, cErr
+	}
 	if len(cands) == 0 {
-		return page
+		return page, nil
 	}
-	records := LoadCandidateRecords(h.SessionsRoot(), cfg, cands)
-	if len(records) == 0 {
-		return page
+	records, rErr := LoadCandidateRecordsStrict(h.SessionsRoot(), cfg, cands, verifyOpts)
+	if rErr != nil {
+		return page, rErr
 	}
+	// R4: TotalHits MUST reflect only verified turns that passed the strict QueryPlan
+	// admission gate, never unverified pre-filter candidate counts.
 	res := searchSessionRecords(cfg.EntityID, records, opts, since, until, limit, ctxTurns, policy, anchorTime)
-	if totalMatched > len(cands) && res.TotalHits > 0 && res.TotalHits < totalMatched {
-		res.TotalHits = totalMatched
+	// R4/Q1/S1-5: Bounded backfill using SID set-difference deduplication, strictly capping
+	// total unique opened session files across Pass 1 + Pass 2 to <= 512!
+	if len(res.Hits) < limit && totalMatched > len(cands) {
+		remBudget := 512 - len(cands)
+		backfillCap := min(totalMatched, 512)
+		if remBudget > 0 && backfillCap > len(cands) {
+			seenSIDs := make(map[string]struct{}, len(cands))
+			for _, ce := range cands {
+				seenSIDs[ce.SessionID] = struct{}{}
+			}
+			moreCands, _, bErr := s.candidateSessionsFastStrict(h, cfg, q, opts, since, until, anchorTime, backfillCap, allowWriteCache)
+			if bErr != nil {
+				return page, bErr
+			}
+			var deltaCands []SessionCatalogEntry
+			for _, mc := range moreCands {
+				if _, dup := seenSIDs[mc.SessionID]; !dup {
+					seenSIDs[mc.SessionID] = struct{}{}
+					deltaCands = append(deltaCands, mc)
+					if len(deltaCands) >= remBudget {
+						break
+					}
+				}
+			}
+			if len(deltaCands) > 0 {
+				extraRecs, erErr := LoadCandidateRecordsStrict(h.SessionsRoot(), cfg, deltaCands, verifyOpts)
+				if erErr != nil {
+					return page, erErr
+				}
+				if len(extraRecs) > 0 {
+					allRecs := append(records, extraRecs...)
+					res = searchSessionRecords(cfg.EntityID, allRecs, opts, since, until, limit, ctxTurns, policy, anchorTime)
+				}
+			}
+		}
 	}
-	return res
+	return res, nil
 }
 
 // SearchSessionsViaCatalog uses the inverted catalog to shortlist candidate
@@ -1236,12 +1577,35 @@ type sessionTurnLoc struct {
 	topic string
 }
 
-// LoadTurnsByRefs reads ONLY the session files referenced by refs, returning
-// turn content/title/topic keyed by canonical "session:<id>#turn:<seq>".
+// LoadTurnsByRefs reads ONLY the session files referenced by refs using
+// default entity controller verification options.
 func (c *SessionCatalog) LoadTurnsByRefs(root *os.Root, cfg ConfigV3, refs []string) map[string]sessionTurnLoc {
+	ctrls := cfg.ActiveControllers()
+	var verifyOpts VerifySessionV2Options
+	if len(ctrls) > 0 {
+		verifyOpts = VerifySessionV2Options{
+			Controllers: ctrls,
+			PubKeys:     cfg.ControllerPubKeys(),
+		}
+	}
+	return c.LoadTurnsByRefsWithOptions(root, cfg, refs, verifyOpts)
+}
+
+// LoadTurnsByRefsWithOptions reads ONLY the session files referenced by refs,
+// using full chain & controller signature verification (I3) so valid signed
+// turns are never dropped and corrupt/unsigned turns never contaminate diffusion.
+func (c *SessionCatalog) LoadTurnsByRefsWithOptions(root *os.Root, cfg ConfigV3, refs []string, verifyOpts VerifySessionV2Options) map[string]sessionTurnLoc {
+	out, _ := c.LoadTurnsByRefsStrict(nil, root, cfg, refs, verifyOpts, false)
+	return out
+}
+
+// LoadTurnsByRefsStrict reads and cryptographically verifies only the referenced
+// session files, propagating the first read/parse/signature error and restricting
+// inherited title/topic metadata strictly to trusted turns when excludeLowTrust is true (I3).
+func (c *SessionCatalog) LoadTurnsByRefsStrict(sharedRoot, sessRoot *os.Root, cfg ConfigV3, refs []string, verifyOpts VerifySessionV2Options, excludeLowTrust bool) (map[string]sessionTurnLoc, error) {
 	out := map[string]sessionTurnLoc{}
 	if c == nil || len(refs) == 0 {
-		return out
+		return out, nil
 	}
 	needSessions := map[string]map[int]bool{}
 	for _, ref := range refs {
@@ -1254,19 +1618,36 @@ func (c *SessionCatalog) LoadTurnsByRefs(root *os.Root, cfg ConfigV3, refs []str
 		}
 		needSessions[sr.SessionID][sr.StartTurn] = true
 	}
+	var firstErr error
 	for sid, wantedSeqs := range needSessions {
 		idx, ok := c.sessionIndexByID(sid)
 		if !ok {
 			continue
 		}
 		se := c.Sessions[idx]
-		raw, err := store.ReadRegularBounded(root, se.RelPath, MaxSessionFileBytes+1)
+		raw, err := store.ReadRegularBounded(sessRoot, se.RelPath, MaxSessionFileBytes+1)
 		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("read referenced session %s: %w", se.RelPath, err)
+			}
 			continue
 		}
-		ps := parseSessionFileFast(raw, cfg.EntityID, sid)
-		effTitle, effTopic := se.Title, se.Topic
+		telJSONLFilesOpened.Add(1)
+		ps, vErr := ParseSessionFileWithOptions(raw, cfg.EntityID, sid, verifyOpts)
+		if vErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("verify referenced session %s: %w", se.RelPath, vErr)
+			}
+			continue
+		}
+		effTitle, effTopic := "", ""
+		if !excludeLowTrust {
+			effTitle, effTopic = se.Title, se.Topic
+		}
 		for _, t := range ps.Turns {
+			if t.Erased || (excludeLowTrust && !sessionTurnSigTrusted(sharedRoot, cfg, t)) {
+				continue
+			}
 			if t.Title != "" {
 				effTitle = t.Title
 			}
@@ -1275,7 +1656,7 @@ func (c *SessionCatalog) LoadTurnsByRefs(root *os.Root, cfg ConfigV3, refs []str
 			}
 		}
 		for _, t := range ps.Turns {
-			if !wantedSeqs[t.TurnSeq] {
+			if !wantedSeqs[t.TurnSeq] || t.Erased || (excludeLowTrust && !sessionTurnSigTrusted(sharedRoot, cfg, t)) {
 				continue
 			}
 			tt := t.Title
@@ -1289,7 +1670,7 @@ func (c *SessionCatalog) LoadTurnsByRefs(root *os.Root, cfg ConfigV3, refs []str
 			out[t.Ref()] = sessionTurnLoc{turn: t, title: tt, topic: tp}
 		}
 	}
-	return out
+	return out, firstErr
 }
 
 // SessionFastSummary holds catalog-accelerated session counts and digest for
@@ -1301,7 +1682,7 @@ type SessionFastSummary struct {
 	TempResidue    int
 }
 
-func parseSessionCatalogMetaEntry(root *os.Root, entityID string, df diskSessionFile) SessionCatalogEntry {
+func parseSessionCatalogMetaEntry(root *os.Root, entityID string, df diskSessionFile) (SessionCatalogEntry, error) {
 	se := SessionCatalogEntry{
 		SessionID: df.SessionID,
 		Month:     df.Month,
@@ -1311,9 +1692,12 @@ func parseSessionCatalogMetaEntry(root *os.Root, entityID string, df diskSession
 	}
 	raw, rErr := store.ReadRegularBounded(root, df.RelPath, MaxSessionFileBytes+1)
 	if rErr != nil {
-		return se
+		return se, fmt.Errorf("read session %s: %w", df.RelPath, rErr)
 	}
-	ps := parseSessionFileFast(raw, entityID, df.SessionID)
+	ps, pErr := parseSessionFileFast(raw, entityID, df.SessionID)
+	if pErr != nil {
+		return se, fmt.Errorf("parse session %s: %w", df.RelPath, pErr)
+	}
 	se.TurnCount = len(ps.Turns)
 	se.HeadSHA = ps.HeadSHA
 	modelSet := map[string]bool{}
@@ -1322,6 +1706,10 @@ func parseSessionCatalogMetaEntry(root *os.Root, entityID string, df diskSession
 			se.FirstTS = t.Timestamp
 		}
 		se.LastTS = t.Timestamp
+		if t.Erased {
+			se.ErasedSeqs = append(se.ErasedSeqs, t.TurnSeq)
+			continue
+		}
 		if t.Title != "" {
 			se.Title = t.Title
 		}
@@ -1351,7 +1739,7 @@ func parseSessionCatalogMetaEntry(root *os.Root, entityID string, df diskSession
 		slices.Sort(models)
 		se.Models = models
 	}
-	return se
+	return se, nil
 }
 
 // SummarizeSessionsFast computes session count, turn count, and sessions_digest
@@ -1373,19 +1761,31 @@ func SummarizeSessionsFast(h *store.Home, cfg ConfigV3, now time.Time, allowWrit
 		}, nil
 	}
 
+	wantGov, govErr := indexGovDigestStrict(h, cfg)
+	if govErr != nil {
+		return SessionFastSummary{TempResidue: tempCount}, govErr
+	}
+
 	var mc *sessionMetaCache
 	if c, mErr := readCachedSessionMeta(h); mErr == nil &&
 		c.CatalogVersion == SessionCatalogVersion &&
-		c.EntityID == cfg.EntityID {
+		c.EntityID == cfg.EntityID &&
+		c.GovDigest != "" && c.GovDigest == wantGov {
 		mc = c
 	}
 
-	// Fast warm hit: all session files match metadata and are outside 4s racy window -> 0 JSONL reads.
+	var mcBuiltAt time.Time
+	if mc != nil && mc.BuiltAt != "" {
+		mcBuiltAt, _ = time.Parse(time.RFC3339Nano, mc.BuiltAt)
+	}
+	privCaps := h.PrivateCaps()
+
+	// Fast warm hit: all session files match metadata, GovDigest, and are outside racy window -> 0 JSONL reads.
 	if mc != nil && len(mc.Sessions) == len(diskFiles) {
 		allMatch := true
 		for i, df := range diskFiles {
 			ce := mc.Sessions[i]
-			if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano || isRacyMtime(now, df.MtimeNano) {
+			if ce.SessionID != df.SessionID || ce.RelPath != df.RelPath || ce.Size != df.Size || ce.MtimeNano != df.MtimeNano || isRacyMtimeForCaps(now, mcBuiltAt, df.MtimeNano, privCaps) {
 				allMatch = false
 				break
 			}
@@ -1421,7 +1821,7 @@ func SummarizeSessionsFast(h *store.Home, cfg ConfigV3, now time.Time, allowWrit
 			old.RelPath == df.RelPath &&
 			old.Size == df.Size &&
 			old.MtimeNano == df.MtimeNano &&
-			!isRacyMtime(now, df.MtimeNano) {
+			!isRacyMtimeForCaps(now, mcBuiltAt, df.MtimeNano, privCaps) {
 			updated[i] = old
 			continue
 		}
@@ -1429,9 +1829,14 @@ func SummarizeSessionsFast(h *store.Home, cfg ConfigV3, now time.Time, allowWrit
 	}
 
 	if len(toParse) > 0 {
+		var firstErr error
 		if len(toParse) < 16 {
 			for _, idx := range toParse {
-				updated[idx] = parseSessionCatalogMetaEntry(h.SessionsRoot(), cfg.EntityID, diskFiles[idx])
+				se, pErr := parseSessionCatalogMetaEntry(h.SessionsRoot(), cfg.EntityID, diskFiles[idx])
+				if pErr != nil {
+					return SessionFastSummary{}, pErr
+				}
+				updated[idx] = se
 			}
 		} else {
 			workers := min(max(runtime.GOMAXPROCS(0), 2), 8)
@@ -1440,31 +1845,36 @@ func SummarizeSessionsFast(h *store.Home, cfg ConfigV3, now time.Time, allowWrit
 				ch <- idx
 			}
 			close(ch)
+			var errMu sync.Mutex
 			var wg sync.WaitGroup
 			wg.Add(workers)
 			for w := 0; w < workers; w++ {
 				go func() {
 					defer wg.Done()
 					for idx := range ch {
-						updated[idx] = parseSessionCatalogMetaEntry(h.SessionsRoot(), cfg.EntityID, diskFiles[idx])
+						se, pErr := parseSessionCatalogMetaEntry(h.SessionsRoot(), cfg.EntityID, diskFiles[idx])
+						if pErr != nil {
+							errMu.Lock()
+							if firstErr == nil {
+								firstErr = pErr
+							}
+							errMu.Unlock()
+							continue
+						}
+						updated[idx] = se
 					}
 				}()
 			}
 			wg.Wait()
+			if firstErr != nil {
+				return SessionFastSummary{}, firstErr
+			}
 		}
 	}
 
 	sessDigest := SessionsDigestFromCatalog(updated)
-	if allowWriteCache && cfg.FormatAccess.CanWrite() && h.CachePath() != "" && h.PotentiallyWritable() && cfg.RoleKind != "backup_readonly" {
-		if metaData, mErr := json.Marshal(sessionMetaCache{
-			CatalogVersion: SessionCatalogVersion,
-			EntityID:       cfg.EntityID,
-			SessionsDigest: sessDigest,
-			Sessions:       updated,
-		}); mErr == nil {
-			_ = h.WriteCacheFile(sessionMetaFileName, metaData)
-		}
-	}
+	// B1: Read-only summary helpers never write caches outside an active tx.
+	_ = allowWriteCache
 
 	sessCount, turnCount := 0, 0
 	for _, se := range updated {
@@ -1512,6 +1922,27 @@ func isShortUpperAcronymAnchor(anchor string) bool {
 		}
 	}
 	return true
+}
+
+// isRacyMtimeForCaps checks whether a session file's mtime falls inside the
+// filesystem's racy-clean boundary relative to cacheBuiltAt (wall clock).
+// Coarse-mtime mounts (FAT/exFAT/HFS+/NFS/SMB/unknown) enforce >= 3s per SPEC §3.3;
+// sub-second local filesystems (APFS/ext4/xfs/btrfs/zfs/NTFS/ReFS) check a tight
+// boundary so warm caches stay fast while catching same-tick overwrites.
+func isRacyMtimeForCaps(now, cacheBuiltAt time.Time, mtimeNano int64, caps store.FSCaps) bool {
+	if mtimeNano <= 0 {
+		return true
+	}
+	mt := time.Unix(0, mtimeNano).UTC()
+	if !cacheBuiltAt.IsZero() {
+		lowFS := strings.ToLower(caps.FSType)
+		isFineLocalFS := !caps.LocalTimeMtime && (lowFS == "apfs" || lowFS == "ext4" || lowFS == "xfs" || lowFS == "btrfs" || lowFS == "zfs" || lowFS == "tmpfs" || lowFS == "ntfs" || lowFS == "refs")
+		if isFineLocalFS {
+			return !mt.Before(cacheBuiltAt.Add(-5 * time.Millisecond))
+		}
+		return store.NeedsRacyRecheckForCaps(mt, cacheBuiltAt, caps)
+	}
+	return isRacyMtime(now, mtimeNano)
 }
 
 // isRacyMtime guards against FAT32 (2s mtime granularity) and HFS+/NFS (1s)

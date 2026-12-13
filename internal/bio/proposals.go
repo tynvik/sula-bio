@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
-	"path/filepath"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -125,9 +126,9 @@ func ProposalID(entity, ns, key string) string {
 	return "p-" + digest(FrameTupleV3("sula-bio/proposal-key@3", entity, ns, key))
 }
 
-func ProposalPath(id string) string { return filepath.Join("proposals/items", id[2:4], id+".md") }
+func ProposalPath(id string) string { return path.Join("proposals", "items", id[2:4], id+".md") }
 func DecisionPath(pid string) string {
-	return filepath.Join("proposals/decisions", pid[2:4], "d-"+pid[2:]+".md")
+	return path.Join("proposals", "decisions", pid[2:4], "d-"+pid[2:]+".md")
 }
 
 func (p ProposalV3) digestOperation() string {
@@ -607,7 +608,15 @@ func (s *Service) SubmitProposal(ctx context.Context, h *store.Home, expected st
 			return tx.SyncExisting(ProposalPath(p.ID))
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return detail("E_CORRUPT_ENTRY", "existing proposal failed validation", "id", p.ID)
+			var bioErr *Error
+			if errors.As(err, &bioErr) {
+				return err
+			}
+			var storeErr *store.Error
+			if errors.As(err, &storeErr) {
+				return err
+			}
+			return detail("E_CORRUPT_ENTRY", fmt.Sprintf("existing proposal failed validation: %v", err), "id", p.ID)
 		}
 		if p.TargetEntryID != "" {
 			if _, err := ReadEntry(h.Root(), cfg, p.TargetEntryID); err != nil {

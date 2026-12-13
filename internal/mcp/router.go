@@ -802,7 +802,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 			return nil, err
 		}
 		includeSeal := filter.ID != ""
+		origSeals := make([]string, len(page.Entries))
 		for i := range page.Entries {
+			origSeals[i] = page.Entries[i].Seal
 			page.Entries[i].EntityHandle = bound.Handle
 			compactRecallHitForWire(&page.Entries[i], includeSeal)
 		}
@@ -817,7 +819,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 			return nil, err
 		}
 		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
-		applyPostSpotlightingRecallBudget(&page, refresh, cfg.EntityID, filter, effectiveBudget)
+		applyPostSpotlightingRecallBudget(&page, refresh, cfg.EntityID, filter, origSeals, effectiveBudget)
 		return map[string]any{"page": page, "refresh": refresh}, nil
 	case "bio_session_append":
 		var args bio.SessionAppendInput
@@ -1255,25 +1257,34 @@ func recallWireSize(page bio.RecallPage, refresh string) int {
 // within budget bytes on the actual post-Spotlighting JSON wire payload.
 // It always retains at least 1 entry when entries exist and recomputes a valid
 // snapshot cursor whenever entries are trimmed so callers can paginate cleanly.
-func applyPostSpotlightingRecallBudget(page *bio.RecallPage, refresh, entityID string, filter bio.RecallOptions, budget int) {
+func applyPostSpotlightingRecallBudget(page *bio.RecallPage, refresh, entityID string, filter bio.RecallOptions, origSeals []string, budget int) {
 	if page == nil || budget <= 0 {
 		return
 	}
 	if recallWireSize(*page, refresh) <= budget {
 		return
 	}
+	sealAt := func(idx int) string {
+		if idx >= 0 && idx < len(origSeals) && origSeals[idx] != "" {
+			return origSeals[idx]
+		}
+		if idx >= 0 && idx < len(page.Entries) {
+			return page.Entries[idx].Seal
+		}
+		return ""
+	}
 	origEntries := page.Entries
 	if len(origEntries) > 1 {
 		best := *page
 		best.Entries = origEntries[:1]
 		if entityID != "" {
-			best.Cursor = bio.EncodeRecallCursor(entityID, filter, page.LedgerHead, page.LawsHead, origEntries[0].ID)
+			best.Cursor = bio.EncodeRecallCursorWithPosition(entityID, filter, page.LedgerHead, page.LawsHead, page.AsOf, page.WallNow, origEntries[0].ID, sealAt(0))
 		}
 		for k := 2; k <= len(origEntries); k++ {
 			cand := *page
 			cand.Entries = origEntries[:k]
 			if k < len(origEntries) && entityID != "" {
-				cand.Cursor = bio.EncodeRecallCursor(entityID, filter, page.LedgerHead, page.LawsHead, origEntries[k-1].ID)
+				cand.Cursor = bio.EncodeRecallCursorWithPosition(entityID, filter, page.LedgerHead, page.LawsHead, page.AsOf, page.WallNow, origEntries[k-1].ID, sealAt(k-1))
 			}
 			if recallWireSize(cand, refresh) > budget {
 				break
@@ -1370,17 +1381,9 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 			out.SessionHits = append(out.SessionHits, sh)
 		}
 	}
+	mergePlan := bio.BuildQueryPlan(filter.Query, nil)
 	slices.SortFunc(out.Entries, func(a, b bio.RecallHit) int {
-		if filter.Query != "" && a.Score != b.Score {
-			if a.Score > b.Score {
-				return -1
-			}
-			return 1
-		}
-		if n := bio.CompareEntries(a.EntryV3, b.EntryV3, filter.Axis); n != 0 {
-			return n
-		}
-		return strings.Compare(a.EntityHandle, b.EntityHandle)
+		return bio.CompareRecallHitsWithPlan(a, b, mergePlan, filter.Axis)
 	})
 	out.Entries = out.Entries[:min(len(out.Entries), filter.Limit)]
 	if len(out.SessionHints) > 0 {
@@ -1399,7 +1402,7 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 		slices.SortFunc(out.SessionHits, bio.CompareSessionHits)
 		out.SessionHits = out.SessionHits[:min(len(out.SessionHits), filter.Limit)]
 	}
-	applyPostSpotlightingRecallBudget(&out, "", "", filter, effectiveBudget)
+	applyPostSpotlightingRecallBudget(&out, "", "", filter, nil, effectiveBudget)
 	return out, nil
 }
 

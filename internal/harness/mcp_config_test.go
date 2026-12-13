@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -101,7 +102,7 @@ func TestAgyGlobalMCPMigrationPreserveAndDetach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("expected preserved mode 0600, got %o", info.Mode().Perm())
 	}
 	var parsed map[string]any
@@ -368,7 +369,7 @@ args = ["--stdio"]
 		!strings.Contains(afterStr, "[mcp_servers.sula-bio]\ncommand = \"/opt/bin/sula-bio\"\nargs = [\"mcp\"]") {
 		t.Fatalf("unexpected config.toml after setup:\n%s", afterStr)
 	}
-	if st, err := os.Stat(configPath); err != nil || st.Mode().Perm() != 0o600 {
+	if st, err := os.Stat(configPath); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
 		t.Fatalf("expected config.toml mode 0600 preserved, got %v err=%v", st.Mode().Perm(), err)
 	}
 

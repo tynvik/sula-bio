@@ -1,0 +1,342 @@
+{
+  "version": 1,
+  "description": "Synthetic multilingual recall/associate benchmark corpus covering 4 abstract entity types (service, host, device, project) with zero real sessions.",
+  "current_state_entities": [
+    {
+      "id": "service-atlas",
+      "kind": "service",
+      "entries": [
+        {
+          "key": "atlas-old-v390",
+          "kind": "decision",
+          "topic": "release",
+          "title": "Atlas legacy branch v3.9.0 released",
+          "body": "Legacy v3.9.0 train released before platform consolidation.",
+          "recorded_offset_hours": -720,
+          "event_time_unknown": true
+        },
+        {
+          "key": "atlas-zh-review",
+          "kind": "fact",
+          "topic": "architecture",
+          "title": "旧中文代码审查纪要：协议版本协商与缓冲刷新",
+          "body": "审查指出模块在连接握手阶段执行多协议版本协商并在刷新版本字段时保持向后兼容，不涉及当前对外发行版本。",
+          "recorded_offset_hours": -240,
+          "event_time_unknown": true
+        },
+        {
+          "key": "atlas-lock-publish",
+          "kind": "decision",
+          "topic": "architecture",
+          "title": "Atlas storage lock atomic publish protocol",
+          "body": "Writes use temp file rename and lease fencing to preserve crash atomicity.",
+          "recorded_offset_hours": -120,
+          "event_time_unknown": true
+        },
+        {
+          "key": "atlas-future-plan",
+          "kind": "decision",
+          "topic": "release",
+          "title": "Plan: Atlas v2.1.0 will be released next quarter",
+          "body": "Draft roadmap notes that Atlas v2.1.0 is planned for Q4 after storage migration.",
+          "recorded_offset_hours": -48,
+          "event_time_unknown": true
+        },
+        {
+          "key": "atlas-current-v203",
+          "kind": "decision",
+          "topic": "architecture",
+          "title": "Atlas stable v2.0.3 released",
+          "body": "Atlas stable v2.0.3 is now active across production nodes with verified checksums.",
+          "recorded_offset_hours": -12,
+          "event_time_unknown": true
+        },
+        {
+          "key": "atlas-docs-noise",
+          "kind": "fact",
+          "topic": "general",
+          "title": "Atlas documentation typography spacing tweak",
+          "body": "Adjusted sidebar heading margins and table padding in operator guide.",
+          "recorded_offset_hours": -2,
+          "event_time_unknown": true
+        },
+        {
+          "key": "atlas-port-old",
+          "kind": "fact",
+          "topic": "config",
+          "subject_key": "atlas.listen_port",
+          "title": "Atlas HTTP listener port 8080",
+          "body": "Initial listener bound to TCP port 8080.",
+          "recorded_offset_hours": -300,
+          "event_time_unknown": false
+        },
+        {
+          "key": "atlas-port-cur",
+          "kind": "correction",
+          "supersedes_key": "atlas-port-old",
+          "topic": "config",
+          "subject_key": "atlas.listen_port",
+          "title": "Atlas HTTP listener port 8443",
+          "body": "Migrated active listener to TLS TCP port 8443.",
+          "recorded_offset_hours": -24,
+          "event_time_unknown": false
+        },
+        {
+          "key": "atlas-cfg-path",
+          "kind": "fact",
+          "topic": "config",
+          "subject_key": "atlas.config_path",
+          "title": "Atlas active configuration path /etc/atlas/service.toml",
+          "body": "Production daemon loads /etc/atlas/service.toml at startup.",
+          "recorded_offset_hours": -20,
+          "event_time_unknown": false
+        }
+      ],
+      "laws": [
+        {
+          "op_id": "atlas-law-1",
+          "scope": "core",
+          "text": "Atlas must run with zero external runtime dependencies and static linking."
+        }
+      ],
+      "queries": [
+        {"q": "最新版本", "expect_key": "atlas-current-v203"},
+        {"q": "现在用的是哪个版本？", "expect_key": "atlas-current-v203"},
+        {"q": "当前发布版本", "expect_key": "atlas-current-v203"},
+        {"q": "current version", "expect_key": "atlas-current-v203"},
+        {"q": "latest release", "expect_key": "atlas-current-v203"},
+        {"q": "which version is active now", "expect_key": "atlas-current-v203"},
+        {"q": "现在监听哪个端口", "expect_key": "atlas-port-cur"},
+        {"q": "现行配置路径", "expect_key": "atlas-cfg-path"},
+        {"q": "active rules", "expect_law_substr": "zero external runtime dependencies"}
+      ]
+    },
+    {
+      "id": "host-meridian",
+      "kind": "host",
+      "entries": [
+        {
+          "key": "meridian-old-v9",
+          "kind": "fact",
+          "topic": "system",
+          "title": "Meridian OS image v9.4.0 installed",
+          "body": "Previous base image v9.4.0 deployed on primary NVMe.",
+          "recorded_offset_hours": -400,
+          "event_time_unknown": true
+        },
+        {
+          "key": "meridian-cur-v62",
+          "kind": "fact",
+          "topic": "ops",
+          "title": "Meridian LTS v6.2.1 installed and active",
+          "body": "Switched host back to verified LTS baseline v6.2.1.",
+          "recorded_offset_hours": -18,
+          "event_time_unknown": true
+        },
+        {
+          "key": "meridian-port-cur",
+          "kind": "fact",
+          "topic": "network",
+          "subject_key": "gateway.listen_port",
+          "title": "Meridian gateway listens on port 9443",
+          "body": "Reverse proxy bound on loopback port 9443.",
+          "recorded_offset_hours": -10,
+          "event_time_unknown": false
+        },
+        {
+          "key": "meridian-cfg-path",
+          "kind": "fact",
+          "topic": "network",
+          "subject_key": "gateway.config_path",
+          "title": "Meridian active config path /etc/meridian/gateway.conf",
+          "body": "Authoritative proxy configuration file is /etc/meridian/gateway.conf.",
+          "recorded_offset_hours": -8,
+          "event_time_unknown": false
+        },
+        {
+          "key": "meridian-noise",
+          "kind": "fact",
+          "topic": "general",
+          "title": "Meridian rack label printed",
+          "body": "Attached barcode sticker to front bezel.",
+          "recorded_offset_hours": -1,
+          "event_time_unknown": true
+        }
+      ],
+      "laws": [
+        {
+          "op_id": "meridian-law-1",
+          "scope": "core",
+          "text": "Never expose administrative control ports directly to public interfaces."
+        }
+      ],
+      "queries": [
+        {"q": "最新版本", "expect_key": "meridian-cur-v62"},
+        {"q": "现在用的是哪个版本？", "expect_key": "meridian-cur-v62"},
+        {"q": "current version", "expect_key": "meridian-cur-v62"},
+        {"q": "现在监听哪个端口", "expect_key": "meridian-port-cur"},
+        {"q": "现行配置路径", "expect_key": "meridian-cfg-path"},
+        {"q": "active rules", "expect_law_substr": "Never expose administrative control ports"}
+      ]
+    },
+    {
+      "id": "device-kestrel",
+      "kind": "device",
+      "entries": [
+        {
+          "key": "kestrel-old-fw",
+          "kind": "fact",
+          "topic": "firmware",
+          "title": "Kestrel firmware v5.1.0 draft failed validation",
+          "body": "Candidate v5.1.0 failed checksum validation and was not installed.",
+          "recorded_offset_hours": -20,
+          "event_time_unknown": true
+        },
+        {
+          "key": "kestrel-cur-fw",
+          "kind": "fact",
+          "topic": "hardware",
+          "title": "Kestrel firmware v4.2.1 installed",
+          "body": "Verified Kestrel firmware v4.2.1 flashed and active on controller.",
+          "recorded_offset_hours": -30,
+          "event_time_unknown": true
+        },
+        {
+          "key": "kestrel-port",
+          "kind": "fact",
+          "topic": "hardware",
+          "subject_key": "telemetry.port",
+          "title": "Kestrel telemetry UDP port 5140",
+          "body": "Telemetry collector receives frames on port 5140.",
+          "recorded_offset_hours": -15,
+          "event_time_unknown": false
+        },
+        {
+          "key": "kestrel-path",
+          "kind": "fact",
+          "topic": "hardware",
+          "subject_key": "storage.mount_path",
+          "title": "Kestrel active config path /mnt/kestrel/device.cfg",
+          "body": "Mount configuration lives at /mnt/kestrel/device.cfg.",
+          "recorded_offset_hours": -12,
+          "event_time_unknown": false
+        }
+      ],
+      "laws": [
+        {
+          "op_id": "kestrel-law-1",
+          "scope": "core",
+          "text": "Do not flash unsigned firmware images onto Kestrel controllers."
+        }
+      ],
+      "queries": [
+        {"q": "最新版本", "expect_key": "kestrel-cur-fw"},
+        {"q": "当前发布版本", "expect_key": "kestrel-cur-fw"},
+        {"q": "which version is active now", "expect_key": "kestrel-cur-fw"},
+        {"q": "现在监听哪个端口", "expect_key": "kestrel-port"},
+        {"q": "现行配置路径", "expect_key": "kestrel-path"},
+        {"q": "active rules", "expect_law_substr": "unsigned firmware images"}
+      ]
+    },
+    {
+      "id": "project-orion",
+      "kind": "project",
+      "entries": [
+        {
+          "key": "orion-v150",
+          "kind": "decision",
+          "topic": "release",
+          "subject_key": "release.stable",
+          "title": "Orion stable v1.5.0 released",
+          "body": "Released Orion v1.5.0 to staging and production.",
+          "recorded_offset_hours": -72,
+          "event_time_unknown": true
+        },
+        {
+          "key": "orion-rollback-v142",
+          "kind": "correction",
+          "supersedes_key": "orion-v150",
+          "topic": "release",
+          "subject_key": "release.stable",
+          "title": "Orion rollback to v1.4.2 from v1.5.0 active",
+          "body": "Rolled back production channel to v1.4.2 after connection pool regression in v1.5.0.",
+          "recorded_offset_hours": -6,
+          "event_time_unknown": true
+        },
+        {
+          "key": "orion-port",
+          "kind": "fact",
+          "topic": "config",
+          "subject_key": "orion.rpc_port",
+          "title": "Orion RPC server port 7070",
+          "body": "Internal RPC daemon listens on port 7070.",
+          "recorded_offset_hours": -14,
+          "event_time_unknown": false
+        },
+        {
+          "key": "orion-cfg",
+          "kind": "fact",
+          "topic": "config",
+          "subject_key": "orion.config_path",
+          "title": "Orion config file path config/orion.yaml",
+          "body": "Active settings reside in config/orion.yaml.",
+          "recorded_offset_hours": -11,
+          "event_time_unknown": false
+        }
+      ],
+      "laws": [
+        {
+          "op_id": "orion-law-1",
+          "scope": "core",
+          "text": "Every release rollback must supersede the previous release slot entry."
+        }
+      ],
+      "queries": [
+        {"q": "最新版本", "expect_key": "orion-rollback-v142"},
+        {"q": "现在用的是哪个版本？", "expect_key": "orion-rollback-v142"},
+        {"q": "current version", "expect_key": "orion-rollback-v142"},
+        {"q": "latest release", "expect_key": "orion-rollback-v142"},
+        {"q": "现在监听哪个端口", "expect_key": "orion-port"},
+        {"q": "现行配置路径", "expect_key": "orion-cfg"},
+        {"q": "active rules", "expect_law_substr": "release rollback must supersede"}
+      ]
+    }
+  ],
+  "negative_queries": [
+    "月球表面风速",
+    "最新月球表面风速配置",
+    "月球表面风速的版本",
+    "南极企鹅迁徙路线",
+    "量子退相干阈值配置",
+    "火星沙尘暴预警端口",
+    "木星大红斑最新观测版本",
+    "钢琴调音基准频率设置",
+    "古罗马水道建筑材质",
+    "深海热泉微生物群落",
+    "北极熊冬眠心率记录",
+    "珊瑚礁白化温度阈值",
+    "撒哈拉沙丘移动速率",
+    "喜马拉雅冰川消融路径",
+    "咖啡烘焙美拉德反应",
+    "丝绸之路古驿站坐标",
+    "zephyr-phantom-991 release",
+    "unknownobject current version",
+    "quasar telemetry port",
+    "xylophone tuning configuration",
+    "bioluminescent plankton depth",
+    "obsidian volcanic glass hardness",
+    "antarctic krill biomass estimate",
+    "baroque harpsichord temperament",
+    "permafrost methane flux rate",
+    "monsoon barometric anomaly",
+    "support",
+    "现在？",
+    "为什么？",
+    "what?",
+    "which one?",
+    "zxqjvkpwrm",
+    "flbrtzngk 998123",
+    "不存在的神秘模块配置路径",
+    "陌生设备最新发行版"
+  ]
+}

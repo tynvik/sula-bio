@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +105,9 @@ func runCLIInDir(t *testing.T, dir, home, config string, args ...string) (int, s
 	defer func() { _ = os.Chdir(oldWD) }()
 
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", config)
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 	t.Setenv("XDG_CONFIG_HOME", config)
 	t.Setenv("SULA_BIO_HOME", "")
 	t.Setenv("SULA_BIO_SYSTEM_ROOT", filepath.Join(home, "no-system-root"))
@@ -364,7 +368,7 @@ func TestV11PeerFederationRedTeamAndWorkspaceLink(t *testing.T) {
 	}
 	linkPath := filepath.Join(extBotA, route.WorkspaceLinkFile)
 	stLink, err := os.Lstat(linkPath)
-	if err != nil || stLink.Mode().Perm() != 0o600 {
+	if err != nil || (runtime.GOOS != "windows" && stLink.Mode().Perm() != 0o600) {
 		t.Fatalf("expected 0600 .sula-bio-link, got st=%v err=%v", stLink, err)
 	}
 
@@ -394,29 +398,57 @@ func TestV11PeerFederationRedTeamAndWorkspaceLink(t *testing.T) {
 		t.Fatalf("expected doctor healthy in linked workspace, got %+v", docExt)
 	}
 
-	// Tampering test A: chmod 0644 on .sula-bio-link MUST reject loading and fail doctor.
-	if err := os.Chmod(linkPath, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	sessBadPerm, err := route.OpenSession(route.SessionOptions{
-		Profile:      route.Full,
-		WorkspaceCWD: extBotA,
-		UserHome:     home,
-		UserConfig:   config,
-		SystemRoot:   filepath.Join(base, "no-sys"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(sessBadPerm.ListEntities()) != 0 {
-		t.Fatalf("0644 .sula-bio-link must be refused, got entities: %+v", sessBadPerm.ListEntities())
-	}
-	if sessBadPerm.WorkspaceLinkError() == nil {
-		t.Fatal("expected WorkspaceLinkError for 0644 .sula-bio-link")
-	}
-	code, out, _ = runCLIInDir(t, extBotA, home, config, "--json", "doctor")
-	if code != 5 || !strings.Contains(out, "workspace_link") {
-		t.Fatalf("doctor expected exit 5 on 0644 .sula-bio-link, got code=%d out=%s", code, out)
+	// Tampering test A: on POSIX, chmod 0644 on .sula-bio-link MUST reject loading and fail doctor.
+	// On Windows NTFS (non-POSIX DACL), os.Chmod(0644) is equivalent to 0600, so test malformed JSON rejection instead
+	// while keeping Tampering test B (symlink/reparse rejection) active on all platforms.
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(linkPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sessBadPerm, err := route.OpenSession(route.SessionOptions{
+			Profile:      route.Full,
+			WorkspaceCWD: extBotA,
+			UserHome:     home,
+			UserConfig:   config,
+			SystemRoot:   filepath.Join(base, "no-sys"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sessBadPerm.ListEntities()) != 0 {
+			t.Fatalf("0644 .sula-bio-link must be refused, got entities: %+v", sessBadPerm.ListEntities())
+		}
+		if sessBadPerm.WorkspaceLinkError() == nil {
+			t.Fatal("expected WorkspaceLinkError for 0644 .sula-bio-link")
+		}
+		code, out, _ = runCLIInDir(t, extBotA, home, config, "--json", "doctor")
+		if code != 5 || !strings.Contains(out, "workspace_link") {
+			t.Fatalf("doctor expected exit 5 on 0644 .sula-bio-link, got code=%d out=%s", code, out)
+		}
+	} else {
+		origRaw, rErr := os.ReadFile(linkPath)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if err := os.WriteFile(linkPath, []byte(`{"format":"bad"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sessBad, err := route.OpenSession(route.SessionOptions{
+			Profile:      route.Full,
+			WorkspaceCWD: extBotA,
+			UserHome:     home,
+			UserConfig:   config,
+			SystemRoot:   filepath.Join(base, "no-sys"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sessBad.ListEntities()) != 0 || sessBad.WorkspaceLinkError() == nil {
+			t.Fatalf("tampered .sula-bio-link on Windows must be refused: entities=%+v err=%v", sessBad.ListEntities(), sessBad.WorkspaceLinkError())
+		}
+		if err := os.WriteFile(linkPath, origRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Tampering test B: symlink .sula-bio-link MUST be rejected and fail doctor.

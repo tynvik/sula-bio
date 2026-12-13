@@ -314,6 +314,13 @@ func (c *EntityCatalog) rebuildListAndFingerprint() {
 // ScoreTurn evaluates a single TurnV1 against all discovered entities per
 // SPEC-1.0 §7.4 (sula-bio/attrib@1).
 func (c *EntityCatalog) ScoreTurn(t TurnV1) AttributionDecision {
+	return c.ScoreTurnWithProof(t, nil)
+}
+
+// ScoreTurnWithProof evaluates a single TurnV1 using both sanitized turn paths
+// and optional non-reversible SpoolPathProof hashes computed from raw paths
+// before S0-2 per-segment redaction.
+func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) AttributionDecision {
 	// Resolve all spatial evidence paths from the turn.
 	var resolvedWS []string
 	for _, rawURI := range t.WorkspaceURIs {
@@ -393,11 +400,33 @@ func (c *EntityCatalog) ScoreTurn(t TurnV1) AttributionDecision {
 	var matches []AttributionMatch
 	rejectedEnvEID := ""
 
+	// Only allow spool-time LinkedEntityIDs fallback when the workspace location
+	// itself (CWD or WorkspaceURIs — NOT unrelated PathsTouched) was redacted so
+	// live .sula-bio-link lookup is genuinely impossible (S0-2). Never authorize
+	// @host without a live link!
+	hasRedactedWorkspace := strings.Contains(t.CWD, "[REDACTED:")
+	if !hasRedactedWorkspace {
+		for _, u := range t.WorkspaceURIs {
+			if strings.Contains(u, "[REDACTED:") {
+				hasRedactedWorkspace = true
+				break
+			}
+		}
+	}
+	liveLinksPresent := len(linkedByEID) > 0
 	for _, ent := range c.List {
+		entRootHash := pathMatchHash(ent.EntityRoot)
+		entGitHash := ""
+		if ent.GitCommonDir != "" {
+			entGitHash = pathMatchHash(ent.GitCommonDir)
+		}
+		proofHasLink := !ent.IsHost && !liveLinksPresent && hasRedactedWorkspace && proof != nil && slices.Contains(proof.LinkedEntityIDs, ent.EntityID)
+
 		// Never match @host by generic $HOME prefix (would swallow every project under $HOME).
 		if ent.IsHost {
 			// @host matches ONLY if explicitly linked via .sula-bio-link.
-			if links := linkedByEID[ent.EntityID]; len(links) > 0 {
+			links := linkedByEID[ent.EntityID]
+			if len(links) > 0 || proofHasLink {
 				m := AttributionMatch{
 					Entity:     ent,
 					Score:      70,
@@ -421,61 +450,80 @@ func (c *EntityCatalog) ScoreTurn(t TurnV1) AttributionDecision {
 		spatialHit := false
 
 		// 1. Evaluate CWD.
-		if resolvedCWD != "" {
-			if store.IsSameOrDescendant(ent.EntityRoot, resolvedCWD) {
-				score += 70
-				signals = append(signals, "cwd")
-				spatialHit = true
-			} else if ent.GitCommonDir != "" && store.SamePath(ent.GitCommonDir, getCommonDir(resolvedCWD)) {
-				score += 70
-				signals = append(signals, "cwd_worktree")
-				spatialHit = true
-			}
+		cwdDirect := (resolvedCWD != "" && store.IsSameOrDescendant(ent.EntityRoot, resolvedCWD)) ||
+			(proof != nil && entRootHash != "" && slices.Contains(proof.CWDHashes, entRootHash))
+		cwdWorktree := !cwdDirect && ent.GitCommonDir != "" &&
+			((resolvedCWD != "" && store.SamePath(ent.GitCommonDir, getCommonDir(resolvedCWD))) ||
+				(proof != nil && entGitHash != "" && proof.CWDGitCommonHash == entGitHash))
+		if cwdDirect {
+			score += 70
+			signals = append(signals, "cwd")
+			spatialHit = true
+		} else if cwdWorktree {
+			score += 70
+			signals = append(signals, "cwd_worktree")
+			spatialHit = true
 		}
 
 		// 2. Evaluate ALL workspace_uris (roots out Anomaly B uris[0] truncation!).
-		wsMatched := false
+		wsDirect := false
+		wsWorktree := false
 		for _, wp := range resolvedWS {
 			if store.IsSameOrDescendant(ent.EntityRoot, wp) {
-				if !wsMatched {
-					score += 60
-					signals = append(signals, "workspace_uri")
-					wsMatched = true
-				}
-				spatialHit = true
+				wsDirect = true
 			} else if ent.GitCommonDir != "" && store.SamePath(ent.GitCommonDir, getCommonDir(wp)) {
-				if !wsMatched {
-					score += 60
-					signals = append(signals, "workspace_uri_worktree")
-					wsMatched = true
-				}
-				spatialHit = true
+				wsWorktree = true
 			}
+		}
+		if proof != nil {
+			if entRootHash != "" && slices.Contains(proof.WorkspaceHashes, entRootHash) {
+				wsDirect = true
+			}
+			if entGitHash != "" && slices.Contains(proof.WorkspaceGitCommonHashes, entGitHash) {
+				wsWorktree = true
+			}
+		}
+		if wsDirect {
+			score += 60
+			signals = append(signals, "workspace_uri")
+			spatialHit = true
+		} else if wsWorktree {
+			score += 60
+			signals = append(signals, "workspace_uri_worktree")
+			spatialHit = true
 		}
 
 		// 3. Evaluate paths_touched.
-		ptMatched := false
+		ptDirect := false
+		ptWorktree := false
 		for _, tp := range resolvedTouched {
 			if store.IsSameOrDescendant(ent.EntityRoot, tp) {
-				if !ptMatched {
-					score += 55
-					signals = append(signals, "paths_touched")
-					ptMatched = true
-				}
-				spatialHit = true
+				ptDirect = true
 			} else if ent.GitCommonDir != "" && store.SamePath(ent.GitCommonDir, getCommonDir(tp)) {
-				if !ptMatched {
-					score += 55
-					signals = append(signals, "paths_touched_worktree")
-					ptMatched = true
-				}
-				spatialHit = true
+				ptWorktree = true
 			}
+		}
+		if proof != nil {
+			if entRootHash != "" && slices.Contains(proof.PathsTouchedHashes, entRootHash) {
+				ptDirect = true
+			}
+			if entGitHash != "" && slices.Contains(proof.PathsTouchedGitCommonHashes, entGitHash) {
+				ptWorktree = true
+			}
+		}
+		if ptDirect {
+			score += 55
+			signals = append(signals, "paths_touched")
+			spatialHit = true
+		} else if ptWorktree {
+			score += 55
+			signals = append(signals, "paths_touched_worktree")
+			spatialHit = true
 		}
 
 		// 4. Evaluate active .sula-bio-link bindings.
 		links := linkedByEID[ent.EntityID]
-		if len(links) > 0 {
+		if len(links) > 0 || proofHasLink {
 			score += 65
 			signals = append(signals, "workspace_link")
 			spatialHit = true
@@ -558,6 +606,14 @@ func (c *EntityCatalog) ScoreTurn(t TurnV1) AttributionDecision {
 	if rejectedEnvEID != "" {
 		evidence["env_entity_rejected"] = rejectedEnvEID
 	}
+	if proof != nil {
+		if rawProof, mErr := json.Marshal(proof); mErr == nil {
+			var pm map[string]any
+			if json.Unmarshal(rawProof, &pm) == nil && len(pm) > 0 {
+				evidence["path_proof"] = pm
+			}
+		}
+	}
 
 	return AttributionDecision{
 		Rule:            AttribRuleVersion,
@@ -616,6 +672,34 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 
 	sessionSet := make(map[string]bool)
 	entitySet := make(map[string]bool)
+	touchedEntities := make(map[string]CandidateEntity)
+	defer func() {
+		if dryRun || len(touchedEntities) == 0 {
+			return
+		}
+		ids := make([]string, 0, len(touchedEntities))
+		for id := range touchedEntities {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			ent := touchedEntities[id]
+			h, oErr := store.OpenHomeWithOptions(ent.LedgerPath, store.OpenHomeOptions{
+				ForWrite:      true,
+				UserHome:      cat.opts.UserHome,
+				HostConfigDir: cat.opts.HostConfigDir,
+				HostDataDir:   cat.opts.HostDataDir,
+			})
+			if oErr != nil {
+				continue
+			}
+			if cfg, cErr := bio.OpenConfig(h); cErr == nil && cfg.EntityID == ent.EntityID {
+				_ = svc.CompactOrRefreshIndex(ctx, h, cfg)
+			}
+			h.Close()
+		}
+	}()
+	projCtx := bio.WithDeferredIndexRefresh(ctx)
 
 	for _, rec := range recs {
 		// Skip already-projected records unless caller explicitly runs Reattribute.
@@ -624,7 +708,7 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 		}
 		// Never permanently negatively cache! Re-evaluate whenever pending OR
 		// rule/catalog fingerprint changed OR dynamically discovered links exist.
-		dec := cat.ScoreTurn(rec.Turn)
+		dec := cat.ScoreTurnWithProof(rec.Turn, rec.PathProof)
 		// Note: ScoreTurn may have discovered new entities/links and updated cat.Fingerprint.
 		if rec.Status != SpoolStatusPending &&
 			rec.LastAttribRule == AttribRuleVersion &&
@@ -638,13 +722,33 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 		rec.LastAttribRule = AttribRuleVersion
 		rec.LastAttribFingerprint = cat.Fingerprint
 
+		preservedCandidates := []string(nil)
+		if rec.Status == SpoolStatusUnattributedTenantConflict && !dec.TenantConflict && len(rec.CandidateEntities) > 0 {
+			missingCandidate := false
+			for _, ceid := range rec.CandidateEntities {
+				if _, ok := cat.ByID[ceid]; !ok {
+					missingCandidate = true
+					break
+				}
+			}
+			if missingCandidate {
+				dec.TenantConflict = true
+				dec.ConflictTenants = rec.ConflictTenants
+				preservedCandidates = rec.CandidateEntities
+			}
+		}
+
 		if dec.TenantConflict {
 			rep.TenantConflicts++
 			rep.Unattributed++
 			rec.Status = SpoolStatusUnattributedTenantConflict
 			rec.ConflictCode = bio.ErrTenantIsolation
 			rec.ConflictTenants = dec.ConflictTenants
-			rec.CandidateEntities = matchedEntityIDs(dec.Matched)
+			if len(preservedCandidates) > 0 {
+				rec.CandidateEntities = preservedCandidates
+			} else {
+				rec.CandidateEntities = matchedEntityIDs(dec.Matched)
+			}
 			if !dryRun {
 				_ = SaveSpoolRecord(sp, rec)
 				writeHostUnattributedInbox(cat, rec)
@@ -690,7 +794,7 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 				continue
 			}
 
-			receipt, pErr := projectTurnToEntity(ctx, svc, m.Entity, rec.Turn, rec.SpoolRef, sid, evCopy, cat.opts)
+			receipt, pErr := projectTurnToEntity(projCtx, svc, m.Entity, rec.Turn, rec.SpoolRef, sid, evCopy, cat.opts)
 			if pErr != nil {
 				// Erased turns return E_ERASED; treat as non-resurrectable and continue.
 				var be *bio.Error
@@ -703,6 +807,7 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 				rep.ReplayedTurns++
 			} else {
 				rep.ProjectedTurns++
+				touchedEntities[m.Entity.EntityID] = m.Entity
 			}
 			rec.ProjectedEntities[m.Entity.EntityID] = receipt.TurnID
 			sessionSet[sid] = true
@@ -814,13 +919,14 @@ func projectTurnToEntity(ctx context.Context, svc *bio.Service, ent CandidateEnt
 
 // ReattributeReport summarizes `sula-bio reattribute` execution.
 type ReattributeReport struct {
-	TurnsEvaluated     int      `json:"turns_evaluated"`
-	ProjectedTurns     int      `json:"projected_turns"`
-	ReplayedTurns      int      `json:"replayed_turns"`
-	PurgedProjections  int      `json:"purged_projections"`
-	TenantConflicts    int      `json:"tenant_conflicts"`
-	Unattributed       int      `json:"unattributed"`
-	AffectedEntityIDs  []string `json:"affected_entity_ids,omitempty"`
+	TurnsEvaluated    int      `json:"turns_evaluated"`
+	ProjectedTurns    int      `json:"projected_turns"`
+	ReplayedTurns     int      `json:"replayed_turns"`
+	PurgedProjections int      `json:"purged_projections"`
+	TenantConflicts   int      `json:"tenant_conflicts"`
+	Unattributed      int      `json:"unattributed"`
+	AffectedEntityIDs []string `json:"affected_entity_ids,omitempty"`
+	Warnings          []string `json:"warnings,omitempty"`
 }
 
 // Reattribute re-scores both host spool turns AND existing projected session-turn@2
@@ -859,6 +965,10 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 			h.Close()
 			continue
 		}
+		if pErr := bio.CheckSourcePurgeReadyForReattribute(h, cfg.EntityID); pErr != nil {
+			h.Close()
+			return rep, fmt.Errorf("reattribute source %s blocked by pending purge: %w", ent.EntityID, pErr)
+		}
 		sessions, sErr := bio.LoadAllSessions(h, cfg)
 		h.Close()
 		if sErr != nil {
@@ -875,18 +985,33 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 				}
 				// Skip turns without spatial evidence (e.g. direct manual session append).
 				t := turnV1FromSessionTurn(turn, ev)
-				if t.CWD == "" && len(t.WorkspaceURIs) == 0 && len(t.PathsTouched) == 0 && t.EnvEntity == "" {
+				var evProof *SpoolPathProof
+				if rawPM, ok := ev["path_proof"]; ok && rawPM != nil {
+					if b, mErr := json.Marshal(rawPM); mErr == nil {
+						var p SpoolPathProof
+						if json.Unmarshal(b, &p) == nil {
+							evProof = &p
+						}
+					}
+				}
+				if t.CWD == "" && len(t.WorkspaceURIs) == 0 && len(t.PathsTouched) == 0 && t.EnvEntity == "" && evProof == nil {
 					continue
 				}
 				rep.TurnsEvaluated++
-				dec := cat.ScoreTurn(t)
+				dec := cat.ScoreTurnWithProof(t, evProof)
 
 				stillMatchesCurrent := false
+				projFailed := false
+				destReceipts := 0
+				hasUnwritableDest := false
+				var firstProjErr error
 				if !dec.TenantConflict {
 					for _, m := range dec.Matched {
 						if m.Entity.EntityID == ent.EntityID {
 							stillMatchesCurrent = true
-						} else if m.Entity.Writable {
+						} else if !m.Entity.Writable {
+							hasUnwritableDest = true
+						} else {
 							// Project to newly matched entity FIRST before purging obsolete entity!
 							sid := DeriveSessionID(t.Client, t.ConversationID)
 							evCopy := cloneAnyMap(dec.Evidence)
@@ -894,17 +1019,25 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 							evCopy["matched_signals"] = toAnyStrSlice(m.Signals)
 							if dryRun {
 								rep.ProjectedTurns++
+								destReceipts++
 								affected[m.Entity.EntityID] = true
 							} else {
 								receipt, pErr := projectTurnToEntity(ctx, svc, m.Entity, t, turn.SpoolRef, sid, evCopy, cat.opts)
-								if pErr == nil {
-									if receipt.Replayed {
-										rep.ReplayedTurns++
-									} else {
-										rep.ProjectedTurns++
+								if pErr != nil {
+									// Never purge the source projection when destination write failed!
+									projFailed = true
+									if firstProjErr == nil {
+										firstProjErr = pErr
 									}
-									affected[m.Entity.EntityID] = true
+									continue
 								}
+								if receipt.Replayed {
+									rep.ReplayedTurns++
+								} else {
+									rep.ProjectedTurns++
+								}
+								destReceipts++
+								affected[m.Entity.EntityID] = true
 							}
 						}
 					}
@@ -912,19 +1045,31 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 					rep.TenantConflicts++
 				}
 
+				if projFailed {
+					return rep, fmt.Errorf("reattribute destination projection failed (source %s preserved): %w", ent.EntityID, firstProjErr)
+				}
+				// Never purge the sole remaining source projection when matched targets were
+				// read-only / unwritable and zero durable destination receipts were obtained!
 				if !stillMatchesCurrent {
-					purgePlan[ent.EntityID] = append(purgePlan[ent.EntityID], turn.TurnID)
-					affected[ent.EntityID] = true
+					if len(dec.Matched) > 0 && !dec.TenantConflict && (destReceipts == 0 || hasUnwritableDest) {
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("source %s turn %s preserved: destination entity is read-only/unwritable", ent.EntityID, turn.TurnID))
+					} else {
+						purgePlan[ent.EntityID] = append(purgePlan[ent.EntityID], turn.TurnID)
+						affected[ent.EntityID] = true
+					}
 				}
 			}
 		}
 	}
 
 	// Phase 2: Re-evaluate all host spool records (including previously projected ones).
-	spoolRecs, _ := ListSpoolRecords(sp)
+	spoolRecs, spErr := ListSpoolRecords(sp)
+	if spErr != nil {
+		return rep, fmt.Errorf("reattribute read host spool: %w", spErr)
+	}
 	for _, rec := range spoolRecs {
 		rep.TurnsEvaluated++
-		dec := cat.ScoreTurn(rec.Turn)
+		dec := cat.ScoreTurnWithProof(rec.Turn, rec.PathProof)
 		rec.LastAttribRule = AttribRuleVersion
 		rec.LastAttribFingerprint = cat.Fingerprint
 
@@ -935,12 +1080,54 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 			}
 		}
 
-		// Queue obsolete projections recorded on the spool record for purge.
+		// Record obsolete projections locally; only queue into purgePlan AFTER
+		// destination projection or explicit isolation succeeds (never purge source on destination error!).
+		var obsoleteOld []struct {
+			eid    string
+			turnID string
+		}
 		for oldEID, oldTurnID := range rec.ProjectedEntities {
 			if _, ok := matchedSet[oldEID]; !ok && oldTurnID != "" {
-				purgePlan[oldEID] = append(purgePlan[oldEID], oldTurnID)
-				affected[oldEID] = true
-				delete(rec.ProjectedEntities, oldEID)
+				obsoleteOld = append(obsoleteOld, struct {
+					eid    string
+					turnID string
+				}{eid: oldEID, turnID: oldTurnID})
+			}
+		}
+		for _, ob := range obsoleteOld {
+			obEnt, ok := cat.ByID[ob.eid]
+			if !ok || !obEnt.Writable {
+				continue
+			}
+			oh, oErr := store.OpenHomeWithOptions(obEnt.LedgerPath, store.OpenHomeOptions{
+				ForWrite:      false,
+				UserHome:      cat.opts.UserHome,
+				HostConfigDir: cat.opts.HostConfigDir,
+				HostDataDir:   cat.opts.HostDataDir,
+			})
+			if oErr != nil {
+				return rep, fmt.Errorf("reattribute inspect source %s before purge: %w", ob.eid, oErr)
+			}
+			pErr := bio.CheckSourcePurgeReadyForReattribute(oh, ob.eid)
+			oh.Close()
+			if pErr != nil {
+				return rep, fmt.Errorf("reattribute source %s blocked by pending purge: %w", ob.eid, pErr)
+			}
+		}
+
+		preservedCandidates := []string(nil)
+		if rec.Status == SpoolStatusUnattributedTenantConflict && !dec.TenantConflict && len(rec.CandidateEntities) > 0 {
+			missingCandidate := false
+			for _, ceid := range rec.CandidateEntities {
+				if _, ok := cat.ByID[ceid]; !ok {
+					missingCandidate = true
+					break
+				}
+			}
+			if missingCandidate {
+				dec.TenantConflict = true
+				dec.ConflictTenants = rec.ConflictTenants
+				preservedCandidates = rec.CandidateEntities
 			}
 		}
 
@@ -950,9 +1137,20 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 			rec.Status = SpoolStatusUnattributedTenantConflict
 			rec.ConflictCode = bio.ErrTenantIsolation
 			rec.ConflictTenants = dec.ConflictTenants
-			rec.CandidateEntities = matchedEntityIDs(dec.Matched)
+			if len(preservedCandidates) > 0 {
+				rec.CandidateEntities = preservedCandidates
+			} else {
+				rec.CandidateEntities = matchedEntityIDs(dec.Matched)
+			}
+			for _, ob := range obsoleteOld {
+				purgePlan[ob.eid] = append(purgePlan[ob.eid], ob.turnID)
+				affected[ob.eid] = true
+				delete(rec.ProjectedEntities, ob.eid)
+			}
 			if !dryRun {
-				_ = SaveSpoolRecord(sp, rec)
+				if sErr := SaveSpoolRecord(sp, rec); sErr != nil {
+					return rep, fmt.Errorf("save isolated conflict spool record %s: %w", rec.SpoolRef, sErr)
+				}
 				writeHostUnattributedInbox(cat, rec)
 			}
 			continue
@@ -964,8 +1162,15 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 			rec.ConflictCode = ""
 			rec.ConflictTenants = nil
 			rec.CandidateEntities = nil
+			for _, ob := range obsoleteOld {
+				purgePlan[ob.eid] = append(purgePlan[ob.eid], ob.turnID)
+				affected[ob.eid] = true
+				delete(rec.ProjectedEntities, ob.eid)
+			}
 			if !dryRun {
-				_ = SaveSpoolRecord(sp, rec)
+				if sErr := SaveSpoolRecord(sp, rec); sErr != nil {
+					return rep, fmt.Errorf("save unattributed spool record %s: %w", rec.SpoolRef, sErr)
+				}
 				writeHostUnattributedInbox(cat, rec)
 			}
 			continue
@@ -974,8 +1179,11 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 		if rec.ProjectedEntities == nil {
 			rec.ProjectedEntities = make(map[string]string)
 		}
+		destSuccess := 0
+		unwritableOrErased := 0
 		for _, m := range dec.Matched {
 			if !m.Entity.Writable {
+				unwritableOrErased++
 				continue
 			}
 			sid := DeriveSessionID(rec.Turn.Client, rec.Turn.ConversationID)
@@ -984,6 +1192,7 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 			evCopy["matched_signals"] = toAnyStrSlice(m.Signals)
 			if dryRun {
 				rep.ProjectedTurns++
+				destSuccess++
 				affected[m.Entity.EntityID] = true
 				continue
 			}
@@ -991,6 +1200,7 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 			if pErr != nil {
 				var be *bio.Error
 				if errors.As(pErr, &be) && be.Code == bio.ErrErased {
+					unwritableOrErased++
 					continue
 				}
 				return rep, pErr
@@ -1000,16 +1210,34 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 			} else {
 				rep.ProjectedTurns++
 			}
+			destSuccess++
 			rec.ProjectedEntities[m.Entity.EntityID] = receipt.TurnID
 			affected[m.Entity.EntityID] = true
 		}
-		if !dryRun {
+		// Never purge obsolete projections or mark spool projected when NO writable
+		// destination produced a durable receipt (e.g. all targets read-only or erased).
+		if destSuccess == 0 || unwritableOrErased > 0 {
+			if destSuccess == 0 {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("spool %s preserved obsolete projection(s): no writable non-erased destination receipt", rec.SpoolRef))
+				continue
+			}
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("spool %s skipped %d read-only/erased destination(s); obsolete projections preserved", rec.SpoolRef, unwritableOrErased))
+		} else {
+			for _, ob := range obsoleteOld {
+				purgePlan[ob.eid] = append(purgePlan[ob.eid], ob.turnID)
+				affected[ob.eid] = true
+				delete(rec.ProjectedEntities, ob.eid)
+			}
+		}
+		if !dryRun && destSuccess > 0 {
 			rec.Status = SpoolStatusProjected
 			rec.ProjectedAt = now.UTC().Format(time.RFC3339)
 			rec.ConflictCode = ""
 			rec.ConflictTenants = nil
 			rec.CandidateEntities = nil
-			_ = SaveSpoolRecord(sp, rec)
+			if sErr := SaveSpoolRecord(sp, rec); sErr != nil {
+				return rep, fmt.Errorf("save projected spool record %s: %w", rec.SpoolRef, sErr)
+			}
 			removeHostUnattributedInbox(cat, rec.SpoolRef)
 		}
 	}
@@ -1044,6 +1272,13 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 			SpoolDir:       sp.Root,
 			SkipSpoolScrub: true,
 		})
+		if pErr == nil {
+			if srcCfg, cErr := bio.OpenConfig(h); cErr == nil && srcCfg.EntityID == eid {
+				if rErr := svc.CompactOrRefreshIndex(ctx, h, srcCfg); rErr != nil {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("entity %s post-purge index refresh failed: %v", eid, rErr))
+				}
+			}
+		}
 		h.Close()
 		if pErr != nil {
 			return rep, pErr

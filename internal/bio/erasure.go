@@ -580,20 +580,50 @@ func (s *Service) Purge(ctx context.Context, h *store.Home, expected string, in 
 		var sharedErasedIDs []string
 		var privateErasedIDs []string
 
-		// 1. Purge shared-plane entry@4 records (all sibling files for each k-<hk>).
-		if len(in.EntryIDs) > 0 {
-			type targetFile struct {
-				rel       string
-				erasedRaw []byte
-				rec       EntryV4
+		// 0. Pre-validate ALL entry & turn targets and pre-build BOTH planes' signed
+		// tombstones BEFORE mutating a single byte of truth or invalidating caches (B2).
+		type turnRangeReq struct {
+			sid   string
+			start int
+			end   int
+		}
+		wantTurnIDs := make(map[string]bool)
+		var wantRanges []turnRangeReq
+		for _, rawT := range in.TurnIDs {
+			t := strings.TrimSpace(rawT)
+			if strings.HasPrefix(t, "sk-") && hex64.MatchString(t[3:]) {
+				wantTurnIDs[t] = true
+			} else if sr, ok := ParseSessionRef(t); ok && sr.StartTurn > 0 {
+				if sr.EndTurn < sr.StartTurn {
+					return fail(ErrInvalidRequest, fmt.Sprintf("invalid turn range %q", rawT))
+				}
+				wantRanges = append(wantRanges, turnRangeReq{sid: sr.SessionID, start: sr.StartTurn, end: sr.EndTurn})
+			} else {
+				return fail(ErrInvalidRequest, fmt.Sprintf("invalid turn target %q (expected sk-<64hex> or session:<sid>#turn:<seq>)", rawT))
 			}
-			var targets []targetFile
+		}
+
+		type targetFile struct {
+			rel       string
+			erasedRaw []byte
+			rec       EntryV4
+			rawSeal   string
+		}
+		var targets []targetFile
+		var sharedTS ErasureV1
+		var sharedTSRaw []byte
+		if len(in.EntryIDs) > 0 {
+			seenEntryIDs := make(map[string]bool, len(in.EntryIDs))
 			for _, rawID := range in.EntryIDs {
 				id := strings.TrimSpace(rawID)
 				hk, ok := strings.CutPrefix(id, "k-")
 				if !ok || !hex64.MatchString(hk) {
 					return fail(ErrInvalidRequest, fmt.Sprintf("invalid entry@4 id %q (expected k-<64hex>)", rawID))
 				}
+				if seenEntryIDs[id] {
+					continue
+				}
+				seenEntryIDs[id] = true
 				shardRel := path.Join("entries", hk[:2])
 				files, rErr := readShard(h.Root(), shardRel)
 				if rErr != nil {
@@ -614,14 +644,23 @@ func (s *Service) Purge(ctx context.Context, h *store.Home, expected string, in 
 					if err != nil {
 						return err
 					}
+					// B2 S0: Verify parsed entry identity AND exact canonical EntryRelPathV4
+					// match the requested target ID before accepting it for purge!
+					if orig.ID != id || orig.HK != hk || rel != EntryRelPathV4(orig.HK, orig.ContentHex) {
+						return fail(ErrCorruptEntry, fmt.Sprintf("entry file %s identity mismatch (parsed id=%s expected=%s canonical=%s)", rel, orig.ID, id, EntryRelPathV4(orig.HK, orig.ContentHex)))
+					}
 					erasedRaw, erasedRec, err := PurgeEntryV4Bytes(raw, cfg.EntityID)
 					if err != nil {
 						return err
 					}
-					targets = append(targets, targetFile{rel: rel, erasedRaw: erasedRaw, rec: erasedRec})
+					if erasedRec.ID != id || erasedRec.HK != hk || !erasedRec.Erased {
+						return fail(ErrCorruptEntry, fmt.Sprintf("purged entry %s failed post-rewrite identity check", rel))
+					}
+					origRawSeal := store.ComputeRawSeal(raw)
+					targets = append(targets, targetFile{rel: rel, erasedRaw: erasedRaw, rec: erasedRec, rawSeal: origRawSeal})
 					scrubRels[rel] = true
 					scrubSeals[orig.Seal] = true
-					scrubSeals[store.ComputeRawSeal(raw)] = true
+					scrubSeals[origRawSeal] = true
 					matched++
 				}
 				if matched == 0 {
@@ -629,116 +668,126 @@ func (s *Service) Purge(ctx context.Context, h *store.Home, expected string, in 
 				}
 				sharedErasedIDs = append(sharedErasedIDs, id)
 			}
-
-			// Write shared-plane erasure@1 tombstone FIRST so any reader sees valid authorization.
-			ts, tsRaw, err := buildSignedErasure(sharedErasedIDs)
+			slices.Sort(sharedErasedIDs)
+			sharedErasedIDs = slices.Compact(sharedErasedIDs)
+			var err error
+			sharedTS, sharedTSRaw, err = buildSignedErasure(sharedErasedIDs)
 			if err != nil {
 				return err
 			}
-			// Fail-closed cryptographic verification of controller signature BEFORE any disk write or scrub!
 			if len(ctrls) > 0 {
-				if _, vErr := ParseErasureV1BytesForEntity(tsRaw, cfg.EntityID, ctrls, pubkeys); vErr != nil {
+				if _, vErr := ParseErasureV1BytesForEntity(sharedTSRaw, cfg.EntityID, ctrls, pubkeys); vErr != nil {
 					return vErr
 				}
 			}
-			tsShard := path.Dir(ts.RelPath)
-			if err := tx.EnsureDir("erasures"); err != nil {
-				return err
-			}
-			if err := tx.EnsureDir(tsShard); err != nil {
-				return err
-			}
-			if err := tx.PublishNew(ts.RelPath, tsRaw, "purge-tombstone"); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-				return err
-			}
-			res.SharedTombstone = ts.RelPath
-
-			// Atomically overwrite each target entry file in place (no plaintext WAL write).
-			for _, tf := range targets {
-				if err := tx.ReplaceSharedNoJournal(tf.rel, tf.erasedRaw, "purge"); err != nil {
-					return err
-				}
-				purgedSharedPaths = append(purgedSharedPaths, tf.rel)
-			}
-			res.PurgedEntries = sharedErasedIDs
 		}
 
-		// 2. Purge private-plane session-turn@2 records.
+		type rewrittenSession struct {
+			sid     string
+			relPath string
+			data    []byte
+			turnIDs []string
+		}
+		var sessionUpdates []rewrittenSession
+		var privTS ErasureV1
+		var privTSRaw []byte
+		// B2 Regression B: ALWAYS load existing shared & private tombstones strictly
+		// (even when len(ctrls) == 0!) and fail closed on any tombstone read/verify error.
+		existingTombstones, tsLoadErr := LoadErasuresForEntity(h.Root(), h.PrivateRoot(), cfg.EntityID, ctrls, pubkeys)
+		if tsLoadErr != nil {
+			return fmt.Errorf("load existing erasure tombstones: %w", tsLoadErr)
+		}
 		if len(in.TurnIDs) > 0 {
-			wantTurnIDs := make(map[string]bool)
-			wantRefs := make(map[string]map[int]bool) // sid -> seq -> true
-			for _, rawT := range in.TurnIDs {
-				t := strings.TrimSpace(rawT)
-				if strings.HasPrefix(t, "sk-") && hex64.MatchString(t[3:]) {
-					wantTurnIDs[t] = true
-				} else if sr, ok := ParseSessionRef(t); ok && sr.StartTurn > 0 {
-					if wantRefs[sr.SessionID] == nil {
-						wantRefs[sr.SessionID] = make(map[int]bool)
-					}
-					for seq := sr.StartTurn; seq <= sr.EndTurn; seq++ {
-						wantRefs[sr.SessionID][seq] = true
-					}
-				} else {
-					return fail(ErrInvalidRequest, fmt.Sprintf("invalid turn target %q (expected sk-<64hex> or session:<sid>#turn:<seq>)", rawT))
-				}
-			}
-
 			sessRoot := h.SessionsRoot()
 			sessFiles, err := scanSessionFilesMeta(sessRoot)
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-			type rewrittenSession struct {
-				relPath string
-				data    []byte
+			verifyOpts := VerifySessionV2Options{
+				Controllers: ctrls,
+				PubKeys:     pubkeys,
+				Tombstones:  existingTombstones,
 			}
-			var sessionUpdates []rewrittenSession
+			matchedTurnIDs := make(map[string]bool, len(wantTurnIDs))
+			matchedRangeIdx := make([]bool, len(wantRanges))
 			for _, sf := range sessFiles {
 				raw, err := store.ReadRegularBounded(sessRoot, sf.RelPath, MaxSessionFileBytes+1)
 				if err != nil {
 					return err
 				}
+				// Pre-check if this session file is even targeted by range or turn_id.
+				needParse := len(wantTurnIDs) > 0
+				for _, wr := range wantRanges {
+					if wr.sid == sf.SessionID {
+						needParse = true
+						break
+					}
+				}
+				if !needParse {
+					continue
+				}
+				// B2 S0: Validate original session file with full ParseSessionFileWithOptions
+				// (entity_id, session_id, chain hash, turn_seq, turn_id) BEFORE purging!
+				parsed, pErr := ParseSessionFileWithOptions(raw, cfg.EntityID, sf.SessionID, verifyOpts)
+				if pErr != nil {
+					return fmt.Errorf("session %s failed pre-purge verification: %w", sf.RelPath, pErr)
+				}
+				// Check range bounds against actual TurnCount (prevents OOM on huge ranges, B2).
+				wantSeqSet := map[int]bool{}
+				for ri, wr := range wantRanges {
+					if wr.sid != sf.SessionID {
+						continue
+					}
+					if wr.start < 1 || wr.end > len(parsed.Turns) {
+						return fail(ErrInvalidRequest, fmt.Sprintf("session ref session:%s#turn:%d-%d exceeds actual turn count %d", wr.sid, wr.start, wr.end, len(parsed.Turns)))
+					}
+					for seq := wr.start; seq <= wr.end; seq++ {
+						wantSeqSet[seq] = true
+					}
+					matchedRangeIdx[ri] = true
+				}
 				var outBuf bytes.Buffer
+				var sidTurnIDs []string
 				changed := false
 				sc := bufio.NewScanner(bytes.NewReader(raw))
 				sc.Buffer(make([]byte, 64*1024), MaxSessionLineBytes+4096)
-				seq := 0
+				lineIdx := 0
 				for sc.Scan() {
 					line := bytes.TrimSpace(sc.Bytes())
 					if len(line) == 0 {
 						continue
 					}
-					seq++
-					var probe struct {
-						Env struct {
-							TurnID         string `json:"turn_id"`
-							TurnSeq        int    `json:"turn_seq"`
-							ConversationID string `json:"conversation_id"`
-						} `json:"env"`
+					if lineIdx >= len(parsed.Turns) {
+						return fail(ErrCorruptEntry, fmt.Sprintf("session %s line count diverged from verified parse", sf.RelPath))
 					}
-					_ = json.Unmarshal(line, &probe)
-					turnSeq := probe.Env.TurnSeq
-					if turnSeq == 0 {
-						turnSeq = seq
-					}
-					match := wantTurnIDs[probe.Env.TurnID] || (wantRefs[sf.SessionID] != nil && wantRefs[sf.SessionID][turnSeq])
-					if match {
+					pt := parsed.Turns[lineIdx]
+					lineIdx++
+					hitID := wantTurnIDs[pt.TurnID]
+					hitRef := wantSeqSet[pt.TurnSeq]
+					if hitID || hitRef {
 						erasedLine, tid, sref, err := PurgeSessionTurnV2Line(line)
 						if err != nil {
 							return err
 						}
+						if tid != pt.TurnID {
+							return fail(ErrCorruptEntry, fmt.Sprintf("purged turn %s identity mismatch (got %s want %s)", sf.RelPath, tid, pt.TurnID))
+						}
 						outBuf.Write(erasedLine)
 						outBuf.WriteByte('\n')
 						changed = true
+						if hitID {
+							matchedTurnIDs[pt.TurnID] = true
+						}
 						if tid != "" {
 							privateErasedIDs = append(privateErasedIDs, tid)
+							sidTurnIDs = append(sidTurnIDs, tid)
 							spoolRefs[tid] = true
 						}
 						if sref != "" {
 							spoolRefs[sref] = true
 						}
-						if probe.Env.ConversationID != "" {
-							purgedConvIDs[probe.Env.ConversationID] = true
+						if pt.ConversationID != "" {
+							purgedConvIDs[pt.ConversationID] = true
 						}
 						if sf.SessionID != "" {
 							purgedConvIDs[sf.SessionID] = true
@@ -752,7 +801,20 @@ func (s *Service) Purge(ctx context.Context, h *store.Home, expected string, in 
 					return err
 				}
 				if changed {
-					sessionUpdates = append(sessionUpdates, rewrittenSession{relPath: sf.RelPath, data: outBuf.Bytes()})
+					slices.Sort(sidTurnIDs)
+					sidTurnIDs = slices.Compact(sidTurnIDs)
+					sessionUpdates = append(sessionUpdates, rewrittenSession{sid: sf.SessionID, relPath: sf.RelPath, data: outBuf.Bytes(), turnIDs: sidTurnIDs})
+				}
+			}
+			// Every single requested turn ID and session range MUST exist before ANY plane mutates (B2)!
+			for tid := range wantTurnIDs {
+				if !matchedTurnIDs[tid] {
+					return fail(ErrInvalidRequest, fmt.Sprintf("session turn %s not found on disk", tid))
+				}
+			}
+			for ri, wr := range wantRanges {
+				if !matchedRangeIdx[ri] {
+					return fail(ErrInvalidRequest, fmt.Sprintf("session ref session:%s#turn:%d not found on disk", wr.sid, wr.start))
 				}
 			}
 			if len(privateErasedIDs) == 0 {
@@ -761,25 +823,292 @@ func (s *Service) Purge(ctx context.Context, h *store.Home, expected string, in 
 			slices.Sort(privateErasedIDs)
 			privateErasedIDs = slices.Compact(privateErasedIDs)
 
-			ts, tsRaw, err := buildSignedErasure(privateErasedIDs)
+			privTS, privTSRaw, err = buildSignedErasure(privateErasedIDs)
 			if err != nil {
 				return err
 			}
-			// Fail-closed cryptographic verification BEFORE writing tombstone or scrubbing session plaintext!
+			verifiedPrivTS := privTS
 			if len(ctrls) > 0 {
-				if _, vErr := ParseErasureV1BytesForEntity(tsRaw, cfg.EntityID, ctrls, pubkeys); vErr != nil {
+				// B2 Regression A: Retain the strictly verified tombstone (ControllerVerified=true)
+				// and preserve its RelPath so post-rewrite ParseSessionFileWithOptions succeeds!
+				vts, vErr := ParseErasureV1BytesForEntity(privTSRaw, cfg.EntityID, ctrls, pubkeys)
+				if vErr != nil {
 					return vErr
 				}
+				vts.RelPath = privTS.RelPath
+				verifiedPrivTS = vts
 			}
-			if err := tx.WritePrivatePlane(ts.RelPath, tsRaw, "purge-private-tombstone", true); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-				return err
-			}
+			// Pre-verify every rewritten session file parses cleanly with ALL existing + new tombstones BEFORE writing!
+			postVerifyOpts := verifyOpts
+			postVerifyOpts.Tombstones = append(slices.Clone(verifyOpts.Tombstones), verifiedPrivTS)
 			for _, su := range sessionUpdates {
-				if err := tx.WritePrivatePlane(su.relPath, su.data, "purge-session", false); err != nil {
-					return err
+				if _, vErr := ParseSessionFileWithOptions(su.data, cfg.EntityID, su.sid, postVerifyOpts); vErr != nil {
+					return fmt.Errorf("pre-verified rewritten session %s failed validation: %w", su.relPath, vErr)
 				}
 			}
-			res.PrivateTombstone = ts.RelPath
+		}
+
+		// B2 S0-B Path 3: Resolve ALL cleanup directories (SpoolDir + explicit & default
+		// discovered HostInboxDirs) to canonical absolute paths and validate via Lstat
+		// (rejecting symlinks and propagating non-NotExist discovery errors) BEFORE mutating truth!
+		resolvedSpoolDir, resolvedInboxDir, resolvedInboxDirs, dirErr := resolvePurgeCleanupDirs(h, in)
+		if dirErr != nil {
+			return dirErr
+		}
+
+		// B2 S0-A Path 1 + Phase 9 S0-A / B2 S1: Read BOTH PrivateRoot AND legacy CachePath
+		// purge markers independently. Refuse to mask a conflicting/corrupt/empty/missing-eid
+		// marker on either plane; require exact target-set equality with BOTH markers and with
+		// the incoming request (preventing A -> A+B dual-marker deadlocks); forbid SkipSpoolScrub
+		// downgrade whenever only legacy v0/v1 marker(s) exist or any v2 marker required scrub.
+		type validatedMarker struct {
+			state *purgeInProgressState
+			eIDs  []string
+			tIDs  []string
+		}
+		var existingMarkers []validatedMarker
+		privM, privPresent, privErr, cacheM, cachePresent, cacheErr := readPurgeMarkersBothPlanes(h)
+		if privErr != nil {
+			return fail(ErrPurgeIncomplete, "corrupt or unreadable PrivateRoot purge_in_progress marker: "+privErr.Error())
+		}
+		if cacheErr != nil {
+			return fail(ErrPurgeIncomplete, "corrupt or unreadable CachePath purge_in_progress marker: "+cacheErr.Error())
+		}
+		var privEIDs, privTIDs, cacheEIDs, cacheTIDs []string
+		if privPresent {
+			var vErr error
+			privEIDs, privTIDs, vErr = validatePurgeMarkerForRetry(privM, cfg.EntityID, "PrivateRoot")
+			if vErr != nil {
+				return vErr
+			}
+			existingMarkers = append(existingMarkers, validatedMarker{state: privM, eIDs: privEIDs, tIDs: privTIDs})
+		}
+		if cachePresent {
+			var vErr error
+			cacheEIDs, cacheTIDs, vErr = validatePurgeMarkerForRetry(cacheM, cfg.EntityID, "CachePath")
+			if vErr != nil {
+				return vErr
+			}
+			existingMarkers = append(existingMarkers, validatedMarker{state: cacheM, eIDs: cacheEIDs, tIDs: cacheTIDs})
+		}
+		if privPresent && cachePresent {
+			if !slices.Equal(privEIDs, cacheEIDs) || !slices.Equal(privTIDs, cacheTIDs) {
+				return fail(ErrPurgeIncomplete, "conflicting targets across PrivateRoot and CachePath purge_in_progress markers; preserving both markers")
+			}
+			if privM.Version == purgeMarkerVersion && cacheM.Version == purgeMarkerVersion {
+				if privM.SkipSpoolScrub != cacheM.SkipSpoolScrub ||
+					filepath.Clean(privM.SpoolDir) != filepath.Clean(cacheM.SpoolDir) ||
+					filepath.Clean(privM.HostInboxDir) != filepath.Clean(cacheM.HostInboxDir) ||
+					!slices.Equal(cleanSortedStrings(privM.HostInboxDirs), cleanSortedStrings(cacheM.HostInboxDirs)) {
+					return fail(ErrPurgeIncomplete, "conflicting cleanup obligations across PrivateRoot and CachePath purge_in_progress markers; preserving both markers")
+				}
+			}
+		}
+		reqEIDs := cleanSortedStrings(sharedErasedIDs)
+		reqTIDs := cleanSortedStrings(privateErasedIDs)
+		if len(existingMarkers) > 0 {
+			for _, vm := range existingMarkers {
+				if !slices.Equal(vm.eIDs, reqEIDs) || !slices.Equal(vm.tIDs, reqTIDs) {
+					return fail(ErrPurgeIncomplete, "unfinished purge already in progress for different target set; retry with the exact pending targets before starting another purge")
+				}
+			}
+			if in.SkipSpoolScrub {
+				hasV2AllowSkip := false
+				for _, vm := range existingMarkers {
+					em := vm.state
+					if em.Version == purgeMarkerVersion && !em.SkipSpoolScrub {
+						return fail(ErrPurgeIncomplete, "unfinished purge required spool/inbox cleanup; retry without --skip-spool-scrub")
+					}
+					if em.Version == purgeMarkerVersion && em.SkipSpoolScrub {
+						hasV2AllowSkip = true
+					}
+				}
+				if !hasV2AllowSkip {
+					return fail(ErrPurgeIncomplete, "unfinished legacy purge marker cannot be completed with --skip-spool-scrub; retry normal purge first")
+				}
+			}
+			for _, vm := range existingMarkers {
+				em := vm.state
+				if em.Version == purgeMarkerVersion && !em.SkipSpoolScrub {
+					if em.SpoolDir != "" {
+						if !filepath.IsAbs(em.SpoolDir) {
+							return fail(ErrPurgeIncomplete, fmt.Sprintf("unfinished purge marker has non-absolute spool_dir %q", em.SpoolDir))
+						}
+						if resolvedSpoolDir != filepath.Clean(em.SpoolDir) {
+							return fail(ErrPurgeIncomplete, fmt.Sprintf("unfinished purge requires absolute spool_dir %q (got %q)", em.SpoolDir, resolvedSpoolDir))
+						}
+					}
+					if em.HostInboxDir != "" {
+						if !filepath.IsAbs(em.HostInboxDir) {
+							return fail(ErrPurgeIncomplete, fmt.Sprintf("unfinished purge marker has non-absolute host_inbox_dir %q", em.HostInboxDir))
+						}
+						if resolvedInboxDir != filepath.Clean(em.HostInboxDir) {
+							return fail(ErrPurgeIncomplete, fmt.Sprintf("unfinished purge requires absolute host_inbox_dir %q (got %q)", em.HostInboxDir, resolvedInboxDir))
+						}
+					}
+					for _, reqInbox := range em.HostInboxDirs {
+						if !filepath.IsAbs(reqInbox) {
+							return fail(ErrPurgeIncomplete, fmt.Sprintf("unfinished purge marker has non-absolute host_inbox_dirs entry %q", reqInbox))
+						}
+						if !slices.Contains(resolvedInboxDirs, filepath.Clean(reqInbox)) {
+							return fail(ErrPurgeIncomplete, fmt.Sprintf("unfinished purge requires absolute inbox directory %q (current environment resolved %v)", reqInbox, resolvedInboxDirs))
+						}
+					}
+				}
+			}
+		}
+
+		// Merge entry/raw seals, rel paths, spool refs, and conv IDs (including any carried over
+		// from an interrupted prior attempt whose original file was already rewritten on disk!).
+		for _, id := range sharedErasedIDs {
+			spoolRefs[id] = true
+		}
+		var markerEntryRels, markerEntrySeals, markerEntryRawSeals []string
+		for _, tf := range targets {
+			markerEntryRels = append(markerEntryRels, tf.rel)
+			if tf.rec.Seal != "" {
+				markerEntrySeals = append(markerEntrySeals, tf.rec.Seal)
+			}
+			if tf.rawSeal != "" {
+				markerEntryRawSeals = append(markerEntryRawSeals, tf.rawSeal)
+			}
+		}
+		for _, vm := range existingMarkers {
+			em := vm.state
+			for _, r := range em.EntryRelPaths {
+				if r != "" {
+					scrubRels[r] = true
+					markerEntryRels = append(markerEntryRels, r)
+				}
+			}
+			for _, s := range em.EntrySeals {
+				if s != "" {
+					scrubSeals[s] = true
+					markerEntrySeals = append(markerEntrySeals, s)
+				}
+			}
+			for _, rs := range em.EntryRawSeals {
+				if rs != "" {
+					scrubSeals[rs] = true
+					markerEntryRawSeals = append(markerEntryRawSeals, rs)
+				}
+			}
+			for _, sr := range em.SpoolRefs {
+				if sr != "" {
+					spoolRefs[sr] = true
+				}
+			}
+			for _, cid := range em.ConvIDs {
+				if cid != "" {
+					purgedConvIDs[cid] = true
+				}
+			}
+		}
+		slices.Sort(markerEntryRels)
+		markerEntryRels = slices.Compact(markerEntryRels)
+		slices.Sort(markerEntrySeals)
+		markerEntrySeals = slices.Compact(markerEntrySeals)
+		slices.Sort(markerEntryRawSeals)
+		markerEntryRawSeals = slices.Compact(markerEntryRawSeals)
+
+		markerSpoolRefs := make([]string, 0, len(spoolRefs))
+		for sr := range spoolRefs {
+			if sr != "" {
+				markerSpoolRefs = append(markerSpoolRefs, sr)
+			}
+		}
+		slices.Sort(markerSpoolRefs)
+		markerConvIDs := make([]string, 0, len(purgedConvIDs))
+		for cid := range purgedConvIDs {
+			if cid != "" {
+				markerConvIDs = append(markerConvIDs, cid)
+			}
+		}
+		slices.Sort(markerConvIDs)
+
+		// S1-1: Linear per-SID marker structure — store ONLY the TurnIDs belonging to each SID!
+		var markerSessions []purgeInProgressSession
+		for _, su := range sessionUpdates {
+			markerSessions = append(markerSessions, purgeInProgressSession{
+				SessionID: su.sid,
+				RelPath:   su.relPath,
+				TurnIDs:   slices.Clone(su.turnIDs),
+			})
+		}
+		markerState := purgeInProgressState{
+			Version:         purgeMarkerVersion,
+			EntityID:        cfg.EntityID,
+			Started:         eraseAt,
+			EntryIDs:        slices.Clone(sharedErasedIDs),
+			EntryRelPaths:   markerEntryRels,
+			EntrySeals:      markerEntrySeals,
+			EntryRawSeals:   markerEntryRawSeals,
+			SessionTurns:    markerSessions,
+			TurnIDs:         slices.Clone(privateErasedIDs),
+			SpoolRefs:       markerSpoolRefs,
+			ConvIDs:         markerConvIDs,
+			SharedTombstone: sharedTS.RelPath,
+			PrivTombstone:   privTS.RelPath,
+			SpoolDir:        resolvedSpoolDir,
+			SkipSpoolScrub:  in.SkipSpoolScrub,
+			HostInboxDir:    resolvedInboxDir,
+			HostInboxDirs:   slices.Clone(resolvedInboxDirs),
+		}
+		inProgPayload, mErr := json.Marshal(markerState)
+		if mErr != nil {
+			return fmt.Errorf("marshal purge_in_progress marker: %w", mErr)
+		}
+		// S1-1: Enforce identical 4 MiB write/read marker budget BEFORE mutating ANY truth!
+		if len(inProgPayload) > maxPurgeMarkerBytes {
+			return fail(ErrBudget, fmt.Sprintf("purge_in_progress marker size %d exceeds %d-byte limit; split purge into smaller batches", len(inProgPayload), maxPurgeMarkerBytes))
+		}
+		// Persist marker durably in PrivateRoot with tx fence + SyncFile + SyncDir (NOT discardable cache!).
+		if err := tx.WritePrivatePlane(purgeInProgressFileName, inProgPayload, "purge-in-progress", false); err != nil {
+			return fmt.Errorf("record durable purge_in_progress marker: %w", err)
+		}
+
+		// Pre-invalidate derived caches BEFORE the first truth write so a partial failure
+		// can never leave a stale cache serving erased plaintext (B2).
+		preCleared, preErr := invalidateDerivedCachesBeforePurge(h, tx)
+		res.CachesCleared += preCleared
+		if preErr != nil {
+			return fmt.Errorf("pre-invalidate derived caches: %w", preErr)
+		}
+
+		// 1. Execute validated shared-plane entry@4 purge.
+		if len(targets) > 0 {
+			tsShard := path.Dir(sharedTS.RelPath)
+			if err := tx.EnsureDir("erasures"); err != nil {
+				return err
+			}
+			if err := tx.EnsureDir(tsShard); err != nil {
+				return err
+			}
+			if err := tx.PublishNew(sharedTS.RelPath, sharedTSRaw, "purge-tombstone"); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+				return err
+			}
+			res.SharedTombstone = sharedTS.RelPath
+
+			for _, tf := range targets {
+				if err := tx.ReplaceSharedNoJournal(tf.rel, tf.erasedRaw, "purge"); err != nil {
+					return fmt.Errorf("partial purge after shared tombstone %s (%d/%d entries overwritten): %w", sharedTS.RelPath, len(purgedSharedPaths), len(targets), err)
+				}
+				purgedSharedPaths = append(purgedSharedPaths, tf.rel)
+			}
+			res.PurgedEntries = sharedErasedIDs
+		}
+
+		// 2. Execute validated private-plane session-turn@2 purge.
+		if len(sessionUpdates) > 0 {
+			if err := tx.WritePrivatePlane(privTS.RelPath, privTSRaw, "purge-private-tombstone", true); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+				return fmt.Errorf("private tombstone write failed (shared purged=%d): %w", len(purgedSharedPaths), err)
+			}
+			for i, su := range sessionUpdates {
+				if err := tx.WritePrivatePlane(su.relPath, su.data, "purge-session", false); err != nil {
+					return fmt.Errorf("private session rewrite failed at %d/%d (shared purged=%d): %w", i, len(sessionUpdates), len(purgedSharedPaths), err)
+				}
+			}
+			res.PrivateTombstone = privTS.RelPath
 			res.PurgedTurns = privateErasedIDs
 		}
 
@@ -794,34 +1123,77 @@ func (s *Service) Purge(ctx context.Context, h *store.Home, expected string, in 
 			res.JournalScrubbed = n
 		}
 
-		// (b) Wipe all derived caches under PrivateRoot/local/ (and legacy CachePath).
-		res.CachesCleared += clearDerivedCachesDir(filepath.Join(h.PrivatePath(), "local"))
+		// (b) Wipe allowlisted derived caches under PrivateRoot/local/ (and external CachePath)
+		// strictly via tx-fenced verified filenames (B2).
+		nCleared, cErr := clearDerivedCachesDirWithTx(tx, filepath.Join(h.PrivatePath(), "local"))
+		res.CachesCleared += nCleared
+		if cErr != nil {
+			return fmt.Errorf("clear derived caches: %w", cErr)
+		}
 		if cp := h.CachePath(); cp != "" && cp != filepath.Join(h.PrivatePath(), "local") {
-			res.CachesCleared += clearDerivedCachesDir(cp)
+			nCleared2, cErr2 := clearDerivedCachesDirWithTx(tx, cp)
+			res.CachesCleared += nCleared2
+			if cErr2 != nil {
+				return fmt.Errorf("clear legacy derived caches: %w", cErr2)
+			}
 		}
 
 		// (b2) Delete gitignored derived Markdown views under .sula-bio/views/*.md via h.Root().
-		res.ViewsCleared = clearViewsDir(h.Root())
+		vCleared, vErr := clearViewsDir(h.Root())
+		res.ViewsCleared = vCleared
+		if vErr != nil {
+			return fmt.Errorf("clear derived views: %w", vErr)
+		}
 
 		// (c) Clear HeaderSHA in PrivateRoot/cursors/.
-		res.CursorsCleared = scrubCursorsDir(filepath.Join(h.PrivatePath(), "cursors"))
+		cCleared, curErr := scrubCursorsDir(filepath.Join(h.PrivatePath(), "cursors"))
+		res.CursorsCleared = cCleared
+		if curErr != nil {
+			return fmt.Errorf("scrub private cursors: %w", curErr)
+		}
 
 		// (d) Wipe matching raw records in $SULA_BIO_DATA/spool/, spool/cursors/, and @host unattributed_inbox/.
+		// B2 S0: Propagate ALL walk/read/scanner/remove/replace errors so Purge NEVER clears the
+		// recovery marker or reports success while matching spool plaintext remains on disk!
 		if !in.SkipSpoolScrub {
-			spoolDir := strings.TrimSpace(in.SpoolDir)
-			if spoolDir == "" {
-				if dd := store.DefaultDataDir(""); dd != "" {
-					spoolDir = filepath.Join(dd, "spool")
+			if resolvedSpoolDir != "" {
+				scCleared, scErr := scrubSpoolCursorsDir(filepath.Join(resolvedSpoolDir, "cursors"), purgedConvIDs, spoolRefs)
+				res.CursorsCleared += scCleared
+				if scErr != nil {
+					return fmt.Errorf("scrub spool cursors: %w", scErr)
+				}
+				spCleared, spErr := scrubSpoolDir(resolvedSpoolDir, spoolRefs)
+				res.SpoolCleared = spCleared
+				if spErr != nil {
+					return fmt.Errorf("scrub spool dir: %w", spErr)
 				}
 			}
-			for _, id := range sharedErasedIDs {
-				spoolRefs[id] = true
+			inbCleared, inbErr := scrubUnattributedInboxes(resolvedInboxDirs, spoolRefs)
+			res.InboxCleared = inbCleared
+			if inbErr != nil {
+				return fmt.Errorf("scrub unattributed inboxes: %w", inbErr)
 			}
-			if spoolDir != "" {
-				res.CursorsCleared += scrubSpoolCursorsDir(filepath.Join(spoolDir, "cursors"), purgedConvIDs, spoolRefs)
-				res.SpoolCleared = scrubSpoolDir(spoolDir, spoolRefs)
+		}
+
+		// B2 S0-B: Independently re-verify full cascade completion (truth files + tombstones +
+		// journal + private cursor HeaderSHA + spool/spool_cursors/inbox) BEFORE clearing markers!
+		if vErr := verifyPurgeInProgressCompleted(h, cfg, &markerState); vErr != nil {
+			return vErr
+		}
+		// B2 S0-A Path 1: Remove legacy CachePath marker FIRST (aborting and keeping PrivateRoot
+		// v2 marker intact if CachePath removal fails!), then remove PrivateRoot v2 marker LAST!
+		if h.CachePath() != "" && filepath.Clean(h.CachePath()) != filepath.Clean(h.PrivatePath()) {
+			if testHookBeforeRemoveCacheMarker != nil {
+				if hErr := testHookBeforeRemoveCacheMarker(); hErr != nil {
+					return fmt.Errorf("clear legacy cached purge_in_progress marker: %w", hErr)
+				}
 			}
-			res.InboxCleared = scrubUnattributedInboxes(h, in.HostInboxDir, spoolRefs)
+			if err := tx.RemoveCacheFile(purgeInProgressFileName); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("clear legacy cached purge_in_progress marker: %w", err)
+			}
+		}
+		if err := tx.RemovePrivatePlane(purgeInProgressFileName); err != nil {
+			return fmt.Errorf("clear durable purge_in_progress marker: %w", err)
 		}
 
 		return nil
@@ -844,35 +1216,1020 @@ func (s *Service) Purge(ctx context.Context, h *store.Home, expected string, in 
 	return res, nil
 }
 
-func clearDerivedCachesDir(dir string) int {
+// testHookBeforeRemoveCacheMarker is a package-internal test seam (nil in production)
+// for deterministically verifying that a legacy CachePath marker removal failure aborts
+// Purge while keeping the durable PrivateRoot v2 marker intact across all OSes.
+var testHookBeforeRemoveCacheMarker func() error
+
+const (
+	purgeInProgressFileName = "purge_in_progress.json"
+	ErrPurgeIncomplete      = "E_PURGE_INCOMPLETE"
+	purgeMarkerVersion      = 2
+	maxPurgeMarkerBytes     = 4 << 20
+)
+
+type purgeInProgressSession struct {
+	SessionID string   `json:"session_id"`
+	RelPath   string   `json:"rel_path"`
+	TurnIDs   []string `json:"turn_ids"`
+}
+
+type purgeInProgressState struct {
+	Version         int                      `json:"version"`
+	EntityID        string                   `json:"entity_id"`
+	Started         string                   `json:"started"`
+	EntryIDs        []string                 `json:"entries,omitempty"`
+	EntryRelPaths   []string                 `json:"entry_rels,omitempty"`
+	EntrySeals      []string                 `json:"entry_seals,omitempty"`
+	EntryRawSeals   []string                 `json:"entry_raw_seals,omitempty"`
+	SessionTurns    []purgeInProgressSession `json:"session_turns,omitempty"`
+	TurnIDs         []string                 `json:"turns,omitempty"`
+	SpoolRefs       []string                 `json:"spool_refs,omitempty"`
+	ConvIDs         []string                 `json:"conv_ids,omitempty"`
+	SharedTombstone string                   `json:"shared_tombstone,omitempty"`
+	PrivTombstone   string                   `json:"private_tombstone,omitempty"`
+	SpoolDir        string                   `json:"spool_dir,omitempty"`
+	SkipSpoolScrub  bool                     `json:"skip_spool_scrub,omitempty"`
+	HostInboxDir    string                   `json:"host_inbox_dir,omitempty"`
+	HostInboxDirs   []string                 `json:"host_inbox_dirs,omitempty"`
+}
+
+func cleanSortedStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if ts := strings.TrimSpace(s); ts != "" {
+			out = append(out, filepath.Clean(ts))
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// checkSafeCleanupDir verifies that dir (if it exists) is a real directory and NOT a
+// symlink or special file, returning E_FS_UNSAFE on symlinks/non-dirs and propagating
+// all non-ErrNotExist Lstat errors (B2 S0-B Path 3).
+func checkSafeCleanupDir(dir string) (exists bool, err error) {
 	if dir == "" {
-		return 0
+		return false, nil
+	}
+	st, lErr := os.Lstat(dir)
+	if lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, lErr
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return false, fail(ErrFSUnsafe, fmt.Sprintf("cleanup directory %q is a symbolic link", dir))
+	}
+	if !st.IsDir() {
+		return false, fail(ErrFSUnsafe, fmt.Sprintf("cleanup path %q is not a directory", dir))
+	}
+	return true, nil
+}
+
+// resolvePurgeCleanupDirs resolves SpoolDir and ALL explicit/default discovered
+// unattributed inbox directories to canonical absolute paths and validates each
+// existing root via Lstat before any truth mutation (B2 S0-B).
+func resolvePurgeCleanupDirs(h *store.Home, in PurgeInput) (spoolDir, explicitInbox string, inboxDirs []string, err error) {
+	if in.SkipSpoolScrub {
+		return "", "", nil, nil
+	}
+	var homeHint, cfgHint, dataHint, ceilingHint string
+	if h != nil {
+		homeHint = strings.TrimSpace(h.UserHome())
+		cfgHint = strings.TrimSpace(h.HostConfigDir())
+		dataHint = strings.TrimSpace(h.HostDataDir())
+		ceilingHint = strings.TrimSpace(h.CeilingDir())
+	}
+	uh := homeHint
+	if uh == "" {
+		var uhErr error
+		uh, uhErr = os.UserHomeDir()
+		if uhErr != nil {
+			return "", "", nil, fmt.Errorf("resolve user home dir for inbox discovery: %w", uhErr)
+		}
+		uh = strings.TrimSpace(uh)
+	}
+	if uh == "" {
+		return "", "", nil, fail(ErrFSUnsafe, "empty user home dir for inbox discovery")
+	}
+	absHome, aErr := filepath.Abs(uh)
+	if aErr != nil {
+		return "", "", nil, fmt.Errorf("resolve absolute home dir %q: %w", uh, aErr)
+	}
+	absHome = filepath.Clean(absHome)
+
+	cfgDir := cfgHint
+	if cfgDir == "" {
+		if homeHint == "" {
+			cfgDir = store.DefaultConfigDir("")
+		} else if env := strings.TrimSpace(os.Getenv("SULA_BIO_CONFIG")); env != "" {
+			cfgDir = env
+		} else {
+			cfgDir = store.DefaultConfigDir(absHome)
+		}
+	}
+	if cfgDir != "" {
+		absCfg, cErr := filepath.Abs(cfgDir)
+		if cErr != nil {
+			return "", "", nil, fmt.Errorf("resolve absolute config dir %q: %w", cfgDir, cErr)
+		}
+		cfgDir = filepath.Clean(absCfg)
+		if _, cErr := checkSafeCleanupDir(cfgDir); cErr != nil {
+			return "", "", nil, cErr
+		}
+	}
+
+	dataDir := dataHint
+	if dataDir == "" {
+		if homeHint == "" {
+			dataDir = store.DefaultDataDir("")
+		} else if env := strings.TrimSpace(os.Getenv("SULA_BIO_DATA")); env != "" {
+			dataDir = env
+		} else {
+			dataDir = store.DefaultDataDir(absHome)
+		}
+	}
+	if dataDir != "" {
+		absData, dErr := filepath.Abs(dataDir)
+		if dErr != nil {
+			return "", "", nil, fmt.Errorf("resolve absolute data dir %q: %w", dataDir, dErr)
+		}
+		dataDir = filepath.Clean(absData)
+		if _, dErr := checkSafeCleanupDir(dataDir); dErr != nil {
+			return "", "", nil, dErr
+		}
+	}
+
+	rawSpool := strings.TrimSpace(in.SpoolDir)
+	if rawSpool == "" && dataDir != "" {
+		rawSpool = filepath.Join(dataDir, "spool")
+	}
+	if rawSpool != "" {
+		absSpool, aErr := filepath.Abs(rawSpool)
+		if aErr != nil {
+			return "", "", nil, fmt.Errorf("resolve absolute spool_dir %q: %w", rawSpool, aErr)
+		}
+		spoolDir = filepath.Clean(absSpool)
+		if _, cErr := checkSafeCleanupDir(spoolDir); cErr != nil {
+			return "", "", nil, cErr
+		}
+		if _, cErr := checkSafeCleanupDir(filepath.Join(spoolDir, "cursors")); cErr != nil {
+			return "", "", nil, cErr
+		}
+	}
+	addInbox := func(raw string) error {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil
+		}
+		absDir, aErr := filepath.Abs(raw)
+		if aErr != nil {
+			return fmt.Errorf("resolve absolute inbox dir %q: %w", raw, aErr)
+		}
+		absDir = filepath.Clean(absDir)
+		if _, cErr := checkSafeCleanupDir(absDir); cErr != nil {
+			return cErr
+		}
+		if !slices.Contains(inboxDirs, absDir) {
+			inboxDirs = append(inboxDirs, absDir)
+		}
+		return nil
+	}
+	if rawExplicit := strings.TrimSpace(in.HostInboxDir); rawExplicit != "" {
+		absExp, aErr := filepath.Abs(rawExplicit)
+		if aErr != nil {
+			return "", "", nil, fmt.Errorf("resolve absolute host_inbox_dir %q: %w", rawExplicit, aErr)
+		}
+		explicitInbox = filepath.Clean(absExp)
+		if err := addInbox(explicitInbox); err != nil {
+			return "", "", nil, err
+		}
+	}
+	if h != nil && h.PrivatePath() != "" {
+		if _, cErr := checkSafeCleanupDir(h.PrivatePath()); cErr != nil {
+			return "", "", nil, cErr
+		}
+		if err := addInbox(filepath.Join(h.PrivatePath(), "unattributed_inbox")); err != nil {
+			return "", "", nil, err
+		}
+	}
+	hostLedger := filepath.Join(absHome, ".sula-bio")
+	hostExists, hErr := checkSafeCleanupDir(hostLedger)
+	if hErr != nil {
+		return "", "", nil, hErr
+	}
+	if hostExists {
+		// Phase 10 S0-B: Open hostLedger pinned and verify FORMAT + canonical bio.json +
+		// cryptographic eid2 genesis derivation via LoadEntityConfig, then resolve host
+		// PrivateRoot with ResolvePrivateRootStrictForPurge (single-handle placement.json
+		// read+match AND strict Git .git/commondir fail-closed resolution).
+		hostRoot, oErr := store.OpenDirPinned(hostLedger)
+		if oErr != nil {
+			return "", "", nil, fmt.Errorf("open host ledger pinned for inbox discovery: %w", oErr)
+		}
+		hostCfg, cfgErr := LoadEntityConfig(hostRoot)
+		_ = hostRoot.Close()
+		if cfgErr != nil {
+			return "", "", nil, fmt.Errorf("verify host ledger identity for inbox discovery: %w", cfgErr)
+		}
+		hostEID := hostCfg.EntityID
+		res, rErr := store.ResolvePrivateRootStrictForPurge(store.PrivateRootOptions{
+			EntityRoot:    absHome,
+			LedgerDir:     hostLedger,
+			EntityID:      hostEID,
+			HostConfigDir: cfgDir,
+			HostDataDir:   dataDir,
+			UserHome:      absHome,
+			CeilingDir:    ceilingHint,
+		})
+		if rErr != nil {
+			return "", "", nil, fmt.Errorf("resolve host private root for inbox discovery: %w", rErr)
+		}
+		if strings.TrimSpace(res.Path) == "" {
+			return "", "", nil, fail(ErrFSUnsafe, "resolved empty host private root path for inbox discovery")
+		}
+		absPriv, pErr := filepath.Abs(res.Path)
+		if pErr != nil {
+			return "", "", nil, fmt.Errorf("resolve absolute host private root %q: %w", res.Path, pErr)
+		}
+		absPriv = filepath.Clean(absPriv)
+		if res.Mode == store.PrivateModeExternal && dataDir != "" {
+			extParent := filepath.Join(dataDir, "e")
+			if absPriv == filepath.Join(extParent, hostEID) {
+				if _, cErr := checkSafeCleanupDir(extParent); cErr != nil {
+					return "", "", nil, cErr
+				}
+			}
+		} else if res.Mode == store.PrivateModeGitCommon && res.GitCommonDir != "" {
+			sbDir := filepath.Join(res.GitCommonDir, "sula-bio")
+			if _, cErr := checkSafeCleanupDir(sbDir); cErr != nil {
+				return "", "", nil, cErr
+			}
+			if _, cErr := checkSafeCleanupDir(filepath.Join(sbDir, "e")); cErr != nil {
+				return "", "", nil, cErr
+			}
+		}
+		if _, cErr := checkSafeCleanupDir(absPriv); cErr != nil {
+			return "", "", nil, cErr
+		}
+		if err := addInbox(filepath.Join(absPriv, "unattributed_inbox")); err != nil {
+			return "", "", nil, err
+		}
+		// Also include colocated <hostLedger>/private/unattributed_inbox (and legacy
+		// <hostLedger>/local/private/unattributed_inbox if present) when distinct and safe.
+		if _, cErr := checkSafeCleanupDir(filepath.Join(hostLedger, "private")); cErr != nil {
+			return "", "", nil, cErr
+		}
+		if err := addInbox(filepath.Join(hostLedger, "private", "unattributed_inbox")); err != nil {
+			return "", "", nil, err
+		}
+		localExists, lErr := checkSafeCleanupDir(filepath.Join(hostLedger, "local"))
+		if lErr != nil {
+			return "", "", nil, lErr
+		}
+		if localExists {
+			localPriv := filepath.Join(hostLedger, "local", "private")
+			lpExists, lpErr := checkSafeCleanupDir(localPriv)
+			if lpErr != nil {
+				return "", "", nil, lpErr
+			}
+			if lpExists {
+				if err := addInbox(filepath.Join(localPriv, "unattributed_inbox")); err != nil {
+					return "", "", nil, err
+				}
+			}
+		}
+	}
+	slices.Sort(inboxDirs)
+	inboxDirs = slices.Compact(inboxDirs)
+	return spoolDir, explicitInbox, inboxDirs, nil
+}
+
+func validatePurgeMarkerForRetry(em *purgeInProgressState, entityID, plane string) ([]string, []string, error) {
+	if em == nil {
+		return nil, nil, fail(ErrPurgeIncomplete, fmt.Sprintf("empty %s purge_in_progress marker", plane))
+	}
+	if em.Version != 0 && em.Version != 1 && em.Version != purgeMarkerVersion {
+		return nil, nil, fail(ErrPurgeIncomplete, fmt.Sprintf("unsupported %s purge_in_progress marker version %d", plane, em.Version))
+	}
+	if strings.TrimSpace(em.EntityID) == "" {
+		return nil, nil, fail(ErrPurgeIncomplete, fmt.Sprintf("%s purge_in_progress marker missing entity_id", plane))
+	}
+	if em.EntityID != entityID {
+		return nil, nil, fail(ErrPurgeIncomplete, fmt.Sprintf("%s purge_in_progress marker belongs to entity %q (not %q)", plane, em.EntityID, entityID))
+	}
+	eIDs := make([]string, 0, len(em.EntryIDs))
+	for _, raw := range em.EntryIDs {
+		id := strings.TrimSpace(raw)
+		hk, ok := strings.CutPrefix(id, "k-")
+		if !ok || !hex64.MatchString(hk) {
+			return nil, nil, fail(ErrPurgeIncomplete, fmt.Sprintf("%s purge_in_progress marker contains invalid entry id %q", plane, raw))
+		}
+		eIDs = append(eIDs, id)
+	}
+	slices.Sort(eIDs)
+	eIDs = slices.Compact(eIDs)
+	tIDs := make([]string, 0, len(em.TurnIDs))
+	for _, raw := range em.TurnIDs {
+		id := strings.TrimSpace(raw)
+		th, ok := strings.CutPrefix(id, "sk-")
+		if !ok || !hex64.MatchString(th) {
+			return nil, nil, fail(ErrPurgeIncomplete, fmt.Sprintf("%s purge_in_progress marker contains invalid turn id %q", plane, raw))
+		}
+		tIDs = append(tIDs, id)
+	}
+	slices.Sort(tIDs)
+	tIDs = slices.Compact(tIDs)
+	if len(eIDs) == 0 && len(tIDs) == 0 {
+		return nil, nil, fail(ErrPurgeIncomplete, fmt.Sprintf("invalid or empty %s purge_in_progress marker; refusing to clear without verified targets", plane))
+	}
+	return eIDs, tIDs, nil
+}
+
+// CheckSourcePurgeReadyForReattribute verifies read-only that a source entity
+// has no pending purge_in_progress marker that forbids SkipSpoolScrub=true
+// (such as a standalone legacy v0/v1 marker, a v2(SkipSpoolScrub=false) marker,
+// or a corrupt/conflicting marker). Used by capture.Reattribute pre-flight before
+// projecting turns or mutating spool/source state (Phase 9 S0-A).
+func CheckSourcePurgeReadyForReattribute(h *store.Home, entityID string) error {
+	privM, privPresent, privErr, cacheM, cachePresent, cacheErr := readPurgeMarkersBothPlanes(h)
+	if privErr != nil {
+		return fail(ErrPurgeIncomplete, "corrupt or unreadable PrivateRoot purge_in_progress marker: "+privErr.Error())
+	}
+	if cacheErr != nil {
+		return fail(ErrPurgeIncomplete, "corrupt or unreadable CachePath purge_in_progress marker: "+cacheErr.Error())
+	}
+	if !privPresent && !cachePresent {
+		return nil
+	}
+	var markers []*purgeInProgressState
+	var privEIDs, privTIDs, cacheEIDs, cacheTIDs []string
+	if privPresent {
+		var vErr error
+		privEIDs, privTIDs, vErr = validatePurgeMarkerForRetry(privM, entityID, "PrivateRoot")
+		if vErr != nil {
+			return vErr
+		}
+		markers = append(markers, privM)
+	}
+	if cachePresent {
+		var vErr error
+		cacheEIDs, cacheTIDs, vErr = validatePurgeMarkerForRetry(cacheM, entityID, "CachePath")
+		if vErr != nil {
+			return vErr
+		}
+		markers = append(markers, cacheM)
+	}
+	if privPresent && cachePresent {
+		if !slices.Equal(privEIDs, cacheEIDs) || !slices.Equal(privTIDs, cacheTIDs) {
+			return fail(ErrPurgeIncomplete, "conflicting targets across PrivateRoot and CachePath purge_in_progress markers")
+		}
+		if privM.Version == purgeMarkerVersion && cacheM.Version == purgeMarkerVersion && privM.SkipSpoolScrub != cacheM.SkipSpoolScrub {
+			return fail(ErrPurgeIncomplete, "conflicting skip_spool_scrub obligations across purge_in_progress markers")
+		}
+	}
+	hasV2AllowSkip := false
+	for _, em := range markers {
+		if em.Version == purgeMarkerVersion && !em.SkipSpoolScrub {
+			return fail(ErrPurgeIncomplete, "source entity has pending purge requiring spool/inbox cleanup; complete normal purge before reattribute")
+		}
+		if em.Version == purgeMarkerVersion && em.SkipSpoolScrub {
+			hasV2AllowSkip = true
+		}
+	}
+	if !hasV2AllowSkip {
+		return fail(ErrPurgeIncomplete, "source entity has pending legacy purge marker; complete normal purge before reattribute")
+	}
+	return nil
+}
+
+func readPurgeMarkerInRoot(root *os.Root) (*purgeInProgressState, bool, error) {
+	if root == nil {
+		return nil, false, nil
+	}
+	if _, err := root.Lstat(purgeInProgressFileName); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	raw, err := store.ReadRegularBounded(root, purgeInProgressFileName, maxPurgeMarkerBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	var st purgeInProgressState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, true, fmt.Errorf("corrupt %s: %w", purgeInProgressFileName, err)
+	}
+	return &st, true, nil
+}
+
+// readPurgeMarkersBothPlanes independently reads purge_in_progress.json from BOTH
+// PrivateRoot and legacy CachePath so neither plane can shadow a conflicting or
+// corrupt marker on the other (B2 S0-A Path 1).
+func readPurgeMarkersBothPlanes(h *store.Home) (
+	priv *purgeInProgressState, privPresent bool, privErr error,
+	cache *purgeInProgressState, cachePresent bool, cacheErr error,
+) {
+	if h == nil {
+		return
+	}
+	if pr := h.PrivateRoot(); pr != nil {
+		priv, privPresent, privErr = readPurgeMarkerInRoot(pr)
+	}
+	if cp := h.CachePath(); cp != "" && filepath.Clean(cp) != filepath.Clean(h.PrivatePath()) {
+		root, err := store.OpenDirPinned(cp)
+		if err == nil {
+			defer root.Close()
+			cache, cachePresent, cacheErr = readPurgeMarkerInRoot(root)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			cachePresent = true
+			cacheErr = err
+		}
+	}
+	return
+}
+
+// readPurgeInProgressState reads the durable purge recovery marker from BOTH
+// PrivateRoot and legacy CachePath. Any marker or non-NotExist read/parse error
+// on EITHER plane fails closed (present=true) so reads and ordinary rebuilds are
+// always blocked (B2 S0).
+func readPurgeInProgressState(h *store.Home) (*purgeInProgressState, bool, error) {
+	priv, privPresent, privErr, cache, cachePresent, cacheErr := readPurgeMarkersBothPlanes(h)
+	if privErr != nil {
+		return nil, true, privErr
+	}
+	if cacheErr != nil {
+		return nil, true, cacheErr
+	}
+	if privPresent {
+		return priv, true, nil
+	}
+	if cachePresent {
+		return cache, true, nil
+	}
+	return nil, false, nil
+}
+
+func hasPurgeInProgressMarker(h *store.Home) bool {
+	_, present, err := readPurgeInProgressState(h)
+	return present || err != nil
+}
+
+// verifyPurgeInProgressCompleted verifies that every target, tombstone, journal
+// payload (both embedded seal and raw seal, failing closed on malformed lines),
+// private cursor HeaderSHA, spool record, spool cursor, and unattributed inbox
+// entry recorded in a v2 purge marker has genuinely been scrubbed on disk (B2 S0).
+func verifyPurgeInProgressCompleted(h *store.Home, cfg ConfigV3, marker *purgeInProgressState) error {
+	if marker == nil {
+		return fail(ErrPurgeIncomplete, "missing purge_in_progress state")
+	}
+	if marker.Version < purgeMarkerVersion {
+		return fail(ErrPurgeIncomplete, fmt.Sprintf("legacy or unversioned purge_in_progress marker (version=%d); re-run sula-bio purge with the original targets", marker.Version))
+	}
+	if marker.EntityID == "" || marker.EntityID != cfg.EntityID {
+		return fail(ErrPurgeIncomplete, fmt.Sprintf("purge marker entity_id %q does not match %q", marker.EntityID, cfg.EntityID))
+	}
+	if len(marker.EntryIDs) == 0 && len(marker.TurnIDs) == 0 {
+		return fail(ErrPurgeIncomplete, "empty purge_in_progress marker cannot prove completion")
+	}
+	ctrls := cfg.ActiveControllers()
+	pubkeys := mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(h.Root()))
+	tombstones, err := LoadErasuresForEntity(h.Root(), h.PrivateRoot(), cfg.EntityID, ctrls, pubkeys)
+	if err != nil {
+		return fail(ErrPurgeIncomplete, "failed to verify tombstones during purge completion check: "+err.Error())
+	}
+	// S0-A: Ensure tombstones slice is ALWAYS non-nil so ParseEntryV4 & ParseSessionFileWithOptions
+	// strictly enforce tombstone verification even when zero tombstones exist on disk!
+	if tombstones == nil {
+		tombstones = []ErasureV1{}
+	}
+	// 1. Verify shared entries listed in marker are physically erased on disk with bijective ID coverage.
+	if len(marker.EntryIDs) > 0 {
+		if len(marker.EntryRelPaths) == 0 {
+			return fail(ErrPurgeIncomplete, "purge marker lists entries without entry_rels proof")
+		}
+		if marker.SharedTombstone == "" {
+			return fail(ErrPurgeIncomplete, "purge marker lists entries without shared_tombstone")
+		}
+		if _, err := h.Root().Lstat(marker.SharedTombstone); err != nil {
+			return fail(ErrPurgeIncomplete, fmt.Sprintf("shared tombstone %s missing: %v", marker.SharedTombstone, err))
+		}
+		verifiedEntryIDs := map[string]bool{}
+		for _, rel := range marker.EntryRelPaths {
+			raw, rErr := store.ReadRegularBounded(h.Root(), rel, maxEntryBytes)
+			if rErr != nil {
+				return fail(ErrPurgeIncomplete, fmt.Sprintf("target entry %s unreadable: %v", rel, rErr))
+			}
+			ent, pErr := ParseEntryV4(raw, VerifyEntryV4Options{
+				ExpectedEID: cfg.EntityID,
+				Controllers: ctrls,
+				PubKeys:     pubkeys,
+				Tombstones:  tombstones,
+			})
+			if pErr != nil || !ent.Erased {
+				return fail(ErrPurgeIncomplete, fmt.Sprintf("target entry %s is not physically erased yet", rel))
+			}
+			verifiedEntryIDs[ent.ID] = true
+		}
+		for _, eid := range marker.EntryIDs {
+			if !verifiedEntryIDs[eid] {
+				return fail(ErrPurgeIncomplete, fmt.Sprintf("target entry %s missing verified erased file", eid))
+			}
+		}
+	}
+	// 2. Verify private session turns listed in marker are physically erased on disk (per-SID + full union).
+	if len(marker.TurnIDs) > 0 {
+		if len(marker.SessionTurns) == 0 {
+			return fail(ErrPurgeIncomplete, "purge marker lists turns without session_turns proof")
+		}
+		if marker.PrivTombstone == "" {
+			return fail(ErrPurgeIncomplete, "purge marker lists turns without private_tombstone")
+		}
+		if h.PrivateRoot() != nil {
+			if _, err := h.PrivateRoot().Lstat(marker.PrivTombstone); err != nil {
+				return fail(ErrPurgeIncomplete, fmt.Sprintf("private tombstone %s missing: %v", marker.PrivTombstone, err))
+			}
+		}
+		vOpts := VerifySessionV2Options{Controllers: ctrls, PubKeys: pubkeys, Tombstones: tombstones}
+		verifiedTurnUnion := map[string]bool{}
+		for _, st := range marker.SessionTurns {
+			if st.SessionID == "" || st.RelPath == "" || len(st.TurnIDs) == 0 {
+				return fail(ErrPurgeIncomplete, fmt.Sprintf("incomplete session_turns entry in purge marker: %+v", st))
+			}
+			raw, rErr := store.ReadRegularBounded(h.SessionsRoot(), st.RelPath, MaxSessionFileBytes+1)
+			if rErr != nil {
+				return fail(ErrPurgeIncomplete, fmt.Sprintf("target session %s unreadable: %v", st.RelPath, rErr))
+			}
+			ps, pErr := ParseSessionFileWithOptions(raw, cfg.EntityID, st.SessionID, vOpts)
+			if pErr != nil {
+				return fail(ErrPurgeIncomplete, fmt.Sprintf("target session %s failed verification: %v", st.RelPath, pErr))
+			}
+			erasedSet := map[string]bool{}
+			for _, t := range ps.Turns {
+				if t.Erased {
+					erasedSet[t.TurnID] = true
+				}
+			}
+			for _, tid := range st.TurnIDs {
+				if !erasedSet[tid] {
+					return fail(ErrPurgeIncomplete, fmt.Sprintf("target turn %s in %s is not physically erased yet", tid, st.RelPath))
+				}
+				verifiedTurnUnion[tid] = true
+			}
+		}
+		for _, tid := range marker.TurnIDs {
+			if !verifiedTurnUnion[tid] {
+				return fail(ErrPurgeIncomplete, fmt.Sprintf("target turn %s missing from verified session_turns union", tid))
+			}
+		}
+	}
+	// 3. Verify journal contains zero unscrubbed payloads (embedded seal, raw seal, rel_path, and zero corrupt lines).
+	if pr := h.PrivateRoot(); pr != nil && (len(marker.EntryRelPaths) > 0 || len(marker.EntrySeals) > 0 || len(marker.EntryRawSeals) > 0) {
+		relSet := map[string]bool{}
+		for _, r := range marker.EntryRelPaths {
+			relSet[r] = true
+		}
+		sealSet := map[string]bool{}
+		for _, s := range marker.EntrySeals {
+			sealSet[s] = true
+		}
+		for _, rs := range marker.EntryRawSeals {
+			sealSet[rs] = true
+		}
+		hasResidue, jErr := store.HasJournalPayloads(pr, relSet, sealSet)
+		if jErr != nil || hasResidue {
+			return fail(ErrPurgeIncomplete, "unscrubbed or unreadable journal payload(s) remain for pending purge")
+		}
+	}
+	// 4. Verify PrivateRoot/cursors contains zero remaining HeaderSHA fields (S0-B.1).
+	if h.PrivatePath() != "" {
+		hasHeaderSHA, cErr := hasPrivateCursorHeaderSHAs(filepath.Join(h.PrivatePath(), "cursors"))
+		if cErr != nil || hasHeaderSHA {
+			return fail(ErrPurgeIncomplete, "unscrubbed private cursor HeaderSHA(s) remain for pending purge")
+		}
+	}
+	// 5. Verify spool, spool/cursors, and unattributed_inbox contain zero remaining matches (S0-B.1).
+	if !marker.SkipSpoolScrub {
+		targets := map[string]bool{}
+		for _, id := range marker.EntryIDs {
+			targets[id] = true
+		}
+		for _, id := range marker.TurnIDs {
+			targets[id] = true
+		}
+		for _, sr := range marker.SpoolRefs {
+			if sr != "" {
+				targets[sr] = true
+			}
+		}
+		convIDs := map[string]bool{}
+		for _, cid := range marker.ConvIDs {
+			if cid != "" {
+				convIDs[cid] = true
+			}
+		}
+		if marker.SpoolDir != "" {
+			if !filepath.IsAbs(marker.SpoolDir) {
+				return fail(ErrPurgeIncomplete, fmt.Sprintf("purge marker spool_dir %q is not absolute", marker.SpoolDir))
+			}
+			if len(targets) > 0 {
+				hasMatch, sErr := hasSpoolMatches(marker.SpoolDir, targets)
+				if sErr != nil || hasMatch {
+					return fail(ErrPurgeIncomplete, "unscrubbed spool record(s) remain for pending purge")
+				}
+			}
+			hasCurMatch, scErr := hasSpoolCursorMatches(filepath.Join(marker.SpoolDir, "cursors"), convIDs, targets)
+			if scErr != nil || hasCurMatch {
+				return fail(ErrPurgeIncomplete, "unscrubbed spool cursor(s) remain for pending purge")
+			}
+		}
+		if len(targets) > 0 {
+			inboxDirs := marker.HostInboxDirs
+			if len(inboxDirs) == 0 && marker.HostInboxDir != "" {
+				inboxDirs = []string{marker.HostInboxDir}
+			}
+			hasInboxMatch, inbErr := hasUnattributedInboxMatches(inboxDirs, targets)
+			if inbErr != nil || hasInboxMatch {
+				return fail(ErrPurgeIncomplete, "unscrubbed unattributed inbox record(s) remain for pending purge")
+			}
+		}
+	}
+	return nil
+}
+
+func hasPrivateCursorHeaderSHAs(dir string) (bool, error) {
+	if dir == "" {
+		return false, nil
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return true, err
 	}
-	cleared := 0
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
+		raw, rErr := store.ReadRegular(filepath.Join(dir, e.Name()))
+		if rErr != nil {
+			return true, rErr
+		}
+		var obj map[string]any
+		if uErr := json.Unmarshal(raw, &obj); uErr != nil {
+			return true, uErr
+		}
+		for k := range obj {
+			if strings.EqualFold(k, "header_sha") || strings.EqualFold(k, "headersha") || strings.EqualFold(k, "header_sha256") {
+				return true, nil
+			}
+		}
+		if files, ok := obj["files"].(map[string]any); ok {
+			for _, fv := range files {
+				if fm, ok := fv.(map[string]any); ok {
+					for k := range fm {
+						if strings.EqualFold(k, "header_sha") || strings.EqualFold(k, "headersha") || strings.EqualFold(k, "header_sha256") {
+							return true, nil
+						}
+					}
+				}
+			}
+		}
+	}
+	return false, nil
+}
+
+func hasSpoolCursorMatches(dir string, purgedConvIDs, targets map[string]bool) (bool, error) {
+	if dir == "" {
+		return false, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return true, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		raw, rErr := store.ReadRegular(filepath.Join(dir, e.Name()))
+		if rErr != nil {
+			return true, rErr
+		}
+		var obj map[string]any
+		if uErr := json.Unmarshal(raw, &obj); uErr != nil {
+			return true, uErr
+		}
+		for k := range obj {
+			if strings.EqualFold(k, "header_sha") || strings.EqualFold(k, "headersha") || strings.EqualFold(k, "header_sha256") {
+				return true, nil
+			}
+		}
+		if files, ok := obj["files"].(map[string]any); ok {
+			for _, fv := range files {
+				fm, ok := fv.(map[string]any)
+				if !ok {
+					continue
+				}
+				for k := range fm {
+					if strings.EqualFold(k, "header_sha") || strings.EqualFold(k, "headersha") || strings.EqualFold(k, "header_sha256") {
+						return true, nil
+					}
+				}
+				matched := false
+				if convID, ok := fm["context_conv_id"].(string); ok && purgedConvIDs[convID] {
+					matched = true
+				}
+				if !matched && len(targets) > 0 {
+					if fb, mErr := json.Marshal(fm); mErr == nil {
+						for t := range targets {
+							if t != "" && bytes.Contains(fb, []byte(t)) {
+								matched = true
+								break
+							}
+						}
+					}
+				}
+				if matched {
+					if _, hasOff := fm["offset"]; hasOff {
+						return true, nil
+					}
+					if _, hasTC := fm["turn_count"]; hasTC {
+						return true, nil
+					}
+					if _, hasCT := fm["context_title"]; hasCT {
+						return true, nil
+					}
+				}
+			}
+		}
+	}
+	return false, nil
+}
+
+func hasUnattributedInboxMatches(dirs []string, targets map[string]bool) (bool, error) {
+	if len(targets) == 0 || len(dirs) == 0 {
+		return false, nil
+	}
+	for _, inboxDir := range dirs {
+		if !filepath.IsAbs(inboxDir) {
+			return true, fail(ErrPurgeIncomplete, fmt.Sprintf("non-absolute inbox dir %q", inboxDir))
+		}
+		exists, cErr := checkSafeCleanupDir(inboxDir)
+		if cErr != nil {
+			return true, cErr
+		}
+		if !exists {
+			continue
+		}
+		root, err := store.OpenDirPinned(inboxDir)
+		if err != nil {
+			return true, err
+		}
+		dirF, oErr := root.Open(".")
+		if oErr != nil {
+			_ = root.Close()
+			return true, oErr
+		}
+		entries, rdErr := dirF.ReadDir(-1)
+		_ = dirF.Close()
+		if rdErr != nil {
+			_ = root.Close()
+			return true, rdErr
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			base := strings.TrimSuffix(e.Name(), ".json")
+			if targets[base] {
+				_ = root.Close()
+				return true, nil
+			}
+			raw, rErr := store.ReadRegularBounded(root, e.Name(), 4<<20)
+			if rErr != nil {
+				_ = root.Close()
+				return true, rErr
+			}
+			for ref := range targets {
+				if ref != "" && bytes.Contains(raw, []byte(ref)) {
+					_ = root.Close()
+					return true, nil
+				}
+			}
+		}
+		_ = root.Close()
+	}
+	return false, nil
+}
+
+func hasSpoolMatches(spoolDir string, targets map[string]bool) (bool, error) {
+	if spoolDir == "" {
+		return false, nil
+	}
+	if !filepath.IsAbs(spoolDir) {
+		return true, fail(ErrPurgeIncomplete, fmt.Sprintf("non-absolute spool_dir %q", spoolDir))
+	}
+	exists, cErr := checkSafeCleanupDir(spoolDir)
+	if cErr != nil {
+		return true, cErr
+	}
+	if !exists {
+		return false, nil
+	}
+	found := false
+	err := filepath.WalkDir(spoolDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fail(ErrFSUnsafe, fmt.Sprintf("symbolic link rejected inside spool_dir: %s", p))
+		}
+		if d.IsDir() || (!strings.HasSuffix(d.Name(), ".jsonl") && !strings.HasSuffix(d.Name(), ".json")) {
+			return nil
+		}
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return rErr
+		}
+		for t := range targets {
+			if t != "" && bytes.Contains(raw, []byte(t)) {
+				found = true
+				return fs.SkipAll
+			}
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, fs.SkipAll) {
+		return true, err
+	}
+	return found, nil
+}
+
+func isValidDeltaSegmentFile(name string) bool {
+	if !strings.HasPrefix(name, indexDeltaPrefix) || !strings.HasSuffix(name, ".bin") {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	hexPart := strings.TrimSuffix(strings.TrimPrefix(name, indexDeltaPrefix), ".bin")
+	// Exact 16-hex prefix matching index_refresh.go writer & verifier (B2 S1).
+	if len(hexPart) != 16 {
+		return false
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func invalidateDerivedCachesBeforePurge(h *store.Home, tx *store.Tx) (int, error) {
+	if h == nil || tx == nil {
+		return 0, nil
+	}
+	var targets []string
+	if mf, err := readIndexManifest(h); err == nil && mf != nil {
+		for _, seg := range mf.DeltaSegments {
+			// Strictly validate delta filename shape before trusting manifest-listed paths (B2).
+			if isValidDeltaSegmentFile(seg.File) {
+				targets = append(targets, seg.File)
+			}
+		}
+	}
+	targets = append(targets,
+		indexManifestFileName,
+		worldIndexBinFileName,
+		worldIndexFileName,
+		EntryCatalogFileName,
+		sessionCatalogFileName,
+		sessionMetaFileName,
+		sessionPostingsBinFileName,
+	)
+	cleared := 0
+	var root *os.Root
+	if cp := h.CachePath(); cp != "" {
+		if r, err := store.OpenDirPinned(cp); err == nil {
+			root = r
+			defer root.Close()
+		}
+	}
+	for _, name := range targets {
+		existed := false
+		if root != nil {
+			if st, err := root.Lstat(name); err == nil && st.Mode().IsRegular() {
+				existed = true
+			}
+		}
+		if err := tx.RemoveCacheFile(name); err != nil {
+			return cleared, err
+		}
+		if existed {
 			cleared++
 		}
 	}
-	return cleared
+	return cleared, nil
 }
 
-func scrubCursorsDir(dir string) int {
+func isKnownDerivedCacheFile(name string) bool {
+	switch name {
+	case indexManifestFileName,
+		worldIndexBinFileName,
+		worldIndexFileName,
+		EntryCatalogFileName,
+		sessionCatalogFileName,
+		sessionMetaFileName,
+		sessionPostingsBinFileName,
+		"fscaps.json",
+		"index_meta.json":
+		return true
+	}
+	return isValidDeltaSegmentFile(name)
+}
+
+func clearDerivedCachesDirWithTx(tx *store.Tx, dir string) (int, error) {
 	if dir == "" {
-		return 0
+		return 0, nil
+	}
+	st, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return 0, fail("E_FS_UNSAFE", "derived cache directory is not a regular directory")
+	}
+	root, err := store.OpenDirPinned(dir)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	d, err := root.Open(".")
+	if err != nil {
+		return 0, err
+	}
+	entries, err := d.ReadDir(-1)
+	_ = d.Close()
+	if err != nil {
+		return 0, err
+	}
+	cleared := 0
+	var firstErr error
+	for _, e := range entries {
+		name := e.Name()
+		if !isKnownDerivedCacheFile(name) {
+			continue
+		}
+		if e.Type()&os.ModeSymlink != 0 || e.IsDir() {
+			continue
+		}
+		var rErr error
+		if tx != nil {
+			rErr = tx.RemoveCacheFileInDir(dir, name)
+		} else {
+			rErr = root.Remove(name)
+			if errors.Is(rErr, os.ErrNotExist) {
+				rErr = nil
+			}
+		}
+		if rErr != nil {
+			if firstErr == nil {
+				firstErr = rErr
+			}
+			continue
+		}
+		cleared++
+	}
+	return cleared, firstErr
+}
+
+func scrubCursorsDir(dir string) (int, error) {
+	if dir == "" {
+		return 0, nil
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
 	}
 	cleared := 0
+	var firstErr error
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -880,11 +2237,18 @@ func scrubCursorsDir(dir string) int {
 		p := filepath.Join(dir, e.Name())
 		raw, err := os.ReadFile(p)
 		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		var obj map[string]any
 		if json.Unmarshal(raw, &obj) != nil {
-			if os.Remove(p) == nil {
+			if rErr := os.Remove(p); rErr != nil {
+				if firstErr == nil {
+					firstErr = rErr
+				}
+			} else {
 				cleared++
 			}
 			continue
@@ -910,25 +2274,52 @@ func scrubCursorsDir(dir string) int {
 			}
 		}
 		if changed {
-			if out, err := json.Marshal(obj); err == nil {
-				_ = store.WriteFileAtomic(p, append(out, '\n'), 0o600)
-				cleared++
+			out, mErr := json.Marshal(obj)
+			if mErr != nil {
+				if firstErr == nil {
+					firstErr = mErr
+				}
+				continue
 			}
+			if wErr := store.WriteFileAtomic(p, append(out, '\n'), 0o600); wErr != nil {
+				if firstErr == nil {
+					firstErr = wErr
+				}
+				continue
+			}
+			cleared++
 		}
 	}
-	return cleared
+	return cleared, firstErr
 }
 
-func scrubSpoolDir(spoolDir string, targets map[string]bool) int {
+func scrubSpoolDir(spoolDir string, targets map[string]bool) (int, error) {
 	if spoolDir == "" || len(targets) == 0 {
-		return 0
+		return 0, nil
 	}
-	if st, err := os.Stat(spoolDir); err != nil || !st.IsDir() {
-		return 0
+	exists, cErr := checkSafeCleanupDir(spoolDir)
+	if cErr != nil {
+		return 0, cErr
+	}
+	if !exists {
+		return 0, nil
 	}
 	cleared := 0
-	_ = filepath.WalkDir(spoolDir, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
+	var firstErr error
+	walkRes := filepath.WalkDir(spoolDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if firstErr == nil {
+				firstErr = walkErr
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if firstErr == nil {
+				firstErr = fail(ErrFSUnsafe, fmt.Sprintf("symbolic link rejected inside spool_dir: %s", p))
+			}
+			return nil
+		}
+		if d.IsDir() {
 			return nil
 		}
 		if !strings.HasSuffix(d.Name(), ".jsonl") && !strings.HasSuffix(d.Name(), ".json") {
@@ -936,6 +2327,9 @@ func scrubSpoolDir(spoolDir string, targets map[string]bool) int {
 		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			return nil
 		}
 		matched := false
@@ -949,7 +2343,11 @@ func scrubSpoolDir(spoolDir string, targets map[string]bool) int {
 			return nil
 		}
 		if strings.HasSuffix(d.Name(), ".json") {
-			if os.Remove(p) == nil {
+			if rErr := os.Remove(p); rErr != nil {
+				if firstErr == nil {
+					firstErr = rErr
+				}
+			} else {
 				cleared++
 			}
 			return nil
@@ -957,6 +2355,7 @@ func scrubSpoolDir(spoolDir string, targets map[string]bool) int {
 		var kept bytes.Buffer
 		sc := bufio.NewScanner(bytes.NewReader(raw))
 		sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+		lineHits := 0
 		for sc.Scan() {
 			line := sc.Bytes()
 			hit := false
@@ -967,36 +2366,62 @@ func scrubSpoolDir(spoolDir string, targets map[string]bool) int {
 				}
 			}
 			if hit {
-				cleared++
+				lineHits++
 				continue
 			}
 			kept.Write(line)
 			kept.WriteByte('\n')
 		}
-		if kept.Len() == 0 {
-			_ = os.Remove(p)
-		} else {
-			_ = store.WriteFileAtomic(p, kept.Bytes(), 0o600)
+		// B2 S0: Always check scanner.Err() BEFORE removing or overwriting the JSONL file
+		// to prevent silent prefix truncation on overlong lines or read errors!
+		if scErr := sc.Err(); scErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("scan spool %s: %w", p, scErr)
+			}
+			return nil
 		}
+		if kept.Len() == 0 {
+			if rErr := os.Remove(p); rErr != nil {
+				if firstErr == nil {
+					firstErr = rErr
+				}
+				return nil
+			}
+		} else {
+			if wErr := store.WriteFileAtomic(p, kept.Bytes(), 0o600); wErr != nil {
+				if firstErr == nil {
+					firstErr = wErr
+				}
+				return nil
+			}
+		}
+		cleared += lineHits
 		return nil
 	})
-	return cleared
+	if walkRes != nil && firstErr == nil {
+		firstErr = walkRes
+	}
+	return cleared, firstErr
 }
 
-func clearViewsDir(root *os.Root) int {
+func clearViewsDir(root *os.Root) (int, error) {
 	if root == nil {
-		return 0
+		return 0, nil
 	}
 	vDir, err := root.Open("views")
 	if err != nil {
-		return 0
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
 	}
 	entries, err := vDir.ReadDir(-1)
 	_ = vDir.Close()
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	cleared := 0
+	var firstErr error
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
 			continue
@@ -1006,22 +2431,30 @@ func clearViewsDir(root *os.Root) int {
 		if lErr != nil || !st.Mode().IsRegular() {
 			continue
 		}
-		if root.Remove(rel) == nil {
-			cleared++
+		if rErr := root.Remove(rel); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+			if firstErr == nil {
+				firstErr = rErr
+			}
+			continue
 		}
+		cleared++
 	}
-	return cleared
+	return cleared, firstErr
 }
 
-func scrubSpoolCursorsDir(dir string, purgedConvIDs, targets map[string]bool) int {
+func scrubSpoolCursorsDir(dir string, purgedConvIDs, targets map[string]bool) (int, error) {
 	if dir == "" {
-		return 0
+		return 0, nil
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
 	}
 	cleared := 0
+	var firstErr error
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -1029,6 +2462,9 @@ func scrubSpoolCursorsDir(dir string, purgedConvIDs, targets map[string]bool) in
 		p := filepath.Join(dir, e.Name())
 		raw, err := store.ReadRegular(p)
 		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		var obj map[string]any
@@ -1078,51 +2514,47 @@ func scrubSpoolCursorsDir(dir string, purgedConvIDs, targets map[string]bool) in
 			}
 		}
 		if changed {
-			if out, err := json.Marshal(obj); err == nil {
-				_ = store.WriteFileAtomic(p, append(out, '\n'), 0o600)
-				cleared++
+			out, mErr := json.Marshal(obj)
+			if mErr != nil {
+				if firstErr == nil {
+					firstErr = mErr
+				}
+				continue
 			}
+			if wErr := store.WriteFileAtomic(p, append(out, '\n'), 0o600); wErr != nil {
+				if firstErr == nil {
+					firstErr = wErr
+				}
+				continue
+			}
+			cleared++
 		}
 	}
-	return cleared
+	return cleared, firstErr
 }
 
-func scrubUnattributedInboxes(h *store.Home, explicitInboxDir string, targets map[string]bool) int {
-	if len(targets) == 0 {
-		return 0
-	}
-	var dirs []string
-	addDir := func(d string) {
-		d = strings.TrimSpace(d)
-		if d == "" {
-			return
-		}
-		d = filepath.Clean(d)
-		if !slices.Contains(dirs, d) {
-			dirs = append(dirs, d)
-		}
-	}
-	addDir(explicitInboxDir)
-	if h != nil && h.PrivatePath() != "" {
-		addDir(filepath.Join(h.PrivatePath(), "unattributed_inbox"))
-	}
-	if uh, err := os.UserHomeDir(); err == nil && strings.TrimSpace(uh) != "" {
-		hostLedger := filepath.Join(uh, ".sula-bio")
-		if st, sErr := os.Lstat(hostLedger); sErr == nil && st.IsDir() {
-			addDir(filepath.Join(hostLedger, "private", "unattributed_inbox"))
-			if res, rErr := store.ResolvePrivateRootForLedger(hostLedger, "", "", "", uh); rErr == nil && res.Path != "" {
-				addDir(filepath.Join(res.Path, "unattributed_inbox"))
-			}
-		}
+func scrubUnattributedInboxes(dirs []string, targets map[string]bool) (int, error) {
+	if len(targets) == 0 || len(dirs) == 0 {
+		return 0, nil
 	}
 	cleared := 0
+	var firstErr error
 	for _, inboxDir := range dirs {
-		st, err := os.Lstat(inboxDir)
-		if err != nil || !st.IsDir() {
+		exists, cErr := checkSafeCleanupDir(inboxDir)
+		if cErr != nil {
+			if firstErr == nil {
+				firstErr = cErr
+			}
+			continue
+		}
+		if !exists {
 			continue
 		}
 		root, err := store.OpenDirPinned(inboxDir)
 		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		for ref := range targets {
@@ -1131,36 +2563,52 @@ func scrubUnattributedInboxes(h *store.Home, explicitInboxDir string, targets ma
 			}
 			name := ref + ".json"
 			if fst, fErr := root.Lstat(name); fErr == nil && fst.Mode().IsRegular() {
-				if root.Remove(name) == nil {
+				if rErr := root.Remove(name); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+					if firstErr == nil {
+						firstErr = rErr
+					}
+				} else {
 					cleared++
 				}
 			}
 		}
 		// Also remove any .json inbox record whose body mentions a purged turn_id/spool_ref.
 		if dirF, oErr := root.Open("."); oErr == nil {
-			entries, _ := dirF.ReadDir(-1)
+			entries, rdErr := dirF.ReadDir(-1)
 			_ = dirF.Close()
+			if rdErr != nil && firstErr == nil {
+				firstErr = rdErr
+			}
 			for _, e := range entries {
 				if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 					continue
 				}
 				raw, rErr := store.ReadRegularBounded(root, e.Name(), 4<<20)
 				if rErr != nil {
+					if firstErr == nil {
+						firstErr = rErr
+					}
 					continue
 				}
 				for ref := range targets {
 					if ref != "" && bytes.Contains(raw, []byte(ref)) {
-						if root.Remove(e.Name()) == nil {
+						if rmErr := root.Remove(e.Name()); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+							if firstErr == nil {
+								firstErr = rmErr
+							}
+						} else {
 							cleared++
 						}
 						break
 					}
 				}
 			}
+		} else if firstErr == nil {
+			firstErr = oErr
 		}
 		_ = root.Close()
 	}
-	return cleared
+	return cleared, firstErr
 }
 
 func checkPathsInGitHistory(ctx context.Context, repoRoot, ledgerPath string, relPaths []string) bool {

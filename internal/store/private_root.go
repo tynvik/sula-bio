@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -317,6 +318,417 @@ func isSafeSinglePathSegment(seg string) bool {
 		return false
 	}
 	return !strings.ContainsAny(seg, `/\`) && !HasWindowsDrivePrefix(seg)
+}
+
+// ResolvePrivateRootStrictForPurge resolves PrivateRoot(eid) for cryptographic
+// purge inbox discovery with strict fail-closed guarantees (Phase 10 S0-B):
+//   1. Single-handle pinned read + validation + matching of $SULA_BIO_CONFIG/placement.json
+//      (rejecting symlinks, non-regular/oversized files, null, trailing tokens, or corrupt JSON).
+//   2. If no higher-priority explicit placement rule matched, walks upward from
+//      EntityRoot to CeilingDir checking each directory and .git entry strictly:
+//      distinguishes clean os.ErrNotExist (no Git) from a found/unreadable/symlinked
+//      .git or broken/empty/symlinked gitdir/commondir, failing closed immediately
+//      instead of walking past or falling back to colocated placement.
+func ResolvePrivateRootStrictForPurge(opts PrivateRootOptions) (PrivateRootResolution, error) {
+	if strings.TrimSpace(opts.EntityRoot) == "" {
+		return PrivateRootResolution{}, &Error{Code: "E_INVALID_REQUEST", Message: "entity root required to resolve PrivateRoot"}
+	}
+	absEntityRaw, err := filepath.Abs(opts.EntityRoot)
+	if err != nil {
+		return PrivateRootResolution{}, err
+	}
+	absEntityRaw = filepath.Clean(absEntityRaw)
+	if st, lErr := os.Lstat(absEntityRaw); lErr != nil {
+		return PrivateRootResolution{}, lErr
+	} else if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return PrivateRootResolution{}, &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("entity root %q must be a real directory", absEntityRaw)}
+	}
+	absEntity := CanonicalPath(absEntityRaw)
+
+	if strings.TrimSpace(opts.EntityID) == "" || !isSafeSinglePathSegment(opts.EntityID) {
+		return PrivateRootResolution{}, &Error{Code: "E_FS_UNSAFE", Message: "valid entity_id required in strict PrivateRoot resolution"}
+	}
+
+	cfgDir := strings.TrimSpace(opts.HostConfigDir)
+	if cfgDir == "" {
+		cfgDir = DefaultConfigDir(opts.UserHome)
+	}
+	dataDir := strings.TrimSpace(opts.HostDataDir)
+	if dataDir == "" {
+		dataDir = DefaultDataDir(opts.UserHome)
+	}
+
+	// 1. Mode (iii) — Host Sandbox Override ($SULA_BIO_CONFIG/placement.json) via single pinned fd.
+	if cfgDir != "" {
+		rule, matchedBy, ok, pErr := matchHostPlacementStrict(cfgDir, absEntity, opts.EntityID)
+		if pErr != nil {
+			return PrivateRootResolution{}, pErr
+		}
+		if ok {
+			privPath := strings.TrimSpace(rule.PrivateRoot)
+			if privPath != "" {
+				if !filepath.IsAbs(privPath) {
+					return PrivateRootResolution{}, &Error{Code: "E_FS_UNSAFE", Message: "placement.json private_root must be absolute"}
+				}
+				privPath = filepath.Clean(privPath)
+			} else {
+				if dataDir == "" {
+					return PrivateRootResolution{}, &Error{Code: "E_INVALID_REQUEST", Message: "cannot resolve SULA_BIO_DATA for external placement"}
+				}
+				privPath = filepath.Join(filepath.Clean(dataDir), "e", opts.EntityID)
+			}
+			return PrivateRootResolution{
+				Path:        privPath,
+				Mode:        PrivateModeExternal,
+				MatchedRule: matchedBy,
+			}, nil
+		}
+	}
+
+	// 2. Mode (i) — Strict Git Common-Dir Placement: distinguish "no .git" from "corrupt/unreadable .git/commondir".
+	gitInfo, gErr := findGitDirPureStrict(absEntity, opts.CeilingDir)
+	if gErr != nil {
+		return PrivateRootResolution{}, gErr
+	}
+	if gitInfo.found {
+		return PrivateRootResolution{
+			Path:         filepath.Join(gitInfo.gitCommonDir, "sula-bio", "e", opts.EntityID),
+			Mode:         PrivateModeGitCommon,
+			GitRepoRoot:  gitInfo.repoRoot,
+			GitDir:       gitInfo.gitDir,
+			GitCommonDir: gitInfo.gitCommonDir,
+			IsWorktree:   gitInfo.isWorktree,
+		}, nil
+	}
+
+	// 3. Mode (ii) — Colocated Placement: only reached when no external rule matched AND no .git exists up to ceiling.
+	colocated := filepath.Join(absEntity, ".sula-bio", "private")
+	if strings.TrimSpace(opts.LedgerDir) != "" {
+		colocated = filepath.Join(filepath.Clean(opts.LedgerDir), "private")
+	}
+	return PrivateRootResolution{
+		Path: colocated,
+		Mode: PrivateModeColocated,
+	}, nil
+}
+
+// matchHostPlacementStrict opens $SULA_BIO_CONFIG/placement.json ONCE via a
+// pinned O_NOFOLLOW handle, strictly validates JSON syntax (no null/trailing
+// tokens/oversize/symlinks), and performs rule matching in memory on that single read.
+func matchHostPlacementStrict(hostConfigDir, canonicalEntityRoot, eid string) (PlacementRule, string, bool, error) {
+	absCfg, err := filepath.Abs(strings.TrimSpace(hostConfigDir))
+	if err != nil {
+		return PlacementRule{}, "", false, err
+	}
+	absCfg = filepath.Clean(absCfg)
+	stCfg, err := os.Lstat(absCfg)
+	if errors.Is(err, os.ErrNotExist) {
+		return PlacementRule{}, "", false, nil
+	}
+	if err != nil {
+		return PlacementRule{}, "", false, err
+	}
+	if stCfg.Mode()&os.ModeSymlink != 0 || !stCfg.IsDir() {
+		return PlacementRule{}, "", false, &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("host config dir %q must be a real directory", absCfg)}
+	}
+	root, err := OpenDirPinned(absCfg)
+	if err != nil {
+		return PlacementRule{}, "", false, err
+	}
+	defer root.Close()
+	raw, err := ReadRegularBounded(root, "placement.json", 1<<20)
+	if errors.Is(err, os.ErrNotExist) {
+		return PlacementRule{}, "", false, nil
+	}
+	if err != nil {
+		return PlacementRule{}, "", false, err
+	}
+	rules, err := parsePlacementRulesStrict(raw)
+	if err != nil {
+		return PlacementRule{}, "", false, err
+	}
+	rule, matchedBy, ok := matchPlacementRules(rules, canonicalEntityRoot, eid)
+	return rule, matchedBy, ok, nil
+}
+
+func parsePlacementRulesStrict(raw []byte) ([]PlacementRule, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, &Error{Code: "E_CORRUPT_CONFIG", Message: "corrupt placement.json: empty file"}
+	}
+	switch trimmed[0] {
+	case '{':
+		var cfg PlacementConfig
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&cfg); err != nil {
+			return nil, &Error{Code: "E_CORRUPT_CONFIG", Message: "corrupt placement.json: " + err.Error()}
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return nil, &Error{Code: "E_CORRUPT_CONFIG", Message: "corrupt placement.json: trailing tokens"}
+		}
+		out := make([]PlacementRule, 0, len(cfg.Rules)+len(cfg.Entities)+len(cfg.Entries))
+		out = append(out, cfg.Rules...)
+		out = append(out, cfg.Entities...)
+		out = append(out, cfg.Entries...)
+		return out, nil
+	case '[':
+		var list []PlacementRule
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&list); err != nil {
+			return nil, &Error{Code: "E_CORRUPT_CONFIG", Message: "corrupt placement.json: " + err.Error()}
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return nil, &Error{Code: "E_CORRUPT_CONFIG", Message: "corrupt placement.json: trailing tokens"}
+		}
+		return list, nil
+	default:
+		return nil, &Error{Code: "E_CORRUPT_CONFIG", Message: "corrupt placement.json: expected JSON object or array"}
+	}
+}
+
+func matchPlacementRules(rules []PlacementRule, canonicalEntityRoot, eid string) (PlacementRule, string, bool) {
+	if len(rules) == 0 {
+		return PlacementRule{}, "", false
+	}
+	// Exact EID match takes priority over path prefix match.
+	if eid != "" {
+		for _, r := range rules {
+			if !strings.EqualFold(strings.TrimSpace(r.Mode), "external") {
+				continue
+			}
+			ruleEID := strings.TrimSpace(r.EntityID)
+			if ruleEID == "" {
+				ruleEID = strings.TrimSpace(r.EID)
+			}
+			if ruleEID != "" && ruleEID == eid {
+				return r, "eid:" + eid, true
+			}
+		}
+	}
+	// Longest canonical path-prefix match.
+	var best PlacementRule
+	bestLen := -1
+	bestPrefix := ""
+	for _, r := range rules {
+		if !strings.EqualFold(strings.TrimSpace(r.Mode), "external") {
+			continue
+		}
+		prefix := strings.TrimSpace(r.PathPrefix)
+		if prefix == "" {
+			prefix = strings.TrimSpace(r.EntityRoot)
+		}
+		if prefix == "" {
+			continue
+		}
+		canonPrefix := CanonicalPath(prefix)
+		if IsSameOrDescendant(canonPrefix, canonicalEntityRoot) && len(canonPrefix) > bestLen {
+			best = r
+			bestLen = len(canonPrefix)
+			bestPrefix = canonPrefix
+		}
+	}
+	if bestLen >= 0 {
+		return best, "path_prefix:" + bestPrefix, true
+	}
+	return PlacementRule{}, "", false
+}
+
+func findGitDirPureStrict(startDir, ceilingDir string) (pureGitInfo, error) {
+	absStart, err := filepath.Abs(startDir)
+	if err != nil {
+		return pureGitInfo{}, err
+	}
+	cur := filepath.Clean(absStart)
+	var canonCeiling string
+	if strings.TrimSpace(ceilingDir) != "" {
+		canonCeiling = CanonicalPath(ceilingDir)
+	}
+	startSt, err := os.Lstat(cur)
+	if err != nil {
+		return pureGitInfo{}, err
+	}
+	if startSt.Mode()&os.ModeSymlink != 0 || !startSt.IsDir() {
+		return pureGitInfo{}, &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("git discovery start dir %q must be a real directory", cur)}
+	}
+	startDev, hasStartDev := FileDev(startSt)
+
+	for depth := 0; depth < 256; depth++ {
+		stCur, cErr := os.Lstat(cur)
+		if cErr != nil {
+			return pureGitInfo{}, cErr
+		}
+		if stCur.Mode()&os.ModeSymlink != 0 || !stCur.IsDir() {
+			return pureGitInfo{}, &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("git discovery ancestor %q must be a real directory", cur)}
+		}
+		if hasStartDev {
+			if curDev, ok := FileDev(stCur); ok && curDev != startDev {
+				break
+			}
+		}
+		dotGit := filepath.Join(cur, ".git")
+		st, gErr := os.Lstat(dotGit)
+		if gErr == nil {
+			if st.Mode()&os.ModeSymlink != 0 {
+				return pureGitInfo{}, &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("symbolic link rejected at %q", dotGit)}
+			}
+			if st.IsDir() {
+				canonGit := CanonicalPath(dotGit)
+				return pureGitInfo{
+					found:        true,
+					repoRoot:     CanonicalPath(cur),
+					gitDir:       canonGit,
+					gitCommonDir: canonGit,
+					isWorktree:   false,
+				}, nil
+			}
+			if st.Mode().IsRegular() {
+				gd, gcd, pErr := parseGitFileAndCommonDirStrict(cur, dotGit)
+				if pErr != nil {
+					return pureGitInfo{}, pErr
+				}
+				return pureGitInfo{
+					found:        true,
+					repoRoot:     CanonicalPath(cur),
+					gitDir:       gd,
+					gitCommonDir: gcd,
+					isWorktree:   !SamePath(gd, gcd),
+				}, nil
+			}
+			return pureGitInfo{}, &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("unsupported non-regular .git entry at %q", dotGit)}
+		}
+		if !errors.Is(gErr, os.ErrNotExist) {
+			return pureGitInfo{}, fmt.Errorf("inspect %q: %w", dotGit, gErr)
+		}
+		if canonCeiling != "" && SamePath(cur, canonCeiling) {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return pureGitInfo{}, nil
+}
+
+func readSmallRegularPinned(dirPath, name string, maxBytes int64) ([]byte, error) {
+	root, err := OpenDirPinned(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return ReadRegularBounded(root, name, maxBytes)
+}
+
+func parseGitFileAndCommonDirStrict(repoRoot, dotGitFile string) (gitDir, gitCommonDir string, err error) {
+	raw, err := readSmallRegularPinned(repoRoot, ".git", 8192)
+	if err != nil {
+		return "", "", fmt.Errorf("read %q: %w", dotGitFile, err)
+	}
+	line := strings.TrimSpace(string(raw))
+	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+		line = line[:idx]
+	}
+	if !strings.HasPrefix(line, "gitdir:") {
+		return "", "", &Error{Code: "E_CORRUPT_CONFIG", Message: fmt.Sprintf("malformed .git file %q: missing gitdir prefix", dotGitFile)}
+	}
+	target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if target == "" || containsControlOrNul(target) {
+		return "", "", &Error{Code: "E_CORRUPT_CONFIG", Message: fmt.Sprintf("malformed .git file %q: empty or unsafe gitdir target", dotGitFile)}
+	}
+	gdRaw := target
+	if !filepath.IsAbs(gdRaw) {
+		gdRaw = filepath.Join(repoRoot, gdRaw)
+	}
+	gdRaw = filepath.Clean(gdRaw)
+	st, err := os.Lstat(gdRaw)
+	if err != nil {
+		return "", "", fmt.Errorf("stat gitdir %q: %w", gdRaw, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return "", "", &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("gitdir %q must be a real non-symlink directory", gdRaw)}
+	}
+	gd := CanonicalPath(gdRaw)
+	if _, err := readSmallRegularPinned(gdRaw, "HEAD", 4096); err != nil {
+		return "", "", fmt.Errorf("verify gitdir HEAD in %q: %w", gdRaw, err)
+	}
+
+	// Case A: Linked Git worktree (<commondir>/worktrees/<name>).
+	wtParentRaw := filepath.Dir(gdRaw)
+	wtParentSt, wtErr := os.Lstat(wtParentRaw)
+	if wtErr != nil {
+		return "", "", fmt.Errorf("stat gitdir parent %q: %w", wtParentRaw, wtErr)
+	}
+	if wtParentSt.Mode()&os.ModeSymlink != 0 {
+		return "", "", &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("gitdir parent %q must not be a symlink", wtParentRaw)}
+	}
+	if wtParentSt.IsDir() && filepath.Base(wtParentRaw) == "worktrees" {
+		craw, err := readSmallRegularPinned(gdRaw, "commondir", 8192)
+		if err != nil {
+			return "", "", fmt.Errorf("read worktree commondir in %q: %w", gdRaw, err)
+		}
+		ctarget := strings.Trim(string(craw), " \t\r\n")
+		if ctarget == "" || containsControlOrNul(ctarget) {
+			return "", "", &Error{Code: "E_CORRUPT_CONFIG", Message: fmt.Sprintf("empty or unsafe worktree commondir in %q", gdRaw)}
+		}
+		if !filepath.IsAbs(ctarget) {
+			ctarget = filepath.Join(gdRaw, ctarget)
+		}
+		ctarget = filepath.Clean(ctarget)
+		cst, cErr := os.Lstat(ctarget)
+		if cErr != nil {
+			return "", "", fmt.Errorf("stat worktree commondir target %q: %w", ctarget, cErr)
+		}
+		if cst.Mode()&os.ModeSymlink != 0 || !cst.IsDir() {
+			return "", "", &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("worktree commondir target %q must be a real directory", ctarget)}
+		}
+		gcd := CanonicalPath(ctarget)
+		expectedCommon := CanonicalPath(filepath.Dir(wtParentRaw))
+		if !SamePath(gcd, expectedCommon) {
+			return "", "", &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("worktree commondir %q escapes expected parent %q", gcd, expectedCommon)}
+		}
+		if _, err := readSmallRegularPinned(ctarget, "HEAD", 4096); err != nil {
+			return "", "", fmt.Errorf("verify commondir HEAD in %q: %w", ctarget, err)
+		}
+		backFile := filepath.Join(gdRaw, "gitdir")
+		if backSt, bErr := os.Lstat(backFile); bErr == nil {
+			if backSt.Mode()&os.ModeSymlink != 0 || !backSt.Mode().IsRegular() {
+				return "", "", &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("worktree back-reference %q must be a regular file", backFile)}
+			}
+			braw, bErr := readSmallRegularPinned(gdRaw, "gitdir", 8192)
+			if bErr != nil {
+				return "", "", fmt.Errorf("read worktree back-reference %q: %w", backFile, bErr)
+			}
+			bline := strings.Trim(string(braw), " \t\r\n")
+			if bline == "" || containsControlOrNul(bline) {
+				return "", "", &Error{Code: "E_CORRUPT_CONFIG", Message: fmt.Sprintf("invalid worktree back-reference %q", backFile)}
+			}
+			bp := bline
+			if !filepath.IsAbs(bp) {
+				bp = filepath.Join(gdRaw, bp)
+			}
+			bp = CanonicalPath(filepath.Clean(bp))
+			if !SamePath(bp, CanonicalPath(dotGitFile)) {
+				return "", "", &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("worktree back-reference %q does not match %q", bp, dotGitFile)}
+			}
+		} else if !errors.Is(bErr, os.ErrNotExist) {
+			return "", "", fmt.Errorf("stat worktree back-reference %q: %w", backFile, bErr)
+		}
+		return gd, gcd, nil
+	}
+
+	// Case B: Legitimate Git submodule (<superproject>/.git/modules/<name>) with no commondir override.
+	if _, cErr := os.Lstat(filepath.Join(gdRaw, "commondir")); !errors.Is(cErr, os.ErrNotExist) {
+		return "", "", &Error{Code: "E_CORRUPT_CONFIG", Message: fmt.Sprintf("unexpected commondir in non-worktree gitdir %q", gdRaw)}
+	}
+	slashed := filepath.ToSlash(gd)
+	if idx := strings.Index(slashed, "/.git/modules/"); idx > 0 {
+		superRoot := CanonicalPath(filepath.FromSlash(slashed[:idx]))
+		if IsSameOrDescendant(superRoot, CanonicalPath(repoRoot)) {
+			return gd, gd, nil
+		}
+	}
+	return "", "", &Error{Code: "E_CORRUPT_CONFIG", Message: fmt.Sprintf("unrecognized gitdir layout %q referenced by %q", gd, dotGitFile)}
 }
 
 func matchHostPlacement(hostConfigDir, canonicalEntityRoot, eid string) (PlacementRule, string, bool) {

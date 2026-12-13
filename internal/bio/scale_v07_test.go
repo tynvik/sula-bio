@@ -423,27 +423,81 @@ func TestScaleV07FiftyThousandTurnsAndHygiene(t *testing.T) {
 		t.Fatalf("CAS recall missed expected entry/law:\n%s", casRes.Text)
 	}
 
-	// 9. Incremental world-index@3 rebuild after adding 1 entry reuses session_catalog without rescanning 50k JSONL!
+	// 9. Bounded O(1) delta persistence on 50k-turn ledger + forced-stale fallback verification (Q3).
+	ResetIndexTelemetry()
+	tWrite := time.Now()
 	_, err = svc.Record(ctx, h, cfg.EntityID, RecordInput{
 		Kind:           "fact",
 		Topic:          "release",
 		Title:          "Incremental cache verification note",
-		Body:           "Adding one entry should rebuild world-index@3 from cached session_catalog.",
+		Body:           "Adding one entry should persist a bounded delta without compacting 50k turns.",
 		SourceType:     "told:agent",
 		IdempotencyKey: "scale-inc-entry-1",
 	})
+	writeDur := time.Since(tWrite)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tInc := time.Now()
+	telAfterWrite := ReadIndexTelemetry()
+	if telAfterWrite.BaseCompactions != 0 {
+		t.Fatalf("expected 0 base compactions on 50k single write, got %+v", telAfterWrite)
+	}
 	entries2, _ := EnumerateEntries(h.Root(), cfg)
-	cat2, _ := svc.LoadOrBuildSessionCatalog(h, cfg, true)
-	_, rebuilt2, err := svc.LoadOrBuildWorldIndexFromCatalog(h, cfg, entries2, laws, cat2, true)
+	metaAfterWrite := InspectWorldIndex(h, cfg, LedgerHead(entries2), laws.Head, cat.SessionsDigest)
+	if metaAfterWrite.Stale || !metaAfterWrite.BaseStale || metaAfterWrite.DeltaSegments != 1 {
+		t.Fatalf("expected automatic bounded delta freshness on 50k ledger, got: %+v", metaAfterWrite)
+	}
+	// Verify a warm Associate hits the delta branch (DeltaHits >= 1) without compacting base!
+	if _, err := svc.Associate(ctx, h, cfg, AssociateOptions{Cues: []string{"Incremental"}, Limit: 5}, false); err != nil {
+		t.Fatal(err)
+	}
+	telAfterRead := ReadIndexTelemetry()
+	if telAfterRead.BaseCompactions != 0 || telAfterRead.DeltaHits < 1 {
+		t.Fatalf("expected delta hit with 0 base compactions on 50k ledger, got %+v", telAfterRead)
+	}
+	t.Logf("50k-turn single entry write + bounded delta persist (0 compactions, delta_hits=%d): %v (delta_segments=%d base_stale=%v)",
+		telAfterRead.DeltaHits, writeDur, metaAfterWrite.DeltaSegments, metaAfterWrite.BaseStale)
+
+	// I4: 64 more consecutive single writes (total 65) on 50k ledger MUST trigger automatic
+	// compaction catch-up upon hitting maxDeltaSegments=64 (delta_segments=0, base_stale=false, stale=false)!
+	ResetIndexTelemetry()
+	t64 := time.Now()
+	for w := 2; w <= 65; w++ {
+		if _, err := svc.Record(ctx, h, cfg.EntityID, RecordInput{
+			Kind:           "fact",
+			Topic:          "release",
+			Title:          fmt.Sprintf("Delta cap auto-compaction probe #%02d", w),
+			Body:           "Testing bounded delta cap automatic compaction catch-up on 50k ledger.",
+			SourceType:     "told:agent",
+			IdempotencyKey: fmt.Sprintf("scale-inc-entry-%02d", w),
+		}); err != nil {
+			t.Fatalf("write #%d: %v", w, err)
+		}
+	}
+	dur64 := time.Since(t64)
+	tel65 := ReadIndexTelemetry()
+	entries65, _ := EnumerateEntries(h.Root(), cfg)
+	meta65 := InspectWorldIndex(h, cfg, LedgerHead(entries65), laws.Head, cat.SessionsDigest)
+	if tel65.BaseCompactions != 1 || meta65.Stale || meta65.BaseStale || meta65.DeltaSegments != 0 {
+		t.Fatalf("I4 VIOLATION: expected automatic compaction catch-up after 65 writes (compactions=1, stale=false, base_stale=false, deltas=0), got tel=%+v meta=%+v", tel65, meta65)
+	}
+	t.Logf("50k-turn 64 consecutive writes + auto-compaction catch-up at #65: %v (compactions=%d deltas=%d stale=%v)", dur64, tel65.BaseCompactions, meta65.DeltaSegments, meta65.Stale)
+
+	// Forced-stale fallback: remove manifest & base world index files so LoadOrBuildWorldIndexFromCatalog rebuilds from cached catalog.
+	_ = os.Remove(filepath.Join(h.CachePath(), indexManifestFileName))
+	_ = os.Remove(filepath.Join(h.CachePath(), worldIndexBinFileName))
+	_ = os.Remove(filepath.Join(h.CachePath(), worldIndexFileName))
+	tInc := time.Now()
+	cat2, err := svc.LoadOrBuildSessionCatalog(h, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rebuilt2, err := svc.LoadOrBuildWorldIndexFromCatalog(h, cfg, entries65, laws, cat2, false)
 	incDur := time.Since(tInc)
 	if err != nil || !rebuilt2 {
-		t.Fatalf("incremental rebuild failed: rebuilt=%v err=%v", rebuilt2, err)
+		t.Fatalf("forced-stale incremental rebuild failed: rebuilt=%v err=%v", rebuilt2, err)
 	}
-	t.Logf("incremental world-index@3 rebuild after +1 entry (reusing 50k-turn catalog): %v", incDur)
+	t.Logf("forced-stale world-index@3 rebuild after +65 entries (reusing 50k-turn catalog): %v", incDur)
 }
 
 func TestV07ReadonlyZeroWriteAndDoctorRawIntegrity(t *testing.T) {

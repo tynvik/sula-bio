@@ -50,11 +50,13 @@ func entryCatalogPath(h *store.Home) string {
 	if h == nil {
 		return ""
 	}
-	if pp := h.PrivatePath(); pp != "" {
-		return filepath.Join(pp, "local", EntryCatalogFileName)
-	}
+	// Align strictly with store.Home.CachePath() so external cache roots in
+	// shared/readonly modes and PrivateRoot/local in personal mode use one root (B1).
 	if cp := h.CachePath(); cp != "" {
 		return filepath.Join(cp, EntryCatalogFileName)
+	}
+	if pp := h.PrivatePath(); pp != "" {
+		return filepath.Join(pp, "local", EntryCatalogFileName)
 	}
 	return ""
 }
@@ -64,11 +66,15 @@ func entryCatalogPath(h *store.Home) string {
 // by the 256 shard directory mtimes with the 3-second racy-clean rule
 // (SPEC-1.0 §3.3 & §9.3). When allowWriteCache is false, zero disk writes occur.
 func LoadEntriesCataloged(h *store.Home, cfg Config, allowWriteCache bool) ([]EntryV4, error) {
-	entries, _, err := loadEntriesCatalogedWithInfo(h, cfg, allowWriteCache)
+	entries, _, err := loadEntriesCatalogedWithWriter(h, cfg, allowWriteCache, nil)
 	return entries, err
 }
 
 func loadEntriesCatalogedWithInfo(h *store.Home, cfg Config, allowWriteCache bool) ([]EntryV4, bool, error) {
+	return loadEntriesCatalogedWithWriter(h, cfg, allowWriteCache, nil)
+}
+
+func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache bool, writeFn func(string, []byte) error) ([]EntryV4, bool, error) {
 	if h == nil || h.Root() == nil {
 		return []EntryV4{}, false, nil
 	}
@@ -183,13 +189,38 @@ func loadEntriesCatalogedWithInfo(h *store.Home, cfg Config, allowWriteCache boo
 		toScan = append(toScan, i)
 	}
 
-	// Verify per-file mtime/size on cached shards so in-place file edits (which do not
-	// update the parent shard directory's mtime) never serve stale unverified SBEC01 records.
+	// Verify complete shard filename set + per-file mtime/size on cached shards so
+	// both in-place edits and same-mtime additions/deletions/divergent hk files never
+	// serve stale unverified SBEC01 records.
 	if len(cleanCandidates) > 0 {
 		shardDirty := make([]bool, len(cleanCandidates))
 		checkShardFiles := func(pos int) {
 			idx := cleanCandidates[pos]
-			for _, rec := range cat.Shards[idx].Records {
+			hexName := fmt.Sprintf("%02x", idx)
+			shardRel := path.Join("entries", hexName)
+			files, rErr := readShard(root, shardRel)
+			if rErr != nil {
+				shardDirty[pos] = true
+				return
+			}
+			var diskNames []string
+			for _, f := range files {
+				if store.ClassifyEntryName(f.Name()) != store.EntryNormal || !strings.HasSuffix(f.Name(), ".md") {
+					continue
+				}
+				diskNames = append(diskNames, path.Join(shardRel, f.Name()))
+			}
+			slices.Sort(diskNames)
+			cachedRecs := cat.Shards[idx].Records
+			if len(diskNames) != len(cachedRecs) {
+				shardDirty[pos] = true
+				return
+			}
+			for i, rec := range cachedRecs {
+				if diskNames[i] != rec.Entry.RelPath {
+					shardDirty[pos] = true
+					return
+				}
 				st, sErr := root.Lstat(rec.Entry.RelPath)
 				if sErr != nil || !st.Mode().IsRegular() || st.Size() != rec.FileSize || st.ModTime().UnixNano() != rec.FileMtime {
 					shardDirty[pos] = true
@@ -361,11 +392,15 @@ func loadEntriesCatalogedWithInfo(h *store.Home, cfg Config, allowWriteCache boo
 		}
 	}
 
-	if dirty && allowWriteCache && catPath != "" {
+	if dirty && allowWriteCache && writeFn != nil && catPath != "" {
 		cat.BuiltAtNano = time.Now().UTC().UnixNano()
 		cat.EntityID = cfg.EntityID
 		cat.GovDigest = govDigest
-		_ = saveEntryCatalogBinary(catPath, &cat)
+		if raw, ok := encodeEntryCatalogBinary(&cat); ok {
+			if wErr := writeFn(EntryCatalogFileName, raw); wErr != nil {
+				return nil, false, wErr
+			}
+		}
 	}
 
 	total := 0
@@ -404,7 +439,7 @@ func hexNibble(b byte) int {
 	}
 }
 
-func saveEntryCatalogBinary(dstPath string, cat *entryCatalog) error {
+func encodeEntryCatalogBinary(cat *entryCatalog) ([]byte, bool) {
 	var buf bytes.Buffer
 	buf.Write(entryCatalogMagic[:])
 	_ = binary.Write(&buf, binary.LittleEndian, cat.BuiltAtNano)
@@ -427,11 +462,7 @@ func saveEntryCatalogBinary(dstPath string, cat *entryCatalog) error {
 	}
 	sum := sha256.Sum256(buf.Bytes())
 	buf.Write(sum[:])
-
-	if err := store.EnsureDirGroup(filepath.Dir(dstPath), 0o700, -1); err != nil {
-		return err
-	}
-	return store.WriteFileAtomic(dstPath, buf.Bytes(), 0o600)
+	return buf.Bytes(), true
 }
 
 func loadEntryCatalogBinary(srcPath, expectedEID, expectedGovDigest string) (entryCatalog, bool) {

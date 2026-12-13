@@ -40,6 +40,7 @@ type TraceEntrySummary struct {
 // TraceSessionEvidence expands one session: evidence reference into verbatim turns.
 type TraceSessionEvidence struct {
 	Ref       string               `json:"ref"`
+	Source    string               `json:"source,omitempty"` // "direct" | "via_entry"
 	SessionID string               `json:"session_id"`
 	Title     string               `json:"title,omitempty"`
 	StartTurn int                  `json:"start_turn,omitempty"`
@@ -86,6 +87,8 @@ type TraceResult struct {
 	Law               *TraceLawSummary       `json:"law,omitempty"`
 	LawEvents         []TraceLawEvent        `json:"law_events,omitempty"`
 	RelatedEntries    []TraceEntrySummary    `json:"related_entries,omitempty"`
+	SourceEntries     []TraceEntrySummary    `json:"source_entries,omitempty"`
+	MentionedBy       []TraceEntrySummary    `json:"mentioned_by,omitempty"`
 	Predecessors      []TraceEntrySummary    `json:"predecessors,omitempty"`
 	Successors        []TraceEntrySummary    `json:"successors,omitempty"`
 	AdditionalParents []TraceEntrySummary    `json:"additional_parents,omitempty"`
@@ -96,9 +99,11 @@ type TraceResult struct {
 	Annotates         *TraceEntrySummary     `json:"annotates,omitempty"`
 	EvidenceEntries   []TraceEntrySummary    `json:"evidence_entries,omitempty"`
 	ReferencedBy      []TraceEntrySummary    `json:"referenced_by,omitempty"`
-	RelatedLaws       []StandingLaw          `json:"related_laws,omitempty"`
-	SessionEvidence   []TraceSessionEvidence `json:"session_evidence,omitempty"`
-	SuggestedSessions []SessionSearchHit     `json:"suggested_sessions,omitempty"`
+	RelatedLaws             []StandingLaw          `json:"related_laws,omitempty"`
+	SessionEvidence         []TraceSessionEvidence `json:"session_evidence,omitempty"`
+	DirectSessionEvidence   []TraceSessionEvidence `json:"direct_session_evidence,omitempty"`
+	ViaEntrySessionEvidence []TraceSessionEvidence `json:"via_entry_session_evidence,omitempty"`
+	SuggestedSessions       []SessionSearchHit     `json:"suggested_sessions,omitempty"`
 	Session           *SessionSummary        `json:"session,omitempty"`
 	SessionTurns      []SessionContextTurn   `json:"session_turns,omitempty"`
 	DerivedEntries    []TraceEntrySummary    `json:"derived_entries,omitempty"`
@@ -197,36 +202,59 @@ func (s *Service) traceEntry(
 	allowWriteCache bool,
 ) (TraceResult, error) {
 	byID := make(map[string]EntryV3, len(entries))
-	var matched []EntryV3
+	byIDVariants := make(map[string][]EntryV3, len(entries))
 	for _, e := range entries {
-		byID[e.ID] = e
-		if e.ID == target {
-			matched = []EntryV3{e}
-			break
-		}
-		if strings.HasPrefix(e.ID, target) {
-			matched = append(matched, e)
+		byIDVariants[e.ID] = append(byIDVariants[e.ID], e)
+		if prev, exists := byID[e.ID]; !exists || (prev.Erased && !e.Erased) || (prev.Erased == e.Erased && e.Seal < prev.Seal) {
+			byID[e.ID] = e
 		}
 	}
-	if len(matched) == 0 {
+	var matchedIDs []string
+	if _, ok := byID[target]; ok {
+		matchedIDs = []string{target}
+	} else {
+		seenMatch := map[string]bool{}
+		for _, e := range entries {
+			if strings.HasPrefix(e.ID, target) && !seenMatch[e.ID] {
+				seenMatch[e.ID] = true
+				matchedIDs = append(matchedIDs, e.ID)
+			}
+		}
+	}
+	if len(matchedIDs) == 0 {
 		return TraceResult{}, fail("E_ENTITY_NOT_FOUND", "entry not found: "+target)
 	}
-	if len(matched) > 1 {
+	if len(matchedIDs) > 1 {
 		return TraceResult{}, fail("E_ENTITY_AMBIGUOUS", "entry ID prefix is ambiguous: "+target)
 	}
-	entry := matched[0]
-	superseded := SupersededEntries(entries)
+	entry := byID[matchedIDs[0]]
+	sameHKVariants := byIDVariants[entry.ID]
+	fold := FoldEntriesV4(entries)
+	superseded := fold.SupersededSet
 
 	redEntry := entry
 	redEntry.Title = policy.Redact(redEntry.Title).Text
 	redEntry.Actor = policy.Redact(redEntry.Actor).Text
-	hit := RecallHit{EntryV3: redEntry, Body: policy.Redact(entry.Body).Text}
+	hit := RecallHit{
+		EntryV3:    redEntry,
+		Body:       policy.Redact(entry.Body).Text,
+		Superseded: superseded[entry.ID],
+		Contested:  fold.ContestedSet[entry.ID],
+	}
 
 	res := TraceResult{
 		Direction: "entry",
 		Target:    entry.ID,
 		EntityID:  cfg.EntityID,
 		Entry:     &hit,
+	}
+	// Preserve distinct same-HK multi-seal contested variants without silent overwrite (T2).
+	if len(sameHKVariants) > 1 {
+		for _, v := range sameHKVariants {
+			if v.Seal != entry.Seal {
+				res.ConflictsWith = append(res.ConflictsWith, summarizeTraceEntry(v, superseded, policy))
+			}
+		}
 	}
 
 	// Predecessors chain via Supersedes (immediate parent first).
@@ -364,47 +392,28 @@ func (s *Service) traceEntry(
 		res.SessionEvidence = append(res.SessionEvidence, ev)
 	}
 
-	// Smart candidate completion via inverted session_catalog@1 (strictly marked
-	// as suggested_sessions, never formal evidence). Reads at most top-10 candidate
-	// session files so 50k+ turn ledgers finish in sub-200ms instead of scanning all JSONL.
+	// High-precision candidate completion via inverted session_catalog@1 (strictly marked
+	// as suggested_sessions, never formal evidence). Reads at most 10 candidate session files
+	// and enforces Q >= 0.70 + rare-anchor/version-boundary abstention so unrelated turns never leak.
 	wantSuggest := (suggestFlag == nil && len(res.SessionEvidence) == 0) || (suggestFlag != nil && *suggestFlag)
 	if wantSuggest {
-		var qParts []string
-		if entry.Title != "" {
-			qParts = append(qParts, entry.Title)
-		}
-		if entry.Topic != "" && entry.Topic != "unsorted" {
-			qParts = append(qParts, entry.Topic)
-		}
-		if len(entry.Tags) > 0 {
-			qParts = append(qParts, strings.Join(entry.Tags, " "))
-		}
-		if len([]rune(entry.Title)) < 12 {
-			excerpt := LimitUTF8(collapseWhitespace(searchText(entry.Body)), 120)
-			if excerpt != "" {
-				qParts = append(qParts, excerpt)
-			}
-		}
-		queryText := LimitUTF8(strings.TrimSpace(strings.Join(qParts, " ")), 240)
-		if queryText != "" {
-			var anchor time.Time
-			if entry.EventTime.Time != "" {
-				anchor, _ = time.Parse(time.RFC3339Nano, entry.EventTime.Time)
-			}
-			if anchor.IsZero() {
-				anchor, _ = time.Parse(time.RFC3339Nano, entry.RecordedAt)
-			}
-			sp := s.searchSessionsFast(h, cfg, SessionSearchOptions{Query: queryText}, time.Time{}, time.Time{}, 6, ctxTurns, policy, &anchor, 10, allowWriteCache)
-			for _, sh := range sp.Hits {
-				if explicitSessionTurns[fmt.Sprintf("%s#%d", sh.SessionID, sh.TurnSeq)] {
-					continue
-				}
-				res.SuggestedSessions = append(res.SuggestedSessions, sh)
-				if len(res.SuggestedSessions) == 2 {
-					break
-				}
-			}
-		}
+		// Reuse EntryRankTime so precision=="unknown"/basis=="unknown" properly
+		// falls back to RecordedAt (T3).
+		anchor, _, _, _ := EntryRankTime(entry, time.Time{})
+		res.SuggestedSessions = s.suggestSessionsForTrace(
+			h, cfg,
+			traceSuggestTarget{
+				Title:       entry.Title,
+				Topic:       entry.Topic,
+				SubjectKey:  entry.SubjectKey,
+				Tags:        entry.Tags,
+				Concepts:    entry.Concepts,
+				Body:        searchText(entry.Body),
+				Scope:       entry.Scope,
+				AnchorTime:  anchor,
+			},
+			ctxTurns, policy, explicitSessionTurns, allowWriteCache,
+		)
 	}
 
 	return res, nil
@@ -727,119 +736,592 @@ func (s *Service) traceLaw(
 		LawEvents: lawEvents,
 	}
 
-	// Collect related entries bidirectionally:
-	// (a) entries cited in any law event's source_refs (entry:<id>)
-	// (b) entries citing law:<LawID> or <LawID> in evidence_refs, anchors, tags, title, or body.
-	byID := make(map[string]EntryV3, len(entries))
+	// Collect related entries with strict separation (T3):
+	// (a) SourceEntries: direct entries cited in any law event's source_refs (entry:<id>)
+	// (b) MentionedBy: reverse mentions (entries citing law:<LawID> or <LawID> in text/refs)
+	// RelatedEntries retains the union for backward compatibility, while SessionEvidence
+	// is pulled ONLY from direct law source_refs and direct SourceEntries (NEVER from reverse mentions!).
+	// Key contested same-HK variants by ID+Seal so distinct variants are never clobbered (T2).
+	byIDVariants := make(map[string][]EntryV3, len(entries))
 	for _, e := range entries {
-		byID[e.ID] = e
+		byIDVariants[e.ID] = append(byIDVariants[e.ID], e)
 	}
 	superseded := SupersededEntries(entries)
-	relatedMap := make(map[string]EntryV3)
+	sourceMap := make(map[string]EntryV3)
+	mentionMap := make(map[string]EntryV3)
+	sourceIDSet := make(map[string]bool)
 	for _, ev := range lawEvents {
 		for _, ref := range ev.SourceRefs {
 			if eid, ok := strings.CutPrefix(ref, "entry:"); ok && eid != "" {
-				if e, exists := byID[eid]; exists {
-					relatedMap[e.ID] = e
+				for _, e := range byIDVariants[eid] {
+					sourceMap[e.ID+"#"+e.Seal] = e
+					sourceIDSet[e.ID] = true
 				}
 			}
 		}
 	}
 	for _, e := range entries {
-		if _, already := relatedMap[e.ID]; already {
+		if sourceIDSet[e.ID] {
 			continue
 		}
 		if entryCitesLaw(e, lawID) {
-			relatedMap[e.ID] = e
+			mentionMap[e.ID+"#"+e.Seal] = e
 		}
 	}
-	var relatedList []EntryV3
-	for _, e := range relatedMap {
+	var sourceList, mentionList, relatedList []EntryV3
+	for _, e := range sourceMap {
+		sourceList = append(sourceList, e)
 		relatedList = append(relatedList, e)
 	}
+	for _, e := range mentionMap {
+		mentionList = append(mentionList, e)
+		relatedList = append(relatedList, e)
+	}
+	slices.SortFunc(sourceList, func(a, b EntryV3) int { return CompareEntries(a, b, "event") })
+	slices.SortFunc(mentionList, func(a, b EntryV3) int { return CompareEntries(a, b, "event") })
 	slices.SortFunc(relatedList, func(a, b EntryV3) int { return CompareEntries(a, b, "event") })
+	for _, e := range sourceList {
+		res.SourceEntries = append(res.SourceEntries, summarizeTraceEntry(e, superseded, policy))
+	}
+	for _, e := range mentionList {
+		res.MentionedBy = append(res.MentionedBy, summarizeTraceEntry(e, superseded, policy))
+	}
 	for _, e := range relatedList {
 		res.RelatedEntries = append(res.RelatedEntries, summarizeTraceEntry(e, superseded, policy))
 	}
 
-	// Resolve explicit session: evidence from law events' source_refs and related entries' evidence_refs.
+	// Resolve explicit session: evidence ONLY from law events' source_refs (direct)
+	// and direct SourceEntries (via_entry), clearly distinguishing both (T3).
 	linked := linkedEntryCountsBySession(entries)
 	seenSessRef := map[string]bool{}
 	explicitSessionTurns := map[string]bool{}
-	addSessionRef := func(ref string) {
+	addSessionRef := func(ref, source string) {
 		sr, ok := ParseSessionRef(ref)
 		if !ok || seenSessRef[sr.Raw] {
 			return
 		}
 		seenSessRef[sr.Raw] = true
 		ev := resolveSessionEvidence(h.SessionsRoot(), cfg, sr, ctxTurns, linked, policy)
+		ev.Source = source
 		for _, t := range ev.Turns {
 			if t.IsTarget {
 				explicitSessionTurns[fmt.Sprintf("%s#%d", sr.SessionID, t.TurnSeq)] = true
 			}
 		}
+		if source == "direct" {
+			res.DirectSessionEvidence = append(res.DirectSessionEvidence, ev)
+		} else {
+			res.ViaEntrySessionEvidence = append(res.ViaEntrySessionEvidence, ev)
+		}
 		res.SessionEvidence = append(res.SessionEvidence, ev)
 	}
 	for _, ev := range lawEvents {
 		for _, ref := range ev.SourceRefs {
-			addSessionRef(ref)
+			addSessionRef(ref, "direct")
 		}
 	}
-	for _, e := range relatedList {
+	for _, e := range sourceList {
 		for _, ref := range e.EvidenceRefs {
-			addSessionRef(ref)
+			addSessionRef(ref, "via_entry")
 		}
 	}
 
-	// Smart candidate completion via session_catalog@1 when no explicit session evidence exists (or requested).
+	// High-precision candidate completion via session_catalog@1 when no explicit session evidence exists (or requested).
 	wantSuggest := (suggestFlag == nil && len(res.SessionEvidence) == 0) || (suggestFlag != nil && *suggestFlag)
 	if wantSuggest {
-		var qParts []string
-		qParts = append(qParts, summary.Texts...)
-		if len(qParts) == 0 {
+		var titleParts []string
+		titleParts = append(titleParts, summary.Texts...)
+		if len(titleParts) == 0 {
 			for i := len(lawEvents) - 1; i >= 0; i-- {
 				if lawEvents[i].Text != "" {
-					qParts = append(qParts, lawEvents[i].Text)
+					titleParts = append(titleParts, lawEvents[i].Text)
 					break
 				}
 			}
 		}
+		var whyText string
 		for i := len(lawEvents) - 1; i >= 0; i-- {
 			if lawEvents[i].Why != "" {
-				qParts = append(qParts, lawEvents[i].Why)
+				whyText = lawEvents[i].Why
 				break
 			}
 		}
-		if summary.Scope != "" && summary.Scope != "core" {
-			qParts = append(qParts, summary.Scope)
-		}
-		queryText := LimitUTF8(strings.TrimSpace(strings.Join(qParts, " ")), 240)
-		if queryText != "" {
-			var anchor time.Time
-			for i := len(lawEvents) - 1; i >= 0; i-- {
-				if lawEvents[i].At != "" {
-					if parsed, err := time.Parse(time.RFC3339Nano, lawEvents[i].At); err == nil {
-						anchor = parsed
-						break
-					}
-				}
-			}
-			var anchorPtr *time.Time
-			if !anchor.IsZero() {
-				anchorPtr = &anchor
-			}
-			sp := s.searchSessionsFast(h, cfg, SessionSearchOptions{Query: queryText}, time.Time{}, time.Time{}, 6, ctxTurns, policy, anchorPtr, 10, allowWriteCache)
-			for _, sh := range sp.Hits {
-				if explicitSessionTurns[fmt.Sprintf("%s#%d", sh.SessionID, sh.TurnSeq)] {
-					continue
-				}
-				res.SuggestedSessions = append(res.SuggestedSessions, sh)
-				if len(res.SuggestedSessions) == 2 {
+		var anchor time.Time
+		for i := len(lawEvents) - 1; i >= 0; i-- {
+			if lawEvents[i].At != "" {
+				if parsed, err := time.Parse(time.RFC3339Nano, lawEvents[i].At); err == nil {
+					anchor = parsed
 					break
 				}
 			}
 		}
+		res.SuggestedSessions = s.suggestSessionsForTrace(
+			h, cfg,
+			traceSuggestTarget{
+				Title:      strings.Join(titleParts, " "),
+				Topic:      summary.Scope,
+				Body:       whyText,
+				AnchorTime: anchor,
+			},
+			ctxTurns, policy, explicitSessionTurns, allowWriteCache,
+		)
 	}
 
 	return res, nil
+}
+
+type traceSuggestTarget struct {
+	Title      string
+	Topic      string
+	SubjectKey string
+	Tags       []string
+	Concepts   []string
+	Body       string
+	Scope      string
+	AnchorTime time.Time
+}
+
+// suggestSessionsForTrace implements the Astra §3.1 + T3 high-precision session suggestion gate:
+//   - Extracts rare anchors (versions with directional target/prior separation, paths, error codes,
+//     code symbols, subject, concepts, tags, non-overlapping CJK & ASCII rare terms).
+//   - Shortlists <=10 candidate sessions directly from session_catalog@1 without forcing AND-all
+//     user query rules on title boilerplate.
+//   - Evaluates strictly against EACH TURN'S OWN title, summary, and content (NEVER an inherited
+//     session title from another turn, T3!).
+//   - Computes global DF across candidate turns, drops overly common terms, rejects turns that
+//     mention ONLY a conflicting/prior version, and enforces Q >= 0.70 + (1 hard anchor OR >=2 rare terms).
+func (s *Service) suggestSessionsForTrace(
+	h *store.Home,
+	cfg ConfigV3,
+	tgt traceSuggestTarget,
+	ctxTurns int,
+	policy redact.Policy,
+	explicitSessionTurns map[string]bool,
+	allowWriteCache bool,
+) []SessionSearchHit {
+	headerText := strings.TrimSpace(strings.Join([]string{
+		tgt.Title,
+		tgt.SubjectKey,
+		strings.Join(tgt.Tags, " "),
+		strings.Join(tgt.Concepts, " "),
+	}, " "))
+	bodyExcerpt := LimitUTF8(collapseWhitespace(tgt.Body), 320)
+	fullExtract := strings.TrimSpace(headerText + " " + bodyExcerpt)
+	if fullExtract == "" {
+		return nil
+	}
+
+	plan := BuildQueryPlan(headerText, nil)
+	bodyPlan := BuildQueryPlan(bodyExcerpt, nil)
+
+	// Directional version separation (T3): when title says "upgraded to v2.0.0 from v1.0.0" or
+	// "rolled back to v1.0.1 from v1.2.1", treat targetVer as required target and priorVer as
+	// conflicting prior-only version.
+	dirTargetVer, dirPriorVer, hasDirVer := ExtractStructuredVersionTransition(tgt.Title)
+
+	var versionLits []ProtectedLiteral
+	var hardAnchors []ProtectedLiteral
+	seenHard := map[string]bool{}
+	addHard := func(lit ProtectedLiteral) {
+		if hasDirVer && lit.Kind == LiteralVersion && dirPriorVer != "" && lit.Lower == dirPriorVer && lit.Lower != dirTargetVer {
+			return // Never treat the superseded/prior version in a transition as target version!
+		}
+		key := string(lit.Kind) + "\x00" + lit.Lower
+		if seenHard[key] {
+			return
+		}
+		seenHard[key] = true
+		if lit.Kind == LiteralVersion {
+			versionLits = append(versionLits, lit)
+		}
+		hardAnchors = append(hardAnchors, lit)
+	}
+	if hasDirVer && dirTargetVer != "" {
+		addHard(ProtectedLiteral{Raw: dirTargetVer, Lower: dirTargetVer, Kind: LiteralVersion})
+	}
+	for _, lit := range plan.Protected {
+		addHard(lit)
+	}
+	headerHardCount := len(hardAnchors)
+	for _, lit := range bodyPlan.Protected {
+		// T3: NEVER extract body-only incidental versions as target versionLits (only title/subject/tags
+		// determine target version; body versions may be historical/prior mentions!).
+		if lit.Kind == LiteralPath || lit.Kind == LiteralError || lit.Kind == LiteralRef {
+			addHard(lit)
+		} else if headerHardCount == 0 && lit.Kind == LiteralSymbol && len(lit.Raw) >= 8 {
+			addHard(lit)
+		}
+	}
+
+	// Collect independent rare lexical terms using non-overlapping CJK chunks (T3).
+	var rareTerms []string
+	seenTerm := map[string]bool{}
+	addRare := func(tok string) {
+		low := strings.ToLower(strings.TrimSpace(tok))
+		if low == "" || seenTerm[low] || assocStopwords[low] || multilingualStopwords[low] {
+			return
+		}
+		if portDigitsRe.MatchString(low) || (!containsNonASCII(low) && len(low) < 4) {
+			return
+		}
+		if containsNonASCII(low) && countBaseClusters(low) < 2 {
+			return
+		}
+		seenTerm[low] = true
+		rareTerms = append(rareTerms, low)
+	}
+	for _, rc := range plan.Residual {
+		if rc.IsCJK {
+			runes := []rune(rc.Raw)
+			if len(runes) <= 3 {
+				addRare(rc.Raw)
+			} else {
+				// Non-overlapping 2-rune segments so one 4-char word does not create 3 overlapping hits!
+				for i := 0; i+1 < len(runes); i += 2 {
+					addRare(string(runes[i : i+2]))
+				}
+			}
+		} else {
+			addRare(rc.Raw)
+		}
+	}
+	for _, c := range tgt.Concepts {
+		addRare(c)
+	}
+	for _, tg := range tgt.Tags {
+		if tg != tgt.Topic && tg != "unsorted" {
+			addRare(tg)
+		}
+	}
+	if len(hardAnchors) == 0 && len(rareTerms) == 0 {
+		return nil
+	}
+
+	var qParts []string
+	for _, ha := range hardAnchors {
+		qParts = append(qParts, ha.Raw)
+	}
+	for i, rt := range rareTerms {
+		if i >= 8 {
+			break
+		}
+		qParts = append(qParts, rt)
+	}
+	queryText := LimitUTF8(strings.TrimSpace(strings.Join(qParts, " ")), 240)
+	if queryText == "" {
+		return nil
+	}
+	var anchorPtr *time.Time
+	if !tgt.AnchorTime.IsZero() {
+		a := tgt.AnchorTime
+		anchorPtr = &a
+	}
+
+	// Shortlist <=10 candidate sessions directly from the catalog (T3).
+	rawQ := ParseSearchQuery(queryText)
+	if len(rawQ.Clauses) == 0 {
+		return nil
+	}
+	candEntries, _ := s.candidateSessionsFast(h, cfg, rawQ, SessionSearchOptions{Query: queryText}, time.Time{}, time.Time{}, anchorPtr, 10, allowWriteCache)
+	if len(candEntries) == 0 {
+		return nil
+	}
+	records := LoadCandidateRecordsWithOptions(h.SessionsRoot(), cfg, candEntries, sessionVerifyOptsForConfig(h, cfg))
+	if len(records) == 0 {
+		return nil
+	}
+
+	type turnCand struct {
+		rec      SessionFileRecord
+		turnIdx  int
+		turn     SessionTurn
+		ownRaw   string // Strictly THIS turn's own title + summary + content (NEVER inherited, T3!)
+		ownLow   string
+		effTitle string
+		effTopic string
+	}
+	var cands []turnCand
+	var docs []SearchDocument
+	for _, rec := range records {
+		effTitle, effTopic := "", ""
+		for _, t := range rec.Parsed.Turns {
+			if t.Erased {
+				continue
+			}
+			if t.Title != "" {
+				effTitle = t.Title
+			}
+			if t.Topic != "" {
+				effTopic = t.Topic
+			}
+		}
+		for i, t := range rec.Parsed.Turns {
+			if t.Erased {
+				continue
+			}
+			turnKey := fmt.Sprintf("%s#%d", t.SessionID, t.TurnSeq)
+			if explicitSessionTurns[turnKey] {
+				continue
+			}
+			// Own-turn text ONLY for admission & version matching!
+			ownRaw := strings.TrimSpace(strings.Join([]string{t.Title, t.Summary, t.Content}, "\n"))
+			if ownRaw == "" {
+				continue
+			}
+			ownLow := strings.ToLower(ownRaw)
+			turnTopic := t.Topic
+			if turnTopic == "" {
+				turnTopic = effTopic
+			}
+			turnTitle := t.Title
+			if turnTitle == "" {
+				turnTitle = effTitle
+			}
+			cands = append(cands, turnCand{
+				rec:      rec,
+				turnIdx:  i,
+				turn:     t,
+				ownRaw:   ownRaw,
+				ownLow:   ownLow,
+				effTitle: turnTitle,
+				effTopic: turnTopic,
+			})
+			docs = append(docs, SearchDocument{
+				Title:       t.Title,
+				Topic:       turnTopic,
+				Tags:        strings.Join(t.Tags, " "),
+				Summary:     t.Summary,
+				Body:        t.Content,
+				ActiveBoost: 1.0,
+			})
+		}
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+
+	bm25 := ScoreCorpus(rawQ, docs)
+
+	// Compute global DF across candidate turns for rareTerms (T3).
+	df := make(map[string]int, len(rareTerms))
+	for _, rt := range rareTerms {
+		isASCII := !containsNonASCII(rt)
+		cnt := 0
+		for _, tc := range cands {
+			if isASCII {
+				if hasASCIIWord(tc.ownLow, rt) {
+					cnt++
+				}
+			} else if strings.Contains(tc.ownLow, rt) {
+				cnt++
+			}
+		}
+		df[rt] = cnt
+	}
+	maxCommonDF := max(4, (len(cands)*6)/10)
+
+	// Build set of target version lowers for conflict detection.
+	targetVerSet := map[string]bool{}
+	for _, vl := range versionLits {
+		targetVerSet[vl.Lower] = true
+	}
+
+	// Compute session-level uniqueness (hardSessDF) for non-ref hard anchors so generic
+	// repeated paths/error codes/symbols across multiple sessions cannot bypass version/rare gates (T3).
+	hardSessDF := make(map[string]int, len(hardAnchors))
+	for _, ha := range hardAnchors {
+		if ha.Kind == LiteralRef || ha.Kind == LiteralVersion {
+			continue
+		}
+		seenSess := map[string]bool{}
+		for _, tc := range cands {
+			if MatchProtectedLiteral(ha, tc.ownRaw, tc.ownLow) > 0 {
+				seenSess[tc.turn.SessionID] = true
+			}
+		}
+		hardSessDF[string(ha.Kind)+"\x00"+ha.Lower] = len(seenSess)
+	}
+
+	type scoredSuggestion struct {
+		hit SessionSearchHit
+		q   float64
+	}
+	var accepted []scoredSuggestion
+	seenTurn := map[string]bool{}
+
+	for i, tc := range cands {
+		turnKey := fmt.Sprintf("%s#%d", tc.turn.SessionID, tc.turn.TurnSeq)
+		if seenTurn[turnKey] {
+			continue
+		}
+
+		// 1. Directional version conflict abstention & hard anchor matching on OWN-TURN text ONLY!
+		hardHits := 0
+		versionMatched := false
+		explicitRefMatched := false
+		uniqueNonVerHardMatched := false
+		var matchedRationale []string
+		for _, ha := range hardAnchors {
+			if MatchProtectedLiteral(ha, tc.ownRaw, tc.ownLow) > 0 {
+				hardHits++
+				matchedRationale = append(matchedRationale, ha.Raw)
+				if ha.Kind == LiteralVersion {
+					versionMatched = true
+				} else if ha.Kind == LiteralRef {
+					explicitRefMatched = true
+					uniqueNonVerHardMatched = true
+				} else if ha.Kind == LiteralError || ha.Kind == LiteralPath || (ha.Kind == LiteralSymbol && len(ha.Raw) >= 6) {
+					if hardSessDF[string(ha.Kind)+"\x00"+ha.Lower] <= 1 {
+						uniqueNonVerHardMatched = true
+					}
+				}
+			}
+		}
+		if len(versionLits) > 0 {
+			// Bidirectional directional-transition check (T3): if candidate turn itself
+			// expresses a directional transition ("从 v1.0.1 升级到 v2.0.0") whose explicit
+			// target version does NOT match our target versions, ABSTAIN even if it mentions
+			// our version as the prior/old version!
+			if candTarget, _, isCandTrans := ExtractStructuredVersionTransition(tc.ownRaw); isCandTrans && candTarget != "" {
+				if !targetVerSet[candTarget] {
+					continue
+				}
+			}
+			// T3: When target has explicit version(s), a turn that does NOT match any target
+			// version MUST abstain unless it carries an explicit ref (entry:/law:). Generic
+			// paths/error codes/symbols NEVER override a missing or conflicting version!
+			if !versionMatched && !explicitRefMatched {
+				continue
+			}
+		} else if hardHits > 0 && !uniqueNonVerHardMatched {
+			// Generic non-unique path/error/symbol across multiple sessions does not auto-pass as hard anchor.
+			hardHits = 0
+		}
+
+		// 2. Independent rare term hits filtered by global DF (T3).
+		rareHits := 0
+		activeRareDenom := 0
+		for _, rt := range rareTerms {
+			if len(cands) >= 6 && df[rt] > maxCommonDF {
+				continue // Too common across candidate turns to serve as a discriminating rare anchor.
+			}
+			activeRareDenom++
+			hit := false
+			if !containsNonASCII(rt) {
+				hit = hasASCIIWord(tc.ownLow, rt)
+			} else {
+				hit = strings.Contains(tc.ownLow, rt)
+			}
+			if hit {
+				rareHits++
+				matchedRationale = append(matchedRationale, rt)
+			}
+		}
+
+		// Gate: require at least 1 hard anchor hit OR at least 2 independent rare term hits.
+		if hardHits == 0 && rareHits < 2 {
+			continue
+		}
+
+		// 3. Compute Q = 0.60*rareAnchorCov + 0.25*contentNorm + 0.10*timeProx + 0.05*contextFit.
+		var rareAnchorCov float64
+		if hardHits > 0 {
+			denom := float64(min(len(hardAnchors), 2))
+			if denom < 1 {
+				denom = 1
+			}
+			rareAnchorCov = min(1.0, float64(hardHits)/denom)
+		} else {
+			denom := float64(min(max(2, activeRareDenom), 3))
+			rareAnchorCov = min(1.0, float64(rareHits)/denom)
+		}
+		rawScore := bm25[i].Score
+		if rawScore <= 0 && hardHits > 0 {
+			rawScore = float64(hardHits) * 14.0
+		}
+		contentNorm := min(1.0, rawScore/(rawScore+12.0))
+		timeProx := 0.0
+		var timeDeltaTag string
+		if anchorPtr != nil && !anchorPtr.IsZero() {
+			if ts, err := time.Parse(time.RFC3339Nano, tc.turn.Timestamp); err == nil {
+				diff := ts.Sub(*anchorPtr)
+				if diff < 0 {
+					diff = -diff
+				}
+				switch {
+				case diff <= 24*time.Hour:
+					timeProx = 1.0
+					timeDeltaTag = fmt.Sprintf("delta:%dh", int(diff.Hours()))
+				case diff <= 7*24*time.Hour:
+					timeProx = 0.65
+					timeDeltaTag = fmt.Sprintf("delta:%dd", int(diff.Hours()/24))
+				case diff <= 30*24*time.Hour:
+					timeProx = 0.35
+					timeDeltaTag = fmt.Sprintf("delta:%dd", int(diff.Hours()/24))
+				default:
+					timeDeltaTag = fmt.Sprintf("delta:%dd", int(diff.Hours()/24))
+				}
+			}
+		}
+		contextFit := 0.0
+		if tgt.Topic != "" && tgt.Topic != "unsorted" && tgt.Topic != "core" && tc.effTopic == tgt.Topic {
+			contextFit += 0.5
+		}
+		if tgt.Scope != "" && tc.turn.Scope == tgt.Scope {
+			contextFit += 0.5
+		}
+
+		qScore := 0.60*rareAnchorCov + 0.25*contentNorm + 0.10*timeProx + 0.05*contextFit
+		if qScore < 0.70 {
+			continue
+		}
+		seenTurn[turnKey] = true
+
+		rt := redactTurnForRead(tc.turn, policy)
+		redTitle := policy.Redact(tc.effTitle).Text
+		rationale := unique(matchedRationale)
+		if timeDeltaTag != "" {
+			rationale = append(rationale, timeDeltaTag)
+		}
+		sh := SessionSearchHit{
+			Ref:          rt.Ref(),
+			SessionID:    rt.SessionID,
+			TurnSeq:      rt.TurnSeq,
+			TurnID:       rt.TurnID,
+			Timestamp:    rt.Timestamp,
+			Role:         rt.Role,
+			Actor:        rt.Actor,
+			Agent:        rt.Agent,
+			ActorRole:    rt.ActorRole,
+			Model:        rt.Model,
+			Harness:      rt.Harness,
+			Machine:      rt.Machine,
+			Voice:        rt.Voice,
+			Scope:        rt.Scope,
+			Title:        redTitle,
+			Topic:        tc.effTopic,
+			Score:        float64(int(qScore*10000+0.5)) / 10000.0,
+			MatchedTerms: rationale,
+			Snippet:      ExtractSnippet(rt.Content, rawQ, matchedRationale, 220),
+		}
+		if ctxTurns > 0 {
+			sh.Context = buildContextWindow(tc.rec.Parsed.Turns, tc.turnIdx, tc.turnIdx, ctxTurns, policy, 600)
+		}
+		accepted = append(accepted, scoredSuggestion{hit: sh, q: qScore})
+	}
+
+	slices.SortFunc(accepted, func(a, b scoredSuggestion) int {
+		if a.q != b.q {
+			if a.q > b.q {
+				return -1
+			}
+			return 1
+		}
+		return CompareSessionHits(a.hit, b.hit)
+	})
+	out := make([]SessionSearchHit, 0, min(2, len(accepted)))
+	for i := 0; i < len(accepted) && i < 2; i++ {
+		out = append(out, accepted[i].hit)
+	}
+	return out
 }

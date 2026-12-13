@@ -73,6 +73,46 @@ func openParent(root *os.Root, rel string) (*os.Root, string, error) {
 	return current, parts[len(parts)-1], nil
 }
 
+// OpenRegularPinned opens rel under root with O_NOFOLLOW, rejects symlinks and
+// non-regular files, and verifies Lstat/fstat identity before returning the open
+// read-only handle and its FileInfo.
+func OpenRegularPinned(root *os.Root, rel string) (*os.File, os.FileInfo, error) {
+	parent, base, err := openParent(root, rel)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer parent.Close()
+	before, err := parent.Lstat(base)
+	if err != nil {
+		return nil, nil, err
+	}
+	if before.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, &Error{Code: "E_FS_UNSAFE", Message: "symbolic link rejected under pinned root"}
+	}
+	if !before.Mode().IsRegular() {
+		return nil, nil, &Error{Code: "E_FS_UNSAFE", Message: "target is not a regular file"}
+	}
+	f, err := parent.OpenFile(base, os.O_RDONLY|openNoFollowReadFlags(), 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !sameRegularIdentity(st, before) || !st.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, &Error{Code: "E_FS_UNSAFE", Message: "file identity changed during open"}
+	}
+	// S1-4: Verify platform-specific handle safety (Windows reparse points / hardlinks).
+	if err := checkPlatformFileSafety(st, f); err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, st, nil
+}
+
 // ReadRegularBounded pins the file, rejects special files, symlinks, and
 // hardlinks (E_FS_UNSAFE), and guards against replacement or modification
 // while its bytes are being read.
@@ -156,13 +196,13 @@ func samePreimage(a, b os.FileInfo) bool {
 func CopyOnRead(root *os.Root, rel string, maxBytes int64) ([]byte, error) {
 	dir, err := os.MkdirTemp("", "sula-bio-cor-")
 	if err != nil {
-		if isReadOnlyErr(err) {
+		if isTempDirUnavailableErr(err) {
 			return copyOnReadMemory(root, rel, maxBytes)
 		}
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0o700); err != nil && !isReadOnlyErr(err) && !isChmodIgnorableErr(err) {
+	if err := os.Chmod(dir, 0o700); err != nil && !isTempDirUnavailableErr(err) && !isChmodIgnorableErr(err) {
 		return nil, err
 	}
 	var last error

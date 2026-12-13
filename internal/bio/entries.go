@@ -30,6 +30,7 @@ type Receipt struct {
 	ProjectionPending bool         `json:"projection_pending,omitempty"`
 	RedactionCount    int          `json:"redaction_count"`
 	Redactions        []redact.Hit `json:"redactions,omitempty"`
+	Guidance          []string     `json:"guidance,omitempty"`
 }
 
 type Service struct {
@@ -75,8 +76,11 @@ type RecordInput struct {
 	Confidence        string         `json:"confidence,omitempty"`
 	EvidenceRefs      []string       `json:"evidence_refs,omitempty"`
 	SubjectKey        string         `json:"subject_key,omitempty"`
-	IdempotencyKey    string         `json:"idempotency_key,omitempty"`
-	Supersedes        string         `json:"supersedes,omitempty"`
+	IdempotencyKey       string         `json:"idempotency_key,omitempty"`
+	ExpectLedgerHead     string         `json:"expect_ledger_head,omitempty"`
+	ExpectGovDigest      string         `json:"expect_gov_digest,omitempty"`
+	RequireActiveEntries []string       `json:"require_active_entries,omitempty"`
+	Supersedes           string         `json:"supersedes,omitempty"`
 	AdditionalParents []string       `json:"additional_parents,omitempty"`
 	ConflictsWith     []string       `json:"conflicts_with,omitempty"`
 	Annotates         string         `json:"annotates,omitempty"`
@@ -270,6 +274,8 @@ func (s *Service) RecordTraceBatch(ctx context.Context, h *store.Home, expected,
 		if err != nil {
 			return err
 		}
+		preLedgerHead, preHeadUnknown := currentLedgerHeadBeforeWrite(h, cfg)
+		var added []DeltaEntryRef
 		for _, req := range batch {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -281,6 +287,14 @@ func (s *Service) RecordTraceBatch(ctx context.Context, h *store.Home, expected,
 				return err
 			}
 			receipts = append(receipts, r)
+			if !r.Replayed {
+				added = append(added, DeltaEntryRef{ID: r.ID, Seal: r.Seal})
+			}
+		}
+		if len(added) > 0 {
+			if rErr := s.RefreshIndexAfterWrite(ctx, h, tx, cfg, IndexChangeSet{PreLedgerHead: preLedgerHead, PreHeadUnknown: preHeadUnknown, Entries: added}); rErr != nil && len(receipts) > 0 {
+				receipts[len(receipts)-1].Guidance = append(receipts[len(receipts)-1].Guidance, "derived index refresh warning (truth committed): "+rErr.Error())
+			}
 		}
 		return nil
 	})
@@ -321,6 +335,8 @@ func (s *Service) RecordImportBatch(ctx context.Context, h *store.Home, expected
 		if err != nil {
 			return err
 		}
+		preLedgerHead, preHeadUnknown := currentLedgerHeadBeforeWrite(h, cfg)
+		var added []DeltaEntryRef
 		for i, req := range batch {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -341,6 +357,14 @@ func (s *Service) RecordImportBatch(ctx context.Context, h *store.Home, expected
 				return err
 			}
 			receipts[i] = r
+			if !r.Replayed {
+				added = append(added, DeltaEntryRef{ID: r.ID, Seal: r.Seal})
+			}
+		}
+		if len(added) > 0 {
+			if rErr := s.RefreshIndexAfterWrite(ctx, h, tx, cfg, IndexChangeSet{PreLedgerHead: preLedgerHead, PreHeadUnknown: preHeadUnknown, Entries: added}); rErr != nil && len(receipts) > 0 {
+				receipts[len(receipts)-1].Guidance = append(receipts[len(receipts)-1].Guidance, "derived index refresh warning (truth committed): "+rErr.Error())
+			}
 		}
 		return nil
 	})
@@ -365,7 +389,130 @@ func (s *Service) RecordAuditInTx(h *store.Home, tx *store.Tx, cfg Config, req R
 	req.Now = true
 	req.Channel = "cli"
 	route := recordRoute{namespace: "auto", channel: "cli", tier: "l1"}
-	return s.writeEntryV4(h, tx, cfg, req, route, s.now(), policy)
+	preLedgerHead, preHeadUnknown := currentLedgerHeadBeforeWrite(h, cfg)
+	r, err := s.writeEntryV4(h, tx, cfg, req, route, s.now(), policy)
+	if err == nil && !r.Replayed {
+		if rErr := s.RefreshIndexAfterWrite(context.Background(), h, tx, cfg, IndexChangeSet{
+			PreLedgerHead:  preLedgerHead,
+			PreHeadUnknown: preHeadUnknown,
+			Entries:        []DeltaEntryRef{{ID: r.ID, Seal: r.Seal}},
+		}); rErr != nil {
+			r.Guidance = append(r.Guidance, "derived index refresh warning (truth committed): "+rErr.Error())
+		}
+	}
+	return r, err
+}
+
+func currentLedgerHeadBeforeWrite(h *store.Home, cfg Config) (string, bool) {
+	// Only compute pre-write LedgerHead when maintaining an existing large-ledger
+	// index delta chain; small ledgers always compact and unindexed huge ledgers
+	// (e.g. 100k entries) stay strictly O(1) on keyed Record.
+	if isSmallLedgerFast(h) {
+		return "", false
+	}
+	hasBase, bErr := hasPersistedIndexBase(h)
+	if bErr != nil {
+		return "", true
+	}
+	if !hasBase {
+		return "", false
+	}
+	entries, err := LoadEntriesCataloged(h, cfg, false)
+	if err != nil {
+		// I1: Signal unknown pre-head explicitly so appendDeltaSegmentWithTx compacts
+		// instead of skipping pre-head verification and bridging over a missing A delta!
+		return "", true
+	}
+	return LedgerHead(entries), false
+}
+
+// GovDigestStrict returns the strict governance/erasure digest for status and
+// conditional write callers (S1-4).
+func GovDigestStrict(h *store.Home, cfg ConfigV3) (string, error) {
+	return indexGovDigestStrict(h, cfg)
+}
+
+// verifyWritePreconditionsInTx enforces optional atomic CAS, governance/erasure
+// generation, and active-entry uniqueness/seal preconditions inside an active
+// h.Update write lock (B3 / S1-4).
+func verifyWritePreconditionsInTx(h *store.Home, cfg Config, expectLedgerHead, expectGovDigest string, requireActiveSpecs []string) error {
+	wantHead := strings.TrimSpace(expectLedgerHead)
+	wantGov := strings.TrimSpace(expectGovDigest)
+	var specs []string
+	for _, s := range requireActiveSpecs {
+		if ts := strings.TrimSpace(s); ts != "" {
+			specs = append(specs, ts)
+		}
+	}
+	if wantHead == "" && wantGov == "" && len(specs) == 0 {
+		return nil
+	}
+	if hasPurgeInProgressMarker(h) {
+		return fail(ErrPurgeIncomplete, "unfinished purge in progress; refusing conditional write")
+	}
+	if wantGov != "" {
+		gotGov, gErr := indexGovDigestStrict(h, cfg)
+		if gErr != nil {
+			return gErr
+		}
+		if gotGov != wantGov {
+			return fail(ErrExpectRev, fmt.Sprintf("gov_digest mismatch: got %s want %s", gotGov, wantGov))
+		}
+	}
+	curEntries, eErr := EnumerateEntries(h.Root(), cfg)
+	if eErr != nil {
+		return eErr
+	}
+	if wantHead != "" {
+		if gotHead := LedgerHead(curEntries); gotHead != wantHead {
+			return fail(ErrExpectRev, fmt.Sprintf("ledger_head mismatch: got %s want %s", gotHead, wantHead))
+		}
+	}
+	if len(specs) > 0 {
+		fold := FoldEntriesV4(curEntries)
+		physByID := make(map[string][]EntryV4, len(curEntries))
+		for _, e := range curEntries {
+			physByID[e.ID] = append(physByID[e.ID], e)
+		}
+		activeByID := make(map[string]EntryV4, len(fold.Canonical))
+		for _, e := range fold.Canonical {
+			if !e.Erased && !fold.SupersededSet[e.ID] {
+				activeByID[e.ID] = e
+			}
+		}
+		for _, rawSpec := range specs {
+			spec := strings.TrimPrefix(rawSpec, "entry:")
+			id, wantSeal, hasSeal := strings.Cut(spec, "@")
+			id = strings.TrimSpace(id)
+			wantSeal = strings.TrimSpace(wantSeal)
+			if id == "" {
+				return fail(ErrInvalidRequest, fmt.Sprintf("invalid require-active entry spec %q", rawSpec))
+			}
+			phys := physByID[id]
+			if len(phys) == 0 {
+				return fail(ErrExpectRev, fmt.Sprintf("required active entry %s missing on disk", id))
+			}
+			if len(phys) != 1 {
+				return fail(ErrExpectRev, fmt.Sprintf("required active entry %s has %d physical variants on disk (expected 1)", id, len(phys)))
+			}
+			if phys[0].Erased {
+				return fail(ErrExpectRev, fmt.Sprintf("required active entry %s is erased", id))
+			}
+			if fold.SupersededSet[id] {
+				return fail(ErrExpectRev, fmt.Sprintf("required active entry %s is superseded", id))
+			}
+			if fold.ContestedSet[id] {
+				return fail(ErrExpectRev, fmt.Sprintf("required active entry %s is contested", id))
+			}
+			if _, ok := activeByID[id]; !ok {
+				return fail(ErrExpectRev, fmt.Sprintf("required active entry %s is not active", id))
+			}
+			if hasSeal && wantSeal != "" && phys[0].Seal != wantSeal {
+				return fail(ErrExpectRev, fmt.Sprintf("required active entry %s seal mismatch: got %s want %s", id, phys[0].Seal, wantSeal))
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) record(ctx context.Context, h *store.Home, expected string, req RecordInput, route recordRoute) (Receipt, error) {
@@ -383,8 +530,21 @@ func (s *Service) record(ctx context.Context, h *store.Home, expected string, re
 		if err != nil {
 			return err
 		}
+		preLedgerHead, preHeadUnknown := currentLedgerHeadBeforeWrite(h, cfg)
 		receipt, err = s.writeEntryV4(h, tx, cfg, req, route, now, policy)
-		return err
+		if err != nil {
+			return err
+		}
+		if !receipt.Replayed {
+			if rErr := s.RefreshIndexAfterWrite(ctx, h, tx, cfg, IndexChangeSet{
+				PreLedgerHead:  preLedgerHead,
+				PreHeadUnknown: preHeadUnknown,
+				Entries:        []DeltaEntryRef{{ID: receipt.ID, Seal: receipt.Seal}},
+			}); rErr != nil {
+				receipt.Guidance = append(receipt.Guidance, "derived index refresh warning (truth committed): "+rErr.Error())
+			}
+		}
+		return nil
 	})
 	return receipt, err
 }
@@ -453,7 +613,14 @@ func (s *Service) writeEntryV4(h *store.Home, tx *store.Tx, cfg Config, req Reco
 			}
 			if dec.State == ReplayHit && dec.Matched != nil {
 				if dec.Matched.RelPath != "" {
-					_ = tx.SyncExisting(dec.Matched.RelPath)
+					if sErr := tx.SyncExisting(dec.Matched.RelPath); sErr != nil {
+						return Receipt{}, &store.CommitUnknownError{
+							EntityID: cfg.EntityID,
+							OpKey:    req.IdempotencyKey,
+							Path:     dec.Matched.RelPath,
+							Cause:    sErr,
+						}
+					}
 				}
 				counts.Replayed = true
 				counts.ID = dec.Matched.ID
@@ -461,6 +628,14 @@ func (s *Service) writeEntryV4(h *store.Home, tx *store.Tx, cfg Config, req Reco
 				return counts, nil
 			}
 		}
+	}
+
+	// B3/S1-4: Atomic CAS & source-activity preconditions inside the active write lock.
+	// Evaluated AFTER 4-state idempotent replay so exact replays succeed while any
+	// concurrent head drift, erasure-generation drift, or source purge/supersession/contest
+	// aborts a brand-new first write before touching disk.
+	if err := verifyWritePreconditionsInTx(h, cfg, req.ExpectLedgerHead, req.ExpectGovDigest, req.RequireActiveEntries); err != nil {
+		return Receipt{}, err
 	}
 
 	if err := checkNewReferencesV4(h.Root(), h.SessionsRoot(), cfg, entry); err != nil {
@@ -475,7 +650,11 @@ func (s *Service) writeEntryV4(h *store.Home, tx *store.Tx, cfg Config, req Reco
 	if err := tx.PublishNew(entry.RelPath, raw, buildIn.IdempotencyKey); err != nil {
 		return Receipt{}, err
 	}
-	noteRecordedClock(h, entry.RecordedAt)
+	noteRecordedClock(h, tx, entry.RecordedAt)
+	// Non-blocking write guidance (never mutates user input, idempotency key, or signature).
+	if route.channel == "cli" || route.channel == "mcp" || route.channel == "cli-noninteractive" {
+		counts.Guidance = buildWriteGuidance(h, cfg, req, entry)
+	}
 	return counts, nil
 }
 
@@ -749,9 +928,9 @@ func normalizeConfidence(conf, sourceType string) string {
 	}
 }
 
-func noteRecordedClock(h *store.Home, recordedAt string) {
+func noteRecordedClock(h *store.Home, tx *store.Tx, recordedAt string) {
 	cache := h.CachePath()
-	if cache == "" {
+	if cache == "" || tx == nil {
 		return
 	}
 	cur, err := time.Parse(time.RFC3339Nano, recordedAt)
@@ -764,7 +943,7 @@ func noteRecordedClock(h *store.Home, recordedAt string) {
 	if raw, err := os.ReadFile(maxPath); err == nil {
 		if prev, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(raw))); err == nil && !prev.After(futureBound) {
 			if cur.Before(prev) {
-				_ = h.WriteCacheFile("clock_regress", []byte(recordedAt+"\n"))
+				_ = tx.WriteCacheFile("clock_regress", []byte(recordedAt+"\n"))
 				return
 			}
 		}
@@ -772,12 +951,50 @@ func noteRecordedClock(h *store.Home, recordedAt string) {
 	if cur.After(futureBound) {
 		return
 	}
-	_ = h.WriteCacheFile("max_recorded_at", []byte(recordedAt+"\n"))
+	_ = tx.WriteCacheFile("max_recorded_at", []byte(recordedAt+"\n"))
 }
 
 func unique(values []string) []string {
 	slices.Sort(values)
 	return slices.Compact(values)
+}
+
+// buildWriteGuidance computes concise, actionable, non-blocking suggestions after
+// a CLI/MCP write without ever mutating user input, idempotency keys, or signatures.
+func buildWriteGuidance(h *store.Home, cfg Config, req RecordInput, entry EntryV4) []string {
+	var hints []string
+	if entry.EffectiveTemporalLaw() == "state" && entry.Kind != "event" && entry.Kind != "observation" {
+		if entry.SubjectKey == "" {
+			hints = append(hints, "state entry written without subject_key; pass --subject-key <object.attr> for mutable current-state slots")
+		}
+	}
+	if entry.Kind == "correction" && entry.Supersedes != "" {
+		if parent, err := ReadEntry(h.Root(), cfg, entry.Supersedes); err == nil {
+			if strings.TrimSpace(req.Topic) == "" && parent.Topic != "" && parent.Topic != "unsorted" {
+				hints = append(hints, fmt.Sprintf("correction defaulted to topic=unsorted; parent %s has topic=%s", parent.ID, parent.Topic))
+			}
+			if strings.TrimSpace(req.SubjectKey) == "" && parent.SubjectKey != "" {
+				hints = append(hints, fmt.Sprintf("correction omitted subject_key; parent %s has subject_key=%s", parent.ID, parent.SubjectKey))
+			}
+		}
+	}
+	if entry.EffectiveTemporalLaw() == "state" && entry.SubjectKey != "" && entry.Supersedes == "" {
+		if entries, err := LoadEntriesCataloged(h, cfg, false); err == nil {
+			fold := FoldEntriesV4(entries)
+			var activePeers []string
+			for _, other := range fold.ActiveEntries {
+				if other.ID != entry.ID && other.EffectiveTemporalLaw() == "state" && other.SubjectKey == entry.SubjectKey {
+					activePeers = append(activePeers, other.ID)
+				}
+			}
+			if len(activePeers) >= 1 {
+				allHeads := append(slices.Clone(activePeers), entry.ID)
+				slices.Sort(allHeads)
+				hints = append(hints, fmt.Sprintf("subject_key %q now has %d active heads (%s); resolve ALL active heads explicitly with kind=resolution (resolves=%s)", entry.SubjectKey, len(allHeads), strings.Join(allHeads, ","), strings.Join(allHeads, ",")))
+			}
+		}
+	}
+	return hints
 }
 
 var shardName = regexp.MustCompile(`^[0-9a-f]{2}$`)
@@ -1168,8 +1385,21 @@ func (s *Service) RecordObservation(ctx context.Context, h *store.Home, expected
 		if current != base {
 			return fail(ErrExpectRev, "observation base changed during sampling")
 		}
+		preLedgerHead, preHeadUnknown := currentLedgerHeadBeforeWrite(h, cfg)
 		receipt, err = s.writeEntryV4(h, tx, cfg, req, route, s.now(), policy)
-		return err
+		if err != nil {
+			return err
+		}
+		if !receipt.Replayed {
+			if rErr := s.RefreshIndexAfterWrite(ctx, h, tx, cfg, IndexChangeSet{
+				PreLedgerHead:  preLedgerHead,
+				PreHeadUnknown: preHeadUnknown,
+				Entries:        []DeltaEntryRef{{ID: receipt.ID, Seal: receipt.Seal}},
+			}); rErr != nil {
+				receipt.Guidance = append(receipt.Guidance, "derived index refresh warning (truth committed): "+rErr.Error())
+			}
+		}
+		return nil
 	}
 	if attempt {
 		acquired, err := h.TryUpdate(ctx, callback)

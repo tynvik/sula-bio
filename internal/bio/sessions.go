@@ -612,6 +612,7 @@ type SessionAppendReceipt struct {
 	PolicyUpgraded bool         `json:"policy_upgraded,omitempty"`
 	RedactionCount int          `json:"redaction_count"`
 	Redactions     []redact.Hit `json:"redactions,omitempty"`
+	Warnings       []string     `json:"warnings,omitempty"`
 }
 
 func sessionIdemHash(eid, sid, key string) string {
@@ -955,7 +956,14 @@ func (s *Service) SessionAppend(ctx context.Context, h *store.Home, expected str
 					if err := checkSessionReplayV2(old, req, cfg.EntityID, policy); err != nil {
 						return err
 					}
-					_ = tx.SyncExisting(relPath)
+					if sErr := tx.SyncExisting(relPath); sErr != nil {
+						return &store.CommitUnknownError{
+							EntityID: cfg.EntityID,
+							OpKey:    req.IdempotencyKey,
+							Path:     relPath,
+							Cause:    sErr,
+						}
+					}
 					receipt = SessionAppendReceipt{
 						EntityID:  cfg.EntityID,
 						SessionID: req.SessionID,
@@ -1029,6 +1037,17 @@ func (s *Service) SessionAppend(ctx context.Context, h *store.Home, expected str
 			}
 		}
 		receipt = builtReceipt
+		parsed.SessionID = req.SessionID
+		parsed.Turns = append(parsed.Turns, turn)
+		parsed.Head = turn.ChainHash
+		parsed.HeadSHA = turn.SHA256
+		if !isDeferredIndexRefresh(ctx) {
+			if rErr := s.RefreshIndexAfterWrite(ctx, h, tx, cfg, IndexChangeSet{
+				Sessions: []DeltaSessionRef{buildDeltaSessionRef(h, cfg, relPath, month, parsed)},
+			}); rErr != nil {
+				receipt.Warnings = append(receipt.Warnings, "derived index refresh warning (truth committed): "+rErr.Error())
+			}
+		}
 		return nil
 	})
 	return receipt, err
@@ -1188,6 +1207,7 @@ func (s *Service) SessionAppendBatch(ctx context.Context, h *store.Home, expecte
 			receipts[i] = builtReceipt
 		}
 
+		var sessDeltas []DeltaSessionRef
 		for _, sid := range order {
 			sb := cache[sid]
 			if !sb.dirty {
@@ -1222,6 +1242,10 @@ func (s *Service) SessionAppendBatch(ctx context.Context, h *store.Home, expecte
 					return err
 				}
 			}
+			sessDeltas = append(sessDeltas, buildDeltaSessionRef(h, cfg, sb.relPath, sb.month, sb.parsed))
+		}
+		if len(sessDeltas) > 0 {
+			_ = s.RefreshIndexAfterWrite(ctx, h, tx, cfg, IndexChangeSet{Sessions: sessDeltas})
 		}
 		return nil
 	}
@@ -1873,6 +1897,7 @@ func (s *Service) SessionImportBulk(ctx context.Context, h *store.Home, expected
 			if err := tx.PublishBulk(bulk); err != nil {
 				return err
 			}
+			_, _ = s.compactIndexWithTx(h, tx, cfg, false)
 		}
 		return nil
 	})

@@ -1,6 +1,7 @@
 package bio
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,6 +82,7 @@ type WorldIndex struct {
 	LedgerHead     string          `json:"ledger_head"`
 	LawsHead       string          `json:"laws_head"`
 	SessionsDigest string          `json:"sessions_digest"`
+	GovDigest      string          `json:"gov_digest,omitempty"`
 	BuiltAt        string          `json:"built_at"`
 	Nodes          []IndexedNode   `json:"nodes"`
 	Anchors        []string        `json:"anchors"`
@@ -89,9 +91,40 @@ type WorldIndex struct {
 	Stats          WorldIndexStats `json:"stats"`
 }
 
-// ValidStructure verifies internal array length alignment of a deserialized WorldIndex.
+// ValidStructure verifies sorted unique anchors, internal array alignment,
+// posting bounds, and bidirectional AnchorNodes <-> NodeAnchors symmetry (S2-4).
 func (idx WorldIndex) ValidStructure() bool {
-	return len(idx.Anchors) == len(idx.AnchorNodes) && len(idx.Nodes) == len(idx.NodeAnchors)
+	if len(idx.Anchors) != len(idx.AnchorNodes) || len(idx.Nodes) != len(idx.NodeAnchors) {
+		return false
+	}
+	for i := 1; i < len(idx.Anchors); i++ {
+		if idx.Anchors[i] <= idx.Anchors[i-1] {
+			return false
+		}
+	}
+	nNodes := int32(len(idx.Nodes))
+	nAnchors := int32(len(idx.Anchors))
+	for aid, list := range idx.AnchorNodes {
+		for _, nid := range list {
+			if nid < 0 || nid >= nNodes {
+				return false
+			}
+			if !slices.Contains(idx.NodeAnchors[nid], int32(aid)) {
+				return false
+			}
+		}
+	}
+	for nid, list := range idx.NodeAnchors {
+		for _, aid := range list {
+			if aid < 0 || aid >= nAnchors {
+				return false
+			}
+			if !slices.Contains(idx.AnchorNodes[aid], int32(nid)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // LookupAnchor finds the interned anchor ID via binary search over sorted Anchors.
@@ -110,11 +143,15 @@ func (idx WorldIndex) AnchorDegree(aid int) int {
 
 // WorldIndexMeta holds lightweight status metadata read from disk without writing.
 type WorldIndexMeta struct {
-	Present        bool            `json:"present"`
-	IndexVersion   string          `json:"index_version,omitempty"`
-	CurrentVersion string          `json:"current_version"`
-	Stale          bool            `json:"stale"`
-	Stats          WorldIndexStats `json:"stats"`
+	Present          bool            `json:"present"`
+	IndexVersion     string          `json:"index_version,omitempty"`
+	CurrentVersion   string          `json:"current_version"`
+	Stale            bool            `json:"stale"`
+	BaseStale        bool            `json:"base_stale"`
+	DeltaSegments    int             `json:"delta_segments"`
+	CompactionNeeded bool            `json:"compaction_needed"`
+	StaleReasons     []string        `json:"stale_reasons"`
+	Stats            WorldIndexStats `json:"stats"`
 }
 
 // SessionsDigest computes a deterministic content fingerprint across all
@@ -681,9 +718,34 @@ func (b *worldIndexBuilder) finish(cfg ConfigV3, ledgerHead, lawsHead, sessionsD
 	}
 }
 
+func multiSealEntryIDs(entries []EntryV4) map[string]bool {
+	counts := make(map[string]int, len(entries))
+	for _, e := range entries {
+		if e.Erased {
+			continue
+		}
+		counts[e.ID]++
+	}
+	multi := make(map[string]bool)
+	for id, n := range counts {
+		if n > 1 {
+			multi[id] = true
+		}
+	}
+	return multi
+}
+
+func entryNodeRef(e EntryV4, multiSeal map[string]bool) string {
+	if multiSeal[e.ID] && e.Seal != "" {
+		return e.ID + "#" + e.Seal
+	}
+	return e.ID
+}
+
 func (b *worldIndexBuilder) addEntriesAndLaws(entries []EntryV4, laws LawLedger) {
 	fold := FoldEntriesV4(entries)
-	aliases := ExtractConceptAliases(entries)
+	aliases := ExtractTrustedConceptAliases(fold)
+	multiSeal := multiSealEntryIDs(fold.Canonical)
 	for _, r := range laws.Rules {
 		b.stats.IndexedLaws++
 		b.addNode(IndexedNode{Kind: NodeKindLaw, Ref: r.ID}, ExtractLawAnchors(r))
@@ -706,7 +768,7 @@ func (b *worldIndexBuilder) addEntriesAndLaws(entries []EntryV4, laws LawLedger)
 		}
 		b.addNode(IndexedNode{
 			Kind:       NodeKindEntry,
-			Ref:        e.ID,
+			Ref:        entryNodeRef(e, multiSeal),
 			Superseded: fold.SupersededSet[e.ID],
 		}, anchors)
 	}
@@ -751,8 +813,15 @@ func BuildWorldIndexFromCatalog(cfg ConfigV3, entries []EntryV3, laws LawLedger,
 				continue
 			}
 			b.stats.IndexedSessions++
+			erasedSet := make(map[int]bool, len(se.ErasedSeqs))
+			for _, es := range se.ErasedSeqs {
+				erasedSet[es] = true
+			}
 			turnMap := unpackTurnAnchors(se.TurnAnchors, cat.Anchors)
 			for seq := 1; seq <= se.TurnCount; seq++ {
+				if erasedSet[seq] {
+					continue
+				}
 				b.stats.IndexedTurns++
 				ref := fmt.Sprintf("session:%s#turn:%d", se.SessionID, seq)
 				b.addNode(IndexedNode{Kind: NodeKindSession, Ref: ref}, turnMap[seq])
@@ -790,28 +859,32 @@ func readCachedWorldIndex(h *store.Home) (WorldIndex, error) {
 	return idx, nil
 }
 
-func writeCachedWorldIndex(h *store.Home, idx WorldIndex) error {
-	if h.CachePath() == "" {
-		return errors.New("cache path unavailable")
+// LoadOrBuildWorldIndex returns the cached world index if fresh against
+// truth heads AND governance/erasure digest; otherwise it rebuilds in-memory
+// deterministically without bare non-tx cache writes (B1/B2).
+func worldIndexMatchesMultiSealNodes(idx WorldIndex, entries []EntryV4) bool {
+	fold := FoldEntriesV4(entries)
+	multiSeal := multiSealEntryIDs(fold.Canonical)
+	if len(multiSeal) == 0 {
+		return true
 	}
-	data, err := json.Marshal(idx)
-	if err != nil {
-		return err
+	have := make(map[string]bool, len(idx.Nodes))
+	for _, n := range idx.Nodes {
+		if n.Kind == NodeKindEntry {
+			have[n.Ref] = true
+		}
 	}
-	if len(data) > maxWorldIndexBytes {
-		return fail("E_BUDGET", fmt.Sprintf("world index size %d bytes exceeds limit %d bytes", len(data), maxWorldIndexBytes))
+	for _, e := range fold.Canonical {
+		if e.Erased || !multiSeal[e.ID] {
+			continue
+		}
+		if !have[entryNodeRef(e, multiSeal)] {
+			return false
+		}
 	}
-	if err := h.WriteCacheFile(worldIndexFileName, data); err != nil {
-		return err
-	}
-	writeCachedWorldIndexBin(h, idx)
-	return nil
+	return true
 }
 
-// LoadOrBuildWorldIndex returns an up-to-date WorldIndex. If the cached index
-// is absent, has an older index_version, or differs from the current heads, it
-// rebuilds deterministically from truth. When allowWriteCache is false (strict
-// readonly mode or Tier B), it NEVER writes to disk.
 func (s *Service) LoadOrBuildWorldIndex(
 	h *store.Home,
 	cfg ConfigV3,
@@ -820,30 +893,38 @@ func (s *Service) LoadOrBuildWorldIndex(
 	sessions []SessionFileRecord,
 	allowWriteCache bool,
 ) (WorldIndex, bool, error) {
+	if hasPurgeInProgressMarker(h) {
+		return WorldIndex{}, false, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading or re-indexing")
+	}
 	wantLedger := LedgerHead(entries)
 	wantLaws := laws.Head
 	wantSessions := SessionsDigest(sessions)
+	wantGov, govErr := indexGovDigestStrict(h, cfg)
+	if govErr != nil {
+		return WorldIndex{}, false, fmt.Errorf("read governance/erasure digest: %w", govErr)
+	}
 
 	if cached, err := readCachedWorldIndex(h); err == nil {
 		if cached.IndexVersion == WorldIndexVersion &&
 			cached.EntityID == cfg.EntityID &&
 			cached.LedgerHead == wantLedger &&
 			cached.LawsHead == wantLaws &&
-			cached.SessionsDigest == wantSessions {
+			cached.SessionsDigest == wantSessions &&
+			cached.GovDigest != "" && cached.GovDigest == wantGov &&
+			worldIndexMatchesMultiSealNodes(cached, entries) {
 			return cached, false, nil
 		}
 	}
 
 	idx := BuildWorldIndex(cfg, entries, laws, sessions, s.now())
-	if allowWriteCache && cfg.FormatAccess.CanWrite() && h.CachePath() != "" && h.PotentiallyWritable() && cfg.RoleKind != "backup_readonly" {
-		_ = writeCachedWorldIndex(h, idx)
-	}
+	idx.GovDigest = wantGov
 	return idx, true, nil
 }
 
 // LoadOrBuildWorldIndexFromCatalog uses the incremental SessionCatalog so warm
 // lookups perform zero session JSONL disk reads and incremental updates after a
 // new entry/law take sub-second time even with 50k+ historical turns.
+// Never performs bare non-tx disk writes (B1) or ignores governance errors (B2).
 func (s *Service) LoadOrBuildWorldIndexFromCatalog(
 	h *store.Home,
 	cfg ConfigV3,
@@ -852,11 +933,18 @@ func (s *Service) LoadOrBuildWorldIndexFromCatalog(
 	cat *SessionCatalog,
 	allowWriteCache bool,
 ) (WorldIndex, bool, error) {
+	if hasPurgeInProgressMarker(h) {
+		return WorldIndex{}, false, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading or re-indexing")
+	}
 	wantLedger := LedgerHead(entries)
 	wantLaws := laws.Head
 	wantSessions := SessionsDigest(nil)
 	if cat != nil {
 		wantSessions = cat.SessionsDigest
+	}
+	wantGov, govErr := indexGovDigestStrict(h, cfg)
+	if govErr != nil {
+		return WorldIndex{}, false, fmt.Errorf("read governance/erasure digest: %w", govErr)
 	}
 
 	if cached, err := readCachedWorldIndex(h); err == nil {
@@ -864,21 +952,26 @@ func (s *Service) LoadOrBuildWorldIndexFromCatalog(
 			cached.EntityID == cfg.EntityID &&
 			cached.LedgerHead == wantLedger &&
 			cached.LawsHead == wantLaws &&
-			cached.SessionsDigest == wantSessions {
+			cached.SessionsDigest == wantSessions &&
+			cached.GovDigest != "" && cached.GovDigest == wantGov &&
+			worldIndexMatchesMultiSealNodes(cached, entries) {
 			return cached, false, nil
 		}
 	}
 
+	telFallbackRebuilds.Add(1)
 	idx := BuildWorldIndexFromCatalog(cfg, entries, laws, cat, s.now())
-	if allowWriteCache && cfg.FormatAccess.CanWrite() && h.CachePath() != "" && h.PotentiallyWritable() && cfg.RoleKind != "backup_readonly" {
-		_ = writeCachedWorldIndex(h, idx)
-	}
+	idx.GovDigest = wantGov
 	return idx, true, nil
 }
 
-// loadOrBuildWorldIndexFast tries the lightweight session_meta.json + world_index.bin
-// fast path first, avoiding parsing session_catalog.json completely on warm reads.
-// On cache miss or staleness, it falls back seamlessly to LoadOrBuildSessionCatalog.
+// loadOrBuildWorldIndexFast resolves a snapshot-equivalent WorldIndex and SessionCatalog
+// strictly honoring Read-Purity (zero disk writes when allowWriteCache is false) and
+// governance/erasure digest alignment (B2/I1):
+//  1. Warm compacted fast path: session_meta.json + world_index.bin match exact heads & GovDigest.
+//  2. Delta-covered fast path: verified index_manifest.json + zero-plaintext index-delta-*.bin
+//     applied in-memory onto cached session_catalog.json (0 unrelated JSONL reads).
+//  3. Incremental catalog fallback (never swallowing session read errors).
 func (s *Service) loadOrBuildWorldIndexFast(
 	h *store.Home,
 	cfg ConfigV3,
@@ -886,47 +979,81 @@ func (s *Service) loadOrBuildWorldIndexFast(
 	laws LawLedger,
 	allowWriteCache bool,
 ) (WorldIndex, bool, *SessionCatalog, error) {
+	wantLedger := LedgerHead(entries)
+	wantLaws := laws.Head
+	wantGov, govErr := indexGovDigestStrict(h, cfg)
+	if govErr != nil {
+		return WorldIndex{}, false, nil, fmt.Errorf("read governance/erasure digest: %w", govErr)
+	}
+
+	if hasPurgeInProgressMarker(h) {
+		return WorldIndex{}, false, nil, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading or re-indexing")
+	}
+
 	if metaCat, ok := loadSessionMetaIfFresh(h, cfg); ok {
-		wantLedger := LedgerHead(entries)
-		wantLaws := laws.Head
+		// 1. Warm compacted hit (zero JSONL reads, zero catalog parse).
 		if cached, err := readCachedWorldIndex(h); err == nil &&
 			cached.IndexVersion == WorldIndexVersion &&
 			cached.EntityID == cfg.EntityID &&
 			cached.LedgerHead == wantLedger &&
 			cached.LawsHead == wantLaws &&
-			cached.SessionsDigest == metaCat.SessionsDigest {
+			cached.SessionsDigest == metaCat.SessionsDigest &&
+			cached.GovDigest != "" && cached.GovDigest == wantGov &&
+			worldIndexMatchesMultiSealNodes(cached, entries) {
 			return cached, false, metaCat, nil
 		}
+		// 2. Verified manifest + bounded delta segments covering the exact current heads & GovDigest.
+		if m, deltas, reasons := verifyManifestAndLoadDeltas(h, cfg, wantLedger, wantLaws, metaCat.SessionsDigest); m != nil && len(reasons) == 0 {
+			if baseCat, cErr := readCachedSessionCatalog(h); cErr == nil &&
+				baseCat.validStructure() &&
+				baseCat.CatalogVersion == SessionCatalogVersion &&
+				baseCat.EntityID == cfg.EntityID &&
+				baseCat.SessionsDigest == m.BaseSessionsDigest &&
+				baseCat.GovDigest != "" && baseCat.GovDigest == wantGov {
+				mergedCat := applySessionDeltasToCatalog(h, cfg, baseCat, deltas)
+				if mergedCat != nil && mergedCat.SessionsDigest == metaCat.SessionsDigest {
+					telDeltaHits.Add(1)
+					idx := BuildWorldIndexFromCatalog(cfg, entries, laws, mergedCat, s.now())
+					idx.GovDigest = wantGov
+					return idx, false, mergedCat, nil
+				}
+			}
+		}
 	}
-	cat, _ := s.LoadOrBuildSessionCatalog(h, cfg, allowWriteCache)
-	idx, rebuilt, err := s.LoadOrBuildWorldIndexFromCatalog(h, cfg, entries, laws, cat, allowWriteCache)
+
+	// 3. Incremental catalog fallback (always read-only; never bare cache write or unverified enum, B1/B2/I3).
+	cat, catErr := s.LoadOrBuildSessionCatalog(h, cfg, false)
+	if catErr != nil {
+		sessions, sErr := EnumerateSessionFilesWithOptions(h.SessionsRoot(), cfg, sessionVerifyOptsForConfig(h, cfg))
+		if sErr != nil {
+			return WorldIndex{}, false, nil, catErr
+		}
+		var bErr error
+		cat, bErr = buildSessionCatalogFromRecordsStrict(h, cfg, sessions, wantGov, s.now())
+		if bErr != nil {
+			return WorldIndex{}, false, nil, bErr
+		}
+	}
+	idx, rebuilt, err := s.LoadOrBuildWorldIndexFromCatalog(h, cfg, entries, laws, cat, false)
+	if err == nil && rebuilt && allowWriteCache && cfg.FormatAccess.CanWrite() && h.CachePath() != "" && h.PotentiallyWritable() && cfg.RoleKind != "backup_readonly" {
+		// Persist upgraded/rebuilt caches strictly through the locked tx-fenced compactor (B1).
+		if compacted, cErr := s.compactIndexLocked(context.Background(), h, cfg, false); cErr == nil {
+			idx = compacted
+		}
+	}
 	return idx, rebuilt, cat, err
 }
 
-// RebuildWorldIndex unconditionally rebuilds both the incremental session
-// catalog and the derived world index from truth and atomically writes them
-// into <LocalCacheDir>/ (0600).
+// RebuildWorldIndex acquires the ledger write lock (h.Update) and rebuilds both
+// the session catalog and world index under an active fenced transaction (B1).
 func (s *Service) RebuildWorldIndex(h *store.Home, cfg ConfigV3) (WorldIndex, error) {
-	if err := CheckFormatWrite(cfg.FormatAccess); err != nil {
-		return WorldIndex{}, err
-	}
-	entries, err := EnumerateEntries(h.Root(), cfg)
-	if err != nil {
-		return WorldIndex{}, err
-	}
-	laws, err := ReadLawsTolerant(h, cfg)
-	if err != nil && laws.Head == "" {
-		return WorldIndex{}, err
-	}
-	writable := cfg.FormatAccess.CanWrite() && h.CachePath() != "" && h.PotentiallyWritable() && cfg.RoleKind != "backup_readonly"
-	cat, _ := s.LoadOrBuildSessionCatalog(h, cfg, writable)
-	idx := BuildWorldIndexFromCatalog(cfg, entries, laws, cat, s.now())
-	if writable {
-		if err := writeCachedWorldIndex(h, idx); err != nil {
-			return idx, err
-		}
-	}
-	return idx, nil
+	return s.compactIndexLocked(context.Background(), h, cfg, false)
+}
+
+// RebuildWorldIndexFromTruth acquires the ledger write lock (h.Update), bypasses
+// any stale or corrupt derived catalog, and rebuilds from raw verified truth (B1).
+func (s *Service) RebuildWorldIndexFromTruth(h *store.Home, cfg ConfigV3) (WorldIndex, error) {
+	return s.compactIndexLocked(context.Background(), h, cfg, true)
 }
 
 func readCachedWorldIndexHeader(h *store.Home) (WorldIndex, error) {
@@ -956,20 +1083,81 @@ func readCachedWorldIndexHeader(h *store.Home) (WorldIndex, error) {
 }
 
 // InspectWorldIndex reads derived index metadata strictly read-only for status.
+// Per Round 1.5 ruling: Stale reflects effective persisted index coverage (base +
+// verified delta segments). If manifest+deltas verify 100% against current heads,
+// worktree identity, and governance/erasure digest, Stale=false while BaseStale,
+// DeltaSegments, CompactionNeeded, and StaleReasons expose granular health.
 func InspectWorldIndex(h *store.Home, cfg ConfigV3, ledgerHead, lawsHead, sessionsDigest string) WorldIndexMeta {
-	meta := WorldIndexMeta{CurrentVersion: WorldIndexVersion}
-	cached, err := readCachedWorldIndexHeader(h)
-	if err != nil {
+	meta := WorldIndexMeta{
+		CurrentVersion: WorldIndexVersion,
+		StaleReasons:   []string{},
+	}
+	if hasPurgeInProgressMarker(h) {
 		meta.Stale = true
+		meta.BaseStale = true
+		meta.StaleReasons = []string{"purge_incomplete"}
+		return meta
+	}
+	cached, baseErr := readCachedWorldIndexHeader(h)
+	if baseErr != nil {
+		meta.Stale = true
+		meta.BaseStale = true
+		meta.StaleReasons = []string{"index_missing"}
 		return meta
 	}
 	meta.Present = true
 	meta.IndexVersion = cached.IndexVersion
 	meta.Stats = cached.Stats
-	meta.Stale = cached.IndexVersion != WorldIndexVersion ||
-		cached.EntityID != cfg.EntityID ||
-		cached.LedgerHead != ledgerHead ||
-		cached.LawsHead != lawsHead ||
-		cached.SessionsDigest != sessionsDigest
+
+	baseReasons := []string{}
+	if cached.IndexVersion != WorldIndexVersion {
+		baseReasons = append(baseReasons, "index_version_mismatch")
+	}
+	if cached.EntityID != cfg.EntityID {
+		baseReasons = append(baseReasons, "entity_id_mismatch")
+	}
+	if cached.LedgerHead != ledgerHead {
+		baseReasons = append(baseReasons, "ledger_head_mismatch")
+	}
+	if cached.LawsHead != lawsHead {
+		baseReasons = append(baseReasons, "laws_head_mismatch")
+	}
+	if cached.SessionsDigest != sessionsDigest {
+		baseReasons = append(baseReasons, "sessions_digest_mismatch")
+	}
+	wantGov, govErr := indexGovDigestStrict(h, cfg)
+	if govErr != nil {
+		baseReasons = append(baseReasons, "gov_digest_unreadable")
+	} else if cached.GovDigest == "" || cached.GovDigest != wantGov {
+		baseReasons = append(baseReasons, "governance_or_erasure_changed")
+	}
+	meta.BaseStale = len(baseReasons) > 0
+
+	// Check manifest + immutable delta segments using the exact same recoverable-coverage verifier as reads (I1).
+	m, _, mReasons := verifyManifestAndLoadDeltas(h, cfg, ledgerHead, lawsHead, sessionsDigest)
+	if m != nil {
+		meta.DeltaSegments = len(m.DeltaSegments)
+		meta.CompactionNeeded = m.CompactionNeeded
+		if len(mReasons) == 0 {
+			meta.Stats = m.Stats
+			meta.Stale = false
+			meta.StaleReasons = []string{}
+			return meta
+		}
+		meta.Stale = true
+		meta.StaleReasons = mReasons
+		return meta
+	}
+
+	// Legacy index without manifest (or corrupt manifest): report explicit reason.
+	if len(mReasons) > 0 && mReasons[0] == "manifest_corrupt" {
+		meta.Stale = true
+		meta.StaleReasons = append([]string{"manifest_corrupt"}, baseReasons...)
+		return meta
+	}
+	meta.Stale = meta.BaseStale
+	if len(baseReasons) > 0 {
+		meta.StaleReasons = baseReasons
+	}
 	return meta
 }

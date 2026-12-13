@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -58,6 +59,47 @@ func SamePath(a, b string) bool {
 	stB, errB := os.Stat(cb)
 	if errA == nil && errB == nil && os.SameFile(stA, stB) {
 		return true
+	}
+	return false
+}
+
+// IsLexicalSameOrDescendant performs a pure lexical containment check WITHOUT
+// calling filepath.EvalSymlinks or os.Stat (S1-4), ensuring unresolved paths
+// stay strictly within ancestor before symlink resolution is evaluated separately.
+func IsLexicalSameOrDescendant(ancestor, target string) bool {
+	if strings.TrimSpace(ancestor) == "" || strings.TrimSpace(target) == "" {
+		return false
+	}
+	a := filepath.Clean(ancestor)
+	t := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		la := strings.ToLower(a)
+		lt := strings.ToLower(t)
+		if la == lt {
+			return true
+		}
+		sep := string(filepath.Separator)
+		if !strings.HasSuffix(la, sep) {
+			la += sep
+		}
+		return strings.HasPrefix(lt, la)
+	}
+	rel, err := filepath.Rel(a, t)
+	if err == nil && (rel == "." || filepath.IsLocal(rel)) {
+		return true
+	}
+	// On case-insensitive macOS mounts, allow case-folded lexical match ONLY when
+	// the parent mount is demonstrably case-insensitive (never on case-sensitive Linux!).
+	if runtime.GOOS == "darwin" && dirIsCaseInsensitive(a) {
+		la := strings.ToLower(a)
+		lt := strings.ToLower(t)
+		if la == lt {
+			return true
+		}
+		if !strings.HasSuffix(la, "/") {
+			la += "/"
+		}
+		return strings.HasPrefix(lt, la)
 	}
 	return false
 }
@@ -155,5 +197,5 @@ func dirIsCaseInsensitive(dir string) bool {
 	if caps.CaseSensitive != nil {
 		return !*caps.CaseSensitive
 	}
-	return false
+	return runtime.GOOS == "windows"
 }

@@ -137,9 +137,10 @@ func Run(ctx context.Context, o Options) Report {
 	}
 	entries, entriesChk := entriesCheck(h, cfg, tombstones, &rep.Advisory)
 	add(entriesChk)
-	add(lawsCheck(ctx, o, h, w, cfg, legacy, fix, &rep.Advisory))
+	lawsLedger, lawsChk := lawsCheckWithLedger(ctx, o, h, w, cfg, legacy, fix, &rep.Advisory)
+	add(lawsChk)
 	add(proposalsCheck(h, cfg))
-	add(sessionsCheck(ctx, o, h, w, cfg, entries, tombstones, legacy, fix))
+	add(sessionsCheck(ctx, o, h, w, cfg, entries, lawsLedger.Head, tombstones, legacy, fix))
 	if hygChk := hygieneCheck(ctx, h, w, cfg, legacy, fix, parasites, conflicts, &rep.Advisory); hygChk != nil {
 		add(*hygChk)
 	}
@@ -830,7 +831,7 @@ func proposalsCheckWithList(h *store.Home, cfg bio.ConfigV3) ([]bio.ProposalStat
 	return list, Check{Name: "proposals", Status: "ok", Summary: fmt.Sprintf("%d proposals, %d pending", len(list), pending)}
 }
 
-func sessionsCheck(ctx context.Context, o Options, h, w *store.Home, cfg bio.ConfigV3, entries []bio.EntryV3, tombstones []bio.ErasureV1, legacy, fix bool) Check {
+func sessionsCheck(ctx context.Context, o Options, h, w *store.Home, cfg bio.ConfigV3, entries []bio.EntryV3, lawsHead string, tombstones []bio.ErasureV1, legacy, fix bool) Check {
 	c := Check{Name: "sessions", Status: "ok"}
 	if tombstones == nil {
 		tombstones = []bio.ErasureV1{}
@@ -895,6 +896,24 @@ func sessionsCheck(ctx context.Context, o Options, h, w *store.Home, cfg bio.Con
 			detailMsg += " (not a recoverable tail; manual review required)"
 		}
 		c.Details = append(c.Details, detailMsg)
+	}
+	if fix && !legacy && w != nil {
+		svc := o.Service
+		if svc == nil {
+			svc = &bio.Service{}
+		}
+		ledgerHead := bio.LedgerHead(entries)
+		sessDigest := bio.SessionsDigest(records)
+		idxMeta := bio.InspectWorldIndex(w, cfg, ledgerHead, lawsHead, sessDigest)
+		if fixedCount > 0 || !idxMeta.Present || idxMeta.Stale {
+			if _, rbErr := svc.RebuildWorldIndexFromTruth(w, cfg); rbErr != nil {
+				errCount++
+				c.Details = append(c.Details, fmt.Sprintf("world index rebuild failed: %v", rbErr))
+			} else if fixedCount == 0 {
+				fixedCount++
+				c.Details = append(c.Details, "rebuilt stale/missing world index from verified truth")
+			}
+		}
 	}
 	brokenRefs := 0
 	for _, e := range entries {
@@ -1053,10 +1072,19 @@ type Maintenance struct {
 	GroundedEntriesCount int      `json:"grounded_entries_count"`
 	PendingProposals     int      `json:"pending_proposals"`
 	StaleProposals30d  int      `json:"stale_proposals_30d"`
-	UncataloguedTopics []string `json:"uncatalogued_topics"`
-	UnsortedEntries    int      `json:"unsorted_entries"`
-	ContestedSubjects  []string `json:"contested_subjects"`
-	LawsWithoutSources int      `json:"laws_without_sources"`
+	UncataloguedTopics         []string `json:"uncatalogued_topics"`
+	UnsortedEntries            int      `json:"unsorted_entries"`
+	ActiveUnsortedEntries      int      `json:"active_unsorted_entries"`
+	SupersededUnsortedEntries  int      `json:"superseded_unsorted_entries"`
+	ActiveStateWithoutSubject  int      `json:"active_state_without_subject"`
+	ActiveEventsWithoutSubject int      `json:"active_events_without_subject"`
+	SubjectConflicts           []string `json:"subject_conflicts"`
+	ContestedSubjects          []string `json:"contested_subjects"`
+	ContestedEntries           int      `json:"contested_entries"`
+	DanglingSourceRefs         int      `json:"dangling_source_refs"`
+	LawsCitingErased           int      `json:"laws_citing_erased,omitempty"`
+	LawsCitingContested        int      `json:"laws_citing_contested,omitempty"`
+	LawsWithoutSources         int      `json:"laws_without_sources"`
 	LawsCitingReplaced int      `json:"laws_citing_superseded"`
 	LawsUnverified180d int      `json:"laws_unverified_180d"`
 	UnspecifiedRatio   float64  `json:"unspecified_ratio"`
@@ -1081,6 +1109,7 @@ type Persistence struct {
 	HasUpstream              bool     `json:"has_upstream"`
 	LedgerHead               string   `json:"ledger_head"`
 	LawsHead                 string   `json:"laws_head"`
+	GovDigest                string   `json:"gov_digest,omitempty"`
 	CorruptEvidence          []string `json:"corrupt_evidence"`
 }
 
@@ -1092,7 +1121,7 @@ func BuildStatus(ctx context.Context, o Options) (Status, error) {
 	o.Fix, o.FixHarnesses, o.Env = false, false, harness.Env{}
 	st := Status{Structure: StructureState{Status: "ok"}}
 	m := &st.Maintenance
-	m.UncataloguedTopics, m.ContestedSubjects, m.IncompleteGroups, m.OpenArchaeology, m.FieldFlapping = []string{}, []string{}, []string{}, []string{}, []string{}
+	m.UncataloguedTopics, m.ContestedSubjects, m.SubjectConflicts, m.IncompleteGroups, m.OpenArchaeology, m.FieldFlapping = []string{}, []string{}, []string{}, []string{}, []string{}, []string{}
 	st.Persistence.GitHeadExcludesUntracked = true
 	st.Persistence.CorruptEvidence = []string{}
 
@@ -1131,6 +1160,26 @@ func BuildStatus(ctx context.Context, o Options) (Status, error) {
 	m.LegacyReadOnly = fmtAccess.ReadOnly
 	now := o.now()
 	allowCache := o.AllowCacheWrite && !fmtAccess.ReadOnly && h.CachePath() != "" && h.PotentiallyWritable() && cfg.RoleKind != "backup_readonly"
+	if allowCache {
+		if w, wErr := store.OpenHomeWithOptions(o.Path, store.OpenHomeOptions{
+			ForWrite:      true,
+			UserHome:      o.UserHome,
+			HostConfigDir: o.HostConfigDir,
+			HostDataDir:   o.HostDataDir,
+		}); wErr == nil {
+			svc := o.Service
+			if svc == nil {
+				svc = &bio.Service{}
+			}
+			if _, rbErr := svc.RebuildWorldIndex(w, cfg); rbErr != nil {
+				addCheck(Check{Name: "index_refresh", Status: "warn", Summary: "derived index rebuild failed: " + rbErr.Error()})
+			}
+			w.Close()
+		} else {
+			addCheck(Check{Name: "index_refresh", Status: "warn", Summary: "unable to open writable ledger for index refresh: " + wErr.Error()})
+		}
+		allowCache = false
+	}
 
 	storageChk := storeCheck(h, cfg, legacy)
 	permChk := permissionsFast(h, cfg, legacy)
@@ -1204,6 +1253,9 @@ func BuildStatus(ctx context.Context, o Options) (Status, error) {
 
 	idxMeta := bio.InspectWorldIndex(h, cfg, st.Persistence.LedgerHead, st.Persistence.LawsHead, sessSum.SessionsDigest)
 	m.Index = &idxMeta
+	if gd, gErr := bio.GovDigestStrict(h, cfg); gErr == nil {
+		st.Persistence.GovDigest = gd
+	}
 
 	for _, p := range propList {
 		if p.Status != "pending" && p.Status != "stale" {
@@ -1233,14 +1285,23 @@ func BuildStatus(ctx context.Context, o Options) (Status, error) {
 }
 
 func maintenanceFromMeta(cfg bio.ConfigV3, entries []bio.EntryMeta, laws bio.LawLedger, lawsOK bool, m *Maintenance, p *Persistence, now time.Time) {
-	superseded := bio.SupersededEntriesFromMeta(entries)
+	fold := bio.FoldEntriesMeta(entries)
+	m.ContestedEntries = len(fold.ContestedSet)
+	superseded := fold.SupersededSet
 	resolved := map[string]bool{}
+	allIDs := make(map[string]bool, len(entries))
+	erasedIDs := make(map[string]bool)
 	for _, e := range entries {
+		allIDs[e.ID] = true
+		if e.Erased {
+			erasedIDs[e.ID] = true
+		}
 		for _, id := range e.Resolves {
 			resolved[id] = true
 		}
 	}
 	unknown := map[string]bool{}
+	activeBySubject := map[string]map[string]bool{}
 	unspecified := 0
 	maxRecorded := ""
 	var latestObs *bio.EntryMeta
@@ -1262,12 +1323,31 @@ func maintenanceFromMeta(cfg bio.ConfigV3, entries []bio.EntryMeta, laws bio.Law
 			m.ObservationEntries++
 			continue
 		}
-		if !superseded[e.ID] && e.HasEvidence {
+		isSup := superseded[e.ID]
+		if !isSup && !e.Erased && e.HasEvidence {
 			m.GroundedEntriesCount++
+		}
+		if !isSup && !e.Erased && e.EffectiveTemporalLaw() == "state" {
+			if e.SubjectKey != "" {
+				if activeBySubject[e.SubjectKey] == nil {
+					activeBySubject[e.SubjectKey] = map[string]bool{}
+				}
+				// Key by ID+Seal so same-HK multi-seal contested variants are preserved (T2).
+				activeBySubject[e.SubjectKey][e.ID+"#"+e.RecordSHA256] = true
+			} else if e.Kind == "event" {
+				m.ActiveEventsWithoutSubject++
+			} else {
+				m.ActiveStateWithoutSubject++
+			}
 		}
 		switch {
 		case e.Topic == "unsorted":
 			m.UnsortedEntries++
+			if isSup {
+				m.SupersededUnsortedEntries++
+			} else if !e.Erased {
+				m.ActiveUnsortedEntries++
+			}
 		case !slices.Contains(cfg.Topics, e.Topic) && !slices.Contains([]string{"observations", "signal"}, e.Topic):
 			unknown[e.Topic] = true
 		}
@@ -1275,11 +1355,17 @@ func maintenanceFromMeta(cfg bio.ConfigV3, entries []bio.EntryMeta, laws bio.Law
 			unspecified++
 		}
 		for _, other := range e.ConflictsWith {
-			if !resolved[e.ID] && !resolved[other] && !superseded[e.ID] {
+			if !resolved[e.ID] && !resolved[other] && !superseded[e.ID] && !superseded[other] {
 				m.ContestedSubjects = append(m.ContestedSubjects, e.ID+"<>"+other)
 			}
 		}
 	}
+	for subj, variants := range activeBySubject {
+		if len(variants) >= 2 {
+			m.SubjectConflicts = append(m.SubjectConflicts, subj)
+		}
+	}
+	slices.Sort(m.SubjectConflicts)
 	for t := range unknown {
 		m.UncataloguedTopics = append(m.UncataloguedTopics, t)
 	}
@@ -1297,10 +1383,27 @@ func maintenanceFromMeta(cfg bio.ConfigV3, entries []bio.EntryMeta, laws bio.Law
 			if len(r.SourceRefs) == 0 {
 				m.LawsWithoutSources++
 			}
+			citedSuperseded := false
+			citedErased := false
+			citedContested := false
 			for _, ref := range r.SourceRefs {
-				if id, ok := strings.CutPrefix(ref, "entry:"); ok && superseded[id] {
-					m.LawsCitingReplaced++
-					break
+				if id, ok := strings.CutPrefix(ref, "entry:"); ok {
+					if !allIDs[id] {
+						m.DanglingSourceRefs++
+					} else {
+						if erasedIDs[id] && !citedErased {
+							m.LawsCitingErased++
+							citedErased = true
+						}
+						if fold.ContestedSet[id] && !citedContested {
+							m.LawsCitingContested++
+							citedContested = true
+						}
+						if superseded[id] && !citedSuperseded {
+							m.LawsCitingReplaced++
+							citedSuperseded = true
+						}
+					}
 				}
 			}
 			stamp := r.UpdatedAt

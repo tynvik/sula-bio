@@ -157,6 +157,9 @@ func fastCompareEntriesEvent(a, b EntryV4) int {
 		}
 		return -1
 	}
+	if au && bu {
+		return CompareEntries(a, b, "event")
+	}
 	// Fast path: standard 20-byte RFC3339 UTC timestamps compare lexicographically with zero allocations.
 	if len(at) == 20 && len(bt) == 20 && at[19] == 'Z' && bt[19] == 'Z' {
 		if n := strings.Compare(bt, at); n != 0 {
@@ -509,9 +512,24 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 
 	dueReviews := CollectDueReviews(fold.Canonical, fold.SupersededSet, s.now(), opts.Scope, opts.Topic, opts.Layer, policy)
 
+	uniqueSubjectCount := map[string]int{}
+	for _, e := range fold.ActiveEntries {
+		if e.EffectiveTemporalLaw() == "state" && e.SubjectKey != "" && !fold.ContestedSet[e.ID] {
+			uniqueSubjectCount[e.SubjectKey]++
+		}
+	}
+
 	topics := make([]WorldTopicState, 0, len(byTopic))
 	for t, claims := range byTopic {
 		slices.SortFunc(claims, func(a, b WorldClaim) int {
+			aSlotted := a.SubjectKey != "" && uniqueSubjectCount[a.SubjectKey] == 1 && !a.Contested
+			bSlotted := b.SubjectKey != "" && uniqueSubjectCount[b.SubjectKey] == 1 && !b.Contested
+			if aSlotted != bSlotted {
+				if aSlotted {
+					return -1
+				}
+				return 1
+			}
 			ra, rb := worldKindRank(a.Kind), worldKindRank(b.Kind)
 			if ra != rb {
 				return ra - rb

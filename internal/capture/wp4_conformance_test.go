@@ -250,7 +250,11 @@ func TestWP4AnomalyBWorktreeMultiWorkspaceAndPoisonedEnvrc(t *testing.T) {
 //     cryptographically purged (reason_class="reattribution") and projected to C idempotently.
 //  4. No permanent negative caching + 7d/90d spool retention pruning.
 func TestWP4CrossTenantHardBlockSameTenantMultiProjectionAndReattribute(t *testing.T) {
-	base := t.TempDir()
+	base, err := os.MkdirTemp("", "sb-wp4-ct-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
 	fakeHome := filepath.Join(base, "home")
 	cfgDir := filepath.Join(base, "config")
 	dataDir := filepath.Join(base, "data")
@@ -733,8 +737,22 @@ func TestWP4FourTiersOTLPTrustGateTraceAndTimers(t *testing.T) {
 	}
 	// Read-only spool dir discards cleanly and increments DiscardedCount.
 	roDir := filepath.Join(base, "ro-data")
-	os.MkdirAll(roDir, 0o500)
-	t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+	if runtime.GOOS == "windows" {
+		// Windows NTFS ignores directory 0500 mode for child creation, but strictly enforces
+		// FILE_ATTRIBUTE_READONLY (0400) on the target trace file when opened O_WRONLY|O_APPEND.
+		roMCPDir := filepath.Join(roDir, "spool", "mcp")
+		if err := os.MkdirAll(roMCPDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		roTraceFile := filepath.Join(roMCPDir, now.Format("2006-01-02")+".jsonl")
+		if err := os.WriteFile(roTraceFile, nil, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roTraceFile, 0o600) })
+	} else {
+		os.MkdirAll(roDir, 0o500)
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+	}
 	roTW := &TraceWriter{HostDataDir: roDir, UserHome: fakeHome, Now: func() time.Time { return now }}
 	roTW.Emit("bio_world", eid, "ok", "ro test")
 	if roTW.DiscardedCount() != 1 {
@@ -762,5 +780,391 @@ func TestWP4FourTiersOTLPTrustGateTraceAndTimers(t *testing.T) {
 		if !strings.Contains(joined, tc.needle) || !strings.Contains(joined, "harvest") || !strings.Contains(joined, "--due") {
 			t.Fatalf("BuildTimerPlan(%s) missing expected timer content %q:\n%s", tc.osName, tc.needle, joined)
 		}
+	}
+}
+
+// TestPhase5ReattributePreservesSourceOnDestFailureAndRevokedLink verifies:
+//   - When destination projection fails during Reattribute, the source projection
+//     is preserved (never queued for purge) and Reattribute returns an error.
+//   - When a .sula-bio-link is removed from an unredacted workspace path, a stale
+//     spool path_proof does NOT continue attributing to the revoked entity (S0-2).
+func TestPhase5ReattributePreservesSourceOnDestFailureAndRevokedLink(t *testing.T) {
+	ctx := context.Background()
+	base, err := os.MkdirTemp("", "p5re-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	fakeHome := filepath.Join(base, "home")
+	cfgDir := filepath.Join(base, "cfg")
+	dataDir := filepath.Join(base, "data")
+	os.MkdirAll(fakeHome, 0o700)
+	os.MkdirAll(cfgDir, 0o700)
+	os.MkdirAll(dataDir, 0o700)
+	now := time.Date(2026, 12, 11, 20, 0, 0, 0, time.UTC)
+	svc := &bio.Service{}
+
+	dirA := filepath.Join(base, "proj-a")
+	dirB := filepath.Join(base, "proj-b")
+	eidA, ledgerA := initTestEntity(t, svc, dirA, "proj-a", "", true)
+	_, ledgerB := initTestEntity(t, svc, dirB, "proj-b", "", true)
+
+	// 1. Link workspace -> A, ingest turn so it lands in A + host spool.
+	ws := filepath.Join(base, "ws")
+	os.MkdirAll(ws, 0o700)
+	if _, _, err := route.WriteWorkspaceLink(ws, ledgerA, fakeHome); err != nil {
+		t.Fatal(err)
+	}
+	turn := TurnV1{
+		Format: TurnV1Format, Client: "editor", ConversationID: "p5-reattr-1", TurnIndex: 1,
+		Role: "user", TS: now.Format(time.RFC3339), Completeness: "complete",
+		ContentParts: []ContentPart{{Type: "text", Text: "Destination failure must preserve source projection"}},
+		CWD:          ws,
+	}
+	rawTurn, _ := json.Marshal(turn)
+	rep, err := IngestStream(ctx, svc, strings.NewReader(string(rawTurn)+"\n"), HarvestOptions{
+		UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir,
+		ExtraLedgers: []string{ledgerA, ledgerB}, Now: func() time.Time { return now },
+	})
+	if err != nil || rep.TurnsAppended != 1 {
+		t.Fatalf("initial ingest failed: rep=%+v err=%v", rep, err)
+	}
+
+	// 2. Re-link ws -> B, then sabotage B's locks directory (both shared & private) so
+	// B still matches via .sula-bio-link while destination SessionAppend write fails!
+	if _, _, err := route.WriteWorkspaceLink(ws, ledgerB, fakeHome); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := ResolveSpoolPaths(dataDir, fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := DiscoverEntities(DiscoverOptions{
+		UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir,
+		ExtraLedgers: []string{ledgerA, ledgerB},
+	})
+	locksBPath := filepath.Join(ledgerB, "locks")
+	privLocksBPath := filepath.Join(ledgerB, "private", "locks")
+	_ = os.RemoveAll(locksBPath)
+	_ = os.RemoveAll(privLocksBPath)
+	if err := os.WriteFile(locksBPath, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(filepath.Dir(privLocksBPath), 0o700)
+	if err := os.WriteFile(privLocksBPath, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if reRep, rErr := Reattribute(ctx, svc, sp, cat, now.Add(time.Minute), false); rErr == nil {
+		t.Fatalf("expected Reattribute to fail when destination B write fails (locksBPath=%s, reRep=%+v)", locksBPath, reRep)
+	}
+	// Restore B and verify A's source turn was NOT purged!
+	_ = os.Remove(locksBPath)
+	_ = os.Remove(privLocksBPath)
+	hA, err := store.OpenHomeWithOptions(ledgerA, store.OpenHomeOptions{ForWrite: false, UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgA, _ := bio.OpenConfig(hA)
+	sessA, err := bio.LoadAllSessions(hA, cfgA)
+	hA.Close()
+	if err != nil || len(sessA) != 1 || len(sessA[0].Turns) != 1 || sessA[0].Turns[0].Erased {
+		t.Fatalf("reattribute VIOLATION: source A turn was purged despite destination B failure! sessA=%+v err=%v", sessA, err)
+	}
+
+	// 3. S0-2: Remove .sula-bio-link from unredacted workspace ws; stale proof must NOT re-attribute to A
+	// EVEN WHEN an unrelated PathsTouched entry contains a [REDACTED:...] marker!
+	_ = os.Remove(filepath.Join(ws, ".sula-bio-link"))
+	cat2 := DiscoverEntities(DiscoverOptions{
+		UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir,
+		ExtraLedgers: []string{ledgerA, ledgerB},
+	})
+	turnWithRedactedTouched := turn
+	turnWithRedactedTouched.PathsTouched = []string{"/tmp/[REDACTED:high-entropy]/unrelated.txt"}
+	dec := cat2.ScoreTurnWithProof(turnWithRedactedTouched, &SpoolPathProof{LinkedEntityIDs: []string{eidA}})
+	for _, m := range dec.Matched {
+		if m.Entity.EntityID == eidA {
+			t.Fatalf("S0-2 VIOLATION: revoked .sula-bio-link on unredacted workspace still attributed to %s via stale proof (redacted PathsTouched)!", eidA)
+		}
+	}
+
+	// 4. Read-only destination entity: re-link ws -> B, mark B non-writable in catalog ->
+	// Reattribute MUST preserve source A (zero durable destination receipts -> no source purge)!
+	if _, _, err := route.WriteWorkspaceLink(ws, ledgerB, fakeHome); err != nil {
+		t.Fatal(err)
+	}
+	catRO := DiscoverEntities(DiscoverOptions{
+		UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir,
+		ExtraLedgers: []string{ledgerA, ledgerB},
+	})
+	for i := range catRO.List {
+		if catRO.List[i].LedgerPath == ledgerB {
+			catRO.List[i].Writable = false
+			catRO.ByID[catRO.List[i].EntityID] = catRO.List[i]
+		}
+	}
+	roRep, roErr := Reattribute(ctx, svc, sp, catRO, now.Add(2*time.Minute), false)
+	if roErr != nil {
+		t.Fatalf("Reattribute with read-only dest returned unexpected error: %v", roErr)
+	}
+	if roRep.PurgedProjections != 0 || len(roRep.Warnings) == 0 {
+		t.Fatalf("expected 0 purged projections + warning when destination B is read-only, got %+v", roRep)
+	}
+	hA2, err := store.OpenHomeWithOptions(ledgerA, store.OpenHomeOptions{ForWrite: false, UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgA2, _ := bio.OpenConfig(hA2)
+	sessA2, err := bio.LoadAllSessions(hA2, cfgA2)
+	hA2.Close()
+	if err != nil || len(sessA2) != 1 || len(sessA2[0].Turns) != 1 || sessA2[0].Turns[0].Erased {
+		t.Fatalf("reattribute VIOLATION: source A was purged despite read-only destination B! sessA2=%+v err=%v", sessA2, err)
+	}
+
+	// 5. Phase 7 tail check: ErrErased destination entity B (with tombstoned turn) ->
+	// Reattribute MUST NOT purge source A without durable target receipts and MUST NOT resurrect B!
+	catB := DiscoverEntities(DiscoverOptions{
+		UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir,
+		ExtraLedgers: []string{ledgerA, ledgerB},
+	})
+	hB, err := store.OpenHomeWithOptions(ledgerB, store.OpenHomeOptions{ForWrite: true, UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgB, _ := bio.OpenConfig(hB)
+	origTurnA := sessA2[0].Turns[0]
+	idemKeyB := fmt.Sprintf("attrib1:%s:%s:%d", sanitizeKeySegment(turn.Client), sanitizeKeySegment(origTurnA.SessionID), turn.TurnIndex)
+	appB, err := svc.SessionAppend(ctx, hB, cfgB.EntityID, bio.SessionAppendInput{
+		SessionID:      origTurnA.SessionID,
+		Role:           origTurnA.Role,
+		Content:        origTurnA.Content,
+		Provenance:     "told:agent",
+		IdempotencyKey: idemKeyB,
+	})
+	if err != nil {
+		hB.Close()
+		t.Fatal(err)
+	}
+	if _, err := svc.Purge(ctx, hB, cfgB.EntityID, bio.PurgeInput{
+		TurnIDs:        []string{appB.TurnID},
+		ReasonClass:    "secret_leak",
+		By:             "actor:local",
+		SkipSpoolScrub: true,
+	}); err != nil {
+		hB.Close()
+		t.Fatal(err)
+	}
+	hB.Close()
+	// Run Reattribute targeting B (whose matching turn is now erased -> ErrErased!).
+	// Explicitly verify wrapped ErrErased error from attrib.go:1021-1045, zero purges,
+	// intact source A, and non-resurrection of erased destination B!
+	erRep, erErr := Reattribute(ctx, svc, sp, catB, now.Add(3*time.Minute), false)
+	if erErr == nil {
+		t.Fatalf("reattribute expected wrapped ErrErased error when destination B is erased, got nil (rep=%+v)", erRep)
+	}
+	var beErased *bio.Error
+	if !errors.As(erErr, &beErased) || beErased.Code != bio.ErrErased {
+		t.Fatalf("reattribute expected wrapped *bio.Error{Code:%s}, got %v", bio.ErrErased, erErr)
+	}
+	if erRep.PurgedProjections != 0 {
+		t.Fatalf("reattribute VIOLATION: purged %d source projections despite ErrErased destination", erRep.PurgedProjections)
+	}
+	hA3, err := store.OpenHomeWithOptions(ledgerA, store.OpenHomeOptions{ForWrite: false, UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgA3, _ := bio.OpenConfig(hA3)
+	sessA3, err := bio.LoadAllSessions(hA3, cfgA3)
+	hA3.Close()
+	if err != nil || len(sessA3) != 1 || len(sessA3[0].Turns) != 1 || sessA3[0].Turns[0].Erased {
+		t.Fatalf("reattribute VIOLATION: source A was purged when destination B returned ErrErased! sessA3=%+v err=%v", sessA3, err)
+	}
+	hB2, err := store.OpenHomeWithOptions(ledgerB, store.OpenHomeOptions{ForWrite: false, UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgB2, _ := bio.OpenConfig(hB2)
+	sessB2, err := bio.LoadAllSessions(hB2, cfgB2)
+	hB2.Close()
+	if err != nil || len(sessB2) != 1 || len(sessB2[0].Turns) != 1 || !sessB2[0].Turns[0].Erased {
+		t.Fatalf("reattribute VIOLATION: erased destination B was resurrected! sessB2=%+v err=%v", sessB2, err)
+	}
+
+	// 6. Phase 2 spool-only ErrErased path (attrib.go:1175-1200): when only the spool
+	// holds the record targeting erased B (source A has no active session projection for it),
+	// Reattribute MUST emit a warning, preserve obsolete projections, and purge 0 turns!
+	spOnly, err := ResolveSpoolPaths(filepath.Join(base, "data-spool-only"), fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveSpoolRecord(spOnly, SpoolRecord{
+		SpoolRef:          "333333333333333333333333333333cc",
+		Turn:              turn,
+		Status:            SpoolStatusProjected,
+		ProjectedEntities: map[string]string{"e-obsolete-source": "sk-dummy-old-turn"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	catOnlyB := DiscoverEntities(DiscoverOptions{
+		UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: filepath.Join(base, "data-spool-only"),
+		ExtraLedgers: []string{ledgerB},
+	})
+	spOnlyRep, spOnlyErr := Reattribute(ctx, svc, spOnly, catOnlyB, now.Add(4*time.Minute), false)
+	if spOnlyErr != nil {
+		t.Fatalf("spool-only ErrErased Reattribute returned unexpected error: %v", spOnlyErr)
+	}
+	if spOnlyRep.PurgedProjections != 0 || len(spOnlyRep.Warnings) == 0 {
+		t.Fatalf("expected 0 purged projections + warning on spool-only ErrErased target, got %+v", spOnlyRep)
+	}
+	spRecsAfter, err := ListSpoolRecords(spOnly)
+	if err != nil || len(spRecsAfter) != 1 || spRecsAfter[0].ProjectedEntities["e-obsolete-source"] != "sk-dummy-old-turn" {
+		t.Fatalf("spool-only ErrErased VIOLATION: obsolete projection mapping was dropped! recs=%+v err=%v", spRecsAfter, err)
+	}
+}
+
+// TestPhase9S0AReattributeRefusesLegacyPurgeMarker proves that when a source
+// entity holds a standalone legacy v1 (or v0) CachePath/purge_in_progress.json
+// targeting an active turn T + matching spool record, capture.Reattribute fails
+// closed with wrapped bio.ErrPurgeIncomplete without projecting to destination,
+// without clearing the legacy marker, and without bypassing spool scrub; after
+// a normal Purge(SkipSpoolScrub=false) scrubs T + spool, all markers clear.
+func TestPhase9S0AReattributeRefusesLegacyPurgeMarker(t *testing.T) {
+	ctx := context.Background()
+	for _, ver := range []int{0, 1} {
+		t.Run(fmt.Sprintf("v%d", ver), func(t *testing.T) {
+			base, err := os.MkdirTemp("", "p9re-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(base) })
+			svc := &bio.Service{BlocklistPath: filepath.Join(base, "absent")}
+			fakeHome := filepath.Join(base, "home")
+			cfgDir := filepath.Join(base, "cfg")
+			dataDir := filepath.Join(base, "data")
+			os.MkdirAll(fakeHome, 0o700)
+			os.MkdirAll(cfgDir, 0o700)
+			os.MkdirAll(dataDir, 0o700)
+			t.Setenv("HOME", fakeHome)
+			t.Setenv("USERPROFILE", fakeHome)
+			t.Setenv("SULA_BIO_CONFIG", cfgDir)
+			t.Setenv("SULA_BIO_DATA", dataDir)
+
+			dirA := filepath.Join(base, "proj-a")
+			dirB := filepath.Join(base, "proj-b")
+			eidA, ledgerA := initTestEntity(t, svc, dirA, "p9-reattrib-a", "", true)
+			_, ledgerB := initTestEntity(t, svc, dirB, "p9-reattrib-b", "", true)
+
+			ws := filepath.Join(base, "ws")
+			if err := os.MkdirAll(ws, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := route.WriteWorkspaceLink(ws, ledgerA, fakeHome); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
+			turn := TurnV1{
+				Format:       TurnV1Format,
+				Client:       "claude",
+				ConversationID: "conv-p9-s0a",
+				TurnIndex:    1,
+				Role:         "user",
+				TS:           now.Format(time.RFC3339),
+				Completeness: "complete",
+				ContentParts: []ContentPart{{Type: "text", Text: "P9_REATTRIB_SECRET_SENTINEL moving from A to B"}},
+				CWD:          ws,
+			}
+			rawTurn, _ := json.Marshal(turn)
+			ingRep, err := IngestStream(ctx, svc, strings.NewReader(string(rawTurn)+"\n"), HarvestOptions{
+				UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir,
+				ExtraLedgers: []string{ledgerA, ledgerB}, Now: func() time.Time { return now },
+			})
+			if err != nil || ingRep.TurnsAppended != 1 {
+				t.Fatalf("IngestStream into A failed: rep=%+v err=%v", ingRep, err)
+			}
+			sp, err := ResolveSpoolPaths(dataDir, fakeHome)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Find projected turn ID in A and verify spool record exists.
+			hA, err := store.OpenHomeWithOptions(ledgerA, store.OpenHomeOptions{
+				ForWrite: true, UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hA.Close()
+			cfgA, err := bio.OpenConfig(hA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessA, err := bio.LoadAllSessions(hA, cfgA)
+			if err != nil || len(sessA) != 1 || len(sessA[0].Turns) != 1 {
+				t.Fatalf("expected 1 turn in A, got %+v err=%v", sessA, err)
+			}
+			turnID := sessA[0].Turns[0].TurnID
+			// Plant standalone legacy v0 or v1 CachePath/purge_in_progress.json targeting turnID on A.
+			if err := os.MkdirAll(hA.CachePath(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			legacyPath := filepath.Join(hA.CachePath(), "purge_in_progress.json")
+			var legacyJSON []byte
+			if ver == 0 {
+				legacyJSON = []byte(fmt.Sprintf(`{"entity_id":%q,"turns":[%q]}`, eidA, turnID))
+			} else {
+				legacyJSON = []byte(fmt.Sprintf(`{"version":1,"entity_id":%q,"turns":[%q]}`, eidA, turnID))
+			}
+			if err := os.WriteFile(legacyPath, legacyJSON, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Re-link ws -> B so Reattribute wants to move turnID from A -> B!
+			if _, _, err := route.WriteWorkspaceLink(ws, ledgerB, fakeHome); err != nil {
+				t.Fatal(err)
+			}
+			cat2 := DiscoverEntities(DiscoverOptions{
+				UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir,
+				ExtraLedgers: []string{ledgerA, ledgerB},
+			})
+			rep, rErr := Reattribute(ctx, svc, sp, cat2, now.Add(time.Minute), false)
+			var be *bio.Error
+			if rErr == nil || !errors.As(rErr, &be) || be.Code != bio.ErrPurgeIncomplete {
+				t.Fatalf("S0-A VIOLATION (v%d): Reattribute did not fail closed with ErrPurgeIncomplete on legacy source marker! rep=%+v err=%v", ver, rep, rErr)
+			}
+			if rep.ProjectedTurns != 0 || rep.PurgedProjections != 0 {
+				t.Fatalf("S0-A VIOLATION (v%d): Reattribute mutated destination or purged projections despite pending legacy marker! rep=%+v", ver, rep)
+			}
+			if _, stErr := os.Stat(legacyPath); stErr != nil {
+				t.Fatalf("S0-A VIOLATION (v%d): legacy marker was removed by Reattribute! stat err=%v", ver, stErr)
+			}
+			// Verify destination B has 0 sessions and spool still contains the record.
+			hB, err := store.OpenHomeWithOptions(ledgerB, store.OpenHomeOptions{
+				ForWrite: false, UserHome: fakeHome, HostConfigDir: cfgDir, HostDataDir: dataDir,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfgB, _ := bio.OpenConfig(hB)
+			sessB, _ := bio.LoadAllSessions(hB, cfgB)
+			hB.Close()
+			if len(sessB) != 0 {
+				t.Fatalf("S0-A VIOLATION (v%d): Reattribute projected turn to B despite pending legacy purge on A! sessB=%+v", ver, sessB)
+			}
+			spRecs, err := ListSpoolRecords(sp)
+			if err != nil || len(spRecs) != 1 {
+				t.Fatalf("expected spool record preserved before normal purge, got %d err=%v", len(spRecs), err)
+			}
+			// Now run normal same-target Purge(SkipSpoolScrub=false) on A -> scrubs T + spool and clears marker!
+			if _, pErr := svc.Purge(ctx, hA, eidA, bio.PurgeInput{
+				TurnIDs: []string{turnID}, ReasonClass: "secret_leak", By: "actor:local",
+				SpoolDir: sp.Root, SkipSpoolScrub: false,
+			}); pErr != nil {
+				t.Fatalf("normal retry Purge(SkipSpoolScrub=false) on A failed: %v", pErr)
+			}
+			if _, stErr := os.Stat(legacyPath); !errors.Is(stErr, os.ErrNotExist) {
+				t.Fatalf("expected legacy marker cleared after normal Purge, stat err=%v", stErr)
+			}
+			spRecsAfter, err := ListSpoolRecords(sp)
+			if err != nil || len(spRecsAfter) != 0 {
+				t.Fatalf("expected spool record scrubbed by normal Purge, got %d err=%v", len(spRecsAfter), err)
+			}
+		})
 	}
 }

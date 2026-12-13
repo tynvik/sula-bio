@@ -148,7 +148,7 @@ func EvaluateCaptureHealth(hostConfigDir, hostDataDir, userHome string, now time
 				continue
 			}
 			mtime := st.ModTime().UTC()
-			cur, hasCur := cursors.Files[fp]
+			cur, hasCur := lookupAdapterCursor(cursors, fp)
 			capturedUpToDate := hasCur && cur.Offset >= st.Size() && cur.Size == st.Size()
 
 			// Condition 1: uncaptured transcript lag measured against wall-clock `now`

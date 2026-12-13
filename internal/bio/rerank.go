@@ -29,6 +29,7 @@ type AssociationCandidate struct {
 	Snippet        string   `json:"snippet"`
 	Timestamp      string   `json:"timestamp,omitempty"`
 	Superseded     bool     `json:"superseded,omitempty"`
+	Contested      bool     `json:"contested,omitempty"`
 	Score          float64  `json:"score"`
 	Hop            int      `json:"hop,omitempty"`
 	Channels       int      `json:"channels,omitempty"`
@@ -36,12 +37,18 @@ type AssociationCandidate struct {
 	AnchorScore    float64  `json:"-"`
 	GraphScore     float64  `json:"-"`
 	LexicalScore   float64  `json:"-"`
-	MatchedAnchors []string `json:"matched_anchors,omitempty"`
-	MatchedCues    []string `json:"matched_cues,omitempty"`
-	Via            []string `json:"via,omitempty"`
-	EvidenceRefs   []string `json:"evidence_refs,omitempty"`
-	SessionRefs    []string `json:"session_refs,omitempty"`
-	CausalLinks    int      `json:"-"`
+	MatchedAnchors []string   `json:"matched_anchors,omitempty"`
+	MatchedCues    []string   `json:"matched_cues,omitempty"`
+	Via            []string   `json:"via,omitempty"`
+	EvidenceRefs   []string   `json:"evidence_refs,omitempty"`
+	SessionRefs    []string   `json:"session_refs,omitempty"`
+	TimeBasis      TimeSource `json:"time_basis,omitempty"`
+	CausalLinks    int        `json:"-"`
+	IntentDirect   bool       `json:"-"`
+	ExactTier      int        `json:"-"`
+	CurrentTier    int        `json:"-"`
+	IntentScore    float64    `json:"-"`
+	RankTimeUnix   int64      `json:"-"`
 }
 
 // Reranker is the pluggable refinement slot for anchor-triggered associations.

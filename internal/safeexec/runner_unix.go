@@ -4,10 +4,53 @@ package safeexec
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 )
+
+var systemDirs = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/opt/homebrew/bin", "/usr/local/bin"}
+
+func defaultWorkDir() string { return "/" }
+
+func validVerifyBinaryMode(st os.FileInfo) bool {
+	return st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 && st.Mode().Perm()&0002 == 0
+}
+
+func lookPathOS(name string) (string, error) {
+	for _, dir := range systemDirs {
+		path := filepath.Join(dir, name)
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil || !protectedExecutable(path, resolved) {
+			continue
+		}
+		return path, nil
+	}
+	return "", fmt.Errorf("%s executable unavailable", name)
+}
+
+func protectedExecutable(path, resolved string) bool {
+	file, err := os.Lstat(resolved)
+	if err != nil || !file.Mode().IsRegular() || file.Mode().Perm()&0111 == 0 || file.Mode().Perm()&0002 != 0 {
+		return false
+	}
+	for _, parent := range []string{filepath.Dir(path), filepath.Dir(resolved)} {
+		for {
+			st, err := os.Stat(parent)
+			if err != nil || !st.IsDir() || st.Mode().Perm()&0002 != 0 {
+				return false
+			}
+			next := filepath.Dir(parent)
+			if next == parent {
+				break
+			}
+			parent = next
+		}
+	}
+	return true
+}
 
 func defaultSafeEnv(home string) []string {
 	return []string{

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/tynvik/sula-bio/internal/store"
@@ -129,8 +130,11 @@ type LawOp struct {
 	Parents    []string `json:"parents,omitempty"` // optional explicit parents (must cover Fr(L) for resolve)
 	Actor      string   `json:"actor,omitempty"`
 	SourceRefs []string `json:"source_refs,omitempty"`
-	Nonce      string   `json:"nonce,omitempty"` // optional 32-hex override for deterministic tests
-	Sig        string   `json:"sig,omitempty"`   // optional SSHSIG over event_hash
+	Nonce                string   `json:"nonce,omitempty"` // optional 32-hex override for deterministic tests
+	Sig                  string   `json:"sig,omitempty"`   // optional SSHSIG over event_hash
+	ExpectGovDigest      string   `json:"expect_gov_digest,omitempty"`
+	RequireActiveSources bool     `json:"require_active_sources,omitempty"`
+	RequireActiveEntries []string `json:"require_active_entries,omitempty"`
 }
 
 // LawsVerifyOptions configures controller signature gating during DAG evaluation.
@@ -709,6 +713,12 @@ func BuildLawEventV4(entityID string, op LawOp, parents []string, now time.Time)
 	if cleanWhy != "" {
 		ev["why"] = cleanWhy
 	}
+	if op.OpID != "" {
+		if err := validateLawOpID(op.OpID); err != nil {
+			return LawEventWrapper{}, "", nil, err
+		}
+		ev["op_id"] = op.OpID
+	}
 	if len(op.SourceRefs) > 0 {
 		srefs := slices.Clone(op.SourceRefs)
 		slices.Sort(srefs)
@@ -837,6 +847,16 @@ func (s *Service) ApplyLaw(ctx context.Context, h *store.Home, expected string, 
 		op.Actor = defaultActor()
 	}
 	op.Action = action
+	// Validate raw op_id BEFORE any whitespace stripping so explicit whitespace
+	// (e.g. "   " or " op-1 ") is rejected rather than silently discarded (T1).
+	if op.OpID != "" {
+		if err := validateLawOpID(op.OpID); err != nil {
+			return Receipt{}, err
+		}
+		if policy.Redact(op.OpID).Count > 0 {
+			return Receipt{}, fail(ErrInvalidRequest, "op_id must not contain secret values")
+		}
+	}
 	op.Text = clean(op.Text)
 	op.Why = clean(op.Why)
 	op.Actor = clean(op.Actor)
@@ -853,6 +873,28 @@ func (s *Service) ApplyLaw(ctx context.Context, h *store.Home, expected string, 
 		expectRev = op.ExpectHead
 	}
 
+	// Pre-compute normalized semantic parameters for strict op_id replay verification (T1).
+	normScope := strings.TrimSpace(op.Scope)
+	if normScope == "" {
+		normScope = "core"
+	}
+	normText, _ := NormalizeInvisibleUnicode(strings.TrimSpace(op.Text))
+	normWhy, _ := NormalizeInvisibleUnicode(strings.TrimSpace(op.Why))
+	normSourceRefs := slices.Clone(op.SourceRefs)
+	slices.Sort(normSourceRefs)
+	normSourceRefs = slices.Compact(normSourceRefs)
+	normOutcome := strings.TrimSpace(op.Outcome)
+	if action == "resolve" && normOutcome == "" {
+		if normText == "" {
+			normOutcome = "retract"
+		} else {
+			normOutcome = "active"
+		}
+	}
+	normResolveParents := slices.Clone(op.Parents)
+	slices.Sort(normResolveParents)
+	normResolveParents = slices.Compact(normResolveParents)
+
 	var receipt Receipt
 	err = h.Update(ctx, func(tx *store.Tx) error {
 		cfg, err := CheckWriteIdentity(h, expected)
@@ -864,24 +906,43 @@ func (s *Service) ApplyLaw(ctx context.Context, h *store.Home, expected string, 
 			return err
 		}
 
-		// Idempotency check if op.OpID was supplied and stored in extensions/op_id or matches prior event.
+		// Strict op_id idempotency check (T1): compare full normalized semantic payload
+		// (op, law_id, scope, text, why, sorted source_refs, outcome, explicit resolve parents).
 		if op.OpID != "" {
 			for _, existing := range ledger.Events {
 				if stringField(existing.Event, "op_id") == op.OpID {
+					exOp := stringField(existing.Event, "op")
 					lid := stringField(existing.Event, "law_id")
-					if stringField(existing.Event, "op") == "add" {
+					if exOp == "add" {
 						lid, _ = DeriveLawIDV4(existing.EventHash)
 					}
-					if stringField(existing.Event, "op") != action || stringField(existing.Event, "text") != op.Text {
+					if !lawOpMatchesExistingEvent(existing.Event, action, op.LawID, normScope, normText, normWhy, normSourceRefs, normOutcome, normResolveParents) {
 						return detail(ErrIdempotencyConflict, "op_id was used for a different law operation", "id", lid)
 					}
 					receipt = cleaned
 					receipt.ID = lid
 					receipt.Head = ledger.Head
+					if lr, ok := ledger.Laws[lid]; ok {
+						receipt.ExpectRev = lr.ExpectRev
+					}
 					receipt.Replayed = true
 					return nil
 				}
 			}
+		}
+
+		// S1-4: Enforce optional atomic governance-generation and active-source preconditions
+		// inside h.Update write lock (after idempotent op_id replay check, before publish).
+		reqSpecs := slices.Clone(op.RequireActiveEntries)
+		if op.RequireActiveSources {
+			for _, ref := range normSourceRefs {
+				if strings.HasPrefix(ref, "entry:") {
+					reqSpecs = append(reqSpecs, ref)
+				}
+			}
+		}
+		if err := verifyWritePreconditionsInTx(h, cfg, "", op.ExpectGovDigest, reqSpecs); err != nil {
+			return err
 		}
 
 		// Enforce per-law CAS rules (SPEC-1.0 §6.4).
@@ -958,12 +1019,92 @@ func (s *Service) ApplyLaw(ctx context.Context, h *store.Home, expected string, 
 			receipt.ExpectRev = lr.ExpectRev
 		}
 
-		// Best-effort refresh of gitignored derived view .sula-bio/views/laws.md.
+		// Best-effort fenced refresh of gitignored derived view .sula-bio/views/laws.md (B1).
 		rendered, _ := RenderLawsV4(updated, nil, 0)
-		_ = h.WriteDerivedFile("views/laws.md", []byte(rendered))
+		_ = tx.WriteDerivedFile("views/laws.md", []byte(rendered))
+		if rErr := s.RefreshIndexAfterWrite(ctx, h, tx, cfg, IndexChangeSet{
+			PreLawsHead: ledger.Head,
+			LawsChanged: true,
+			LawsHead:    updated.Head,
+			LawsCount:   len(updated.Rules),
+		}); rErr != nil {
+			receipt.Guidance = append(receipt.Guidance, "derived index refresh warning (truth committed): "+rErr.Error())
+		}
 		return nil
 	})
 	return receipt, err
+}
+
+func validateLawOpID(opID string) error {
+	if !utf8.ValidString(opID) {
+		return fail(ErrInvalidRequest, "op_id must be valid UTF-8")
+	}
+	if len(opID) > 128 {
+		return fail(ErrInvalidRequest, "op_id exceeds 128 bytes")
+	}
+	if strings.TrimSpace(opID) != opID {
+		return fail(ErrInvalidRequest, "op_id must not contain leading, trailing, or all-whitespace characters")
+	}
+	if _, tags := NormalizeInvisibleUnicode(opID); len(tags) > 0 {
+		return fail(ErrInvalidRequest, "op_id must not contain invisible or bidi format characters")
+	}
+	for _, r := range opID {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
+			return fail(ErrInvalidRequest, "op_id must contain only printable non-whitespace UTF-8 characters")
+		}
+	}
+	return nil
+}
+
+func lawOpMatchesExistingEvent(
+	ev map[string]any,
+	action, lawID, normScope, normText, normWhy string,
+	normSourceRefs []string,
+	normOutcome string,
+	normResolveParents []string,
+) bool {
+	if stringField(ev, "op") != action {
+		return false
+	}
+	if action != "add" && stringField(ev, "law_id") != lawID {
+		return false
+	}
+	exScope := strings.TrimSpace(stringField(ev, "scope"))
+	if exScope == "" {
+		exScope = "core"
+	}
+	if exScope != normScope {
+		return false
+	}
+	exText, _ := NormalizeInvisibleUnicode(strings.TrimSpace(stringField(ev, "text")))
+	if exText != normText {
+		return false
+	}
+	exWhy, _ := NormalizeInvisibleUnicode(strings.TrimSpace(stringField(ev, "why")))
+	if exWhy != normWhy {
+		return false
+	}
+	exRefs := stringSliceField(ev, "source_refs")
+	slices.Sort(exRefs)
+	exRefs = slices.Compact(exRefs)
+	if !slices.Equal(exRefs, normSourceRefs) {
+		return false
+	}
+	if action == "resolve" {
+		exOutcome := strings.TrimSpace(stringField(ev, "outcome"))
+		if exOutcome != normOutcome {
+			return false
+		}
+		if len(normResolveParents) > 0 {
+			exParents := stringSliceField(ev, "parents")
+			slices.Sort(exParents)
+			exParents = slices.Compact(exParents)
+			if !slices.Equal(exParents, normResolveParents) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // RenderLawsV4 renders the gitignored derived Markdown view (.sula-bio/views/laws.md).

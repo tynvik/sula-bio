@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,11 +28,15 @@ func (s *spyRunner) Run(ctx context.Context, req safeexec.Request) (safeexec.Out
 
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
+	gitPath, err := safeexec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git unavailable: %v", err)
+	}
 	devnull, _ := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	defer devnull.Close()
 	env := append(os.Environ(), "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.invalid", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.invalid",
-		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
-	p, err := os.StartProcess("/usr/bin/git", append([]string{"git"}, args...), &os.ProcAttr{Dir: dir, Env: env, Files: []*os.File{devnull, devnull, os.Stderr}})
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	p, err := os.StartProcess(gitPath, append([]string{"git"}, args...), &os.ProcAttr{Dir: dir, Env: env, Files: []*os.File{devnull, devnull, os.Stderr}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,8 +53,15 @@ func digestTree(t *testing.T, root string) string {
 		if err != nil {
 			return err
 		}
-		info, _ := d.Info()
-		fmt.Fprintf(h, "%s %v %d %d\n", p, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		info, lErr := os.Lstat(p)
+		if lErr != nil {
+			info, _ = d.Info()
+		}
+		if runtime.GOOS == "windows" && info.IsDir() {
+			fmt.Fprintf(h, "%s %v %d\n", p, info.Mode(), info.Size())
+		} else {
+			fmt.Fprintf(h, "%s %v %d %d\n", p, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		}
 		if info.Mode().IsRegular() {
 			raw, _ := os.ReadFile(p)
 			h.Write(raw)

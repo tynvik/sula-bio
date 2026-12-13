@@ -348,6 +348,18 @@ func SanitizeTurn(t TurnV1, pol redact.Policy, now time.Time) (TurnV1, int) {
 		normTags = append(normTags, tags...)
 		return cleaned
 	}
+	cleanPath := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		red := redactPathValue(s, pol)
+		if red != s {
+			redactions++
+		}
+		cleaned, tags := bio.NormalizeInvisibleUnicode(red)
+		normTags = append(normTags, tags...)
+		return cleaned
+	}
 
 	if t.Format == "" {
 		t.Format = TurnV1Format
@@ -385,7 +397,7 @@ func SanitizeTurn(t TurnV1, pol redact.Policy, now time.Time) (TurnV1, int) {
 	}
 	t.ContentParts = parts
 	t.Model = cleanStr(t.Model)
-	t.CWD = cleanStr(t.CWD)
+	t.CWD = cleanPath(t.CWD)
 	t.Title = cleanStr(t.Title)
 	t.Topic = cleanStr(t.Topic)
 	t.Summary = cleanStr(t.Summary)
@@ -394,8 +406,8 @@ func SanitizeTurn(t TurnV1, pol redact.Policy, now time.Time) (TurnV1, int) {
 	t.Harness = cleanStr(t.Harness)
 	t.Scope = cleanStr(t.Scope)
 	t.EnvEntity = cleanStr(t.EnvEntity)
-	t.WorkspaceURIs = cleanSlice(t.WorkspaceURIs, cleanStr)
-	t.PathsTouched = cleanSlice(t.PathsTouched, cleanStr)
+	t.WorkspaceURIs = cleanSlice(t.WorkspaceURIs, cleanPath)
+	t.PathsTouched = cleanSlice(t.PathsTouched, cleanPath)
 	t.Tags = cleanSlice(t.Tags, cleanStr)
 	t.EvidenceRefs = cleanSlice(t.EvidenceRefs, cleanStr)
 

@@ -334,7 +334,8 @@ func (s *Session) capture(path, handle, expected string) (int, error) {
 	caps := h.Caps()
 	for i := range s.entries {
 		e := &s.entries[i]
-		if e.EntityID == cfg.EntityID && (e.dev == caps.Dev && e.ino == caps.RootIno || store.SamePath(e.RootPath, absolute)) {
+		sameInode := e.stableInode && caps.StableInode && e.dev != 0 && caps.Dev != 0 && e.ino != 0 && caps.RootIno != 0 && e.dev == caps.Dev && e.ino == caps.RootIno
+		if e.EntityID == cfg.EntityID && (sameInode || store.SamePath(e.RootPath, absolute)) {
 			if handle != "" && handle != e.Handle && !slices.Contains(e.Aliases, handle) {
 				e.Aliases = append(e.Aliases, handle)
 				s.handles[handle] = i
@@ -434,7 +435,8 @@ func (s *Session) capturePeer(p bio.Peer, callerEntityID, effective string) erro
 	caps := h.Caps()
 	for i := range s.entries {
 		e := &s.entries[i]
-		if e.EntityID == cfg.EntityID && (e.dev == caps.Dev && e.ino == caps.RootIno || store.SamePath(e.RootPath, absolute)) {
+		sameInode := e.stableInode && caps.StableInode && e.dev != 0 && caps.Dev != 0 && e.ino != 0 && caps.RootIno != 0 && e.dev == caps.Dev && e.ino == caps.RootIno
+		if e.EntityID == cfg.EntityID && (sameInode || store.SamePath(e.RootPath, absolute)) {
 			if handle != "" && handle != e.Handle && !slices.Contains(e.Aliases, handle) {
 				if _, exists := s.handles[handle]; !exists {
 					e.Aliases = append(e.Aliases, handle)

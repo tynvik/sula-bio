@@ -52,6 +52,7 @@ type Home struct {
 	root            *os.Root // SharedRoot (<entity_root>/.sula-bio)
 	privateMu       sync.Mutex
 	privateRoot     *os.Root // PrivateRoot(eid)
+	capsMu          sync.RWMutex
 	path            string
 	entityRoot      string
 	privatePath     string
@@ -73,9 +74,11 @@ type Home struct {
 }
 
 type Tx struct {
-	home   *Home
-	lock   *DirLock
-	active bool
+	home        *Home
+	lock        *DirLock
+	active      bool
+	sharedCaps  FSCaps
+	privateCaps FSCaps
 }
 
 func OpenHome(path string, forWrite bool, userHome string) (*Home, error) {
@@ -146,7 +149,7 @@ func (h *Home) resolvePrivateTopology() {
 		if pr, oErr := openChild(h.root, "private"); oErr == nil {
 			h.privateRoot = pr
 			if pc, cErr := InspectCaps(pr); cErr == nil {
-				h.privateCaps = pc
+				h.setPrivateCaps(pc)
 			}
 		}
 	} else if h.privatePath != "" {
@@ -154,7 +157,7 @@ func (h *Home) resolvePrivateTopology() {
 			if pr, oErr := OpenDirPinned(h.privatePath); oErr == nil {
 				h.privateRoot = pr
 				if pc, cErr := InspectCaps(pr); cErr == nil {
-					h.privateCaps = pc
+					h.setPrivateCaps(pc)
 				}
 			}
 		}
@@ -199,7 +202,7 @@ func (h *Home) EnsurePrivateRoot() (*os.Root, error) {
 		return nil, err
 	}
 	h.privateRoot = pr
-	h.privateCaps = caps
+	h.setPrivateCaps(caps)
 	return pr, nil
 }
 
@@ -207,17 +210,15 @@ func (h *Home) ensureColocatedPrivateRootLocked(dirPerm os.FileMode, gid int) (*
 	if h.root == nil {
 		return nil, &Error{Code: "E_ENTITY_OFFLINE", Message: "shared root handle is closed"}
 	}
-	if h.caps.ReadOnly {
-		return nil, readOnlyFS(h.caps)
+	if curCaps := h.Caps(); curCaps.ReadOnly {
+		return nil, readOnlyFS(curCaps)
 	}
 	created := false
 	st, err := h.root.Lstat("private")
 	if errors.Is(err, os.ErrNotExist) {
 		if mkErr := h.root.Mkdir("private", 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 			if isReadOnlyErr(mkErr) {
-				h.caps.ReadOnly = true
-				h.caps.Writable = false
-				return nil, readOnlyFS(h.caps)
+				return nil, readOnlyFS(h.markReadOnly())
 			}
 			return nil, mkErr
 		}
@@ -248,23 +249,24 @@ func (h *Home) ensureColocatedPrivateRootLocked(dirPerm os.FileMode, gid int) (*
 			return nil, oErr
 		}
 		cfgErr := configurePermissionsForCaps(fd, dirPerm, gid, &caps)
-		syncErr := SyncFile(fd, &caps)
 		_ = fd.Close()
 		if cfgErr != nil {
 			pr.Close()
 			return nil, cfgErr
 		}
-		if syncErr != nil {
-			pr.Close()
-			return nil, syncErr
-		}
-		if err := SyncDir(h.root, &h.caps); err != nil {
+		if err := SyncDir(pr, &caps); err != nil {
 			pr.Close()
 			return nil, err
 		}
+		rootCaps := h.Caps()
+		if err := SyncDir(h.root, &rootCaps); err != nil {
+			pr.Close()
+			return nil, err
+		}
+		h.mergeCaps(rootCaps)
 	}
 	h.privateRoot = pr
-	h.privateCaps = caps
+	h.setPrivateCaps(caps)
 	return pr, nil
 }
 
@@ -290,7 +292,7 @@ func (h *Home) resolvePrivateTopologyLocked() {
 		if pr, oErr := openChild(h.root, "private"); oErr == nil {
 			h.privateRoot = pr
 			if pc, cErr := InspectCaps(pr); cErr == nil {
-				h.privateCaps = pc
+				h.setPrivateCaps(pc)
 			}
 		}
 	} else if h.privatePath != "" {
@@ -298,7 +300,7 @@ func (h *Home) resolvePrivateTopologyLocked() {
 			if pr, oErr := OpenDirPinned(h.privatePath); oErr == nil {
 				h.privateRoot = pr
 				if pc, cErr := InspectCaps(pr); cErr == nil {
-					h.privateCaps = pc
+					h.setPrivateCaps(pc)
 				}
 			}
 		}
@@ -376,8 +378,45 @@ func (h *Home) Close() error {
 	return err1
 }
 
-func (h *Home) Caps() FSCaps          { return h.caps }
-func (h *Home) PrivateCaps() FSCaps   { return h.privateCaps }
+func (h *Home) Caps() FSCaps {
+	h.capsMu.RLock()
+	defer h.capsMu.RUnlock()
+	return h.caps
+}
+
+func (h *Home) PrivateCaps() FSCaps {
+	h.capsMu.RLock()
+	defer h.capsMu.RUnlock()
+	return h.privateCaps
+}
+
+func (h *Home) setPrivateCaps(c FSCaps) {
+	h.capsMu.Lock()
+	h.privateCaps = c
+	h.capsMu.Unlock()
+}
+
+func (h *Home) markReadOnly() FSCaps {
+	h.capsMu.Lock()
+	h.caps.ReadOnly = true
+	h.caps.Writable = false
+	out := h.caps
+	h.capsMu.Unlock()
+	return out
+}
+
+func (h *Home) mergeCaps(src FSCaps) {
+	h.capsMu.Lock()
+	mergeObservedCaps(&h.caps, src)
+	h.capsMu.Unlock()
+}
+
+func (h *Home) mergePrivateCaps(src FSCaps) {
+	h.capsMu.Lock()
+	mergeObservedCaps(&h.privateCaps, src)
+	h.capsMu.Unlock()
+}
+
 func (h *Home) Root() *os.Root        { return h.root }
 func (h *Home) SharedRoot() *os.Root  { return h.root }
 func (h *Home) PrivateRoot() *os.Root {
@@ -388,7 +427,7 @@ func (h *Home) PrivateRoot() *os.Root {
 			if pr, oErr := openChild(h.root, "private"); oErr == nil {
 				h.privateRoot = pr
 				if pc, cErr := InspectCaps(pr); cErr == nil {
-					h.privateCaps = pc
+					h.setPrivateCaps(pc)
 				}
 			}
 		} else if h.privatePath != "" {
@@ -396,7 +435,7 @@ func (h *Home) PrivateRoot() *os.Root {
 				if pr, oErr := OpenDirPinned(h.privatePath); oErr == nil {
 					h.privateRoot = pr
 					if pc, cErr := InspectCaps(pr); cErr == nil {
-						h.privateCaps = pc
+						h.setPrivateCaps(pc)
 					}
 				}
 			}
@@ -414,6 +453,10 @@ func (h *Home) CachePath() string            { return h.cachePath }
 func (h *Home) Mode() string                 { return h.mode }
 func (h *Home) GID() int                     { return h.gid }
 func (h *Home) LocalAttachment() bool        { return h.localAttachment }
+func (h *Home) UserHome() string             { return h.userHome }
+func (h *Home) HostConfigDir() string        { return h.hostConfigDir }
+func (h *Home) HostDataDir() string          { return h.hostDataDir }
+func (h *Home) CeilingDir() string           { return h.ceilingDir }
 
 // SessionsRoot returns PrivateRoot when sessions/ resides there (or when no
 // legacy SharedRoot/sessions/ exists), falling back to SharedRoot for read
@@ -497,13 +540,7 @@ func ensureDirHierarchyInRoot(h *Home, baseRoot *os.Root, dirRel string, dirPerm
 			return nil, err
 		}
 		if checkSameDev && h != nil {
-			nst, sErr := next.Stat(".")
-			if sErr != nil {
-				next.Close()
-				cur.Close()
-				return nil, sErr
-			}
-			if err := h.sameDevice(nst); err != nil {
+			if err := h.sameDeviceRoot(next); err != nil {
 				next.Close()
 				cur.Close()
 				return nil, err
@@ -517,17 +554,16 @@ func ensureDirHierarchyInRoot(h *Home, baseRoot *os.Root, dirRel string, dirPerm
 				return nil, oErr
 			}
 			cfgErr := configurePermissionsForCaps(fd, dirPerm, gid, caps)
-			syncErr := SyncFile(fd, caps)
 			_ = fd.Close()
 			if cfgErr != nil {
 				next.Close()
 				cur.Close()
 				return nil, cfgErr
 			}
-			if syncErr != nil {
+			if err := SyncDir(next, caps); err != nil {
 				next.Close()
 				cur.Close()
-				return nil, syncErr
+				return nil, err
 			}
 			if err := SyncDir(cur, caps); err != nil {
 				next.Close()
@@ -545,25 +581,44 @@ func ensureDirHierarchyInRoot(h *Home, baseRoot *os.Root, dirRel string, dirPerm
 // strictly confined through os.Root (PrivateRoot/local in personal mode, or a
 // pinned external cache root in system/read-only mode), respecting mount capabilities.
 func (h *Home) WriteCacheFile(rel string, data []byte) error {
+	return h.writeCacheFileFenced(rel, data, nil)
+}
+
+func (h *Home) writeCacheFileFenced(rel string, data []byte, fence func() error) error {
 	recordWrite()
+	if fence != nil {
+		if err := fence(); err != nil {
+			return err
+		}
+	}
+	curCaps := h.Caps()
 	if h.cachePath == "" {
-		return readOnlyFS(h.caps)
+		return readOnlyFS(curCaps)
 	}
 	if !cleanRelative(rel) {
 		return &Error{Code: "E_FS_UNSAFE", Message: "invalid cache path: " + rel}
 	}
-	if h.mode == ModePersonal && !h.caps.ReadOnly {
+	if h.mode == ModePersonal && !curCaps.ReadOnly {
 		pr, err := h.EnsurePrivateRoot()
 		if err != nil {
 			return err
 		}
 		cacheRel := path.Join("local", rel)
-		parent, err := ensureDirHierarchyInRoot(h, pr, path.Dir(cacheRel), 0o700, -1, &h.privateCaps, false)
+		privCaps := h.PrivateCaps()
+		parent, err := ensureDirHierarchyInRoot(h, pr, path.Dir(cacheRel), 0o700, -1, &privCaps, false)
 		if err != nil {
 			return err
 		}
 		defer parent.Close()
-		return writeFileAtomicInRoot(parent, path.Base(cacheRel), data, 0o600, -1, &h.privateCaps)
+		// Derived caches under PrivateRoot/local are disposable (SPEC-1.0 §9.3) and
+		// reconstructed from fsynced truth on crash; skip per-file F_FULLFSYNC while
+		// keeping O_EXCL+O_NOFOLLOW temp write, tx.CheckFence(), and atomic rename.
+		cacheCaps := privCaps
+		cacheCaps.FileSync = false
+		cacheCaps.DirSync = false
+		err = writeFileAtomicInRootFenced(parent, path.Base(cacheRel), data, 0o600, -1, &cacheCaps, fence)
+		h.mergePrivateCaps(privCaps)
+		return err
 	}
 	if st, err := os.Lstat(h.cachePath); err == nil && st.Mode()&os.ModeSymlink != 0 {
 		return &Error{Code: "E_FS_UNSAFE", Message: "symbolic link rejected for external cache root"}
@@ -585,26 +640,106 @@ func (h *Home) WriteCacheFile(rel string, data []byte) error {
 		return err
 	}
 	defer parent.Close()
-	return writeFileAtomicInRoot(parent, path.Base(rel), data, 0o600, -1, &cacheCaps)
+	cacheCaps.FileSync = false
+	cacheCaps.DirSync = false
+	return writeFileAtomicInRootFenced(parent, path.Base(rel), data, 0o600, -1, &cacheCaps, fence)
+}
+
+// WriteCacheFile writes a derived cache file under the active transaction's lease fence,
+// re-checking tx.CheckFence() both before write and immediately before the atomic rename.
+func (tx *Tx) WriteCacheFile(rel string, data []byte) error {
+	if tx == nil || !tx.active {
+		return errors.New("inactive storage transaction")
+	}
+	return tx.home.writeCacheFileFenced(rel, data, tx.CheckFence)
+}
+
+// RemoveCacheFile removes a derived cache file under the active transaction's lease fence.
+// Only single-segment basenames (no path separators) are permitted (B2).
+func (tx *Tx) RemoveCacheFile(rel string) error {
+	if tx == nil || !tx.active {
+		return errors.New("inactive storage transaction")
+	}
+	if err := tx.CheckFence(); err != nil {
+		return err
+	}
+	if rel == "" || strings.ContainsAny(rel, `/\`) || !cleanRelative(rel) {
+		return &Error{Code: "E_FS_UNSAFE", Message: "invalid cache filename: " + rel}
+	}
+	if tx.home.cachePath == "" {
+		return nil
+	}
+	return tx.RemoveCacheFileInDir(tx.home.cachePath, rel)
+}
+
+// RemoveCacheFileInDir removes a single verified basename inside dir under tx.CheckFence().
+func (tx *Tx) RemoveCacheFileInDir(dir, name string) error {
+	if tx == nil || !tx.active {
+		return errors.New("inactive storage transaction")
+	}
+	if err := tx.CheckFence(); err != nil {
+		return err
+	}
+	if dir == "" || name == "" || strings.ContainsAny(name, `/\`) || !cleanRelative(name) {
+		return &Error{Code: "E_FS_UNSAFE", Message: "invalid cache path: " + name}
+	}
+	root, err := OpenDirPinned(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	if err := tx.CheckFence(); err != nil {
+		return err
+	}
+	err = root.Remove(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // WriteDerivedFile atomically writes a derived ledger file (such as views/*)
 // strictly confined inside h.root using the ledger's mode, group, and capabilities.
 func (h *Home) WriteDerivedFile(rel string, data []byte) error {
+	return h.writeDerivedFileFenced(rel, data, nil)
+}
+
+// WriteDerivedFile writes a derived ledger file (such as views/*) under the
+// active transaction's lease fence, checking tx.CheckFence() before write and
+// immediately before atomic rename (B1).
+func (tx *Tx) WriteDerivedFile(rel string, data []byte) error {
+	if tx == nil || !tx.active {
+		return errors.New("inactive storage transaction")
+	}
+	return tx.home.writeDerivedFileFenced(rel, data, tx.CheckFence)
+}
+
+func (h *Home) writeDerivedFileFenced(rel string, data []byte, fence func() error) error {
 	recordWrite()
+	if fence != nil {
+		if err := fence(); err != nil {
+			return err
+		}
+	}
 	if !cleanRelative(rel) {
 		return &Error{Code: "E_FS_UNSAFE", Message: "invalid derived path: " + rel}
 	}
-	if h.caps.ReadOnly {
-		return readOnlyFS(h.caps)
+	caps := h.Caps()
+	if caps.ReadOnly {
+		return readOnlyFS(caps)
 	}
 	perms := PermsForMode(h.mode)
-	parent, err := ensureDirHierarchyInRoot(h, h.root, path.Dir(rel), perms.Dir, h.gid, &h.caps, true)
+	parent, err := ensureDirHierarchyInRoot(h, h.root, path.Dir(rel), perms.Dir, h.gid, &caps, true)
 	if err != nil {
 		return err
 	}
 	defer parent.Close()
-	return writeFileAtomicInRoot(parent, path.Base(rel), data, perms.File, h.gid, &h.caps)
+	err = writeFileAtomicInRootFenced(parent, path.Base(rel), data, perms.File, h.gid, &caps, fence)
+	h.mergeCaps(caps)
+	return err
 }
 
 func (tx *Tx) CheckFence() error {
@@ -661,9 +796,9 @@ func (tx *Tx) targetForRel(rel string) (*os.Root, *FSCaps, bool, error) {
 		if err != nil {
 			return nil, nil, true, err
 		}
-		return pr, &tx.home.privateCaps, true, nil
+		return pr, &tx.privateCaps, true, nil
 	}
-	return tx.home.root, &tx.home.caps, false, nil
+	return tx.home.root, &tx.sharedCaps, false, nil
 }
 
 func (tx *Tx) EnsureDir(rel string) error {
@@ -696,9 +831,10 @@ func (tx *Tx) EnsureDir(rel string) error {
 			dirPerm = PermsForMode(ModeSystem).Dir
 			gid = tx.home.gid
 		}
-		return tx.home.ensureDirOn(parent, base, dirPerm, gid, targetCaps, false)
+		return tx.home.ensureDirOn(parent, base, dirPerm, gid, targetCaps, false, false)
 	}
-	return tx.home.ensureDir(parent, base, !isPrivateRel(rel))
+	perms := PermsForMode(tx.home.mode)
+	return tx.home.ensureDirOn(parent, base, perms.Dir, tx.home.gid, &tx.sharedCaps, !isPrivateRel(rel), true)
 }
 
 func (tx *Tx) ensureParentDirs(root *os.Root, rel string, allowProjectTruth bool) error {
@@ -706,6 +842,7 @@ func (tx *Tx) ensureParentDirs(root *os.Root, rel string, allowProjectTruth bool
 	if dir == "." || dir == "" {
 		return nil
 	}
+	perms := PermsForMode(tx.home.mode)
 	parts := strings.Split(dir, "/")
 	cur := ""
 	for _, p := range parts {
@@ -718,7 +855,7 @@ func (tx *Tx) ensureParentDirs(root *os.Root, rel string, allowProjectTruth bool
 		if err != nil {
 			return err
 		}
-		err = tx.home.ensureDir(parent, base, allowProjectTruth)
+		err = tx.home.ensureDirOn(parent, base, perms.Dir, tx.home.gid, &tx.sharedCaps, allowProjectTruth, true)
 		parent.Close()
 		if err != nil {
 			return err
@@ -729,10 +866,13 @@ func (tx *Tx) ensureParentDirs(root *os.Root, rel string, allowProjectTruth bool
 
 func (h *Home) ensureDir(parent *os.Root, base string, allowProjectTruth bool) error {
 	perms := PermsForMode(h.mode)
-	return h.ensureDirOn(parent, base, perms.Dir, h.gid, &h.caps, allowProjectTruth)
+	caps := h.Caps()
+	err := h.ensureDirOn(parent, base, perms.Dir, h.gid, &caps, allowProjectTruth, true)
+	h.mergeCaps(caps)
+	return err
 }
 
-func (h *Home) ensureDirOn(parent *os.Root, base string, dirPerm os.FileMode, gid int, caps *FSCaps, allowProjectTruth bool) error {
+func (h *Home) ensureDirOn(parent *os.Root, base string, dirPerm os.FileMode, gid int, caps *FSCaps, allowProjectTruth bool, checkSameDev bool) error {
 	created := false
 	if _, err := parent.Lstat(base); errors.Is(err, os.ErrNotExist) {
 		err := parent.Mkdir(base, 0o700)
@@ -752,13 +892,18 @@ func (h *Home) ensureDirOn(parent *os.Root, base string, dirPerm os.FileMode, gi
 	if err != nil {
 		return err
 	}
-	defer fd.Close()
+	fdClosed := false
+	defer func() {
+		if !fdClosed {
+			_ = fd.Close()
+		}
+	}()
 	st, err := fd.Stat()
 	if err != nil {
 		return err
 	}
-	if caps == &h.caps {
-		if err := h.sameDevice(st); err != nil {
+	if checkSameDev {
+		if err := h.sameDeviceFile(fd, st); err != nil {
 			return err
 		}
 	}
@@ -771,7 +916,11 @@ func (h *Home) ensureDirOn(parent *os.Root, base string, dirPerm os.FileMode, gi
 	if err := configurePermissionsForCaps(fd, dirPerm, gid, caps); err != nil {
 		return err
 	}
-	if err := SyncFile(fd, caps); err != nil {
+	fdClosed = true
+	if err := fd.Close(); err != nil {
+		return err
+	}
+	if err := SyncDir(child, caps); err != nil {
 		return err
 	}
 	return SyncDir(parent, caps)
@@ -782,14 +931,67 @@ func (h *Home) sameDevice(dirStat os.FileInfo) error {
 	if !dirStat.IsDir() {
 		return nil
 	}
+	caps := h.Caps()
 	m := fileStatMeta(dirStat)
-	if !m.ok {
+	if !m.ok || m.dev == 0 {
+		if caps.StableInode && caps.Dev != 0 {
+			return &Error{Code: "E_FS_UNSAFE", Message: "unable to prove directory volume identity on stable-inode volume"}
+		}
 		return nil
 	}
-	if m.dev != h.caps.Dev {
+	baseDev := caps.Dev
+	if baseDev != 0 && m.dev != baseDev {
 		return &Error{Code: "E_ENTITY_CHANGED", Message: "ledger subdirectory crosses filesystem mount boundary"}
 	}
 	return nil
+}
+
+// sameDeviceFile verifies an open directory descriptor resides on the same volume as the ledger root,
+// using handle-level identity queries on Windows where FileInfo.Sys lacks volume serials.
+func (h *Home) sameDeviceFile(fd *os.File, dirStat os.FileInfo) error {
+	if dirStat != nil && !dirStat.IsDir() {
+		return nil
+	}
+	caps := h.Caps()
+	dev, _, _, ok, err := fileHandleIdentity(fd)
+	if err != nil {
+		// S1-3: Never silently treat handle identity query failure as same-device!
+		return &Error{Code: "E_FS_UNSAFE", Message: "failed to verify handle volume identity: " + err.Error()}
+	}
+	if ok && dev != 0 {
+		baseDev := caps.Dev
+		if baseDev != 0 && dev != baseDev {
+			return &Error{Code: "E_ENTITY_CHANGED", Message: "ledger subdirectory crosses filesystem mount boundary"}
+		}
+		return nil
+	}
+	if dirStat != nil {
+		return h.sameDevice(dirStat)
+	}
+	if caps.StableInode && caps.Dev != 0 {
+		return &Error{Code: "E_FS_UNSAFE", Message: "unable to prove handle volume identity on stable-inode volume"}
+	}
+	return nil
+}
+
+// sameDeviceRoot verifies a pinned directory root resides on the same volume as
+// the ledger root by opening a real directory handle (required on Windows NTFS
+// where FileInfo.Sys lacks volume serial numbers and only GetFileInformationByHandle
+// proves volume identity).
+func (h *Home) sameDeviceRoot(dir *os.Root) error {
+	if dir == nil {
+		return &Error{Code: "E_FS_UNSAFE", Message: "nil directory root for volume identity check"}
+	}
+	fd, err := dir.Open(".")
+	if err != nil {
+		return err
+	}
+	defer fd.Close()
+	st, err := fd.Stat()
+	if err != nil {
+		return err
+	}
+	return h.sameDeviceFile(fd, st)
 }
 
 func (tx *Tx) PublishNew(rel string, data []byte, opKey string) error {
@@ -831,7 +1033,7 @@ func (tx *Tx) EnsurePrivateDir(rel string) error {
 		if err != nil {
 			return err
 		}
-		err = tx.home.ensureDirOn(parent, base, 0o700, -1, &tx.home.privateCaps, false)
+		err = tx.home.ensureDirOn(parent, base, 0o700, -1, &tx.privateCaps, false, false)
 		parent.Close()
 		if err != nil {
 			return err
@@ -866,12 +1068,43 @@ func (tx *Tx) WritePrivatePlane(rel string, data []byte, opKey string, newOnly b
 		return err
 	}
 	defer parent.Close()
-	err = publish(parent, base, data, 0o600, -1, newOnly, &tx.home.privateCaps, tx.lock, tx.home.fault)
+	err = publish(parent, base, data, 0o600, -1, newOnly, &tx.privateCaps, tx.lock, tx.home.fault)
 	var unknown *CommitUnknownError
 	if errors.As(err, &unknown) {
 		unknown.EntityID, unknown.OpKey, unknown.Path = tx.home.entityID, opKey, rel
 	}
 	return err
+}
+
+// RemovePrivatePlane removes a regular file strictly inside PrivateRoot(eid)
+// with pre-removal lease fencing and directory sync (used to clear durable
+// purge_in_progress recovery markers once all targets and cleanups succeed).
+func (tx *Tx) RemovePrivatePlane(rel string) error {
+	if !tx.active {
+		return errors.New("inactive storage transaction")
+	}
+	if !cleanRelative(rel) {
+		return &Error{Code: "E_FS_UNSAFE", Message: "invalid private path: " + rel}
+	}
+	if err := tx.lock.CheckFence(); err != nil {
+		return err
+	}
+	pr := tx.home.PrivateRoot()
+	if pr == nil {
+		return nil
+	}
+	parent, base, err := openParent(pr, rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer parent.Close()
+	if err := parent.Remove(base); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return SyncDir(parent, &tx.privateCaps)
 }
 
 // ReplaceSharedNoJournal atomically overwrites a shared-plane file in place without
@@ -934,12 +1167,7 @@ func (tx *Tx) PublishBulk(files []BulkFile) error {
 			return nil, "", err
 		}
 		if checkSameDev {
-			st, err := p.Stat(".")
-			if err != nil {
-				p.Close()
-				return nil, "", err
-			}
-			if err := tx.home.sameDevice(st); err != nil {
+			if err := tx.home.sameDeviceRoot(p); err != nil {
 				p.Close()
 				return nil, "", err
 			}
@@ -982,9 +1210,9 @@ func (tx *Tx) PublishBulk(files []BulkFile) error {
 		}
 	}
 	for k, p := range parents {
-		caps := &tx.home.caps
+		caps := &tx.sharedCaps
 		if strings.HasPrefix(k, "p:") {
-			caps = &tx.home.privateCaps
+			caps = &tx.privateCaps
 		}
 		if err := SyncDir(p, caps); err != nil {
 			return &CommitUnknownError{EntityID: tx.home.entityID, Cause: err}
@@ -1084,18 +1312,13 @@ func publishNoSync(parent *os.Root, base string, data []byte, mode os.FileMode, 
 				caps.HardLink = false
 			}
 		}
-		if _, err := parent.Lstat(base); err == nil {
-			return ErrAlreadyExists
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err := renameAtomic(parent, name, base); err != nil {
+		if err := renameNewOnlyAtomicFenced(parent, name, base, lock.CheckFence); err != nil {
 			return err
 		}
 		cleanup = false
 		return nil
 	}
-	if err := renameAtomic(parent, name, base); err != nil {
+	if err := renameAtomicFenced(parent, name, base, lock.CheckFence); err != nil {
 		return err
 	}
 	cleanup = false
@@ -1125,7 +1348,7 @@ func (tx *Tx) stagePendingJournal(rel string, data []byte, gs GitWorktreeState) 
 		TS:        time.Now().UTC().Format(time.RFC3339),
 		Worktree:  CanonicalPath(tx.home.EntityRoot()),
 	}
-	jFile, err := AppendJournalRecord(pr, &tx.home.privateCaps, rec)
+	jFile, err := AppendJournalRecord(pr, &tx.privateCaps, rec)
 	if err != nil {
 		return err
 	}
@@ -1163,7 +1386,7 @@ func (tx *Tx) recordStagedJournal(rel string, data []byte, gs GitWorktreeState) 
 		TS:        time.Now().UTC().Format(time.RFC3339),
 		Worktree:  CanonicalPath(tx.home.EntityRoot()),
 	}
-	_, err = AppendJournalRecord(pr, &tx.home.privateCaps, rec)
+	_, err = AppendJournalRecord(pr, &tx.privateCaps, rec)
 	return err
 }
 
@@ -1190,7 +1413,7 @@ func (tx *Tx) recordCommittedJournal(rel string, data []byte, gs GitWorktreeStat
 		TS:        time.Now().UTC().Format(time.RFC3339),
 		Worktree:  CanonicalPath(tx.home.EntityRoot()),
 	}
-	_, err = AppendJournalRecord(pr, &tx.home.privateCaps, rec)
+	_, err = AppendJournalRecord(pr, &tx.privateCaps, rec)
 	return err
 }
 
@@ -1203,14 +1426,10 @@ func (tx *Tx) writeSharedDirect(rel string, data []byte, opKey string, newOnly b
 		return err
 	}
 	defer parent.Close()
-	st, err := parent.Stat(".")
-	if err != nil {
+	if err := tx.home.sameDeviceRoot(parent); err != nil {
 		return err
 	}
-	if err := tx.home.sameDevice(st); err != nil {
-		return err
-	}
-	err = publish(parent, base, data, PermsForMode(tx.home.mode).File, tx.home.gid, newOnly, &tx.home.caps, tx.lock, tx.home.fault)
+	err = publish(parent, base, data, PermsForMode(tx.home.mode).File, tx.home.gid, newOnly, &tx.sharedCaps, tx.lock, tx.home.fault)
 	var unknown *CommitUnknownError
 	if errors.As(err, &unknown) {
 		unknown.EntityID, unknown.OpKey, unknown.Path = tx.home.entityID, opKey, rel
@@ -1250,11 +1469,7 @@ func (tx *Tx) write(rel string, data []byte, opKey string, newOnly bool, mode os
 	}
 	defer parent.Close()
 	if !isPriv {
-		st, err := parent.Stat(".")
-		if err != nil {
-			return err
-		}
-		if err := tx.home.sameDevice(st); err != nil {
+		if err := tx.home.sameDeviceRoot(parent); err != nil {
 			return err
 		}
 	}
@@ -1285,15 +1500,11 @@ func (tx *Tx) SyncExisting(rel string) error {
 	}
 	defer parent.Close()
 	if !isPriv {
-		parentSt, err := parent.Stat(".")
-		if err != nil {
-			return err
-		}
-		if err := tx.home.sameDevice(parentSt); err != nil {
+		if err := tx.home.sameDeviceRoot(parent); err != nil {
 			return err
 		}
 	}
-	f, err := parent.OpenFile(base, os.O_RDONLY|openNoFollowReadFlags(), 0)
+	f, err := parent.OpenFile(base, openExistingForSyncFlags()|openNoFollowReadFlags(), 0)
 	if err != nil {
 		return err
 	}
@@ -1304,6 +1515,9 @@ func (tx *Tx) SyncExisting(rel string) error {
 	}
 	if !st.Mode().IsRegular() {
 		return errors.New("not a regular file")
+	}
+	if err := checkPlatformFileSafety(st, f); err != nil {
+		return err
 	}
 	if err := SyncFile(f, targetCaps); err != nil {
 		return err
@@ -1431,12 +1645,7 @@ func publish(parent *os.Root, base string, data []byte, mode os.FileMode, gid in
 			if err := step("rename"); err != nil {
 				return err
 			}
-			if _, err := parent.Lstat(base); err == nil {
-				return ErrAlreadyExists
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			if err := renameAtomic(parent, name, base); err != nil {
+			if err := renameNewOnlyAtomicFenced(parent, name, base, lock.CheckFence); err != nil {
 				return err
 			}
 			cleanup = false
@@ -1445,7 +1654,7 @@ func publish(parent *os.Root, base string, data []byte, mode os.FileMode, gid in
 		if err := step("rename"); err != nil {
 			return err
 		}
-		if err := renameAtomic(parent, name, base); err != nil {
+		if err := renameAtomicFenced(parent, name, base, lock.CheckFence); err != nil {
 			return err
 		}
 		cleanup = false

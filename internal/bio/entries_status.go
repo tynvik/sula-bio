@@ -12,10 +12,14 @@ import (
 // EntryMeta holds compact per-entry metadata needed by fast status computation.
 type EntryMeta struct {
 	ID                string            `json:"id"`
+	Seal              string            `json:"sl,omitempty"`
+	EOpDigest         string            `json:"eo,omitempty"`
+	ContentDigest     string            `json:"cd,omitempty"`
 	RelPath           string            `json:"p"`
 	RecordSHA256      string            `json:"sha"`
 	Kind              string            `json:"k"`
 	Topic             string            `json:"tp"`
+	SubjectKey        string            `json:"sk,omitempty"`
 	SourceType        string            `json:"st"`
 	ObservationMode   string            `json:"om,omitempty"`
 	TemporalLaw       string            `json:"tl,omitempty"`
@@ -57,28 +61,47 @@ type EntriesFastSummary struct {
 	FromCache   bool
 }
 
-// SupersededEntriesFromMeta computes the superseded entry set from EntryMeta records.
+// FoldEntriesMeta delegates EntryMeta folding to FoldEntriesV4 so doctor/status
+// diagnostics share the exact same single folding source of truth (T2).
+func FoldEntriesMeta(entries []EntryMeta) FoldResult {
+	v4 := make([]EntryV4, len(entries))
+	for i, m := range entries {
+		seal := m.Seal
+		if seal == "" && m.RecordSHA256 != "" {
+			seal = "sha256:" + m.RecordSHA256
+		}
+		contentDig := m.ContentDigest
+		if contentDig == "" {
+			contentDig = m.RecordSHA256
+		}
+		v4[i] = EntryV4{
+			ID:                m.ID,
+			HK:                strings.TrimPrefix(m.ID, "k-"),
+			Seal:              seal,
+			EOpJCS:            m.EOpDigest,
+			ContentHex:        m.RecordSHA256,
+			ContentJCS:        contentDig,
+			RelPath:           m.RelPath,
+			Kind:              m.Kind,
+			Topic:             m.Topic,
+			SubjectKey:        m.SubjectKey,
+			SourceType:        m.SourceType,
+			TemporalLaw:       m.TemporalLaw,
+			RecordedAt:        m.RecordedAt,
+			Erased:            m.Erased,
+			Supersedes:        m.Supersedes,
+			AdditionalParents: m.AdditionalParents,
+			Resolves:          m.Resolves,
+			ConflictsWith:     m.ConflictsWith,
+		}
+	}
+	return FoldEntriesV4(v4)
+}
+
+// SupersededEntriesFromMeta computes the superseded entry set from EntryMeta records
+// by delegating directly to FoldEntriesV4 (T2).
 func SupersededEntriesFromMeta(entries []EntryMeta) map[string]bool {
-	byID := make(map[string]EntryMeta, len(entries))
-	for _, e := range entries {
-		byID[e.ID] = e
-	}
-	out := map[string]bool{}
-	for _, e := range entries {
-		if e.Erased {
-			continue
-		}
-		for _, id := range e.parents() {
-			if target, ok := byID[id]; ok && target.EffectiveTemporalLaw() == "grain" {
-				if e.Kind == "correction" && e.Supersedes == id {
-					out[id] = true
-				}
-				continue
-			}
-			out[id] = true
-		}
-	}
-	return out
+	return FoldEntriesMeta(entries).SupersededSet
 }
 
 // SummarizeEntriesFast loads entry metadata incrementally via SBEC01
@@ -105,10 +128,14 @@ func SummarizeEntriesFast(h *store.Home, cfg Config, _ time.Time, allowWriteCach
 	for _, e := range entries {
 		em := EntryMeta{
 			ID:                e.ID,
+			Seal:              e.Seal,
+			EOpDigest:         DomainSHA256Hex("sula-bio:meta-eop@1", []byte(e.EOpJCS)),
+			ContentDigest:     DomainSHA256Hex("sula-bio:meta-content@1", []byte(e.ContentJCS)),
 			RelPath:           e.RelPath,
 			RecordSHA256:      e.SealHex(),
 			Kind:              e.Kind,
 			Topic:             e.Topic,
+			SubjectKey:        e.SubjectKey,
 			SourceType:        e.SourceType,
 			TemporalLaw:       e.EffectiveTemporalLaw(),
 			RecordedAt:        e.RecordedAt,

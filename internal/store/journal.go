@@ -263,7 +263,7 @@ func AppendJournalRecord(privateRoot *os.Root, caps *FSCaps, rec JournalRecord) 
 
 	_, statErr := jDir.Lstat(monthFile)
 	created := errors.Is(statErr, os.ErrNotExist)
-	f, err := jDir.OpenFile(monthFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND|openNoFollowFlags(), 0o600)
+	f, err := openAppendSyncable(jDir, monthFile, 0o600)
 	if err != nil {
 		return "", err
 	}
@@ -278,7 +278,9 @@ func AppendJournalRecord(privateRoot *os.Root, caps *FSCaps, rec JournalRecord) 
 		return "", err
 	}
 	if created {
-		_ = SyncDir(jDir, caps)
+		if err := SyncDir(jDir, caps); err != nil {
+			return "", err
+		}
 	}
 	return path.Join("journal", monthFile), nil
 }
@@ -288,16 +290,24 @@ func ensurePrivateSubdir(privateRoot *os.Root, name string, caps *FSCaps) error 
 		if mkErr := privateRoot.Mkdir(name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 			return mkErr
 		}
-		if sub, oErr := openChild(privateRoot, name); oErr == nil {
-			if fd, fErr := sub.Open("."); fErr == nil {
-				_ = configurePermissionsForCaps(fd, 0o700, -1, caps)
-				_ = SyncFile(fd, caps)
-				_ = fd.Close()
-			}
-			_ = sub.Close()
+		sub, oErr := openChild(privateRoot, name)
+		if oErr != nil {
+			return oErr
 		}
-		_ = SyncDir(privateRoot, caps)
-		return nil
+		if fd, fErr := sub.Open("."); fErr == nil {
+			pErr := configurePermissionsForCaps(fd, 0o700, -1, caps)
+			_ = fd.Close()
+			if pErr != nil {
+				_ = sub.Close()
+				return pErr
+			}
+		}
+		sErr := SyncDir(sub, caps)
+		_ = sub.Close()
+		if sErr != nil {
+			return sErr
+		}
+		return SyncDir(privateRoot, caps)
 	} else if err != nil {
 		return err
 	}
@@ -549,7 +559,7 @@ func RecoverUnpublished(ctx context.Context, h *Home) (RecoverResult, error) {
 					TS:        time.Now().UTC().Format(time.RFC3339),
 					Worktree:  scope.Worktree,
 				}
-				if _, err := AppendJournalRecord(h.privateRoot, &h.privateCaps, recoveredRec); err != nil {
+				if _, err := AppendJournalRecord(h.privateRoot, &tx.privateCaps, recoveredRec); err != nil {
 					return err
 				}
 			}
@@ -621,7 +631,7 @@ func ApplyPendingJournal(ctx context.Context, h *Home) (JournalApplyResult, erro
 				TS:        time.Now().UTC().Format(time.RFC3339),
 				Worktree:  CanonicalPath(h.EntityRoot()),
 			}
-			if _, err := AppendJournalRecord(h.privateRoot, &h.privateCaps, appliedRec); err != nil {
+			if _, err := AppendJournalRecord(h.privateRoot, &tx.privateCaps, appliedRec); err != nil {
 				return err
 			}
 		}
@@ -754,6 +764,99 @@ func recordClaimsLocalAuthorship(raw []byte, localHostID, localHostname string) 
 // for any journal record whose rel_path or seal matches the purged set (SPEC-1.0 §5.5).
 // Matching records are removed from the WAL files atomically so zero plaintext or
 // salt material survives in journal/.
+// parseAndMatchJournalLine strictly parses and semantically validates one non-empty
+// JSONL journal line (B2 S0-B Path 2). Any payload line (raw_b64 != "") must carry
+// valid format, canonical rel_path, sha256 seal, valid status, valid Base64, and a
+// digest matching either raw bytes or embedded seal via VerifyJournalRecordDigest;
+// malformed or unattributable lines fail closed with E_JOURNAL_CORRUPT.
+func parseAndMatchJournalLine(fileName string, line []byte, matchRelPaths, matchSeals map[string]bool) (matched bool, hasPayload bool, err error) {
+	var rec JournalRecord
+	if uErr := json.Unmarshal(line, &rec); uErr != nil {
+		return false, false, &Error{Code: "E_JOURNAL_CORRUPT", Message: fmt.Sprintf("malformed journal JSON in %s: %v", fileName, uErr)}
+	}
+	if rec.Format != JournalRecordFormat {
+		return false, rec.RawB64 != "", &Error{Code: "E_JOURNAL_CORRUPT", Message: fmt.Sprintf("invalid journal record format %q in %s", rec.Format, fileName)}
+	}
+	normRel, rErr := ValidateCanonicalRelPath(rec.RelPath)
+	if rErr != nil {
+		return false, rec.RawB64 != "", &Error{Code: "E_JOURNAL_CORRUPT", Message: fmt.Sprintf("invalid journal rel_path %q in %s: %v", rec.RelPath, fileName, rErr)}
+	}
+	if !sha256DigestRe.MatchString(rec.Seal) {
+		return false, rec.RawB64 != "", &Error{Code: "E_JOURNAL_CORRUPT", Message: fmt.Sprintf("invalid journal seal %q in %s", rec.Seal, fileName)}
+	}
+	switch rec.Status {
+	case JournalStatusCommitted, JournalStatusStaged, JournalStatusPending, JournalStatusApplied:
+	default:
+		return false, rec.RawB64 != "", &Error{Code: "E_JOURNAL_CORRUPT", Message: fmt.Sprintf("invalid journal status %q in %s", rec.Status, fileName)}
+	}
+	if rec.RawB64 != "" {
+		raw, vErr := VerifyJournalRecordDigest(rec)
+		if vErr != nil {
+			return false, true, &Error{Code: "E_JOURNAL_CORRUPT", Message: fmt.Sprintf("invalid journal payload in %s: %v", fileName, vErr)}
+		}
+		rawSeal := ComputeRawSeal(raw)
+		embSeal := ExtractEmbeddedSeal(raw)
+		hit := matchRelPaths[normRel] || matchSeals[rec.Seal] || matchSeals[rawSeal] || (embSeal != "" && matchSeals[embSeal])
+		return hit, true, nil
+	}
+	hit := matchRelPaths[normRel] || matchSeals[rec.Seal]
+	return hit, false, nil
+}
+
+// HasJournalPayloads reports whether any journal file under PrivateRoot/journal
+// still contains an unscrubbed raw_b64 payload matching matchRelPaths or matchSeals
+// (or any corrupt/unattributable journal line).
+func HasJournalPayloads(privateRoot *os.Root, matchRelPaths, matchSeals map[string]bool) (bool, error) {
+	if privateRoot == nil || (len(matchRelPaths) == 0 && len(matchSeals) == 0) {
+		return false, nil
+	}
+	jDir, err := openChild(privateRoot, "journal")
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	defer jDir.Close()
+	d, err := jDir.Open(".")
+	if err != nil {
+		return true, err
+	}
+	entries, err := d.ReadDir(-1)
+	_ = d.Close()
+	if err != nil {
+		return true, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") || ClassifyEntryName(e.Name()) != EntryNormal {
+			continue
+		}
+		data, err := ReadRegularBounded(jDir, e.Name(), 32<<20)
+		if err != nil {
+			return true, err
+		}
+		sc := bufio.NewScanner(bytes.NewReader(data))
+		sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+		for sc.Scan() {
+			line := bytes.TrimSpace(sc.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			hit, hasPayload, pErr := parseAndMatchJournalLine(e.Name(), line, matchRelPaths, matchSeals)
+			if pErr != nil {
+				return true, pErr
+			}
+			if hit && hasPayload {
+				return true, nil
+			}
+		}
+		if err := sc.Err(); err != nil {
+			return true, err
+		}
+	}
+	return false, nil
+}
+
 func ScrubJournalPayloads(privateRoot *os.Root, caps *FSCaps, matchRelPaths, matchSeals map[string]bool) (int, error) {
 	if privateRoot == nil || (len(matchRelPaths) == 0 && len(matchSeals) == 0) {
 		return 0, nil
@@ -794,13 +897,14 @@ func ScrubJournalPayloads(privateRoot *os.Root, caps *FSCaps, matchRelPaths, mat
 			if len(rawLine) == 0 {
 				continue
 			}
-			var rec JournalRecord
-			if json.Unmarshal(rawLine, &rec) == nil {
-				if matchRelPaths[rec.RelPath] || matchSeals[rec.Seal] {
-					changed = true
-					scrubbed++
-					continue
-				}
+			hit, _, pErr := parseAndMatchJournalLine(e.Name(), rawLine, matchRelPaths, matchSeals)
+			if pErr != nil {
+				return scrubbed, pErr
+			}
+			if hit {
+				changed = true
+				scrubbed++
+				continue
 			}
 			kept.Write(rawLine)
 			kept.WriteByte('\n')

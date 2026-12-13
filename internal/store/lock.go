@@ -302,6 +302,7 @@ func AcquireDirLock(ctx context.Context, locks *os.Root, caps *FSCaps, permsFile
 	var obs leaseObservation
 	wait := 5 * time.Millisecond
 	var initialSeq uint64 = 1
+	transientRetries := 0
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -321,14 +322,33 @@ func AcquireDirLock(ctx context.Context, locks *os.Root, caps *FSCaps, permsFile
 		}
 		created, err := tryCreateLease(locks, caps, permsFile, gid, rec)
 		if err != nil {
-			cleanupFlock()
 			if isReadOnlyErr(err) && caps != nil {
+				cleanupFlock()
 				caps.ReadOnly = true
 				caps.Writable = false
 				return nil, false, readOnlyFS(*caps)
 			}
+			if isTransientLockErr(err) && !try && transientRetries < 8 {
+				transientRetries++
+				jitter := wait / 2
+				if jitter < time.Millisecond {
+					jitter = time.Millisecond
+				}
+				timer := time.NewTimer(wait/2 + time.Duration(rand.Int64N(int64(jitter))))
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					cleanupFlock()
+					return nil, false, &Error{"E_LOCKED", ctx.Err().Error()}
+				case <-timer.C:
+				}
+				wait = min(50*time.Millisecond, 2*wait)
+				continue
+			}
+			cleanupFlock()
 			return nil, false, err
 		}
+		transientRetries = 0
 		if created {
 			// Mandatory Close-to-Open O_RDONLY read-back verification.
 			verify, _, vErr := readLeaseFile(locks, leaseFileName)
@@ -774,11 +794,12 @@ func CleanHomeDeadLease(h *Home) (bool, error) {
 }
 
 func (h *Home) update(ctx context.Context, try bool, fn func(*Tx) error) (bool, error) {
-	if !h.writable || h.caps.ReadOnly {
-		return false, readOnlyFS(h.caps)
+	curCaps := h.Caps()
+	if !h.writable || curCaps.ReadOnly {
+		return false, readOnlyFS(curCaps)
 	}
-	if h.mode == ModeSystem && h.caps.PermClass == PermAuthoritativeNonPOSIX {
-		return false, noPOSIXPermsFS(h.caps)
+	if h.mode == ModeSystem && curCaps.PermClass == PermAuthoritativeNonPOSIX {
+		return false, noPOSIXPermsFS(curCaps)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -794,9 +815,14 @@ func (h *Home) update(ctx context.Context, try bool, fn func(*Tx) error) (bool, 
 	lockBase, lockCaps, lockFilePerm, lockGID, err := h.ensureLockBase(ctx, try)
 	if err != nil {
 		if isReadOnlyErr(err) {
-			h.caps.ReadOnly = true
-			h.caps.Writable = false
-			return false, readOnlyFS(h.caps)
+			if h.privateMode == PrivateModeColocated {
+				return false, readOnlyFS(h.markReadOnly())
+			}
+			pc := h.PrivateCaps()
+			pc.ReadOnly = true
+			pc.Writable = false
+			h.setPrivateCaps(pc)
+			return false, readOnlyFS(pc)
 		}
 		return false, err
 	}
@@ -806,44 +832,80 @@ func (h *Home) update(ctx context.Context, try bool, fn func(*Tx) error) (bool, 
 	}
 	defer locks.Close()
 	if lockBase == h.root {
-		st, err := locks.Stat(".")
+		lf, oErr := locks.Open(".")
+		if oErr != nil {
+			return false, oErr
+		}
+		st, err := lf.Stat()
 		if err != nil {
+			_ = lf.Close()
 			return false, err
 		}
-		if err := h.sameDevice(st); err != nil {
-			return false, err
+		devErr := h.sameDeviceFile(lf, st)
+		_ = lf.Close()
+		if devErr != nil {
+			return false, devErr
 		}
 	}
-	beforeCaps := *lockCaps
-	dl, acquired, err := AcquireDirLock(ctx, locks, lockCaps, lockFilePerm, lockGID, try)
+	beforeCaps := lockCaps
+	dl, acquired, err := AcquireDirLock(ctx, locks, &lockCaps, lockFilePerm, lockGID, try)
 	if err != nil || !acquired {
 		return false, err
 	}
+	// Merge immediate lock-acquisition probes into snapshots before ModeSystem check.
+	if lockCaps != beforeCaps {
+		h.mergePrivateCaps(lockCaps)
+		if lockBase == h.root || h.privateMode == PrivateModeColocated {
+			h.mergeCaps(lockCaps)
+		}
+	}
+	sharedSnap := h.Caps()
+	privateSnap := h.PrivateCaps()
+	tx := &Tx{
+		home:        h,
+		lock:        dl,
+		active:      true,
+		sharedCaps:  sharedSnap,
+		privateCaps: privateSnap,
+	}
 	defer func() {
+		tx.active = false
 		dl.Release()
-		if *lockCaps != beforeCaps {
+		changed := false
+		if lockCaps != beforeCaps {
+			h.mergePrivateCaps(lockCaps)
 			if lockBase == h.root || h.privateMode == PrivateModeColocated {
-				mergeObservedCaps(&h.caps, *lockCaps)
+				h.mergeCaps(lockCaps)
 			}
+			changed = true
+		}
+		if tx.sharedCaps != sharedSnap {
+			h.mergeCaps(tx.sharedCaps)
+			changed = true
+		}
+		if tx.privateCaps != privateSnap {
+			h.mergePrivateCaps(tx.privateCaps)
+			changed = true
+		}
+		if changed {
 			h.persistCapsBestEffort()
 		}
 	}()
 
-	if h.mode == ModeSystem && h.caps.PermClass == PermDynamicVFS && h.caps.Probed && !h.caps.POSIXPerms {
-		return false, noPOSIXPermsFS(h.caps)
+	postCaps := tx.sharedCaps
+	if h.mode == ModeSystem && postCaps.PermClass == PermDynamicVFS && postCaps.Probed && !postCaps.POSIXPerms {
+		return false, noPOSIXPermsFS(postCaps)
 	}
 	if err := h.checkIdentity(); err != nil {
 		return false, err
 	}
-	tx := &Tx{home: h, lock: dl, active: true}
-	defer func() { tx.active = false }()
 	return true, fn(tx)
 }
 
-func (h *Home) ensureLockBase(ctx context.Context, try bool) (*os.Root, *FSCaps, os.FileMode, int, error) {
+func (h *Home) ensureLockBase(ctx context.Context, try bool) (*os.Root, FSCaps, os.FileMode, int, error) {
 	privRoot, err := h.EnsurePrivateRoot()
 	if err != nil {
-		return nil, nil, 0, -1, err
+		return nil, FSCaps{}, 0, -1, err
 	}
 	perms := PermsForMode(h.mode)
 	lockDirPerm := os.FileMode(0o700)
@@ -854,24 +916,40 @@ func (h *Home) ensureLockBase(ctx context.Context, try bool) (*os.Root, *FSCaps,
 		lockFilePerm = perms.File
 		lockGID = h.gid
 	}
+	transientRetries := 0
+	wait := 5 * time.Millisecond
 	for {
-		err := h.ensureDirOn(privRoot, "locks", lockDirPerm, lockGID, &h.privateCaps, false)
+		privCaps := h.PrivateCaps()
+		err := h.ensureDirOn(privRoot, "locks", lockDirPerm, lockGID, &privCaps, false, false)
 		if err == nil {
-			return privRoot, &h.privateCaps, lockFilePerm, lockGID, nil
+			h.mergePrivateCaps(privCaps)
+			return privRoot, privCaps, lockFilePerm, lockGID, nil
+		}
+		if isTransientLockErr(err) && !try && transientRetries < 8 {
+			transientRetries++
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, FSCaps{}, 0, -1, &Error{"E_LOCKED", ctx.Err().Error()}
+			case <-timer.C:
+			}
+			wait = min(50*time.Millisecond, 2*wait)
+			continue
 		}
 		var pathErr *os.PathError
 		if try || errors.As(err, &pathErr) {
-			return nil, nil, 0, -1, err
+			return nil, FSCaps{}, 0, -1, err
 		}
 		st, statErr := privRoot.Lstat("locks")
 		if statErr != nil || !st.IsDir() || st.Mode().Perm() != 0o700 || h.mode != ModeSystem {
-			return nil, nil, 0, -1, err
+			return nil, FSCaps{}, 0, -1, err
 		}
 		timer := time.NewTimer(5 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, nil, 0, -1, &Error{"E_LOCKED", ctx.Err().Error()}
+			return nil, FSCaps{}, 0, -1, &Error{"E_LOCKED", ctx.Err().Error()}
 		case <-timer.C:
 		}
 	}
@@ -890,14 +968,28 @@ func (h *Home) checkIdentity() error {
 	if caps.ReadOnly {
 		return readOnlyFS(caps)
 	}
-	if caps.FSType != h.caps.FSType {
+	baseCaps := h.Caps()
+	if caps.FSType != baseCaps.FSType {
 		return &Error{"E_ENTITY_CHANGED", "storage root filesystem changed"}
 	}
-	sameIno := caps.Dev == h.caps.Dev && caps.RootIno == h.caps.RootIno
+	// S1-3: Require StableInode and non-zero Dev + RootIno for fast inode equality.
+	sameIno := baseCaps.StableInode && caps.StableInode &&
+		caps.Dev != 0 && baseCaps.Dev != 0 &&
+		caps.RootIno != 0 && baseCaps.RootIno != 0 &&
+		caps.Dev == baseCaps.Dev && caps.RootIno == baseCaps.RootIno
 	if sameIno {
 		return nil
 	}
-	if h.caps.StableInode && caps.Dev == h.caps.Dev {
+	if caps.RootIno == 0 || baseCaps.RootIno == 0 || !baseCaps.StableInode {
+		if stCur, err1 := root.Stat("."); err1 == nil {
+			if stOrig, err2 := h.root.Stat("."); err2 == nil && os.SameFile(stOrig, stCur) {
+				return nil
+			}
+		}
+	}
+	// On StableInode filesystems, ANY volume/inode identity mismatch MUST fail closed
+	// rather than falling back to entity_id comparison (S1-3).
+	if baseCaps.StableInode && (caps.Dev != baseCaps.Dev || caps.RootIno != baseCaps.RootIno) {
 		return &Error{"E_ENTITY_CHANGED", "storage root identity changed"}
 	}
 	if h.entityID != "" {
@@ -911,8 +1003,10 @@ func (h *Home) checkIdentity() error {
 		if json.Unmarshal(raw, &cfg) != nil || cfg.EntityID != h.entityID {
 			return &Error{"E_ENTITY_CHANGED", "storage root entity_id changed"}
 		}
+		h.capsMu.Lock()
 		h.caps.Dev = caps.Dev
 		h.caps.RootIno = caps.RootIno
+		h.capsMu.Unlock()
 		return nil
 	}
 	return &Error{"E_ENTITY_CHANGED", "storage root identity changed"}

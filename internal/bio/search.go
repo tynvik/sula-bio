@@ -39,10 +39,12 @@ type SearchDocument struct {
 
 // SearchMatch reports relevance score and matched terms for one document.
 type SearchMatch struct {
-	Score           float64
-	CoveredClauses  int
-	ExactPhraseHit  bool
-	MatchedTerms    []string
+	Score              float64
+	CoveredClauses     int
+	ExactPhraseHit     bool
+	MatchedTerms       []string
+	StructuredVerHit   bool
+	SatisfiesValueType bool
 }
 
 func isIdentJoiner(r rune) bool {
@@ -577,7 +579,7 @@ func (s *Service) SessionSearchCached(h *store.Home, cfg ConfigV3, opts SessionS
 		return SessionSearchPage{}, err
 	}
 	maxCands := max(limit*4, 48)
-	return s.searchSessionsFast(h, cfg, opts, since, until, limit, ctxTurns, policy, nil, maxCands, allowWriteCache), nil
+	return s.searchSessionsFast(h, cfg, opts, since, until, limit, ctxTurns, policy, nil, maxCands, allowWriteCache)
 }
 
 func searchSessionRecords(
@@ -590,7 +592,14 @@ func searchSessionRecords(
 	anchorTime *time.Time,
 ) SessionSearchPage {
 	page := SessionSearchPage{EntityID: entityID, Query: opts.Query, Hits: []SessionSearchHit{}}
+	plan := BuildQueryPlan(opts.Query, nil)
+	if plan.EmptyAfterStrip {
+		return page
+	}
 	q := ParseSearchQuery(opts.Query)
+	if plan.HasContentTargets() && len(plan.Content.Clauses) > 0 {
+		q = plan.Content
+	}
 	if len(q.Clauses) == 0 || len(records) == 0 {
 		return page
 	}
@@ -613,6 +622,9 @@ func searchSessionRecords(
 		effTopic := ""
 		effScope := ""
 		for _, t := range rec.Parsed.Turns {
+			if t.Erased {
+				continue
+			}
 			if t.Title != "" {
 				effTitle = t.Title
 			}
@@ -624,6 +636,9 @@ func searchSessionRecords(
 			}
 		}
 		for i, t := range rec.Parsed.Turns {
+			if t.Erased {
+				continue
+			}
 			if opts.Role != "" && t.Role != opts.Role {
 				continue
 			}
@@ -669,14 +684,43 @@ func searchSessionRecords(
 			})
 		}
 	}
-	scored := ScoreCorpus(q, docs)
+	var scored []SearchMatch
+	if plan.HasContentTargets() {
+		// R4: Combine cross-lingual QueryPlan scoring (handling structured VERSION assertions
+		// like "v2.0.0 installed" for Chinese "最新版本") with exact BM25 corpus scoring.
+		planScored := ScoreSessionDocsWithPlan(plan, docs)
+		bm25Scored := ScoreCorpus(q, docs)
+		scored = make([]SearchMatch, len(docs))
+		for i := range docs {
+			pm := planScored[i]
+			if pm.Score <= 0 {
+				continue
+			}
+			sc := pm.Score
+			terms := pm.MatchedTerms
+			if i < len(bm25Scored) && bm25Scored[i].Score > 0 {
+				sc += bm25Scored[i].Score
+				terms = unique(append(terms, bm25Scored[i].MatchedTerms...))
+			}
+			scored[i] = SearchMatch{
+				Score:              math.Round(sc*10000) / 10000,
+				MatchedTerms:       terms,
+				StructuredVerHit:   pm.StructuredVerHit,
+				SatisfiesValueType: pm.SatisfiesValueType,
+			}
+		}
+	} else {
+		scored = ScoreCorpus(q, docs)
+	}
 	type prelimHit struct {
-		idx          int
-		score        float64
-		matchedTerms []string
-		ts           time.Time
-		sessionID    string
-		turnSeq      int
+		idx                int
+		score              float64
+		matchedTerms       []string
+		structuredVerHit   bool
+		satisfiesValueType bool
+		ts                 time.Time
+		sessionID          string
+		turnSeq            int
 	}
 	var prelim []prelimHit
 	for i, m := range scored {
@@ -703,15 +747,35 @@ func searchSessionRecords(
 			score = math.Round(score*10000) / 10000
 		}
 		prelim = append(prelim, prelimHit{
-			idx:          i,
-			score:        score,
-			matchedTerms: m.MatchedTerms,
-			ts:           ts,
-			sessionID:    t.SessionID,
-			turnSeq:      t.TurnSeq,
+			idx:                i,
+			score:              score,
+			matchedTerms:       m.MatchedTerms,
+			structuredVerHit:   m.StructuredVerHit,
+			satisfiesValueType: m.SatisfiesValueType,
+			ts:                 ts,
+			sessionID:          t.SessionID,
+			turnSeq:            t.TurnSeq,
 		})
 	}
+	preferStructuredValue := plan.Intent == IntentCurrent && (plan.HasGroup("VERSION") || plan.HasGroup("PORT"))
 	slices.SortFunc(prelim, func(a, b prelimHit) int {
+		// S1-6: Under IntentCurrent VERSION/PORT queries, genuine structured value declarations
+		// (e.g. "v2.0.0 active" or an explicit port number) ALWAYS outrank bare lexical mentions
+		// (e.g. "版本协商记录") regardless of timestamp or raw lexical score!
+		if preferStructuredValue {
+			if a.satisfiesValueType != b.satisfiesValueType {
+				if a.satisfiesValueType {
+					return -1
+				}
+				return 1
+			}
+			if a.structuredVerHit != b.structuredVerHit {
+				if a.structuredVerHit {
+					return -1
+				}
+				return 1
+			}
+		}
 		if a.score != b.score {
 			if a.score > b.score {
 				return -1

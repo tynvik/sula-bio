@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/tynvik/sula-bio/internal/bio"
@@ -55,11 +56,15 @@ func treeDigest(t *testing.T, root string) string {
 		if err != nil {
 			return err
 		}
-		info, err := d.Info()
+		info, err := os.Lstat(p)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(h, "%s|%v|%d|%d\n", p, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		if runtime.GOOS == "windows" && info.IsDir() {
+			fmt.Fprintf(h, "%s|%v|%d\n", p, info.Mode(), info.Size())
+		} else {
+			fmt.Fprintf(h, "%s|%v|%d|%d\n", p, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		}
 		if info.Mode().IsRegular() {
 			raw, err := os.ReadFile(p)
 			if err != nil {

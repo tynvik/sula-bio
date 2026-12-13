@@ -10,11 +10,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/safeexec"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
@@ -34,28 +36,40 @@ func cliRunNonTTY(t *testing.T, stdin string, args ...string) (string, string, i
 
 func isolate(t *testing.T) string {
 	t.Helper()
-	base := t.TempDir()
+	base, err := os.MkdirTemp("", "sb-cli-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
 	home := filepath.Join(base, "home")
 	os.MkdirAll(home, 0o700)
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 	t.Setenv("SULA_BIO_HOME", "")
 	t.Setenv("SULA_BIO_ENTITY", "")
 	t.Setenv("SULA_BIO_CONFIG", filepath.Join(base, "sula-config"))
 	t.Setenv("SULA_BIO_DATA", filepath.Join(base, "sula-data"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "xdg-data"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "xdg-cache"))
 	t.Setenv("SULA_BIO_SYSTEM_ROOT", filepath.Join(base, "no-system"))
 	return base
 }
 
 func gitRun(t *testing.T, dir string, stdin []byte, args ...string) {
 	t.Helper()
+	gitPath, err := safeexec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git unavailable: %v", err)
+	}
 	r, w, _ := os.Pipe()
 	devnull, _ := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	defer devnull.Close()
 	env := append(os.Environ(), "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.invalid", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.invalid",
-		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
-	p, err := os.StartProcess("/usr/bin/git", append([]string{"git"}, args...), &os.ProcAttr{Dir: dir, Env: env, Files: []*os.File{r, devnull, os.Stderr}})
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	p, err := os.StartProcess(gitPath, append([]string{"git"}, args...), &os.ProcAttr{Dir: dir, Env: env, Files: []*os.File{r, devnull, os.Stderr}})
 	r.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -77,8 +91,15 @@ func treeHash(t *testing.T, root string) string {
 		if err != nil {
 			return err
 		}
-		info, _ := d.Info()
-		fmt.Fprintf(h, "%s %v %d %d\n", p, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		info, lErr := os.Lstat(p)
+		if lErr != nil {
+			info, _ = d.Info()
+		}
+		if runtime.GOOS == "windows" && info.IsDir() {
+			fmt.Fprintf(h, "%s %v %d\n", p, info.Mode(), info.Size())
+		} else {
+			fmt.Fprintf(h, "%s %v %d %d\n", p, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		}
 		if info.Mode().IsRegular() {
 			raw, _ := os.ReadFile(p)
 			h.Write(raw)

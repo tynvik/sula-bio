@@ -264,13 +264,16 @@ func (c *cli) cmdIndex(args []string) (any, error) {
 	if err := c.parse(fs, args[1:]); err != nil {
 		return nil, err
 	}
-	h, bound, _, err := c.bindRead()
+	h, bound, err := c.bindWrite()
 	if err != nil {
 		return nil, err
 	}
 	defer h.Close()
 	if bound.RoleKind == "peer" && !bound.Writable {
 		return nil, &bio.Error{Code: "E_PEER_READONLY", Message: "peer is mounted read-only; index rebuild forbidden"}
+	}
+	if bound.RoleKind == "backup_readonly" {
+		return nil, &bio.Error{Code: "E_BACKUP_READONLY", Message: "backup_readonly ledger forbids index rebuild"}
 	}
 	cfg, err := bio.OpenConfig(h)
 	if err != nil {
@@ -279,7 +282,7 @@ func (c *cli) cmdIndex(args []string) (any, error) {
 	if err := bio.CheckFormatWrite(cfg.FormatAccess); err != nil {
 		return nil, err
 	}
-	idx, err := c.svc.RebuildWorldIndex(h, cfg)
+	idx, err := c.svc.RebuildWorldIndexFromTruth(h, cfg)
 	if err != nil {
 		return nil, err
 	}

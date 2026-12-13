@@ -173,7 +173,7 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 			aRep.FilesScanned++
 			rep.FilesScanned++
 
-			prev := cursors.Files[fp]
+			prev, _ := lookupAdapterCursor(cursors, fp)
 			if opts.Backfill {
 				prev = AdapterFileCursor{}
 			}
@@ -211,7 +211,7 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 				}
 				capturedAny = true
 			}
-			cursors.Files[fp] = nextCur
+			storeAdapterCursor(&cursors, fp, nextCur, pol)
 			cursorsDirty = true
 		}
 
@@ -254,7 +254,7 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 			return rep, aErr
 		}
 		for _, rec := range dryRunRecords {
-			dec := cat.ScoreTurn(rec.Turn)
+			dec := cat.ScoreTurnWithProof(rec.Turn, rec.PathProof)
 			aRep.RecordsEvaluated++
 			if dec.TenantConflict {
 				aRep.TenantConflicts++
@@ -352,11 +352,12 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 
 	dep := CheckAdapterRequires(desc, opts.LookPath)
 	cursors := loadAdapterCursors(sp, desc.Name)
-	tPath := filepath.Clean(payload.TranscriptPath)
-	if err := validateHookTranscriptPath(tPath, desc, loaded.Descriptors, opts); err != nil {
+	// S1-4: Validate raw transcript_path BEFORE filepath.Clean so raw ".." components are rejected!
+	if err := validateHookTranscriptPath(payload.TranscriptPath, desc, loaded.Descriptors, opts); err != nil {
 		return HarvestReport{}, err
 	}
-	prev := cursors.Files[tPath]
+	tPath := filepath.Clean(payload.TranscriptPath)
+	prev, _ := lookupAdapterCursor(cursors, tPath)
 
 	seed := ExtractContext{
 		ConversationID: firstNonEmptyStr(payload.ConversationID, payload.SessionID),
@@ -377,7 +378,7 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 	}
 
 	if !opts.DryRun {
-		cursors.Files[tPath] = nextCur
+		storeAdapterCursor(&cursors, tPath, nextCur, pol)
 		_ = saveAdapterCursors(sp, cursors)
 		hs := LoadHealthState(sp)
 		hs.LastHarvestAt = now.Format(time.RFC3339)
@@ -426,7 +427,7 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 
 	if opts.DryRun {
 		for _, rec := range added {
-			dec := cat.ScoreTurn(rec.Turn)
+			dec := cat.ScoreTurnWithProof(rec.Turn, rec.PathProof)
 			rep.Attribution.RecordsEvaluated++
 			if dec.TenantConflict {
 				rep.Attribution.TenantConflicts++
@@ -526,7 +527,7 @@ func IngestStream(ctx context.Context, svc *bio.Service, r io.Reader, opts Harve
 
 	if opts.DryRun {
 		for _, rec := range added {
-			dec := cat.ScoreTurn(rec.Turn)
+			dec := cat.ScoreTurnWithProof(rec.Turn, rec.PathProof)
 			rep.Attribution.RecordsEvaluated++
 			if dec.TenantConflict {
 				rep.Attribution.TenantConflicts++
@@ -564,17 +565,37 @@ func IngestStream(ctx context.Context, svc *bio.Service, r io.Reader, opts Harve
 // enabled adapter's expanded paths root or an explicitly configured/approved
 // ExtraHarvestDirs root.
 func validateHookTranscriptPath(tPath string, matched AdapterDescriptor, allDescs []AdapterDescriptor, opts HarvestOptions) error {
-	if strings.TrimSpace(tPath) == "" || (!filepath.IsAbs(tPath) && !store.HasWindowsDrivePrefix(tPath)) {
+	rawPath := strings.TrimSpace(tPath)
+	if rawPath == "" {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: "hook transcript_path must not be empty"}
+	}
+	isWinLike := store.HasWindowsDrivePrefix(rawPath) || strings.HasPrefix(rawPath, `\\`) || strings.HasPrefix(rawPath, "//")
+	if isWinLike {
+		if !store.IsWindowsAbsolutePath(rawPath) {
+			return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook transcript_path %q must be a true Windows absolute path", tPath)}
+		}
+		if err := store.ValidateWindowsPathSegments(rawPath); err != nil {
+			return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook transcript_path %q rejected: %v", tPath, err)}
+		}
+	} else if !filepath.IsAbs(rawPath) {
 		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook transcript_path %q must be an absolute path", tPath)}
 	}
-	st, err := os.Lstat(tPath)
+	if !isWinLike {
+		// Reject raw ".." segments before filepath.Clean so traversal cannot silently collapse (S1-4).
+		for _, seg := range strings.Split(filepath.ToSlash(rawPath), "/") {
+			if seg == ".." {
+				return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook transcript_path %q contains traversal segment", tPath)}
+			}
+		}
+	}
+	st, err := os.Lstat(rawPath)
 	if err != nil {
 		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook transcript_path %q is unreadable: %v", tPath, err)}
 	}
 	if !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
 		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook transcript_path %q must be a regular non-symlink file", tPath)}
 	}
-	realPath, err := filepath.EvalSymlinks(tPath)
+	realPath, err := filepath.EvalSymlinks(rawPath)
 	if err != nil {
 		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook transcript_path %q failed symlink resolution: %v", tPath, err)}
 	}
@@ -583,14 +604,20 @@ func validateHookTranscriptPath(tPath string, matched AdapterDescriptor, allDesc
 		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook transcript_path %q does not resolve to a regular file", tPath)}
 	}
 
-	canonTarget := store.CanonicalPath(tPath)
+	// Verify BOTH the unresolved lexical path AND the symlink-resolved real path
+	// against the SAME approved root (preventing symlink traversal or short-circuiting).
+	unresolvedTarget := filepath.Clean(rawPath)
 	canonReal := store.CanonicalPath(realPath)
 	canonHome := ""
 	if strings.TrimSpace(opts.UserHome) != "" {
 		canonHome = store.CanonicalPath(opts.UserHome)
 	}
 
-	var allowedRoots []string
+	type rootPair struct {
+		raw   string
+		canon string
+	}
+	var allowedRoots []rootPair
 	addRoot := func(dir string, allowHome bool) {
 		dir = strings.TrimSpace(dir)
 		if dir == "" {
@@ -607,7 +634,7 @@ func validateHookTranscriptPath(tPath string, matched AdapterDescriptor, allDesc
 		if !allowHome && canonHome != "" && store.SamePath(canon, canonHome) {
 			return
 		}
-		allowedRoots = append(allowedRoots, canon)
+		allowedRoots = append(allowedRoots, rootPair{raw: cleaned, canon: canon})
 	}
 
 	seenAdapters := map[string]bool{}
@@ -637,8 +664,12 @@ func validateHookTranscriptPath(tPath string, matched AdapterDescriptor, allDesc
 		addRoot(approvedDir, false)
 	}
 
-	for _, root := range allowedRoots {
-		if store.IsSameOrDescendant(root, canonTarget) && store.IsSameOrDescendant(root, canonReal) {
+	for _, rp := range allowedRoots {
+		// S1-4: Enforce BOTH independent pure-lexical containment (NO EvalSymlinks!)
+		// AND symlink-resolved real-path containment against the SAME approved root.
+		unresolvedMatch := store.IsLexicalSameOrDescendant(rp.raw, unresolvedTarget) || store.IsLexicalSameOrDescendant(rp.canon, unresolvedTarget)
+		resolvedMatch := store.IsSameOrDescendant(rp.canon, canonReal)
+		if unresolvedMatch && resolvedMatch {
 			return nil
 		}
 	}
@@ -655,12 +686,23 @@ func adapterPatternStaticRoot(expanded string) string {
 	}
 	var root, rest string
 	switch {
+	case strings.HasPrefix(slashed, "//"):
+		// Preserve UNC //host/share/ root without collapsing double leading slash.
+		trimmed := strings.TrimPrefix(slashed, "//")
+		parts := strings.SplitN(trimmed, "/", 3)
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			return ""
+		}
+		root = "//" + parts[0] + "/" + parts[1] + "/"
+		if len(parts) == 3 {
+			rest = parts[2]
+		}
 	case strings.HasPrefix(slashed, "/"):
 		root = "/"
 		rest = strings.TrimLeft(slashed, "/")
-	case len(slashed) >= 2 && isASCIIAlpha(slashed[0]) && slashed[1] == ':':
+	case len(slashed) >= 3 && isASCIIAlpha(slashed[0]) && slashed[1] == ':' && slashed[2] == '/':
 		root = slashed[:2] + "/"
-		rest = strings.TrimLeft(slashed[2:], "/")
+		rest = strings.TrimLeft(slashed[3:], "/")
 	default:
 		return ""
 	}

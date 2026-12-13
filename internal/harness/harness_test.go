@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -87,9 +88,9 @@ func TestBuiltinAdaptersInTempHome(t *testing.T) {
 		}
 	}
 
-	// Verify agy plugin manifest reports v1.0.1 and MCP lives in global mcp_config.json (not plugin dir).
-	if pjson, err := os.ReadFile(filepath.Join(home, ".gemini/config/plugins/sula-bio/plugin.json")); err != nil || !strings.Contains(string(pjson), `"version": "1.0.1"`) {
-		t.Fatalf("expected agy plugin.json version 1.0.1, got %q err=%v", string(pjson), err)
+	// Verify agy plugin manifest reports v1.0.2 and MCP lives in global mcp_config.json (not plugin dir).
+	if pjson, err := os.ReadFile(filepath.Join(home, ".gemini/config/plugins/sula-bio/plugin.json")); err != nil || !strings.Contains(string(pjson), `"version": "1.0.2"`) {
+		t.Fatalf("expected agy plugin.json version 1.0.2, got %q err=%v", string(pjson), err)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".gemini/config/plugins/sula-bio/mcp_config.json")); !os.IsNotExist(err) {
 		t.Fatalf("plugin dir must not contain mcp_config.json")
@@ -103,7 +104,7 @@ func TestBuiltinAdaptersInTempHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stInfo.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && stInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("expected preserved perm 0600, got %o", stInfo.Mode().Perm())
 	}
 	raw, _ := os.ReadFile(codexAgents)
@@ -170,7 +171,7 @@ func TestSetupAutoDetectDryRunUpgradeIdempotentAndDetach(t *testing.T) {
 		t.Fatal("dry-run modified CLAUDE.md")
 	}
 
-	// 2. Real setup upgrades agy smoothly to 1.0.1, attaches claude with MCP hint and optional hook script, ignores codex/hermes.
+	// 2. Real setup upgrades agy smoothly to 1.0.2, attaches claude with MCP hint and optional hook script, ignores codex/hermes.
 	rep, err := RunSetup(env, SetupOptions{})
 	if err != nil {
 		t.Fatalf("setup: %v", err)
@@ -178,7 +179,7 @@ func TestSetupAutoDetectDryRunUpgradeIdempotentAndDetach(t *testing.T) {
 	if rep.Detected != 2 || rep.Changed != 2 {
 		t.Fatalf("unexpected setup report: %+v", rep)
 	}
-	if pjson, _ := os.ReadFile(filepath.Join(agyDir, "plugin.json")); !strings.Contains(string(pjson), `"version": "1.0.1"`) {
+	if pjson, _ := os.ReadFile(filepath.Join(agyDir, "plugin.json")); !strings.Contains(string(pjson), `"version": "1.0.2"`) {
 		t.Fatalf("agy plugin.json not upgraded smoothly: %s", string(pjson))
 	}
 	rulesRaw, _ := os.ReadFile(filepath.Join(agyDir, "rules", "AGENTS.md"))
@@ -195,7 +196,7 @@ func TestSetupAutoDetectDryRunUpgradeIdempotentAndDetach(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected claude-stop.sh hook script: %v", err)
 	}
-	if hookInfo.Mode().Perm() != 0o700 {
+	if runtime.GOOS != "windows" && hookInfo.Mode().Perm() != 0o700 {
 		t.Fatalf("expected claude-stop.sh perm 0700, got %o", hookInfo.Mode().Perm())
 	}
 	if _, err := os.Stat(filepath.Join(home, ".claude", "settings.json")); !os.IsNotExist(err) {

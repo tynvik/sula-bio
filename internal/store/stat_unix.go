@@ -57,3 +57,15 @@ func FileUID(info os.FileInfo) (int, bool) {
 	m := fileStatMeta(info)
 	return m.uid, m.ok
 }
+
+func fileHandleIdentity(f *os.File) (dev uint64, ino uint64, nlink uint64, ok bool, err error) {
+	if f == nil {
+		return 0, 0, 0, false, nil
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+	m := fileStatMeta(st)
+	return m.dev, m.ino, m.nlink, m.ok && m.dev != 0 && m.ino != 0, nil
+}

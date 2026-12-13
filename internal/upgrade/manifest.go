@@ -495,7 +495,10 @@ func BuildManifest(opts BuildManifestOptions) (Manifest, error) {
 		exp = ts.Add(DefaultExpiryWindow)
 	}
 	seq := opts.ReleaseSeq
-	if seq <= 0 {
+	if seq < 0 {
+		return Manifest{}, upgradeError(bio.ErrInvalidRequest, fmt.Sprintf("release_seq must be positive, got %d", seq))
+	}
+	if seq == 0 {
 		seq = 1
 	}
 	nextDigest := strings.TrimSpace(opts.NextDigest)

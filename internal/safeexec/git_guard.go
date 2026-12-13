@@ -230,7 +230,7 @@ func openGitDirs(path string) (*gitDirs, error) {
 		commonRoot.Close()
 		return nil, errors.New("commondir missing worktrees directory")
 	}
-	wtRel := filepath.Join("worktrees", wtName)
+	wtRel := "worktrees/" + wtName
 	wtViaCommon, err := commonRoot.Lstat(wtRel)
 	if err != nil || !wtViaCommon.IsDir() {
 		gitRoot.Close()

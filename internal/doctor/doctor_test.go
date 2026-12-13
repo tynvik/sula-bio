@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -128,7 +129,7 @@ func TestPermissionAndIgnoreRepair(t *testing.T) {
 	}
 	st, _ := os.Stat(filepath.Join(path, "bio.json"))
 	raw, _ := os.ReadFile(filepath.Join(path, ".gitignore"))
-	if st == nil || st.Mode().Perm() != 0o600 || !strings.Contains(string(raw), "*.corrupt-*") || !strings.HasPrefix(string(raw), "local/\n") {
+	if st == nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) || !strings.Contains(string(raw), "*.corrupt-*") || !strings.HasPrefix(string(raw), "local/\n") {
 		t.Fatalf("repaired state %v %q", st, raw)
 	}
 	if again := Run(ctx, Options{Path: path}); !again.Healthy {
@@ -247,26 +248,28 @@ func TestEmbeddedProjectGitCheckoutPermissions(t *testing.T) {
 	}
 	h.Close()
 
-	// World-writable (0666/0777) truth files MUST still be rejected and repaired.
-	os.Chmod(filepath.Join(path, "bio.json"), 0o666)
-	if bad := Run(ctx, Options{Path: path}); bad.Healthy || check(bad, "permissions").Status != "error" {
-		t.Fatalf("world-writable bio.json must fail: %+v", check(bad, "permissions"))
-	}
-	if fixed := Run(ctx, Options{Path: path, Fix: true}); !fixed.Healthy || check(fixed, "permissions").Status != "fixed" {
-		t.Fatalf("doctor --fix should repair 0666 bio.json: %+v", check(fixed, "permissions"))
-	}
+	if runtime.GOOS != "windows" {
+		// World-writable (0666/0777) truth files MUST still be rejected and repaired.
+		os.Chmod(filepath.Join(path, "bio.json"), 0o666)
+		if bad := Run(ctx, Options{Path: path}); bad.Healthy || check(bad, "permissions").Status != "error" {
+			t.Fatalf("world-writable bio.json must fail: %+v", check(bad, "permissions"))
+		}
+		if fixed := Run(ctx, Options{Path: path, Fix: true}); !fixed.Healthy || check(fixed, "permissions").Status != "fixed" {
+			t.Fatalf("doctor --fix should repair 0666 bio.json: %+v", check(fixed, "permissions"))
+		}
 
-	// Runtime private locks/ and local/ MUST stay strictly 0700/0600.
-	locksDir := filepath.Join(path, "private", "locks")
-	os.Chmod(locksDir, 0o755)
-	if bad := Run(ctx, Options{Path: path}); bad.Healthy || check(bad, "permissions").Status != "error" {
-		t.Fatalf("0755 locks/ must fail: %+v", check(bad, "permissions"))
-	}
-	if fixed := Run(ctx, Options{Path: path, Fix: true}); !fixed.Healthy || check(fixed, "permissions").Status != "fixed" {
-		t.Fatalf("doctor --fix should tighten locks/ back to 0700: %+v", check(fixed, "permissions"))
-	}
-	if st, _ := os.Stat(locksDir); st.Mode().Perm() != 0o700 {
-		t.Fatalf("locks/ mode %v want 0700", st.Mode().Perm())
+		// Runtime private locks/ and local/ MUST stay strictly 0700/0600.
+		locksDir := filepath.Join(path, "private", "locks")
+		os.Chmod(locksDir, 0o755)
+		if bad := Run(ctx, Options{Path: path}); bad.Healthy || check(bad, "permissions").Status != "error" {
+			t.Fatalf("0755 locks/ must fail: %+v", check(bad, "permissions"))
+		}
+		if fixed := Run(ctx, Options{Path: path, Fix: true}); !fixed.Healthy || check(fixed, "permissions").Status != "fixed" {
+			t.Fatalf("doctor --fix should tighten locks/ back to 0700: %+v", check(fixed, "permissions"))
+		}
+		if st, _ := os.Stat(locksDir); st.Mode().Perm() != 0o700 {
+			t.Fatalf("locks/ mode %v want 0700", st.Mode().Perm())
+		}
 	}
 }
 
@@ -291,9 +294,14 @@ func TestFastStatusEpistemicHonestyVsDoctor(t *testing.T) {
 	h.Close()
 
 	// 1. Read-only BuildStatus (AllowCacheWrite=false) must not create cache files and must report honest fast-path summaries.
+	_ = os.Remove(filepath.Join(path, "private", "local", "entry_catalog.bin"))
+	writesBefore := store.WriteCount()
 	stRO, err := BuildStatus(ctx, Options{Path: path, Service: svc, AllowCacheWrite: false})
 	if err != nil || stRO.Structure.Status != "ok" {
 		t.Fatalf("status ro failed: %+v err=%v", stRO.Structure, err)
+	}
+	if store.WriteCount() != writesBefore {
+		t.Fatalf("AllowCacheWrite=false performed %d writes", store.WriteCount()-writesBefore)
 	}
 	if _, err := os.Stat(filepath.Join(path, "private", "local", "entry_catalog.bin")); !os.IsNotExist(err) {
 		t.Fatalf("AllowCacheWrite=false wrote entry_catalog.bin")
@@ -338,7 +346,7 @@ func TestFastStatusEpistemicHonestyVsDoctor(t *testing.T) {
 		t.Fatalf("doctor unhealthy: %+v", doc.Checks)
 	}
 	dp := check(doc, "permissions")
-	if strings.Contains(dp.Summary, "top-level") || !strings.Contains(dp.Summary, "paths match") {
+	if strings.Contains(dp.Summary, "top-level") || (!strings.Contains(dp.Summary, "paths match") && !strings.Contains(dp.Summary, "paths checked")) {
 		t.Fatalf("doctor permissions check should report full-tree count: %q", dp.Summary)
 	}
 	ds := check(doc, "sessions")

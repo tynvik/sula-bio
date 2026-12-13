@@ -38,11 +38,16 @@ type RecallOptions struct {
 
 type RecallHit struct {
 	EntryV3
-	Body         string   `json:"body,omitempty"`
-	MatchedVia   string   `json:"matched_via,omitempty"`
-	EntityHandle string   `json:"entity_handle,omitempty"`
-	Score        float64  `json:"score,omitempty"`
-	MatchedTerms []string `json:"matched_terms,omitempty"`
+	Body         string     `json:"body,omitempty"`
+	MatchedVia   string     `json:"matched_via,omitempty"`
+	EntityHandle string     `json:"entity_handle,omitempty"`
+	Score        float64    `json:"score,omitempty"`
+	MatchedTerms []string   `json:"matched_terms,omitempty"`
+	TimeBasis    TimeSource `json:"time_basis,omitempty"`
+	Superseded   bool       `json:"superseded,omitempty"`
+	Contested    bool       `json:"contested,omitempty"`
+	ExactTier    int        `json:"-"`
+	CurrentTier  int        `json:"-"`
 }
 
 type RecallPage struct {
@@ -53,6 +58,8 @@ type RecallPage struct {
 	SessionHitsCount int                `json:"session_hits_count,omitempty"`
 	SessionHints     []SessionHint      `json:"session_hints,omitempty"`
 	SessionHits      []SessionSearchHit `json:"session_hits,omitempty"`
+	AsOf             string             `json:"-"`
+	WallNow          string             `json:"-"`
 }
 
 type pageCursor struct {
@@ -62,10 +69,15 @@ type pageCursor struct {
 	SortVersion int    `json:"sort_ver"`
 	Ledger      string `json:"ledger_head"`
 	Laws        string `json:"laws_head"`
+	AsOf        string `json:"as_of,omitempty"`
+	WallNow     string `json:"wall_now,omitempty"`
 	LastID      string `json:"last_id"`
+	LastSeal    string `json:"last_seal,omitempty"`
 }
 
-func newRecallCursor(entityID string, query RecallOptions, ledgerHead, lawsHead string) pageCursor {
+const recallSortVersion = 4
+
+func newRecallCursor(entityID string, query RecallOptions, ledgerHead, lawsHead, asOf, wallNow string) pageCursor {
 	if query.Axis == "" {
 		query.Axis = "event"
 	}
@@ -78,42 +90,36 @@ func newRecallCursor(entityID string, query RecallOptions, ledgerHead, lawsHead 
 		EntityID:    entityID,
 		Filter:      digest(filter),
 		Axis:        query.Axis,
-		SortVersion: 3,
+		SortVersion: recallSortVersion,
 		Ledger:      ledgerHead,
 		Laws:        lawsHead,
+		AsOf:        asOf,
+		WallNow:     wallNow,
 	}
 }
 
-// EncodeRecallCursor builds a snapshot-consistent c3.<base64> pagination cursor
-// resuming immediately after lastID for the same entity, query, and ledger/laws heads.
-func EncodeRecallCursor(entityID string, query RecallOptions, ledgerHead, lawsHead, lastID string) string {
-	cursor := newRecallCursor(entityID, query, ledgerHead, lawsHead)
+// EncodeRecallCursorWithPosition builds a snapshot-consistent c3.<base64> pagination
+// cursor freezing BOTH asOf and wallNow along with exact (lastID, lastSeal) position
+// across pages (preventing cross-activation-boundary skips and same-HK multi-seal drift, R5).
+func EncodeRecallCursorWithPosition(entityID string, query RecallOptions, ledgerHead, lawsHead, asOf, wallNow, lastID, lastSeal string) string {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if strings.TrimSpace(asOf) == "" {
+		asOf = nowStr
+	}
+	if strings.TrimSpace(wallNow) == "" {
+		wallNow = nowStr
+	}
+	cursor := newRecallCursor(entityID, query, ledgerHead, lawsHead, asOf, wallNow)
 	cursor.LastID = lastID
+	cursor.LastSeal = lastSeal
 	raw, _ := canonicalJSON(cursor)
 	return "c3." + base64.RawURLEncoding.EncodeToString(raw)
 }
 
-// SupersededEntries returns the set of entry IDs superseded by a successor.
-// Entries under temporal_law=="grain" are exempt from supersession folding
-// except by an explicit kind=="correction" that directly supersedes that ID.
+// SupersededEntries returns the set of entry IDs superseded by a successor using
+// FoldEntriesV4 as the single folding source of truth.
 func SupersededEntries(entries []EntryV3) map[string]bool {
-	byID := make(map[string]EntryV3, len(entries))
-	for _, e := range entries {
-		byID[e.ID] = e
-	}
-	out := map[string]bool{}
-	for _, e := range entries {
-		for _, id := range e.parents() {
-			if target, ok := byID[id]; ok && target.EffectiveTemporalLaw() == "grain" {
-				if e.Kind == "correction" && e.Supersedes == id {
-					out[id] = true
-				}
-				continue
-			}
-			out[id] = true
-		}
-	}
-	return out
+	return FoldEntriesV4(entries).SupersededSet
 }
 
 // DueReview represents an entry with a review_at date that is overdue or due
@@ -311,6 +317,9 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 	if query.Limit < 1 || query.Limit > 100 {
 		return RecallPage{}, errors.New("recall limit must be 1..100")
 	}
+	if hasPurgeInProgressMarker(h) {
+		return RecallPage{}, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading")
+	}
 	if query.Budget < 0 || query.Budget > 1<<20 {
 		return RecallPage{}, fail("E_BUDGET", "invalid recall budget")
 	}
@@ -336,21 +345,48 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 	query.Kinds = unique(slices.Clone(query.Kinds))
 	query.SourceTypes = unique(slices.Clone(query.SourceTypes))
 	encoded := query.Cursor
-	cursor := newRecallCursor(cfg.EntityID, query, head, laws.Head)
+	wallNow := s.now().UTC()
+	asOf := SnapshotAsOf(entries, wallNow)
+	asOfStr := asOf.UTC().Format(time.RFC3339Nano)
+	wallNowStr := wallNow.Format(time.RFC3339Nano)
+	cursor := newRecallCursor(cfg.EntityID, query, head, laws.Head, asOfStr, wallNowStr)
 	if encoded != "" {
 		var old pageCursor
 		if len(encoded) > 4096 || !strings.HasPrefix(encoded, "c3.") {
 			return RecallPage{}, fail("E_CURSOR_MISMATCH", "invalid cursor")
 		}
 		raw, err := base64.RawURLEncoding.DecodeString(encoded[3:])
-		if err != nil || json.Unmarshal(raw, &old) != nil || old.EntityID != cursor.EntityID || old.Filter != cursor.Filter || old.Axis != cursor.Axis || old.SortVersion != 3 {
+		if err != nil || json.Unmarshal(raw, &old) != nil || old.EntityID != cursor.EntityID || old.Filter != cursor.Filter || old.Axis != cursor.Axis || old.SortVersion != recallSortVersion {
 			return RecallPage{}, fail("E_CURSOR_MISMATCH", "cursor does not match the query")
 		}
 		if old.Ledger != cursor.Ledger || old.Laws != cursor.Laws {
 			return RecallPage{}, fail("E_CURSOR_STALE", "ledger changed; restart pagination")
 		}
+		if old.AsOf == "" || old.WallNow == "" {
+			return RecallPage{}, fail("E_CURSOR_MISMATCH", "cursor missing frozen snapshot timestamps")
+		}
+		if old.LastID != "" && old.LastSeal == "" {
+			return RecallPage{}, fail("E_CURSOR_MISMATCH", "cursor missing last_seal position")
+		}
+		parsedAsOf, aErr := time.Parse(time.RFC3339Nano, old.AsOf)
+		if aErr != nil {
+			return RecallPage{}, fail("E_CURSOR_MISMATCH", "cursor has invalid as_of timestamp")
+		}
+		parsedWallNow, wErr := time.Parse(time.RFC3339Nano, old.WallNow)
+		if wErr != nil {
+			return RecallPage{}, fail("E_CURSOR_MISMATCH", "cursor has invalid wall_now timestamp")
+		}
+		asOf = parsedAsOf.UTC()
+		asOfStr = old.AsOf
+		wallNow = parsedWallNow.UTC()
+		wallNowStr = old.WallNow
+		cursor.AsOf = asOfStr
+		cursor.WallNow = wallNowStr
 		cursor.LastID = old.LastID
+		cursor.LastSeal = old.LastSeal
 	}
+	page.AsOf = asOfStr
+	page.WallNow = wallNowStr
 	policy, err := s.PolicyFor(h)
 	if err != nil {
 		return RecallPage{}, err
@@ -358,16 +394,20 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 	fold := FoldEntriesV4(entries)
 	entries = fold.Canonical
 	superseded := fold.SupersededSet
-	parsedQuery := ParseSearchQuery(query.Query)
-	hasQuery := len(parsedQuery.Clauses) > 0
+	aliases := ExtractTrustedConceptAliases(fold)
+	plan := BuildQueryPlan(query.Query, aliases)
+	hasQuery := strings.TrimSpace(query.Query) != ""
+	if hasQuery && plan.EmptyAfterStrip {
+		return page, nil
+	}
 	type lawMatch struct {
 		via   string
 		score float64
 	}
 	matched := map[string]lawMatch{}
-	if hasQuery && (query.ViaLaws == nil || *query.ViaLaws) {
+	if hasQuery && !plan.HandoverProgress && (query.ViaLaws == nil || *query.ViaLaws) {
 		for _, rule := range laws.Rules {
-			if sc := MatchQueryText(parsedQuery, rule.Text); sc > 0 {
+			if sc := MatchQueryPlanText(plan, rule.Text); sc > 0 {
 				for _, ref := range rule.SourceRefs {
 					if id, ok := strings.CutPrefix(ref, "entry:"); ok {
 						if prev, exists := matched[id]; !exists || sc > prev.score {
@@ -379,7 +419,6 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 		}
 	}
 	var cands []EntryV3
-	var docs []SearchDocument
 	for _, e := range entries {
 		if e.Erased && query.ID == "" {
 			continue
@@ -400,57 +439,57 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 			continue
 		}
 		cands = append(cands, e)
-		if hasQuery {
-			boost := 1.25
-			if superseded[e.ID] {
-				boost = 1.0
-			}
-			docs = append(docs, SearchDocument{
-				Title:       e.Title,
-				Topic:       e.Topic,
-				Tags:        strings.Join(append(slices.Clone(e.Tags), e.Concepts...), " "),
-				Body:        searchText(e.Body),
-				ActiveBoost: boost,
-			})
-		}
 	}
-	var scores []SearchMatch
+	var features []RankFeatures
 	if hasQuery {
-		scores = ScoreCorpus(parsedQuery, docs)
+		features = ScoreEntriesWithPlanAt(plan, cands, fold, wallNow, asOf)
 	}
 	hits := []RecallHit{}
 	for i, e := range cands {
 		via := ""
 		var score float64
 		var matchedTerms []string
+		var exactTier, currentTier int
+		var timeBasis TimeSource
 		if hasQuery {
-			m := scores[i]
-			if m.Score > 0 {
-				score = m.Score
-				matchedTerms = m.MatchedTerms
+			rf := features[i]
+			if rf.Eligible {
+				score = rf.FinalScore
+				matchedTerms = rf.MatchedTerms
+				exactTier = rf.ExactTier
+				currentTier = rf.CurrentTier
+				timeBasis = rf.TimeBasis
 			} else if lm, ok := matched[e.ID]; ok {
 				via = lm.via
 				score = lm.score * 0.85
+				_, timeBasis, _, _ = EntryRankTime(e, asOf)
 			} else {
 				continue
 			}
 		}
 		e.Title = policy.Redact(e.Title).Text
 		e.Actor = policy.Redact(e.Actor).Text
-		hit := RecallHit{EntryV3: e, Body: policy.Redact(e.Body).Text, MatchedVia: via, Score: score, MatchedTerms: matchedTerms}
+		hit := RecallHit{
+			EntryV3:      e,
+			Body:         policy.Redact(e.Body).Text,
+			MatchedVia:   via,
+			Score:        score,
+			MatchedTerms: matchedTerms,
+			TimeBasis:    timeBasis,
+			Superseded:   superseded[e.ID],
+			Contested:    fold.ContestedSet[e.ID],
+			ExactTier:    exactTier,
+			CurrentTier:  currentTier,
+		}
 		hits = append(hits, hit)
 	}
 	slices.SortFunc(hits, func(a, b RecallHit) int {
-		if hasQuery && a.Score != b.Score {
-			if a.Score > b.Score {
-				return -1
-			}
-			return 1
-		}
-		return CompareEntries(a.EntryV3, b.EntryV3, query.Axis)
+		return CompareRecallHitsWithPlan(a, b, plan, query.Axis)
 	})
 	if cursor.LastID != "" {
-		i := slices.IndexFunc(hits, func(hit RecallHit) bool { return hit.ID == cursor.LastID })
+		i := slices.IndexFunc(hits, func(hit RecallHit) bool {
+			return hit.ID == cursor.LastID && hit.Seal == cursor.LastSeal
+		})
 		if i < 0 {
 			return RecallPage{}, fail("E_CURSOR_MISMATCH", "cursor position is unavailable")
 		}
@@ -479,7 +518,9 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 		page.Entries = append(page.Entries, hit)
 	}
 	if len(page.Entries) < len(hits) && len(page.Entries) > 0 {
-		cursor.LastID = page.Entries[len(page.Entries)-1].ID
+		last := page.Entries[len(page.Entries)-1]
+		cursor.LastID = last.ID
+		cursor.LastSeal = last.Seal
 		raw, _ := canonicalJSON(cursor)
 		page.Cursor = "c3." + base64.RawURLEncoding.EncodeToString(raw)
 	}
@@ -492,19 +533,25 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 				sessLim = 3
 			}
 		}
+		// S1-5: Clamp external session_limit and total candidate window to <= 512.
+		if sessLim > 64 {
+			sessLim = 64
+		}
 		ctxTurns := 0
-		maxCands := 16
+		maxCands := min(max(sessLim*16, 96), 512)
 		if query.IncludeSessions {
 			ctxTurns = 1
-			maxCands = max(sessLim*4, 32)
 		}
-		sp := s.searchSessionsFast(h, cfg, SessionSearchOptions{
+		sp, spErr := s.searchSessionsFast(h, cfg, SessionSearchOptions{
 			Query:     query.Query,
 			Topic:     query.Topic,
 			Scope:     query.Scope,
 			Model:     query.Model,
 			ActorRole: query.Role,
 		}, since, until, sessLim, ctxTurns, policy, nil, maxCands, allowWriteCache)
+		if spErr != nil {
+			return RecallPage{}, spErr
+		}
 		if sp.TotalHits > 0 {
 			page.SessionHitsCount = sp.TotalHits
 			if query.IncludeSessions {
@@ -553,6 +600,13 @@ func CompareEntries(a, b EntryV3, axis string) int {
 				return 1
 			}
 			return -1
+		}
+		if au && bu {
+			ar, br := sortTime(a, "recorded"), sortTime(b, "recorded")
+			if n := br.Compare(ar); n != 0 {
+				return n
+			}
+			return strings.Compare(a.ID, b.ID)
 		}
 	}
 	at, bt := sortTime(a, axis), sortTime(b, axis)

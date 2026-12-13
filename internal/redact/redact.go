@@ -348,6 +348,10 @@ func redactHighEntropyTokens(s string) (string, int) {
 			b.WriteString(prefix)
 			b.WriteString("[REDACTED:high_entropy_secret]")
 			count++
+		} else if redPath, pn := redactPathSegmentsHighEntropy(candidate); pn > 0 {
+			b.WriteString(prefix)
+			b.WriteString(redPath)
+			count += pn
 		} else {
 			b.WriteString(tok)
 		}
@@ -436,6 +440,47 @@ func shouldRedactHighEntropy(tok string) bool {
 		return ent >= 4.4
 	}
 	return ent >= 4.55
+}
+
+func redactPathSegmentsHighEntropy(tok string) (string, int) {
+	if isWhitelistedSulaBioID(tok) || strings.Contains(tok, "REDACTED") || strings.Contains(tok, "SBPRESERVE") {
+		return tok, 0
+	}
+	// Only split tokens that actually look like paths (2+ slashes) or URIs (://),
+	// never single-slash base64/fingerprint strings.
+	if strings.Count(tok, "/") < 2 && !strings.Contains(tok, "://") {
+		return tok, 0
+	}
+	// Preserve scheme://host prefix for URIs, inspecting path segments after it.
+	lead := ""
+	rest := tok
+	if idx := strings.Index(tok, "://"); idx >= 0 {
+		after := tok[idx+3:]
+		if slash := strings.IndexByte(after, '/'); slash >= 0 {
+			lead = tok[:idx+3+slash]
+			rest = after[slash:]
+		} else {
+			return tok, 0
+		}
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) < 2 {
+		return tok, 0
+	}
+	n := 0
+	for i, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		if shouldRedactHighEntropy(seg) {
+			parts[i] = "[REDACTED:high_entropy_secret]"
+			n++
+		}
+	}
+	if n == 0 {
+		return tok, 0
+	}
+	return lead + strings.Join(parts, "/"), n
 }
 
 func shannonEntropy(s string) float64 {

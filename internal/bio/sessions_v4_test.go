@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -66,21 +67,23 @@ func TestSessionsConcurrentAppendIdempotencyAndRedaction(t *testing.T) {
 		t.Fatalf("raw secret leaked into session file: %s", string(rawFile))
 	}
 
-	// Verify strict 0700/0600 permissions on sessions/ dir, month dir, and file.
-	for _, p := range []struct {
-		rel  string
-		want os.FileMode
-	}{
-		{"sessions", 0o700},
-		{filepath.Dir(ps.RelPath), 0o700},
-		{ps.RelPath, 0o600},
-	} {
-		st, err := os.Stat(filepath.Join(h.PrivatePath(), p.rel))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if st.Mode().Perm() != p.want {
-			t.Fatalf("%s perm = %o, want %o", p.rel, st.Mode().Perm(), p.want)
+	// Verify strict 0700/0600 permissions on sessions/ dir, month dir, and file (POSIX mounts).
+	if runtime.GOOS != "windows" {
+		for _, p := range []struct {
+			rel  string
+			want os.FileMode
+		}{
+			{"sessions", 0o700},
+			{filepath.Dir(ps.RelPath), 0o700},
+			{ps.RelPath, 0o600},
+		} {
+			st, err := os.Stat(filepath.Join(h.PrivatePath(), p.rel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != p.want {
+				t.Fatalf("%s perm = %o, want %o", p.rel, st.Mode().Perm(), p.want)
+			}
 		}
 	}
 

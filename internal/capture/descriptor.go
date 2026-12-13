@@ -3,6 +3,8 @@ package capture
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/redact"
 	"github.com/tynvik/sula-bio/internal/safeexec"
 	"github.com/tynvik/sula-bio/internal/store"
 )
@@ -280,6 +283,94 @@ func loadAdapterCursors(sp SpoolPaths, adapterName string) AdapterCursorStore {
 		return loaded
 	}
 	return cs
+}
+
+func cursorFileKey(fp string) string {
+	canon := store.CanonicalPath(fp)
+	sum := sha256.Sum256([]byte("sula-bio/cursor-path@1\x00" + canon))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func lookupAdapterCursor(cs AdapterCursorStore, fp string) (AdapterFileCursor, bool) {
+	if cs.Files == nil {
+		return AdapterFileCursor{}, false
+	}
+	if cur, ok := cs.Files[cursorFileKey(fp)]; ok {
+		return cur, true
+	}
+	if cur, ok := cs.Files[fp]; ok {
+		return cur, true
+	}
+	return AdapterFileCursor{}, false
+}
+
+func redactPathValue(raw string, pol redact.Policy) string {
+	if raw == "" {
+		return ""
+	}
+	prefix := ""
+	rest := raw
+	for _, scheme := range []string{"file:///", "file://"} {
+		if strings.HasPrefix(strings.ToLower(rest), scheme) {
+			prefix = rest[:len(scheme)]
+			rest = rest[len(scheme):]
+			break
+		}
+	}
+	// Preserve Windows drive prefix (e.g. "C:") separately so colons never suppress segment redaction (S0-2).
+	if len(rest) >= 2 && ((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z')) && rest[1] == ':' {
+		prefix += rest[:2]
+		rest = rest[2:]
+	}
+	// Split on BOTH '/' and '\' preserving the exact original separators, and redact every segment individually!
+	var out strings.Builder
+	out.WriteString(prefix)
+	segStart := 0
+	flushSeg := func(end int) {
+		if end <= segStart {
+			return
+		}
+		seg := rest[segStart:end]
+		if red := pol.Redact(seg); red.Count > 0 {
+			out.WriteString(red.Text)
+		} else {
+			out.WriteString(seg)
+		}
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '/' || rest[i] == '\\' {
+			flushSeg(i)
+			out.WriteByte(rest[i])
+			segStart = i + 1
+		}
+	}
+	flushSeg(len(rest))
+	joined := out.String()
+	// Run full-string redaction as a second pass to catch multi-segment patterns (e.g. bearer/URL credentials).
+	if full := pol.Redact(joined); full.Count > 0 {
+		return full.Text
+	}
+	return joined
+}
+
+func storeAdapterCursor(cs *AdapterCursorStore, fp string, cur AdapterFileCursor, pol redact.Policy) {
+	if cs.Files == nil {
+		cs.Files = map[string]AdapterFileCursor{}
+	}
+	delete(cs.Files, fp)
+	sanitized := cur
+	sanitized.ContextConvID = pol.Redact(sanitized.ContextConvID).Text
+	sanitized.ContextCWD = redactPathValue(sanitized.ContextCWD, pol)
+	sanitized.ContextModel = pol.Redact(sanitized.ContextModel).Text
+	sanitized.ContextTitle = pol.Redact(sanitized.ContextTitle).Text
+	if len(sanitized.ContextWorkspaces) > 0 {
+		ws := make([]string, len(sanitized.ContextWorkspaces))
+		for i, u := range sanitized.ContextWorkspaces {
+			ws[i] = redactPathValue(u, pol)
+		}
+		sanitized.ContextWorkspaces = ws
+	}
+	cs.Files[cursorFileKey(fp)] = sanitized
 }
 
 func saveAdapterCursors(sp SpoolPaths, cs AdapterCursorStore) error {
@@ -643,13 +734,17 @@ type ExtractContext struct {
 // starting from prevCursor (if valid for the same inode/size), returning newly
 // extracted TurnV1 records and the updated AdapterFileCursor.
 func ExtractFileWithAdapter(d AdapterDescriptor, filePath string, prev AdapterFileCursor, seed ExtractContext, now time.Time) ([]TurnV1, AdapterFileCursor, error) {
-	st, err := os.Lstat(filePath)
+	cleaned := filepath.Clean(filePath)
+	parentRoot, err := store.OpenDirPinned(filepath.Dir(cleaned))
 	if err != nil {
 		return nil, prev, err
 	}
-	if !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
-		return nil, prev, &bio.Error{Code: bio.ErrFSUnsafe, Message: "adapter target is not a regular file"}
+	defer parentRoot.Close()
+	f, st, err := store.OpenRegularPinned(parentRoot, filepath.Base(cleaned))
+	if err != nil {
+		return nil, prev, err
 	}
+	defer f.Close()
 	dev, hasDev := store.FileDev(st)
 	ino, hasIno := store.FileIno(st)
 	size := st.Size()
@@ -701,9 +796,15 @@ func ExtractFileWithAdapter(d AdapterDescriptor, filePath string, prev AdapterFi
 			next.ContextTitle = ctx.Title
 			return nil, next, nil
 		}
-		raw, err := readRegularFileBounded(filePath, maxWholeJSONBytes)
+		if size > maxWholeJSONBytes {
+			return nil, prev, fmt.Errorf("E_BUDGET: file exceeds %d bytes", maxWholeJSONBytes)
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxWholeJSONBytes+1))
 		if err != nil {
 			return nil, prev, err
+		}
+		if int64(len(raw)) > maxWholeJSONBytes {
+			return nil, prev, fmt.Errorf("E_BUDGET: file exceeds %d bytes", maxWholeJSONBytes)
 		}
 		allTurns, err := extractJSONDocument(d, raw, filePath, &ctx, now)
 		if err != nil {
@@ -726,11 +827,6 @@ func ExtractFileWithAdapter(d AdapterDescriptor, filePath string, prev AdapterFi
 			next.ContextTitle = ctx.Title
 			return nil, next, nil
 		}
-		f, err := os.Open(filePath)
-		if err != nil {
-			return nil, prev, err
-		}
-		defer f.Close()
 		if prev.Offset > 0 {
 			if _, err := f.Seek(prev.Offset, io.SeekStart); err != nil {
 				return nil, prev, err

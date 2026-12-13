@@ -148,7 +148,7 @@ func TestWP5AnomalyA10RootDisambiguation(t *testing.T) {
 	// Verify ZERO mutations across ALL 10 roots (especially roots[0]!).
 	for i := 0; i < numRoots; i++ {
 		if got := tree(t, filepath.Join(rootDirs[i], ".sula-bio")); got != beforeTrees[i] {
-			t.Fatalf("ANOMALY A VIOLATION: root #%d was mutated on ambiguous @here write!", i+1)
+			t.Fatalf("ANOMALY A VIOLATION: root #%d was mutated on ambiguous @here write!\n%s", i+1, diffTree(beforeTrees[i], got))
 		}
 	}
 

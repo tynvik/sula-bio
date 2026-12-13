@@ -27,12 +27,28 @@ func openLockFileFlags() int {
 	return syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
 }
 
+func openExistingForSyncFlags() int {
+	return os.O_RDONLY
+}
+
 func isChmodIgnorableErr(err error) bool {
 	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP)
 }
 
 func isReadOnlyErr(err error) bool {
 	return errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, os.ErrPermission)
+}
+
+func isTempDirUnavailableErr(err error) bool {
+	return isReadOnlyErr(err)
+}
+
+func openAppendSyncable(parent *os.Root, name string, perm os.FileMode) (*os.File, error) {
+	return parent.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_APPEND|openNoFollowFlags(), perm)
+}
+
+func openAppendPathSyncable(p string, perm os.FileMode) (*os.File, error) {
+	return os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND|openNoFollowReadFlags(), perm)
 }
 
 func isUnsupportedFlockErr(err error) bool {
@@ -53,7 +69,22 @@ func isUnsupportedLinkErr(err error) bool {
 		errors.Is(err, syscall.EMLINK)
 }
 
-func isUnsupportedSyncErr(err error, nonPOSIX bool) bool {
+// isUnsupportedFileSyncErr classifies fsync errors on regular files.
+// Never swallows EACCES, EPERM, or EBADF for regular files.
+func isUnsupportedFileSyncErr(err error, nonPOSIX bool) bool {
+	if errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.ENOSYS) {
+		return true
+	}
+	if nonPOSIX && errors.Is(err, syscall.EINVAL) {
+		return true
+	}
+	return false
+}
+
+// isUnsupportedDirSyncErr classifies fsync errors on directory descriptors.
+func isUnsupportedDirSyncErr(err error, nonPOSIX bool) bool {
 	if errors.Is(err, syscall.EINVAL) ||
 		errors.Is(err, syscall.ENOTSUP) ||
 		errors.Is(err, syscall.EOPNOTSUPP) ||
@@ -88,6 +119,33 @@ func currentUserCacheSegment() string {
 
 func renameAtomic(parent *os.Root, oldName, newName string) error {
 	return parent.Rename(oldName, newName)
+}
+
+func renameAtomicFenced(parent *os.Root, oldName, newName string, fence func() error) error {
+	if fence != nil {
+		if err := fence(); err != nil {
+			return err
+		}
+	}
+	return parent.Rename(oldName, newName)
+}
+
+func renameNewOnlyAtomic(parent *os.Root, oldName, newName string) error {
+	if _, err := parent.Lstat(newName); err == nil {
+		return ErrAlreadyExists
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return parent.Rename(oldName, newName)
+}
+
+func renameNewOnlyAtomicFenced(parent *os.Root, oldName, newName string, fence func() error) error {
+	if fence != nil {
+		if err := fence(); err != nil {
+			return err
+		}
+	}
+	return renameNewOnlyAtomic(parent, oldName, newName)
 }
 
 func openDirPinnedOS(path string) (*os.Root, error) {

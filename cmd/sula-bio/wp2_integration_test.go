@@ -85,6 +85,9 @@ func TestWP2EndToEndGitWorktreeSiblingJournalRecoverAndDetachedApply(t *testing.
 		}
 	}
 	t.Setenv("HOME", userHome)
+	t.Setenv("USERPROFILE", userHome)
+	t.Setenv("APPDATA", userCfg)
+	t.Setenv("LOCALAPPDATA", hostData)
 	t.Setenv("SULA_BIO_CONFIG", userCfg)
 	t.Setenv("SULA_BIO_DATA", hostData)
 	t.Setenv("SULA_BIO_SYSTEM_ROOT", filepath.Join(base, "no-sys"))
@@ -328,6 +331,9 @@ func TestWP2NoCrossWorktreeOrBranchJournalBleed(t *testing.T) {
 		}
 	}
 	t.Setenv("HOME", userHome)
+	t.Setenv("USERPROFILE", userHome)
+	t.Setenv("APPDATA", userCfg)
+	t.Setenv("LOCALAPPDATA", hostData)
 	t.Setenv("SULA_BIO_CONFIG", userCfg)
 	t.Setenv("SULA_BIO_DATA", hostData)
 	t.Setenv("SULA_BIO_SYSTEM_ROOT", filepath.Join(base, "no-sys"))
@@ -446,6 +452,9 @@ func TestSBVerifyGitCommonDirWorktreeAndUnicodeSessions(t *testing.T) {
 		}
 	}
 	t.Setenv("HOME", userHome)
+	t.Setenv("USERPROFILE", userHome)
+	t.Setenv("APPDATA", userCfg)
+	t.Setenv("LOCALAPPDATA", hostData)
 	t.Setenv("SULA_BIO_CONFIG", userCfg)
 	t.Setenv("SULA_BIO_DATA", hostData)
 	t.Setenv("SULA_BIO_SYSTEM_ROOT", filepath.Join(base, "no-sys"))

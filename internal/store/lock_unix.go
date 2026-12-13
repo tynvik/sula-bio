@@ -44,6 +44,8 @@ func isLocalProcessAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+func isTransientLockErr(_ error) bool { return false }
+
 func releaseAdvisoryLock(f *os.File) {
 	if f == nil {
 		return

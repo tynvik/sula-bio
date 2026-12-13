@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -16,11 +17,19 @@ func TestSystemRunner(t *testing.T) {
 	t.Setenv("GIT_CONFIG_COUNT", "not-a-number")
 	runner := SystemRunner{}
 	t.Run("fixed-path-with-bounded-output", func(t *testing.T) {
-		out, err := runner.Run(context.Background(), Request{Op: OpUname})
-		if err != nil || len(out.Stdout) == 0 {
-			t.Fatalf("uname: %v %q", err, out.Stderr)
+		op := OpUname
+		var args []string
+		if runtime.GOOS == "windows" {
+			if _, err := LookPath("uname"); err != nil {
+				op = OpToolVersion
+				args = []string{"git"}
+			}
 		}
-		out, err = runner.Run(context.Background(), Request{Op: OpUname, MaxStdout: 1})
+		out, err := runner.Run(context.Background(), Request{Op: op, Args: args})
+		if err != nil || len(out.Stdout) == 0 {
+			t.Fatalf("fixed-path probe: %v %q", err, out.Stderr)
+		}
+		out, err = runner.Run(context.Background(), Request{Op: op, Args: args, MaxStdout: 1})
 		if err == nil || !out.Truncated || len(out.Stdout) != 1 {
 			t.Fatalf("cap: %v %+v", err, out)
 		}
@@ -80,14 +89,18 @@ func TestGitConfigPreflight(t *testing.T) {
 
 func runGitForTest(t *testing.T, dir string, args ...string) {
 	t.Helper()
+	gitPath, err := LookPath("git")
+	if err != nil {
+		t.Fatalf("git unavailable: %v", err)
+	}
 	devnull, _ := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	defer devnull.Close()
 	env := append(os.Environ(),
 		"GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.invalid",
 		"GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.invalid",
-		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
 	)
-	p, err := os.StartProcess("/usr/bin/git", append([]string{"git"}, args...), &os.ProcAttr{Dir: dir, Env: env, Files: []*os.File{devnull, devnull, os.Stderr}})
+	p, err := os.StartProcess(gitPath, append([]string{"git"}, args...), &os.ProcAttr{Dir: dir, Env: env, Files: []*os.File{devnull, devnull, os.Stderr}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,5 +261,103 @@ func TestOpSQLiteAgySummariesValidation(t *testing.T) {
 	}
 	if _, ok := buildSQLiteAgySummariesArgs(tooMany); ok {
 		t.Fatal("accepted batch larger than maxSQLiteAgyBatchIDs")
+	}
+}
+
+// TestWindowsExecutableTrustPolicy verifies S0-3 Windows executable path policy
+// cross-platform: rejects arbitrary PATH/TEMP/CWD, UNC, device namespaces,
+// script shims (.bat/.cmd/.ps1), WindowsApps aliases, ADS, and reparse escapes.
+func TestWindowsExecutableTrustPolicy(t *testing.T) {
+	trusted := []string{
+		`C:\Windows\System32\OpenSSH`,
+		`C:\Program Files\Git\cmd`,
+		`C:\hostedtoolcache\windows\Python\3.12.7\x64`,
+	}
+	forbid := []string{
+		`C:\Users\runner\AppData\Local\Temp`,
+		`C:\work\repo`,
+	}
+
+	valid := [][2]string{
+		{`C:\Program Files\Git\cmd\git.exe`, `C:\Program Files\Git\cmd\git.exe`},
+		{`C:\Windows\System32\OpenSSH\ssh-keygen.exe`, `C:\Windows\System32\OpenSSH\ssh-keygen.exe`},
+		{`C:\hostedtoolcache\windows\Python\3.12.7\x64\python.exe`, `C:\hostedtoolcache\windows\Python\3.12.7\x64\python.exe`},
+	}
+	for _, tc := range valid {
+		if err := validateTrustedWindowsExePath(tc[0], tc[1], trusted, forbid); err != nil {
+			t.Fatalf("expected valid Windows executable (%q -> %q), got %v", tc[0], tc[1], err)
+		}
+	}
+
+	invalid := [][2]string{
+		// Untrusted PATH/user/cwd/temp locations
+		{`C:\Users\runner\AppData\Local\Temp\git.exe`, `C:\Users\runner\AppData\Local\Temp\git.exe`},
+		{`C:\work\repo\git.exe`, `C:\work\repo\git.exe`},
+		{`C:\Users\attacker\bin\python.exe`, `C:\Users\attacker\bin\python.exe`},
+		// Reparse-point escape out of trusted root
+		{`C:\Program Files\Git\cmd\git.exe`, `C:\Users\runner\AppData\Local\Temp\evil.exe`},
+		{`C:\Program Files\Git\cmd\git.exe`, `C:\evil\git.exe`},
+		// Script shims, UNC, device namespace, drive-relative, ADS, WindowsApps alias
+		{`C:\Program Files\Git\cmd\git.bat`, `C:\Program Files\Git\cmd\git.bat`},
+		{`C:\Program Files\Git\cmd\git.cmd`, `C:\Program Files\Git\cmd\git.cmd`},
+		{`\\attacker\share\git.exe`, `\\attacker\share\git.exe`},
+		{`\\?\C:\Program Files\Git\cmd\git.exe`, `\\?\C:\Program Files\Git\cmd\git.exe`},
+		{`C:git.exe`, `C:git.exe`},
+		{`C:\Program Files\Git\cmd\git.exe:stream`, `C:\Program Files\Git\cmd\git.exe:stream`},
+		{`C:\Users\alice\AppData\Local\Microsoft\WindowsApps\python.exe`, `C:\Users\alice\AppData\Local\Microsoft\WindowsApps\python.exe`},
+	}
+	for _, tc := range invalid {
+		if err := validateTrustedWindowsExePath(tc[0], tc[1], trusted, forbid); err == nil {
+			t.Fatalf("expected untrusted Windows executable (%q -> %q) to be rejected", tc[0], tc[1])
+		}
+	}
+
+	// Verify OpVerifyBinary is explicitly disabled (upgrade uses static PE/ELF/Mach-O checks).
+	if _, _, err := operation(Request{Op: OpVerifyBinary, Args: []string{"/tmp/.sula-bio.upgrade-123.tmp"}}); err == nil {
+		t.Fatal("expected OpVerifyBinary to be disabled")
+	}
+
+	// Verify S0-3 owner SID & DACL policy rejects world/user-writable ACEs and non-privileged owners.
+	readOnlyGrants := []winACEGrant{
+		{SID: "S-1-5-18", Writable: true},
+		{SID: "S-1-5-32-544", Writable: true},
+		{SID: "S-1-5-32-545", Writable: false},
+		{SID: "S-1-1-0", Writable: false},
+	}
+	for _, owner := range []string{"S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"} {
+		if err := validateWindowsACLPolicy(`C:\Program Files\Git\cmd\git.exe`, owner, readOnlyGrants); err != nil {
+			t.Fatalf("expected valid ACL policy for owner %s, got %v", owner, err)
+		}
+	}
+	// Reject arbitrary NT SERVICE\* SID (not exact TrustedInstaller!) and custom user/group owners (S0-3).
+	for _, badOwner := range []string{
+		"S-1-5-21-123456-7890-1001",
+		"S-1-5-80-123456-7890-9999",
+		"S-1-5-32-545",
+	} {
+		if err := validateWindowsACLPolicy(`C:\Python312\python.exe`, badOwner, readOnlyGrants); err == nil {
+			t.Fatalf("S0-3 VIOLATION: non-privileged/arbitrary service owner SID %s must be rejected", badOwner)
+		}
+	}
+	// Whitelist DACL policy: reject writable ACE for ANY non-admin trustee (Everyone,
+	// Authenticated Users, Builtin Users, custom local user, custom group, arbitrary service SID).
+	for _, badSID := range []string{
+		"S-1-1-0",
+		"S-1-5-11",
+		"S-1-5-32-545",
+		"S-1-5-21-123456-7890-1001",
+		"S-1-5-80-111111-222222",
+	} {
+		badGrants := append(append([]winACEGrant{}, readOnlyGrants...), winACEGrant{SID: badSID, Writable: true})
+		if err := validateWindowsACLPolicy(`C:\Program Files\Git\cmd`, "S-1-5-32-544", badGrants); err == nil {
+			t.Fatalf("S0-3 VIOLATION: non-admin writable ACE for %s must be rejected", badSID)
+		}
+	}
+	// Verify explicit SULA_BIO_PYTHON path validation enforces system drive & non-forbidden dirs.
+	if err := validateExplicitWindowsExePath(`C:\hostedtoolcache\windows\Python\3.12.7\x64\python.exe`, `C:\hostedtoolcache\windows\Python\3.12.7\x64\python.exe`, "C:", forbid); err != nil {
+		t.Fatalf("expected valid explicit Python path, got %v", err)
+	}
+	if err := validateExplicitWindowsExePath(`D:\evil\python.exe`, `D:\evil\python.exe`, "C:", forbid); err == nil {
+		t.Fatal("expected non-system-drive explicit Python path to be rejected")
 	}
 }

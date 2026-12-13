@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,12 +19,7 @@ import (
 )
 
 func dirToFileURI(dir string) string {
-	slash := filepath.ToSlash(dir)
-	parts := strings.Split(slash, "/")
-	for i, p := range parts {
-		parts[i] = url.PathEscape(p)
-	}
-	return "file://" + strings.Join(parts, "/")
+	return store.PathToFileURI(dir)
 }
 
 func initProjectLedger(t *testing.T, svc *bio.Service, ledgerDir, name string, local bool) bio.ConfigV3 {
@@ -257,16 +251,23 @@ func TestParseFileURIAndMultiRootSelection(t *testing.T) {
 	if got, ok := parseFileURI(dirToFileURI(cjkDir)); !ok || got != cjkDir {
 		t.Fatalf("percent-encoded CJK/space URI failed: got=%q ok=%v want=%q", got, ok, cjkDir)
 	}
-	if got, ok := parseFileURI("file://localhost" + filepath.ToSlash(plainDir)); !ok || got != plainDir {
+	rawURIPath := func(dir string) string {
+		s := filepath.ToSlash(dir)
+		if !strings.HasPrefix(s, "/") {
+			s = "/" + s
+		}
+		return s
+	}
+	if got, ok := parseFileURI("file://localhost" + rawURIPath(plainDir)); !ok || got != plainDir {
 		t.Fatalf("file://localhost URI failed: got=%q ok=%v want=%q", got, ok, plainDir)
 	}
-	if got, ok := parseFileURI("file://" + filepath.ToSlash(cjkDir)); !ok || got != cjkDir {
+	if got, ok := parseFileURI("file://" + rawURIPath(cjkDir)); !ok || got != cjkDir {
 		t.Fatalf("raw UTF-8 file URI failed: got=%q ok=%v want=%q", got, ok, cjkDir)
 	}
 	for _, bad := range []string{
 		"",
 		"https://example.com/repo",
-		"file://remote-host" + filepath.ToSlash(plainDir),
+		"file://remote-host" + rawURIPath(plainDir),
 		"file:///nonexistent/path/for/sula-bio-test",
 		dirToFileURI(filePath),
 		"file:///bad/%ZZ/path",

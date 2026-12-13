@@ -141,7 +141,11 @@ func TestDynamicVFSUnprobedAndInlineConvergence(t *testing.T) {
 	if !caps.Probed {
 		t.Fatalf("expected Probed=true after inline first-write probe")
 	}
-	if !caps.POSIXPerms {
+	if runtime.GOOS == "windows" {
+		if caps.POSIXPerms {
+			t.Fatalf("expected POSIXPerms=false on Windows non-POSIX temp dir, got true")
+		}
+	} else if !caps.POSIXPerms {
 		t.Fatalf("expected POSIXPerms=true on local POSIX temp dir, got false")
 	}
 }
@@ -182,11 +186,19 @@ func TestHybridLockV2_NoFlockNoHardLinkStress(t *testing.T) {
 	}
 	defer h.Close()
 
-	// Force pure lease + rename-only mode (simulating WebDAV/rclone/FUSE/FAT without flock or link).
+	// Force pure lease + rename-only mode on BOTH shared caps and privateCaps
+	// (since locks reside under PrivateRoot, PrivateCaps controls AcquireDirLock).
+	h.capsMu.Lock()
 	h.caps.Flock = false
 	h.caps.HardLink = false
-	if mode := h.caps.LockMode(); mode != "lease" {
-		t.Fatalf("expected lease lock mode, got %q", mode)
+	h.privateCaps.Flock = false
+	h.privateCaps.HardLink = false
+	h.capsMu.Unlock()
+	if mode := h.Caps().LockMode(); mode != "lease" {
+		t.Fatalf("expected lease lock mode on caps, got %q", mode)
+	}
+	if mode := h.PrivateCaps().LockMode(); mode != "lease" {
+		t.Fatalf("expected lease lock mode on privateCaps, got %q", mode)
 	}
 
 	var counter atomic.Int64
@@ -197,7 +209,8 @@ func TestHybridLockV2_NoFlockNoHardLinkStress(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for i := 0; i < 3; i++ {
-				err := h.Update(context.Background(), func(tx *Tx) error {
+				opCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				err := h.Update(opCtx, func(tx *Tx) error {
 					n := counter.Add(1)
 					if err := tx.EnsureDir("entries"); err != nil {
 						return err
@@ -208,6 +221,7 @@ func TestHybridLockV2_NoFlockNoHardLinkStress(t *testing.T) {
 					}
 					return tx.Replace("counter.txt", []byte(fmt.Sprintf("%d\n", n)), "cnt")
 				})
+				cancel()
 				if err != nil {
 					errCh <- err
 					return
@@ -450,8 +464,9 @@ func TestHybridLockV2_ConcurrentStaleReclaimNoWinnerDeletion(t *testing.T) {
 }
 
 // TestSyncErrorsRealIOvsUnsupported verifies that genuine storage/hardware/quota
-// errors (EIO, ENOSPC, EDQUOT, EROFS, ESTALE, ETIMEDOUT) are NEVER swallowed as
-// unsupported filesystem capabilities.
+// errors (EIO, ENOSPC, EDQUOT, EROFS, ESTALE, ETIMEDOUT) and regular-file
+// permission/bad-fd errors (EACCES, EPERM, EBADF) are NEVER swallowed as
+// unsupported file sync capabilities, while directory sync handles separate semantics.
 func TestSyncErrorsRealIOvsUnsupported(t *testing.T) {
 	realErrs := []error{
 		syscall.EIO, syscall.ENOSPC, syscall.EDQUOT,
@@ -461,20 +476,47 @@ func TestSyncErrorsRealIOvsUnsupported(t *testing.T) {
 		if !isRealIOErr(err) {
 			t.Fatalf("expected isRealIOErr(%v) == true", err)
 		}
-		if isUnsupportedSyncErr(err, false) || isUnsupportedSyncErr(err, true) {
-			t.Fatalf("real IO error %v must NEVER be classified as unsupported sync", err)
+		if isUnsupportedFileSyncErr(err, false) || isUnsupportedFileSyncErr(err, true) {
+			t.Fatalf("real IO error %v must NEVER be classified as unsupported file sync", err)
+		}
+		if isUnsupportedDirSyncErr(err, false) || isUnsupportedDirSyncErr(err, true) {
+			t.Fatalf("real IO error %v must NEVER be classified as unsupported dir sync", err)
 		}
 	}
-	unsupported := []error{
-		syscall.EINVAL, syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.ENOSYS, syscall.EBADF,
+	// Regular files must NEVER treat EACCES, EPERM, EBADF, or wrapped errno 5 as unsupported.
+	neverUnsupportedFile := []error{
+		syscall.EACCES, syscall.EPERM, syscall.EBADF,
+		fmt.Errorf("wrapped access denied: %w", syscall.Errno(5)),
+		fmt.Errorf("wrapped ebadf: %w", syscall.EBADF),
 	}
-	for _, err := range unsupported {
+	for _, err := range neverUnsupportedFile {
+		if isUnsupportedFileSyncErr(err, false) || isUnsupportedFileSyncErr(err, true) {
+			t.Fatalf("regular file error %v must NEVER downgrade FileSync", err)
+		}
+	}
+	// Genuine unsupported file sync errors.
+	unsupportedFile := []error{
+		syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.ENOSYS,
+	}
+	for _, err := range unsupportedFile {
 		if isRealIOErr(err) {
 			t.Fatalf("expected isRealIOErr(%v) == false", err)
 		}
-		if !isUnsupportedSyncErr(err, false) {
-			t.Fatalf("expected isUnsupportedSyncErr(%v) == true", err)
+		if !isUnsupportedFileSyncErr(err, false) {
+			t.Fatalf("expected isUnsupportedFileSyncErr(%v) == true", err)
 		}
+	}
+	// Directory sync additionally tolerates EINVAL/EBADF on filesystems without dir fsync.
+	for _, err := range []error{syscall.EINVAL, syscall.EBADF, syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.ENOSYS} {
+		if !isUnsupportedDirSyncErr(err, false) {
+			t.Fatalf("expected isUnsupportedDirSyncErr(%v) == true", err)
+		}
+	}
+	// Verify mergeObservedCaps refuses to carry over a poisoned FileSync=false on known writable FSs.
+	dst := FSCaps{FSType: "ntfs", FileSync: true, DirSync: false}
+	mergeObservedCaps(&dst, FSCaps{FSType: "ntfs", FileSync: false, DirSync: false})
+	if !dst.FileSync {
+		t.Fatalf("mergeObservedCaps must NOT adopt poisoned FileSync=false on ntfs")
 	}
 }
 
@@ -501,7 +543,12 @@ func TestReadOnlyContainerCopyOnReadAndMissingHome(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(roTmp, 0o700) })
 
 	t.Setenv("TMPDIR", roTmp)
+	t.Setenv("TEMP", roTmp)
+	t.Setenv("TMP", roTmp)
 	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("APPDATA", "")
+	t.Setenv("LOCALAPPDATA", "")
 	t.Setenv("XDG_CACHE_HOME", "")
 
 	h, err := OpenHome(ledgerDir, false, "")
@@ -565,5 +612,165 @@ func TestPathNormCaseAndUnicodeNFDNFC(t *testing.T) {
 	sibling := nfcDir + "-other"
 	if IsSameOrDescendant(nfcDir, sibling) {
 		t.Fatalf("sibling prefix must not match IsSameOrDescendant")
+	}
+}
+
+// TestNTFSNoDirSyncWritableAndAliasPathNorm regresses two Windows/cross-platform
+// root causes:
+//  1. Writable non-POSIX filesystems with DirSync=false (such as native Windows NTFS)
+//     must create PrivateRoot, locks/, and publish entries cleanly without calling
+//     SyncFile on directory handles or misclassifying directory fsync as E_FS_READONLY.
+//  2. Directory aliases (e.g. symlinked ancestors or Windows 8.3 short paths) must
+//     canonicalize consistently for SamePath and IsSameOrDescendant.
+func TestNTFSNoDirSyncWritableAndAliasPathNorm(t *testing.T) {
+	dir := t.TempDir()
+	h, err := OpenHome(dir, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	// Simulate native Windows NTFS capability profile (rw, non-posix, FileSync=true, DirSync=false)
+	// while keeping the actual mounted FSType so Home.Update's anti-remount FSType guard passes on POSIX hosts.
+	h.capsMu.Lock()
+	h.caps.PermClass = PermAuthoritativeNonPOSIX
+	h.caps.POSIXPerms = false
+	h.caps.ReadOnly = false
+	h.caps.Writable = true
+	h.caps.FileSync = true
+	h.caps.DirSync = false
+	h.capsMu.Unlock()
+
+	ntfsCaps := FSCaps{
+		FSType:     "ntfs",
+		PermClass:  PermAuthoritativeNonPOSIX,
+		POSIXPerms: false,
+		ReadOnly:   false,
+		Writable:   true,
+		FileSync:   true,
+		DirSync:    false,
+	}
+	if err := SyncDir(h.Root(), &ntfsCaps); err != nil {
+		t.Fatalf("SyncDir on writable ntfs/no-dirsync must succeed as no-op, got: %v", err)
+	}
+
+	if err := h.Update(context.Background(), func(tx *Tx) error {
+		if err := tx.EnsureDir("entries"); err != nil {
+			return err
+		}
+		if err := tx.EnsureShardDir("entries", "aa"); err != nil {
+			return err
+		}
+		if err := tx.PublishNew("entries/aa/sample.md", []byte("ntfs-ok\n"), "ntfs-op-1"); err != nil {
+			return err
+		}
+		if err := tx.SyncExisting("entries/aa/sample.md"); err != nil {
+			return err
+		}
+		if err := tx.Replace("entries/aa/sample.md", []byte("ntfs-replaced\n"), "ntfs-op-2"); err != nil {
+			return err
+		}
+		if err := tx.WriteDerivedFile("views/test.md", []byte("derived-ok\n")); err != nil {
+			return err
+		}
+		return tx.PublishBulk([]BulkFile{{Rel: "entries/aa/bulk.md", Data: []byte("bulk-ok\n"), NewOnly: true}})
+	}); err != nil {
+		t.Fatalf("writable ntfs/no-dirsync Home.Update failed: %v", err)
+	}
+	// Verify sameDeviceRoot fails closed when volume device ID does not match!
+	if h.Caps().StableInode && h.Caps().Dev != 0 {
+		origDev := h.Caps().Dev
+		h.capsMu.Lock()
+		h.caps.Dev = origDev ^ 0x12345
+		h.capsMu.Unlock()
+		if err := h.sameDeviceRoot(h.Root()); err == nil {
+			t.Fatalf("expected sameDeviceRoot to fail closed on mismatched volume Dev")
+		}
+		h.capsMu.Lock()
+		h.caps.Dev = origDev
+		h.capsMu.Unlock()
+	}
+	if h.Caps().ReadOnly {
+		t.Fatalf("writable ntfs Home was mistakenly downgraded to ReadOnly")
+	}
+	if err := h.WriteCacheFile("probe.json", []byte(`{"ok":true}`+"\n")); err != nil {
+		t.Fatalf("WriteCacheFile on ntfs/no-dirsync failed: %v", err)
+	}
+
+	// Alias path normalization (symlinked root or case-variant descendant).
+	realRoot := filepath.Join(dir, "RealRoot", "Sub")
+	if err := os.MkdirAll(realRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		aliasRoot := filepath.Join(dir, "alias-root")
+		if err := os.Symlink(filepath.Join(dir, "RealRoot"), aliasRoot); err != nil {
+			t.Fatal(err)
+		}
+		nestedViaAlias := filepath.Join(aliasRoot, "Sub", "future", "transcript.jsonl")
+		if !IsSameOrDescendant(realRoot, nestedViaAlias) {
+			t.Fatalf("expected IsSameOrDescendant(%q, %q) == true across symlinked ancestor", realRoot, nestedViaAlias)
+		}
+		if !SamePath(filepath.Join(dir, "RealRoot"), aliasRoot) {
+			t.Fatalf("expected SamePath(%q, %q) == true", filepath.Join(dir, "RealRoot"), aliasRoot)
+		}
+	}
+}
+
+// TestWindowsPathValidationAndUNCGuard verifies S1-4 cross-platform Windows path
+// guards: rejecting drive-relative paths, Win32 device namespaces, ADS colons,
+// reserved DOS device names, and traversal while accepting valid drive & UNC paths.
+func TestWindowsPathValidationAndUNCGuard(t *testing.T) {
+	valid := []string{
+		`C:\Users\alice\proj\ok.jsonl`,
+		`C:/Users/alice/proj/ok.jsonl`,
+		`\\fileserver\share\dir\ok.jsonl`,
+		`//fileserver/share/dir/ok.jsonl`,
+	}
+	for _, p := range valid {
+		if !IsWindowsAbsolutePath(p) {
+			t.Fatalf("expected IsWindowsAbsolutePath(%q) == true", p)
+		}
+		if err := ValidateWindowsPathSegments(p); err != nil {
+			t.Fatalf("expected ValidateWindowsPathSegments(%q) == nil, got %v", p, err)
+		}
+	}
+	invalidAbs := []string{
+		"",
+		`C:relative\file.txt`,
+		`\\?\C:\Users\alice\file.txt`,
+		`\\.\PhysicalDrive0`,
+		`//?/C:/Users/alice/file.txt`,
+		`\\server\C:\escape`,
+	}
+	for _, p := range invalidAbs {
+		if IsWindowsAbsolutePath(p) {
+			t.Fatalf("expected IsWindowsAbsolutePath(%q) == false", p)
+		}
+	}
+	invalidSegs := []string{
+		`C:\Users\alice\file.txt:stream`,
+		`C:\Users\alice\CON.txt`,
+		`C:\Users\alice\nul`,
+		`C:\Users\alice\COM1`,
+		`C:\Users\alice\trail.\file.txt`,
+		`C:\Users\alice\..\escape.txt`,
+		`\\fileserver\share\file.txt:ads`,
+		`\\fileserver\share\AUX.json`,
+	}
+	for _, p := range invalidSegs {
+		if err := ValidateWindowsPathSegments(p); err == nil {
+			t.Fatalf("expected ValidateWindowsPathSegments(%q) to reject unsafe path", p)
+		}
+	}
+	for _, badURI := range []string{
+		"file:///C:/Users/alice/file.txt:ads",
+		"file:///C:/Users/alice/CON.txt",
+		"file://fileserver/share/AUX.json",
+		"file://fileserver/C:/Users/alice/ok.jsonl",
+	} {
+		if got, err := ParseFileURIForOS(badURI, "windows"); err == nil {
+			t.Fatalf("expected ParseFileURIForOS(%q, windows) to fail, got %q", badURI, got)
+		}
 	}
 }

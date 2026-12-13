@@ -302,6 +302,10 @@ func writeFileAtomicWithCaps(path string, data []byte, perm os.FileMode, gid int
 }
 
 func writeFileAtomicInRoot(r *os.Root, base string, data []byte, perm os.FileMode, gid int, caps *FSCaps) error {
+	return writeFileAtomicInRootFenced(r, base, data, perm, gid, caps, nil)
+}
+
+func writeFileAtomicInRootFenced(r *os.Root, base string, data []byte, perm os.FileMode, gid int, caps *FSCaps, preRenameFence func() error) error {
 	if r == nil {
 		return &Error{Code: "E_ENTITY_OFFLINE", Message: "pinned directory handle is closed"}
 	}
@@ -363,7 +367,12 @@ func writeFileAtomicInRoot(r *os.Root, base string, data []byte, perm os.FileMod
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
 	}
-	if err := renameAtomic(r, tmpPath, base); err != nil {
+	if preRenameFence != nil {
+		if err := preRenameFence(); err != nil {
+			return err
+		}
+	}
+	if err := renameAtomicFenced(r, tmpPath, base, preRenameFence); err != nil {
 		return fmt.Errorf("atomic rename: %w", err)
 	}
 	cleanup = false
@@ -391,7 +400,7 @@ func AppendLineLocked(path string, line []byte, perm os.FileMode) error {
 	if len(line) == 0 || line[len(line)-1] != '\n' {
 		line = append(append([]byte(nil), line...), '\n')
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|openNoFollowReadFlags(), perm)
+	f, err := openAppendPathSyncable(path, perm)
 	if err != nil {
 		return fmt.Errorf("open append file: %w", err)
 	}
