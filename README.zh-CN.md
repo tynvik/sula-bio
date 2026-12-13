@@ -43,7 +43,7 @@
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.0.2 -X main.releaseSeq=3" \
+  -ldflags="-s -w -X main.version=1.0.3 -X main.releaseSeq=4" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -119,11 +119,13 @@ sula-bio --entity @here doctor
 - **Tier D**：`sula-bio run -- <cmd>`（零 MITM 环境变量注入）、`bio_checkpoint` 与 `session append`。
 - 按 turn 综合全部 `workspace_uris` 评分投影（`attrib@1`），不同非空 `tenant` 间硬隔离防串库，支持 `sula-bio reattribute`，并通过 `capture_health` 死人开关（`W_CAPTURE_HEALTH`）主动预警捕获停摆。
 
-### MCP 协议配置（`mcp-profile@1`）
+### MCP 协议配置（`mcp-profile@1`）与主体主权
 
-- 严格 stdio **NDJSON**（拒绝 `Content-Length` 帧）、专用 `sula-bio://` 资源 URI、全部只读工具声明 `readOnlyHint: true` 且零账本写入。
+- 严格 stdio **NDJSON**（拒绝 `Content-Length` 帧）、专用 `sula-bio://` 资源 URI、全部只读工具声明 `readOnlyHint: true` 且零真相层写入。
+- **默认精简 `--profile core`（6 工具，Schema ≤ 3.5 KB）**：默认暴露 `bio_describe`、`bio_associate`、`bio_recall`、`bio_trace`、`bio_record`、`bio_laws`（完整治理与隔离模式仍保留 `--profile full|readonly|guard`），单次 `bio_describe` 即可完成进门（含 `@here`、`@host` 核心铁律及异常时单行 `W_CAPTURE_HEALTH`）。
+- **免挂载按需跨目录只读对话与 `hide`/`unhide`**：无需提前注册或 `peer link`，可通过 `--entity <dir>` / `path:<dir>`（CLI）或 `entity: "<dir>"`（MCP）直接对其他账本目录发起只读查询，跨目录写入硬拦截返回 `E_READONLY_CROSS_ENTITY`。任意主体可通过 `sula-bio hide` / `unhide`（落盘 `PrivateRoot(eid)/visibility.json`，`0600`，不改动 `bio.json`）自主隐藏：仅在其自身目录树与同仓 Git worktree 内正常服务，外部路径/别名/`@id`/通配扫描统一拒止，仅对已显式配置入站 `peer` 授权的主体放行。
 - **按调用多 Root 消歧**：多 root 会话自动注册 `@root:<n>`；未传 `cwd`/`workspace` 访问 `@here` 时读返候选菜单、写 fail-closed 报 `E_HERE_AMBIGUOUS`。
-- **租户防火墙与聚光灯隔离**：阻断跨租户自动检索；非可信历史文本包裹随机 nonce `<<<SULA-BIO-DATA ...>>>` 隔离信封；MCP 写入来源严格封顶 `told:agent`。
+- **租户防火墙与同源合并聚光灯隔离**：阻断跨租户自动检索与跨目录访问；连续同源非可信历史文本合并包裹随机 nonce `<<<SULA-BIO-DATA ...>>>` 隔离信封；MCP 写入来源严格封顶 `told:agent`。
 
 ### 统一 `SSHSIG`、控制者治理、工作区信任、离线联邦与自升级
 
@@ -136,10 +138,10 @@ sula-bio --entity @here doctor
 
 ## 一致性校验与测试
 
-仓库内置 **334 例黄金测试向量**（覆盖 11 个分类，`spec/vectors/`）以及独立零依赖 Python `Reader-L1` 第二校验器（`verifiers/python/sbverify.py`，≤ 300 行）：
+仓库内置 **349 例黄金测试向量**（覆盖 11 个分类，`spec/vectors/`）以及独立零依赖 Python `Reader-L1` 第二校验器（`verifiers/python/sbverify.py`，≤ 300 行）：
 
 ```sh
-# 双实现交叉验证 334 例黄金向量（Python sbverify.py + Go）
+# 双实现交叉验证 349 例黄金向量（Python sbverify.py + Go）
 make vectors
 
 # 使用独立 Python 校验器验证任意 Standard 1.0 账本

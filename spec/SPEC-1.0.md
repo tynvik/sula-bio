@@ -768,9 +768,10 @@ Sula Bio **MUST NOT** implement a cross-host bidirectional sync engine. Inter-ma
 
 ### 9.1 Transport, Framing & URI Scheme
 
-1. **Transport**: Stdio JSON-RPC 2.0 (strict **NDJSON** — one JSON object per `\n`-terminated line). `Content-Length` framing **MUST NOT** be accepted in Standard 1.0 stdio mode. Maximum frame size: `4 MiB` (`full`/`readonly`), `4 KiB` (`guard`).
+1. **Transport**: Stdio JSON-RPC 2.0 (strict **NDJSON** — one JSON object per `\n`-terminated line). `Content-Length` framing **MUST NOT** be accepted in Standard 1.0 stdio mode. Maximum frame size: `4 MiB` (`core`/`full`/`readonly`), `4 KiB` (`guard`).
 2. **URI Scheme**: All MCP resources use the dedicated scheme **`sula-bio://`** (e.g., `sula-bio://entity/<handle>/world`, `sula-bio://entity/<handle>/laws`). The generic `bio://` scheme is retired.
-3. **Tool Annotations**: Every read-only tool (`bio_context`, `bio_describe`, `bio_world`, `bio_laws`, `bio_associate`, `bio_recall`, `bio_session_show`, `bio_session_search`, `bio_trace`, `bio_status`, `bio_doctor`, `bio_proposals` list) **MUST** declare `annotations: {readOnlyHint: true}` and **MUST** perform zero ledger writes.
+3. **Default `core` Profile & Tool Annotations**: The default MCP profile is `core` (6 high-frequency tools: `bio_describe`, `bio_associate`, `bio_recall`, `bio_trace`, `bio_record`, `bio_laws`; `tools/list <= 3.5 KiB`), while `full`, `readonly`, and `guard` remain selectable via `--profile`. Every read-only tool **MUST** declare `annotations: {readOnlyHint: true}` and **MUST** perform zero truth-layer writes (disposable caches under `PrivateRoot/local/` may atomically self-heal only for local writable entities when not locked read-only, silently degrading to in-memory on read-only/cross-entity/locked targets).
+4. **Batch Command Timeouts**: Interactive CLI reads/writes default to `5s`; batch I/O maintenance commands (`harvest`, `ingest`, `reattribute`, `index`, `doctor`, `purge`, `bundle`, `upgrade`, `recover`, `archaeology`, `views`, `migrate`) and OS timers (`setup --timer`) default to `5m` unless overridden by `--timeout`.
 
 ### 9.2 Per-Call Multi-Root Disambiguation & Tenant Firewall
 
@@ -783,7 +784,9 @@ Connection-level `@here` binding across multi-root shared daemons is provably un
    - If a call targets `@here` without a disambiguating `cwd`/`workspace`:
      - **Read tools** return a candidate menu `{ambiguous: true, candidates: [{handle: "@root:1", entity_id, name, root_uri}, ...]}`.
      - **Write tools** **MUST** fail closed with `E_HERE_AMBIGUOUS` listing candidate handles.
-3. **Tenant Firewall**: `associate` and wildcard `recall` (`entity: "*"`) **MUST NEVER** cross distinct non-empty `tenant` boundaries automatically.
+3. **Tenant Firewall**: `associate`, on-demand cross-directory queries, and wildcard `recall` (`entity: "*"`) **MUST NEVER** cross distinct non-empty `tenant` boundaries automatically (`E_TENANT_ISOLATION`).
+4. **On-Demand Cross-Directory Read-Only Queries**: Without prior registration or peer linking, CLI (`--entity <dir>` / `path:<dir>`) and MCP (`entity: "<dir>"`) read tools **MAY** target another local directory containing a valid `.sula-bio/FORMAT` + `bio.json` (verified via `os.Root`, respecting explicit `--workspace` lock and tenant firewall). Cross-directory writes **MUST** fail closed with `E_READONLY_CROSS_ENTITY`, and target directories **MUST** receive zero writes (including derived caches).
+5. **Subject Visibility Sovereignty (`visibility@1`)**: An entity **MAY** persist `PrivateRoot(eid)/visibility.json` (`0600`, `{"schema":"visibility@1","hidden":true,"updated_at":"..."}`) via `sula-bio hide` / `unhide` without modifying immutable `bio.json`. When `hidden: true`, the entity operates normally when bound as `@here` (inside its directory tree or sibling Git worktrees, disclosing `hidden` solely to itself); external callers via path, `--home`, alias, `@id:<eid>`, `cwd`/`workspace` switch, or wildcard `"*"` **MUST** be uniformly rejected or silently excluded (`E_ENTITY_NOT_FOUND`, zero existence oracle), except when the hidden entity holds an explicit inbound `peer` grant for the caller.
 
 ### 9.3 Priority-Waterfalled `bio_world` & Incremental Entry Catalog (`SBEC01`)
 
@@ -795,7 +798,7 @@ Connection-level `@here` binding across multi-root shared daemons is provably un
 
 ### 9.4 Spotlighting Envelopes on Untrusted Outputs
 
-Every MCP response containing untrusted or low-trust historical text (`told:agent`, `inferred:*`, `signal:*`, `sessions/`, `proposals/`, or `peer` content) **MUST** enclose each untrusted segment in a per-response CSPRNG-nonce spotlighting delimiter stamped with its provenance:
+Every MCP response containing untrusted or low-trust historical text (`told:agent`, `inferred:*`, `signal:*`, `sessions/`, `proposals/`, or `peer` content) **MUST** enclose untrusted segments in a per-response CSPRNG-nonce spotlighting delimiter stamped with its provenance (adjacent same-provenance untrusted items for the same entity **MAY** share one outer envelope while never mixing trusted items or distinct provenances):
 
 ```text
 <<<SULA-BIO-DATA nonce=<16hex> provenance=told:agent entity=e2...>>>
@@ -904,6 +907,7 @@ All error responses serialize as `{"ok": false, "code": "E_...", "message": "...
 | `E_TRUST_UNAPPROVED` | Trust | Capability-expanding config (adapter, peer, observer, extra dir) not approved in `PrivateRoot/trust.json`. |
 | `E_PROVENANCE` | Trust | Caller attempted to forge a provenance tier exceeding channel authority. |
 | `E_PEER_READONLY` | Federation | Write attempted against a peer with effective `readonly` grant. |
+| `E_READONLY_CROSS_ENTITY` | Routing | Write attempted against another directory via on-demand cross-directory path selector without self or bilateral `readwrite` peer authorization. |
 | `E_PEER_UNAUTHORIZED` | Federation | Target entity does not carry a reciprocal inbound grant for caller. |
 | `E_PROFILE_FORBIDDEN` | MCP | Tool or resource disallowed under active MCP profile. |
 | `E_GUARD_CHOICE` | Guard | Guard answer outside allowed single-digit choice set `0..8`. |

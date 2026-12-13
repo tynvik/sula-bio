@@ -43,7 +43,7 @@ It ships as a single static binary (`CGO_ENABLED=0`, zero external Go dependenci
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.0.2 -X main.releaseSeq=3" \
+  -ldflags="-s -w -X main.version=1.0.3 -X main.releaseSeq=4" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -119,11 +119,13 @@ sula-bio --entity @here doctor
 - **Tier D**: `sula-bio run -- <cmd>` (zero-MITM env injection), `bio_checkpoint`, and `session append`.
 - Per-turn multi-projection (`attrib@1`) evaluates all `workspace_uris`, isolates distinct non-empty `tenant` boundaries automatically, supports `sula-bio reattribute`, and surfaces capture lag via the `capture_health` dead-man's switch (`W_CAPTURE_HEALTH`).
 
-### MCP Server (`mcp-profile@1`)
+### MCP Server (`mcp-profile@1`) & Subject Sovereignty
 
-- Strictly stdio **NDJSON** (`Content-Length` rejected), dedicated `sula-bio://` resource URIs, `readOnlyHint: true` and zero ledger writes on all read tools.
+- Strictly stdio **NDJSON** (`Content-Length` rejected), dedicated `sula-bio://` resource URIs, `readOnlyHint: true` and zero truth-layer writes on all read tools.
+- **Lean default `--profile core` (6 tools, `<= 3.5 KB` schema)**: Exposes `bio_describe`, `bio_associate`, `bio_recall`, `bio_trace`, `bio_record`, and `bio_laws` by default (`--profile full|readonly|guard` retained for full governance and quarantine), with single-call `bio_describe` onboarding (`@here` + `@host` core laws + conditional `W_CAPTURE_HEALTH`) and single-payload rendering.
+- **On-demand cross-directory read-only queries & `hide`/`unhide`**: Any directory carrying `.sula-bio` can be queried read-only without pre-registration via `--entity <dir>` / `path:<dir>` (CLI) or `entity: "<dir>"` (MCP); cross-directory writes fail closed with `E_READONLY_CROSS_ENTITY`. Entities may opt out of external discovery and cross-directory access via `sula-bio hide` / `unhide` (`PrivateRoot(eid)/visibility.json`, `0600`, `bio.json` untouched), remaining fully active inside their own directory/worktree or for explicitly authorized inbound peers.
 - **Per-call multi-root disambiguation**: Multi-root sessions register `@root:<n>` handles; ambiguous `@here` reads return a candidate menu and ambiguous `@here` writes fail closed with `E_HERE_AMBIGUOUS`.
-- **Tenant firewall & Spotlighting**: Cross-tenant `associate` / wildcard `recall` is blocked; untrusted historical outputs are wrapped in CSPRNG-nonce `<<<SULA-BIO-DATA ...>>>` Spotlighting envelopes; MCP writes are channel-capped at `told:agent`.
+- **Tenant firewall & merged Spotlighting**: Cross-tenant `associate`, cross-directory queries, and wildcard `recall` are blocked (`E_TENANT_ISOLATION`); consecutive same-provenance untrusted historical outputs are enclosed in shared CSPRNG-nonce `<<<SULA-BIO-DATA ...>>>` Spotlighting envelopes; MCP writes are channel-capped at `told:agent`.
 
 ### Unified `SSHSIG`, Controllers, Workspace Trust, Bundles & Upgrade
 
@@ -136,7 +138,7 @@ sula-bio --entity @here doctor
 
 ## Conformance & Verification
 
-Sula Bio Standard 1.0 ships with **334 golden test vectors** across 11 categories (`spec/vectors/`) and an independent, zero-dependency Python `Reader-L1` verifier (`verifiers/python/sbverify.py`, <= 300 lines):
+Sula Bio Standard 1.0 ships with **349 golden test vectors** across 11 categories (`spec/vectors/`) and an independent, zero-dependency Python `Reader-L1` verifier (`verifiers/python/sbverify.py`, <= 300 lines):
 
 ```sh
 # Run dual-verifier golden vector suite (Python sbverify.py + Go)
