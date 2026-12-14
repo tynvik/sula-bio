@@ -53,7 +53,7 @@
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.1.2 -X main.releaseSeq=7" \
+  -ldflags="-s -w -X main.version=1.1.3 -X main.releaseSeq=8" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 

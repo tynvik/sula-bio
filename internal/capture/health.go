@@ -34,6 +34,8 @@ type AdapterHealthState struct {
 type HealthStateFile struct {
 	Format                string                        `json:"format"`
 	LastHarvestAt         string                        `json:"last_harvest_at,omitempty"`
+	LastHarvestError      string                        `json:"last_harvest_error,omitempty"`
+	LastHarvestErrorAt    string                        `json:"last_harvest_error_at,omitempty"`
 	Adapters              map[string]AdapterHealthState `json:"adapters,omitempty"`
 	EntityLastProjectedAt map[string]string             `json:"entity_last_projected_at,omitempty"`
 }
@@ -51,6 +53,8 @@ type CaptureHealthReport struct {
 	ExpiringSources          []string `json:"expiring_sources,omitempty"`
 	DegradedAdapters         []string `json:"degraded_adapters,omitempty"`
 	SilentWitnessClients     []string `json:"silent_witness_clients,omitempty"`
+	LastHarvestError         string   `json:"last_harvest_error,omitempty"`
+	LastHarvestErrorAt       string   `json:"last_harvest_error_at,omitempty"`
 }
 
 // LoadHealthState reads $SULA_BIO_DATA/spool/health.json strictly read-only.
@@ -323,6 +327,15 @@ func EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome string,
 				rep.Reasons = append(rep.Reasons, fmt.Sprintf("active MCP client %q had %d session(s) (>2h ago) with 0 captured turns in sessions/", gk.client, len(sids)))
 			}
 		}
+	}
+
+	// Trigger 5 (v1.1.3): Non-silent harvest/projection error surfacing — ensure background
+	// harvest failures or poison-pill projection errors immediately surface in W_CAPTURE_HEALTH.
+	if errMsg := strings.TrimSpace(hs.LastHarvestError); errMsg != "" {
+		rep.LastHarvestError = errMsg
+		rep.LastHarvestErrorAt = hs.LastHarvestErrorAt
+		concise, _ := truncateUTF8Bytes(strings.ReplaceAll(strings.ReplaceAll(errMsg, "\r", " "), "\n", " "), 180)
+		rep.Reasons = append(rep.Reasons, fmt.Sprintf("last harvest error: %s", concise))
 	}
 
 	if len(rep.Reasons) > 0 {

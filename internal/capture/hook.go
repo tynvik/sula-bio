@@ -342,13 +342,27 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		rep.Attribution = aRep
 	} else {
 		aRep, aChanged, aErr := attributeSpoolWithScope(attrCtx, svc, sp, cat, now, false, opts.DueOnly, idx, opts.ScopeEntityID)
-		if aErr != nil {
-			return rep, aErr
-		}
 		if aChanged {
 			idxDirty = true
 		}
+		if aErr != nil {
+			hs.LastHarvestError = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(aErr.Error(), "\r", " "), "\n", " "))
+			hs.LastHarvestErrorAt = now.Format(time.RFC3339)
+			_ = SaveHealthState(sp, hs)
+			return rep, aErr
+		}
 		rep.Attribution = aRep
+		hsDirty := false
+		if aRep.ProjectionErrors > 0 {
+			errSummary := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(aRep.LastProjectionError, "\r", " "), "\n", " "))
+			hs.LastHarvestError = fmt.Sprintf("%d projection error(s): %s", aRep.ProjectionErrors, errSummary)
+			hs.LastHarvestErrorAt = now.Format(time.RFC3339)
+			hsDirty = true
+		} else if hs.LastHarvestError != "" || hs.LastHarvestErrorAt != "" {
+			hs.LastHarvestError = ""
+			hs.LastHarvestErrorAt = ""
+			hsDirty = true
+		}
 		if len(aRep.EntityIDs) > 0 {
 			if hs.EntityLastProjectedAt == nil {
 				hs.EntityLastProjectedAt = map[string]string{}
@@ -357,6 +371,9 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 			for _, eid := range aRep.EntityIDs {
 				hs.EntityLastProjectedAt[eid] = nowStr
 			}
+			hsDirty = true
+		}
+		if hsDirty {
 			_ = SaveHealthState(sp, hs)
 		}
 	}

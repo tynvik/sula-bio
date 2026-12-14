@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tynvik/sula-bio/internal/bio"
 	"github.com/tynvik/sula-bio/internal/route"
@@ -663,13 +666,15 @@ func resolveWorkspacePath(raw string) string {
 
 // AttributionReport summarizes spool projection results.
 type AttributionReport struct {
-	RecordsEvaluated int      `json:"records_evaluated"`
-	ProjectedTurns   int      `json:"projected_turns"`
-	ReplayedTurns    int      `json:"replayed_turns"`
-	Unattributed     int      `json:"unattributed"`
-	TenantConflicts  int      `json:"tenant_conflicts"`
-	Sessions         []string `json:"sessions,omitempty"`
-	EntityIDs        []string `json:"entity_ids,omitempty"`
+	RecordsEvaluated    int      `json:"records_evaluated"`
+	ProjectedTurns      int      `json:"projected_turns"`
+	ReplayedTurns       int      `json:"replayed_turns"`
+	Unattributed        int      `json:"unattributed"`
+	TenantConflicts     int      `json:"tenant_conflicts"`
+	ProjectionErrors    int      `json:"projection_errors,omitempty"`
+	LastProjectionError string   `json:"last_projection_error,omitempty"`
+	Sessions            []string `json:"sessions,omitempty"`
+	EntityIDs           []string `json:"entity_ids,omitempty"`
 }
 
 // AttributeSpool scores all pending or invalidated unattributed records in host
@@ -759,9 +764,15 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 	}
 
 	idxChanged := false
+	defer func() {
+		if !dryRun && idxChanged {
+			_ = saveSpoolIndex(sp, idx)
+		}
+	}()
 	sessionSet := make(map[string]bool)
 	entitySet := make(map[string]bool)
 	touchedEntities := make(map[string]CandidateEntity)
+	projectedSinceCheckpoint := 0
 	defer func() {
 		if dryRun || len(touchedEntities) == 0 {
 			return
@@ -796,6 +807,9 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 	projCtx := bio.WithDeferredIndexRefresh(ctx)
 
 	for _, rec := range recs {
+		if ctx != nil && ctx.Err() != nil {
+			return rep, idxChanged, ctx.Err()
+		}
 		// Skip already-projected records unless caller explicitly runs Reattribute.
 		if rec.Status == SpoolStatusProjected {
 			continue
@@ -907,10 +921,39 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 
 			receipt, pErr := projectTurnToEntity(projCtx, svc, m.Entity, rec.Turn, rec.SpoolRef, sid, evCopy, cat.opts)
 			if pErr != nil {
-				// Erased turns return E_ERASED; treat as non-resurrectable and continue.
+				if (ctx != nil && ctx.Err() != nil) || errors.Is(pErr, context.Canceled) || errors.Is(pErr, context.DeadlineExceeded) {
+					return rep, idxChanged, pErr
+				}
 				var be *bio.Error
-				if errors.As(pErr, &be) && be.Code == bio.ErrErased {
-					continue
+				if errors.As(pErr, &be) {
+					// Erased turns return E_ERASED; treat as non-resurrectable and continue.
+					if be.Code == bio.ErrErased {
+						continue
+					}
+					// Historical pruned-spool replay tolerance (v1.1.3): older (>7d) turns already
+					// committed under the same deterministic IdempotencyKey from truncated or
+					// pre-v1.1.2 transcripts are recorded as replayed rather than aborting harvest.
+					if be.Code == bio.ErrIdempotencyConflict {
+						rep.ReplayedTurns++
+						tid := "replayed"
+						if be.Detail != nil {
+							if s, ok := be.Detail["turn_id"].(string); ok && strings.TrimSpace(s) != "" {
+								tid = s
+							}
+						}
+						rec.ProjectedEntities[m.Entity.EntityID] = tid
+						sessionSet[sid] = true
+						entitySet[m.Entity.EntityID] = true
+						projectedAny = true
+						continue
+					}
+					// Poison-pill fault isolation (v1.1.3): never let a single bad turn validation
+					// error abort projection of remaining healthy turns.
+					if isPoisonPillProjectionErr(be.Code) {
+						rep.ProjectionErrors++
+						rep.LastProjectionError = fmt.Sprintf("spool_ref=%s entity=%s: %s", rec.SpoolRef, m.Entity.EntityID, be.Error())
+						continue
+					}
 				}
 				return rep, idxChanged, pErr
 			}
@@ -940,6 +983,11 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 			}
 			idx.putRecord(rec)
 			idxChanged = true
+			projectedSinceCheckpoint++
+			if projectedSinceCheckpoint >= 2000 {
+				_ = saveSpoolIndex(sp, idx)
+				projectedSinceCheckpoint = 0
+			}
 		}
 	}
 
@@ -962,6 +1010,234 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 	return rep, idxChanged, nil
 }
 
+const (
+	maxDynamicJCSDepth        = 24
+	maxHarvestContentBytes    = 512 << 10 // 512 KiB
+	maxHarvestToolCallsBytes  = 256 << 10 // 256 KiB
+	maxHarvestTotalWireBytes  = 850 << 10 // safely below bio.MaxSessionLineBytes (1 MiB)
+	harvestTruncSuffix        = "\n...[truncated]"
+)
+
+func isPoisonPillProjectionErr(code string) bool {
+	return strings.HasPrefix(code, "E_CANON_") ||
+		code == bio.ErrInvalidRequest ||
+		code == bio.ErrBudget ||
+		code == bio.ErrProvenance
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if maxBytes <= 0 {
+		return "", len(s) > 0
+	}
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	if maxBytes <= len(harvestTruncSuffix) {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut], true
+	}
+	cut := maxBytes - len(harvestTruncSuffix)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + harvestTruncSuffix, true
+}
+
+// normalizeDynamicForJCS recursively converts untrusted dynamic JSON values
+// (ToolCalls, ContentParts, AttribEvidence) into strictly Restricted-JCS-safe
+// Go types (whole safe floats/json.Number -> int64, fractional/out-of-range
+// floats -> canonical string, invalid UTF-8 bytes -> U+FFFD, depth >= 24 ->
+// compact valid-UTF8 JSON string) while leaving L1 bio.MarshalJCS 100% strict.
+func normalizeDynamicForJCS(v any, depth int) any {
+	if v == nil {
+		return nil
+	}
+	if depth >= maxDynamicJCSDepth {
+		if raw, err := json.Marshal(v); err == nil {
+			return strings.ToValidUTF8(string(raw), "\uFFFD")
+		}
+		return strings.ToValidUTF8(fmt.Sprint(v), "\uFFFD")
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return strings.ToValidUTF8(x, "\uFFFD")
+	case int:
+		n := int64(x)
+		if n >= bio.MinSafeInt && n <= bio.MaxSafeInt {
+			return n
+		}
+		return strconv.FormatInt(n, 10)
+	case int8:
+		return int64(x)
+	case int16:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case int64:
+		if x >= bio.MinSafeInt && x <= bio.MaxSafeInt {
+			return x
+		}
+		return strconv.FormatInt(x, 10)
+	case uint:
+		u := uint64(x)
+		if u <= uint64(bio.MaxSafeInt) {
+			return int64(u)
+		}
+		return strconv.FormatUint(u, 10)
+	case uint8:
+		return int64(x)
+	case uint16:
+		return int64(x)
+	case uint32:
+		return int64(x)
+	case uint64:
+		if x <= uint64(bio.MaxSafeInt) {
+			return int64(x)
+		}
+		return strconv.FormatUint(x, 10)
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && math.Trunc(x) == x && x >= -9007199254740991 && x <= 9007199254740991 {
+			return int64(x)
+		}
+		return strconv.FormatFloat(x, 'g', -1, 64)
+	case float32:
+		f := float64(x)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= -9007199254740991 && f <= 9007199254740991 {
+			return int64(f)
+		}
+		return strconv.FormatFloat(f, 'g', -1, 32)
+	case json.Number:
+		s := strings.TrimSpace(x.String())
+		if s != "" && s != "-0" && !strings.ContainsAny(s, ".eE") {
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= bio.MinSafeInt && n <= bio.MaxSafeInt {
+				return n
+			}
+		}
+		return strings.ToValidUTF8(s, "\uFFFD")
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			ck := strings.ToValidUTF8(k, "\uFFFD")
+			out[ck] = normalizeDynamicForJCS(val, depth+1)
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, 0, len(x))
+		for _, elem := range x {
+			out = append(out, normalizeDynamicForJCS(elem, depth+1))
+		}
+		return out
+	case []any:
+		out := make([]any, 0, len(x))
+		for _, elem := range x {
+			out = append(out, normalizeDynamicForJCS(elem, depth+1))
+		}
+		return out
+	case []string:
+		out := make([]any, 0, len(x))
+		for _, elem := range x {
+			out = append(out, strings.ToValidUTF8(elem, "\uFFFD"))
+		}
+		return out
+	default:
+		return strings.ToValidUTF8(fmt.Sprint(v), "\uFFFD")
+	}
+}
+
+func capDynamicStrings(v any, maxStrBytes int) (any, bool) {
+	switch x := v.(type) {
+	case string:
+		return truncateUTF8Bytes(x, maxStrBytes)
+	case map[string]any:
+		truncated := false
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			nv, tr := capDynamicStrings(val, maxStrBytes)
+			if tr {
+				truncated = true
+			}
+			out[k] = nv
+		}
+		return out, truncated
+	case []any:
+		truncated := false
+		out := make([]any, 0, len(x))
+		for _, elem := range x {
+			nv, tr := capDynamicStrings(elem, maxStrBytes)
+			if tr {
+				truncated = true
+			}
+			out = append(out, nv)
+		}
+		return out, truncated
+	default:
+		return v, false
+	}
+}
+
+func capToolCallsForBudget(toolCalls []any, maxBytes int) ([]any, bool) {
+	if len(toolCalls) == 0 {
+		return nil, false
+	}
+	truncated := false
+	cur := toolCalls
+	if raw, err := json.Marshal(cur); err == nil && len(raw) <= maxBytes {
+		return cur, false
+	}
+	for _, strCap := range []int{32 << 10, 8 << 10, 2 << 10, 512, 128} {
+		v, tr := capDynamicStrings(cur, strCap)
+		if tr {
+			truncated = true
+		}
+		if sl, ok := v.([]any); ok {
+			cur = sl
+		}
+		if raw, err := json.Marshal(cur); err == nil && len(raw) <= maxBytes {
+			return cur, truncated
+		}
+	}
+	// Still over budget (e.g., hundreds of tool calls): collapse to compact name summaries.
+	truncated = true
+	summary := make([]any, 0, min(len(cur), 64))
+	for i, elem := range cur {
+		if i >= 64 {
+			summary = append(summary, map[string]any{"name": "...truncated", "omitted": int64(len(cur) - 64)})
+			break
+		}
+		name := "tool_call"
+		if m, ok := elem.(map[string]any); ok {
+			for _, key := range []string{"name", "tool", "function", "type"} {
+				if s, ok := m[key].(string); ok && strings.TrimSpace(s) != "" {
+					name, _ = truncateUTF8Bytes(strings.TrimSpace(s), 128)
+					break
+				}
+			}
+		}
+		summary = append(summary, map[string]any{"name": name, "truncated": true})
+	}
+	if raw, err := json.Marshal(summary); err == nil && len(raw) <= maxBytes {
+		return summary, true
+	}
+	return []any{map[string]any{"name": "tool_calls", "count": int64(len(cur)), "truncated": true}}, true
+}
+
+func cleanUTF8Slice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	return out
+}
+
 func projectTurnToEntity(ctx context.Context, svc *bio.Service, ent CandidateEntity, t TurnV1, spoolRef, sid string, attribEvidence map[string]any, opts DiscoverOptions) (bio.SessionAppendReceipt, error) {
 	h, err := store.OpenHomeWithOptions(ent.LedgerPath, store.OpenHomeOptions{
 		ForWrite:      true,
@@ -974,26 +1250,83 @@ func projectTurnToEntity(ctx context.Context, svc *bio.Service, ent CandidateEnt
 	}
 	defer h.Close()
 
-	content := t.PlainText()
-	if strings.TrimSpace(content) == "" && len(t.ToolCalls) > 0 {
-		rawTC, _ := json.Marshal(t.ToolCalls)
-		content = "[tool_calls] " + string(rawTC)
-	}
+	truncated := false
+	completeness := strings.ToValidUTF8(t.Completeness, "\uFFFD")
 
 	var toolCallsAny []any
-	for _, tc := range t.ToolCalls {
-		toolCallsAny = append(toolCallsAny, tc)
+	if len(t.ToolCalls) > 0 {
+		if norm, ok := normalizeDynamicForJCS(t.ToolCalls, 0).([]any); ok {
+			toolCallsAny = norm
+		}
 	}
+	toolCallsAny, tcTrunc := capToolCallsForBudget(toolCallsAny, maxHarvestToolCallsBytes)
+	if tcTrunc {
+		truncated = true
+	}
+
+	content := strings.ToValidUTF8(t.PlainText(), "\uFFFD")
+	if strings.TrimSpace(content) == "" && len(toolCallsAny) > 0 {
+		rawTC, _ := json.Marshal(toolCallsAny)
+		content = "[tool_calls] " + string(rawTC)
+	}
+	var cTrunc bool
+	content, cTrunc = truncateUTF8Bytes(content, maxHarvestContentBytes)
+	if cTrunc {
+		truncated = true
+	}
+
 	var contentPartsAny []any
 	for _, cp := range t.ContentParts {
 		pm := map[string]any{
-			"type": cp.Type,
-			"text": cp.Text,
+			"type": strings.ToValidUTF8(cp.Type, "\uFFFD"),
+			"text": strings.ToValidUTF8(cp.Text, "\uFFFD"),
 		}
 		for k, v := range cp.Extra {
-			pm[k] = v
+			pm[strings.ToValidUTF8(k, "\uFFFD")] = normalizeDynamicForJCS(v, 1)
 		}
 		contentPartsAny = append(contentPartsAny, pm)
+	}
+	if len(contentPartsAny) > 0 {
+		if v, tr := capDynamicStrings(contentPartsAny, maxHarvestContentBytes); tr {
+			truncated = true
+			if sl, ok := v.([]any); ok {
+				contentPartsAny = sl
+			}
+		}
+		if rawCP, err := json.Marshal(contentPartsAny); err != nil || len(rawCP) > maxHarvestContentBytes {
+			truncated = true
+			contentPartsAny = []any{map[string]any{"type": "text", "text": content}}
+		}
+	}
+
+	var normAttrib map[string]any
+	if attribEvidence != nil {
+		if m, ok := normalizeDynamicForJCS(attribEvidence, 0).(map[string]any); ok {
+			normAttrib = m
+		}
+	}
+
+	// Final wire-budget safety check: keep marshaled content_parts + tool_calls + attrib_evidence
+	// well under bio.MaxSessionLineBytes (1 MiB) even after JSON escaping & envelope overhead.
+	wireSize := func() int {
+		b1, _ := json.Marshal(contentPartsAny)
+		b2, _ := json.Marshal(toolCallsAny)
+		b3, _ := json.Marshal(normAttrib)
+		return len(b1) + len(b2) + len(b3) + len(content)
+	}
+	if wireSize() > maxHarvestTotalWireBytes {
+		truncated = true
+		toolCallsAny, _ = capToolCallsForBudget(toolCallsAny, 32<<10)
+		if wireSize() > maxHarvestTotalWireBytes {
+			content, _ = truncateUTF8Bytes(content, 256<<10)
+			contentPartsAny = []any{map[string]any{"type": "text", "text": content}}
+		}
+		if wireSize() > maxHarvestTotalWireBytes {
+			toolCallsAny = nil
+		}
+	}
+	if truncated {
+		completeness = "partial"
 	}
 
 	idemKey := t.IdempotencyKey
@@ -1010,31 +1343,34 @@ func projectTurnToEntity(ctx context.Context, svc *bio.Service, ent CandidateEnt
 		idemKey = "attrib1:" + hex.EncodeToString(sum[:16])
 	}
 
+	title, _ := truncateUTF8Bytes(t.Title, 4096)
+	summary, _ := truncateUTF8Bytes(t.Summary, 4096)
+
 	in := bio.SessionAppendInput{
 		SessionID:      sid,
-		Role:           t.Role,
+		Role:           strings.ToValidUTF8(t.Role, "\uFFFD"),
 		Content:        content,
 		ContentParts:   contentPartsAny,
 		IdempotencyKey: idemKey,
-		Timestamp:      t.TS,
-		Client:         t.Client,
+		Timestamp:      strings.ToValidUTF8(t.TS, "\uFFFD"),
+		Client:         strings.ToValidUTF8(t.Client, "\uFFFD"),
 		TurnIndex:      t.TurnIndex,
-		Completeness:   t.Completeness,
+		Completeness:   completeness,
 		Provenance:     "told:agent",
 		SpoolRef:       spoolRef,
-		AttribEvidence: attribEvidence,
+		AttribEvidence: normAttrib,
 		ToolCalls:      toolCallsAny,
-		Actor:          t.Actor,
-		Agent:          t.Client,
-		Title:          t.Title,
-		Topic:          t.Topic,
-		Tags:           t.Tags,
-		Summary:        t.Summary,
-		EvidenceRefs:   t.EvidenceRefs,
-		ActorRole:      t.ActorRole,
-		Model:          t.Model,
-		Harness:        firstNonEmptyStr(t.Harness, t.Client),
-		Scope:          t.Scope,
+		Actor:          strings.ToValidUTF8(t.Actor, "\uFFFD"),
+		Agent:          strings.ToValidUTF8(t.Client, "\uFFFD"),
+		Title:          title,
+		Topic:          strings.ToValidUTF8(t.Topic, "\uFFFD"),
+		Tags:           cleanUTF8Slice(t.Tags),
+		Summary:        summary,
+		EvidenceRefs:   cleanUTF8Slice(t.EvidenceRefs),
+		ActorRole:      strings.ToValidUTF8(t.ActorRole, "\uFFFD"),
+		Model:          strings.ToValidUTF8(t.Model, "\uFFFD"),
+		Harness:        strings.ToValidUTF8(firstNonEmptyStr(t.Harness, t.Client), "\uFFFD"),
+		Scope:          strings.ToValidUTF8(t.Scope, "\uFFFD"),
 		Channel:        "harvest",
 	}
 	return svc.SessionAppend(ctx, h, ent.EntityID, in)
