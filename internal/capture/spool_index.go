@@ -45,7 +45,7 @@ type spoolIndex struct {
 	LastUnattribDirProbeFP string                     `json:"last_unattrib_dir_probe_fp,omitempty"`
 	Entries                map[string]spoolIndexEntry `json:"entries"`
 
-	dedup map[string]bool // lazily populated in-memory TurnDedupKey lookup
+	dedup map[string]string // lazily populated in-memory TurnDedupKey -> SpoolRef lookup
 }
 
 func spoolIndexPath(sp SpoolPaths) string {
@@ -81,20 +81,31 @@ func (idx *spoolIndex) ensureDedup() {
 	if idx.dedup != nil {
 		return
 	}
-	idx.dedup = make(map[string]bool, len(idx.Entries))
-	for _, e := range idx.Entries {
+	idx.dedup = make(map[string]string, len(idx.Entries))
+	for ref, e := range idx.Entries {
 		if e.DedupKey != "" {
-			idx.dedup[e.DedupKey] = true
+			if prevRef, exists := idx.dedup[e.DedupKey]; exists {
+				if prev, ok := idx.Entries[prevRef]; ok && prev.Status == SpoolStatusProjected {
+					continue
+				}
+			}
+			idx.dedup[e.DedupKey] = ref
 		}
 	}
 }
 
-func (idx *spoolIndex) hasDedup(key string) bool {
-	if idx == nil {
-		return false
+func (idx *spoolIndex) dedupRef(key string) (string, bool) {
+	if idx == nil || key == "" {
+		return "", false
 	}
 	idx.ensureDedup()
-	return idx.dedup[key]
+	ref, ok := idx.dedup[key]
+	return ref, ok && ref != ""
+}
+
+func (idx *spoolIndex) hasDedup(key string) bool {
+	_, ok := idx.dedupRef(key)
+	return ok
 }
 
 func (idx *spoolIndex) putRecord(rec SpoolRecord) {
@@ -107,13 +118,18 @@ func (idx *spoolIndex) putRecord(rec SpoolRecord) {
 	ie := indexEntryFromRecord(rec)
 	idx.Entries[rec.SpoolRef] = ie
 	if idx.dedup != nil && ie.DedupKey != "" {
-		idx.dedup[ie.DedupKey] = true
+		idx.dedup[ie.DedupKey] = rec.SpoolRef
 	}
 }
 
 func (idx *spoolIndex) deleteRef(ref string) {
 	if idx == nil || idx.Entries == nil {
 		return
+	}
+	if prev, ok := idx.Entries[ref]; ok && idx.dedup != nil && prev.DedupKey != "" {
+		if cur, exists := idx.dedup[prev.DedupKey]; exists && cur == ref {
+			delete(idx.dedup, prev.DedupKey)
+		}
 	}
 	delete(idx.Entries, ref)
 }

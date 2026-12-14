@@ -307,30 +307,42 @@ func lastTurnTimestampFromFile(f *os.File, size int64) time.Time {
 			continue
 		}
 		var doc struct {
+			Env *struct {
+				RecordedAt string `json:"recorded_at"`
+			} `json:"env"`
 			RecordedAt string `json:"recorded_at"`
 			TS         string `json:"ts"`
 			ContentObj *struct {
-				TS string `json:"ts"`
+				Timestamp string `json:"timestamp"`
+				TS        string `json:"ts"`
 			} `json:"content_obj"`
 		}
 		if json.Unmarshal(ln, &doc) != nil {
 			continue
 		}
-		for _, cand := range []string{doc.RecordedAt, doc.TS} {
-			if cand != "" {
-				if t, pErr := time.Parse(time.RFC3339Nano, cand); pErr == nil {
-					return t.UTC()
-				}
-				if t, pErr := time.Parse(time.RFC3339, cand); pErr == nil {
-					return t.UTC()
-				}
+		candidates := make([]string, 0, 5)
+		if doc.Env != nil && doc.Env.RecordedAt != "" {
+			candidates = append(candidates, doc.Env.RecordedAt)
+		}
+		if doc.RecordedAt != "" {
+			candidates = append(candidates, doc.RecordedAt)
+		}
+		if doc.TS != "" {
+			candidates = append(candidates, doc.TS)
+		}
+		if doc.ContentObj != nil {
+			if doc.ContentObj.Timestamp != "" {
+				candidates = append(candidates, doc.ContentObj.Timestamp)
+			}
+			if doc.ContentObj.TS != "" {
+				candidates = append(candidates, doc.ContentObj.TS)
 			}
 		}
-		if doc.ContentObj != nil && doc.ContentObj.TS != "" {
-			if t, pErr := time.Parse(time.RFC3339Nano, doc.ContentObj.TS); pErr == nil {
+		for _, cand := range candidates {
+			if t, pErr := time.Parse(time.RFC3339Nano, cand); pErr == nil {
 				return t.UTC()
 			}
-			if t, pErr := time.Parse(time.RFC3339, doc.ContentObj.TS); pErr == nil {
+			if t, pErr := time.Parse(time.RFC3339, cand); pErr == nil {
 				return t.UTC()
 			}
 		}

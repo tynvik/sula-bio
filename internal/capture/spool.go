@@ -189,6 +189,28 @@ func buildSpoolPathProof(rawTurn TurnV1) *SpoolPathProof {
 	return &proof
 }
 
+func mergeSpoolPathProof(old, incoming *SpoolPathProof) *SpoolPathProof {
+	if old == nil {
+		return incoming
+	}
+	if incoming == nil {
+		return old
+	}
+	merged := SpoolPathProof{
+		CWDHashes:                   dedupeStrings(append(append([]string(nil), old.CWDHashes...), incoming.CWDHashes...)),
+		CWDGitCommonHash:            old.CWDGitCommonHash,
+		WorkspaceHashes:             dedupeStrings(append(append([]string(nil), old.WorkspaceHashes...), incoming.WorkspaceHashes...)),
+		WorkspaceGitCommonHashes:    dedupeStrings(append(append([]string(nil), old.WorkspaceGitCommonHashes...), incoming.WorkspaceGitCommonHashes...)),
+		PathsTouchedHashes:          dedupeStrings(append(append([]string(nil), old.PathsTouchedHashes...), incoming.PathsTouchedHashes...)),
+		PathsTouchedGitCommonHashes: dedupeStrings(append(append([]string(nil), old.PathsTouchedGitCommonHashes...), incoming.PathsTouchedGitCommonHashes...)),
+		LinkedEntityIDs:             dedupeStrings(append(append([]string(nil), old.LinkedEntityIDs...), incoming.LinkedEntityIDs...)),
+	}
+	if incoming.CWDGitCommonHash != "" {
+		merged.CWDGitCommonHash = incoming.CWDGitCommonHash
+	}
+	return &merged
+}
+
 // SpoolPaths resolves standard host-level spool subdirectories under hostDataDir.
 // Never inside a tracked workspace (SPEC-1.0 §7.3).
 type SpoolPaths struct {
@@ -368,16 +390,98 @@ func enqueueTurnsWithIndex(sp SpoolPaths, turns []TurnV1, tier, adapterName, sou
 			cleanTurn.ConversationID = "conv-default"
 		}
 		dkey := TurnDedupKey(cleanTurn)
-		if idx.hasDedup(dkey) {
-			skipped++
+		if ref, exists := idx.dedupRef(dkey); exists {
+			ie, ok := idx.Entries[ref]
+			if !ok || ie.Status == SpoolStatusProjected {
+				skipped++
+				continue
+			}
+			hasEvidence := len(cleanTurn.WorkspaceURIs) > 0 || pathProof != nil || strings.TrimSpace(cleanTurn.CWD) != "" || len(cleanTurn.PathsTouched) > 0
+			if !hasEvidence {
+				skipped++
+				continue
+			}
+			oldRaw, rErr := store.ReadRegular(filepath.Join(sp.Records, ref+".json"))
+			if rErr != nil {
+				skipped++
+				continue
+			}
+			var oldRec SpoolRecord
+			if json.Unmarshal(oldRaw, &oldRec) != nil || oldRec.SpoolRef == "" {
+				skipped++
+				continue
+			}
+			if len(oldRec.ProjectedEntities) > 0 || oldRec.Status == SpoolStatusProjected {
+				skipped++
+				continue
+			}
+			enriched := (oldRec.PathProof == nil && pathProof != nil) ||
+				(len(cleanTurn.WorkspaceURIs) > len(oldRec.Turn.WorkspaceURIs)) ||
+				(strings.TrimSpace(oldRec.Turn.CWD) == "" && strings.TrimSpace(cleanTurn.CWD) != "") ||
+				(len(cleanTurn.PathsTouched) > len(oldRec.Turn.PathsTouched)) ||
+				(len(cleanTurn.PlainText()) > len(oldRec.Turn.PlainText()))
+			if !enriched && oldRec.PathProof != nil && pathProof != nil {
+				enriched = len(pathProof.WorkspaceHashes) > len(oldRec.PathProof.WorkspaceHashes) ||
+					len(pathProof.WorkspaceGitCommonHashes) > len(oldRec.PathProof.WorkspaceGitCommonHashes) ||
+					len(pathProof.LinkedEntityIDs) > len(oldRec.PathProof.LinkedEntityIDs) ||
+					(oldRec.PathProof.CWDGitCommonHash == "" && pathProof.CWDGitCommonHash != "")
+			}
+			if !enriched {
+				skipped++
+				continue
+			}
+			if len(cleanTurn.WorkspaceURIs) > 0 {
+				oldRec.Turn.WorkspaceURIs = dedupeStrings(append(oldRec.Turn.WorkspaceURIs, cleanTurn.WorkspaceURIs...))
+			}
+			if strings.TrimSpace(cleanTurn.CWD) != "" {
+				oldRec.Turn.CWD = cleanTurn.CWD
+			}
+			if strings.TrimSpace(cleanTurn.Title) != "" {
+				oldRec.Turn.Title = cleanTurn.Title
+			}
+			if len(cleanTurn.PathsTouched) > 0 {
+				oldRec.Turn.PathsTouched = dedupeStrings(append(oldRec.Turn.PathsTouched, cleanTurn.PathsTouched...))
+			}
+			if len(cleanTurn.ToolCalls) > len(oldRec.Turn.ToolCalls) {
+				oldRec.Turn.ToolCalls = cleanTurn.ToolCalls
+			}
+			if len(cleanTurn.PlainText()) > len(oldRec.Turn.PlainText()) {
+				oldRec.Turn.ContentParts = cleanTurn.ContentParts
+				if cleanTurn.Completeness != "" {
+					oldRec.Turn.Completeness = cleanTurn.Completeness
+				}
+			}
+			if strings.TrimSpace(oldRec.Turn.Model) == "" && strings.TrimSpace(cleanTurn.Model) != "" {
+				oldRec.Turn.Model = cleanTurn.Model
+			}
+			if pathProof != nil {
+				oldRec.PathProof = mergeSpoolPathProof(oldRec.PathProof, pathProof)
+			}
+			oldRec.Status = SpoolStatusPending
+			oldRec.LastAttribRule = ""
+			oldRec.LastAttribFingerprint = ""
+			oldRec.RedactionCount = rCount
+			if adapterName != "" {
+				oldRec.Adapter = adapterName
+			}
+			if sourceFile != "" {
+				oldRec.SourceFile = cursorFileKey(sourceFile)
+			}
+			if !dryRun {
+				if err := saveSpoolRecordRaw(sp, oldRec); err != nil {
+					return added, skipped, redactions, err
+				}
+				idx.putRecord(oldRec)
+			}
+			added = append(added, oldRec)
 			continue
 		}
-		idx.dedup[dkey] = true
 
 		spoolRef, rngErr := csprngHex(16)
 		if rngErr != nil {
 			return added, skipped, redactions, rngErr
 		}
+		idx.dedup[dkey] = spoolRef
 		cleanSourceFile := ""
 		if sourceFile != "" {
 			cleanSourceFile = cursorFileKey(sourceFile)
