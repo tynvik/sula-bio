@@ -53,7 +53,7 @@ It ships as a single static binary (`CGO_ENABLED=0`, zero external Go dependenci
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.1.3 -X main.releaseSeq=8" \
+  -ldflags="-s -w -X main.version=1.1.4 -X main.releaseSeq=9" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -140,7 +140,7 @@ Without introducing embeddings, external databases, background daemons, or LLM A
 - **Tier B**: Pipe generic client hooks into `sula-bio ingest --hook auto|<adapter>` (vendor-agnostic structural auto-extraction or named adapter).
 - **Tier C**: Declarative `sula-bio/adapter@1` JSON descriptors (`adapters/*.json` built-in, plus `trust.json`-approved external descriptors and structural auto-discovery via `sula-bio harvest --discover` / `--adopt`) driven by non-daemon OS timers (`sula-bio setup --timer`).
 - **Tier D**: `sula-bio run -- <cmd>` (zero-MITM env injection), `bio_checkpoint`, and `session append`.
-- Per-turn multi-projection (`attrib@1`) evaluates all `workspace_uris`, isolates distinct non-empty `tenant` boundaries automatically, supports `sula-bio reattribute`, and detects both adapter lag and silent capture outages via the `capture_health` dead-man's switch + **MCP Live Witness Reconciliation** (`W_CAPTURE_HEALTH`).
+- Per-turn multi-projection (`attrib@1`) evaluates all `workspace_uris`, isolates distinct non-empty `tenant` boundaries automatically, supports `sula-bio reattribute`, unified `.sula-bio-link` / `$SULA_BIO_CONFIG/links.json` directory routing (`sula-bio link|unlink`), two-clock spool governance (`sula-bio spool status|triage|assign|dismiss`), and detects both adapter lag and silent capture outages via the `capture_health` dead-man's switch + **Real-Time MCP/Hook Live Witness Reconciliation** (`W_CAPTURE_HEALTH`).
 
 ### MCP Server (`mcp-profile@1`) & Subject Sovereignty
 

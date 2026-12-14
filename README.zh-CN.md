@@ -53,7 +53,7 @@
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.1.3 -X main.releaseSeq=8" \
+  -ldflags="-s -w -X main.version=1.1.4 -X main.releaseSeq=9" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -139,7 +139,7 @@ sula-bio --entity @here doctor
 - **Tier B**：通用客户端钩子通过 `sula-bio ingest --hook auto|<adapter>` 接入（支持厂商无关通用结构提取或具名适配器）。
 - **Tier C**：声明式 `sula-bio/adapter@1` JSON 描述符（内置 `adapters/*.json`、经 `trust.json` 哈希批准的外部描述符，以及 `sula-bio harvest --discover` / `--adopt` 结构化自发现与一键纳管），由非守护 OS 定时器（`sula-bio setup --timer`）定期执行。
 - **Tier D**：`sula-bio run -- <cmd>`（零 MITM 环境变量注入）、`bio_checkpoint` 与 `session append`。
-- 按 turn 综合全部 `workspace_uris` 评分投影（`attrib@1`），不同非空 `tenant` 间硬隔离防串库，支持 `sula-bio reattribute`，并通过 `capture_health` 死人开关与 **MCP 活跃见证闭环对账（MCP Live Witness Reconciliation）**（`W_CAPTURE_HEALTH`）主动预警静默漏收与捕获停摆。
+- 按 turn 综合全部 `workspace_uris` 评分投影（`attrib@1`），不同非空 `tenant` 间硬隔离防串库，支持 `sula-bio reattribute`、统一 `.sula-bio-link` / `$SULA_BIO_CONFIG/links.json` 路由（`sula-bio link|unlink`）与双时钟暂存池治理（`sula-bio spool status|triage|assign|dismiss`），并通过 `capture_health` 死人开关与 **实时事件驱动 MCP/Hook 活跃见证对账（Real-Time Live Witness Reconciliation）**（`W_CAPTURE_HEALTH`）主动预警静默漏收与捕获停摆。
 
 ### MCP 协议配置（`mcp-profile@1`）与主体主权
 
