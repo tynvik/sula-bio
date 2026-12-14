@@ -3245,6 +3245,9 @@ func TestPhase10S0BCounterexamplesAndS15ControlledBudgetContinue(t *testing.T) {
 				t.Fatalf("S1-5 lexical baseline turn:2 must not be directly seeded by Cue 1 alone: %+v", baseT2)
 			}
 
+			verifiedSessMemMu.Lock()
+			clear(verifiedSessMem)
+			verifiedSessMemMu.Unlock()
 			var events []string
 			beforeLex := telJSONLFilesOpened.Load()
 			twoLex, err := svc.Associate(ctx, h, cfg, AssociateOptions{
@@ -3346,6 +3349,9 @@ func TestPhase10S0BCounterexamplesAndS15ControlledBudgetContinue(t *testing.T) {
 				t.Fatalf("S1-5 plan baseline turn:2 must not be directly seeded by Cue 1 alone: %+v", baseT2)
 			}
 
+			verifiedSessMemMu.Lock()
+			clear(verifiedSessMem)
+			verifiedSessMemMu.Unlock()
 			var events []string
 			beforePlan := telJSONLFilesOpened.Load()
 			twoPlan, err := svc.Associate(ctx, h, cfg, AssociateOptions{
