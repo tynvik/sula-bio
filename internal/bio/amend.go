@@ -134,29 +134,34 @@ type AmendHistoryItem struct {
 
 // AmendOverlay holds the folded, authority-resolved result of all `kind: "amend"` records.
 type AmendOverlay struct {
-	KeyByTarget     map[string]string       // target entry ID -> effective subject_key
-	KeyHumanSet     map[string]bool         // target entry ID -> key set by human/owner
-	ShapeByTarget   map[string]ShapeCode    // target entry ID -> effective ShapeCode
-	ShapeSlugs      map[string][]string     // target entry ID -> effective shape slugs
-	AliasGroups     [][]string              // each group declares mutually equivalent keys
-	FoldByTarget    map[string]FoldDecision // target entry ID -> explicit fold overrides
-	VerdictByTarget map[string]string       // target ID -> real | stale-law | false
-	Conflicts       []AmendConflict         // conflicting agent amends ("注释争议")
-	History         []AmendHistoryItem      // full chronological audit trail
+	KeyByTarget          map[string]string       // target entry ID -> effective subject_key
+	KeyHumanSet          map[string]bool         // target entry ID -> key set by human/owner
+	ShapeByTarget        map[string]ShapeCode    // target entry ID -> effective ShapeCode
+	ShapeSlugs           map[string][]string     // target entry ID -> effective shape slugs
+	AliasGroups          [][]string              // each group declares mutually equivalent keys
+	FoldByTarget         map[string]FoldDecision // target entry ID -> explicit fold overrides
+	VerdictByTarget      map[string]string       // target ID -> authoritative human verdict (real | stale-law | false)
+	AgentVerdictByTarget map[string]string       // target ID -> non-authoritative agent verdict advisory (never dismisses tensions)
+	Conflicts            []AmendConflict         // conflicting agent amends ("注释争议")
+	History              []AmendHistoryItem      // full chronological audit trail
 }
 
-func isHumanAmendEntry(e EntryV4) bool {
-	role := strings.ToLower(strings.TrimSpace(e.ActorRole))
-	if e.Lineage != nil && role == "" {
-		role = strings.ToLower(strings.TrimSpace(e.Lineage.Role))
+// humanTrustTier classifies entry provenance under controller governance:
+//   - 2: cryptographically verified human signature ("told:human✓")
+//   - 1: unsigned human direct write ("told:human") on an ungoverned/personal ledger (no active controllers)
+//   - 0: agent, inferred, observed, imported, or unsigned "told:human" when active controllers are configured
+func humanTrustTier(e EntryV4, hasActiveControllers bool) int {
+	if e.Provenance == "told:human✓" {
+		return 2
 	}
-	if role == "owner" || role == "human" || role == "user" {
-		return true
+	if !hasActiveControllers && (e.Provenance == "told:human" || (e.Provenance == "" && e.SourceType == "told:human")) {
+		return 1
 	}
-	if strings.HasPrefix(e.Provenance, "told:human") {
-		return true
-	}
-	return false
+	return 0
+}
+
+func isHumanAmendEntry(e EntryV4, hasActiveControllers bool) bool {
+	return humanTrustTier(e, hasActiveControllers) >= 1
 }
 
 func amendActorIdentity(e EntryV4) string {
@@ -181,15 +186,30 @@ func amendActorIdentity(e EntryV4) string {
 }
 
 // ApplyAmendments deterministically replays all non-erased `kind: "amend"` records
-// in chronological order with strict owner/human > agent precedence and conflict detection.
+// in chronological order assuming no active controllers (personal/ungoverned ledger).
+// Callers holding ConfigV3 should use ApplyAmendmentsForConfig.
 func ApplyAmendments(entries []EntryV4) AmendOverlay {
+	return ApplyAmendmentsWithGovernance(entries, false)
+}
+
+// ApplyAmendmentsForConfig replays `kind: "amend"` records enforcing controller-signature
+// authority whenever the ledger has active controllers configured.
+func ApplyAmendmentsForConfig(cfg ConfigV3, entries []EntryV4) AmendOverlay {
+	return ApplyAmendmentsWithGovernance(entries, len(cfg.ActiveControllers()) > 0)
+}
+
+// ApplyAmendmentsWithGovernance deterministically replays all non-erased `kind: "amend"` records
+// in chronological order with strict channel-stamped provenance authority (human > agent)
+// and agent conflict detection.
+func ApplyAmendmentsWithGovernance(entries []EntryV4, hasActiveControllers bool) AmendOverlay {
 	ov := AmendOverlay{
-		KeyByTarget:     make(map[string]string),
-		KeyHumanSet:     make(map[string]bool),
-		ShapeByTarget:   make(map[string]ShapeCode),
-		ShapeSlugs:      make(map[string][]string),
-		FoldByTarget:    make(map[string]FoldDecision),
-		VerdictByTarget: make(map[string]string),
+		KeyByTarget:          make(map[string]string),
+		KeyHumanSet:          make(map[string]bool),
+		ShapeByTarget:        make(map[string]ShapeCode),
+		ShapeSlugs:           make(map[string][]string),
+		FoldByTarget:         make(map[string]FoldDecision),
+		VerdictByTarget:      make(map[string]string),
+		AgentVerdictByTarget: make(map[string]string),
 	}
 
 	// Start with base entry fields so amendments overlay cleanly.
@@ -267,7 +287,7 @@ func ApplyAmendments(entries []EntryV4) AmendOverlay {
 		if target == "" {
 			target = strings.TrimSpace(a.Annotates)
 		}
-		isHuman := isHumanAmendEntry(a)
+		isHuman := isHumanAmendEntry(a, hasActiveControllers)
 		actor := amendActorIdentity(a)
 		at := a.AmendAt
 		if at == "" {
@@ -328,8 +348,17 @@ func ApplyAmendments(entries []EntryV4) AmendOverlay {
 			}
 		}
 		if a.AmendVerdict != "" && target != "" {
-			if recordClaim(target, "verdict", a.AmendVerdict, isHuman, actor, a.ID, at) {
-				ov.VerdictByTarget[target] = a.AmendVerdict
+			if isHuman {
+				if recordClaim(target, "verdict", a.AmendVerdict, true, actor, a.ID, at) {
+					ov.VerdictByTarget[target] = a.AmendVerdict
+					delete(ov.AgentVerdictByTarget, target)
+				}
+			} else {
+				// Non-human verdicts are recorded strictly as pending advisory notes and
+				// MUST NEVER populate authoritative VerdictByTarget or dismiss tensions.
+				if recordClaim(target, "verdict", a.AmendVerdict, false, actor, a.ID, at) {
+					ov.AgentVerdictByTarget[target] = a.AmendVerdict
+				}
 			}
 		}
 	}

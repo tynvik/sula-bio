@@ -1,18 +1,22 @@
 package capture
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/bio"
 	"github.com/tynvik/sula-bio/internal/redact"
+	"github.com/tynvik/sula-bio/internal/safeexec"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
@@ -46,8 +50,12 @@ type HarvestOptions struct {
 	ExtraTrust       []string
 	ExtraHarvestDirs []string
 	Policy           redact.Policy
-	LookPath       func(string) (string, error)
-	Now            func() time.Time
+	LookPath         func(string) (string, error)
+	Runner           safeexec.Runner
+	Now              func() time.Time
+	GracefulTimeout  bool   // Onboard mode: stop scanning on ctx deadline, still attribute & index what was spooled.
+	ScopeEntityID    string // Optional: project ONLY into this entity ID (never touch unrelated host ledgers).
+	ScopeWorkspace   string // Optional: pre-screen adapter files relevant to this workspace for fast onboarding.
 }
 
 // AdapterRunReport reports Tier C scan stats for one declarative adapter.
@@ -69,6 +77,7 @@ type HarvestReport struct {
 	Source          string                      `json:"source"`
 	DryRun          bool                        `json:"dry_run"`
 	DueOnly         bool                        `json:"due_only,omitempty"`
+	TimedOut        bool                        `json:"timed_out,omitempty"`
 	Inbox           InboxReport                 `json:"inbox"`
 	Adapters        map[string]AdapterRunReport `json:"adapters,omitempty"`
 	Attribution     AttributionReport           `json:"attribution"`
@@ -152,7 +161,12 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 	hs.LastHarvestAt = now.Format(time.RFC3339)
 
 	var dryRunRecords []SpoolRecord
+	scopeNeedles := buildWorkspacePreScreenNeedles(opts.ScopeWorkspace)
+	timedOut := false
 	for _, desc := range loaded.Descriptors {
+		if timedOut {
+			break
+		}
 		if desc.Disabled {
 			delete(hs.Adapters, desc.Name)
 			continue
@@ -171,6 +185,12 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 			DegradedReason: dep.Reason,
 		}
 		files := DiscoverAdapterFiles(desc, opts.UserHome)
+		if opts.GracefulTimeout || len(scopeNeedles) > 0 {
+			files = sortFilesByMtimeDesc(files)
+		}
+		// Batch-hydrate Agy brain/<conv_id> metadata once per adapter via read-only
+		// SQLite (ro -> immutable fallback) with .pbtxt & history.jsonl degradation.
+		agySeeds := hydrateAgyMetadataBatch(ctx, files, !dep.Degraded, opts.Runner)
 		cursors := loadAdapterCursors(sp, desc.Name)
 		cursorsDirty := false
 		capturedAny := false
@@ -179,7 +199,24 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 
 		for _, fp := range files {
 			if ctx.Err() != nil {
+				if opts.GracefulTimeout {
+					rep.TimedOut = true
+					rep.Status = "partial"
+					timedOut = true
+					break
+				}
 				return rep, ctx.Err()
+			}
+			if len(scopeNeedles) > 0 && desc.MetadataSidecar == nil {
+				if seed, hasSeed := agySeeds[filepath.Clean(fp)]; hasSeed && len(seed.WorkspaceURIs) > 0 {
+					if !anyStringMatchesNeedles(seed.WorkspaceURIs, scopeNeedles) {
+						rep.FilesSkipped++
+						continue
+					}
+				} else if !fileLikelyMentionsNeedles(fp, scopeNeedles) {
+					rep.FilesSkipped++
+					continue
+				}
 			}
 			aRep.FilesScanned++
 			rep.FilesScanned++
@@ -198,7 +235,8 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 				}
 			}
 
-			turns, nextCur, exErr := ExtractFileWithAdapter(desc, fp, prev, ExtractContext{}, now)
+			seed := agySeeds[filepath.Clean(fp)]
+			turns, nextCur, exErr := ExtractFileWithAdapter(desc, fp, prev, seed, now)
 			if exErr != nil {
 				rep.FilesSkipped++
 				errFiles++
@@ -261,9 +299,18 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		ExtraWorkspace: opts.ExtraWorkspace,
 	})
 
+	attrCtx := ctx
+	var attrCancel context.CancelFunc
+	if timedOut || attrCtx.Err() != nil {
+		// Give partial onboard harvests a bounded projection window so already-spooled
+		// turns are still attributed and indexed cleanly.
+		attrCtx, attrCancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer attrCancel()
+	}
+
 	if opts.DryRun {
 		// Score both existing pending spool records and newly extracted dry-run records.
-		aRep, _, aErr := attributeSpoolWithOptions(ctx, svc, sp, cat, now, true, opts.DueOnly, idx)
+		aRep, _, aErr := attributeSpoolWithScope(attrCtx, svc, sp, cat, now, true, opts.DueOnly, idx, opts.ScopeEntityID)
 		if aErr != nil {
 			return rep, aErr
 		}
@@ -280,6 +327,9 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 					if !m.Entity.Writable {
 						continue
 					}
+					if opts.ScopeEntityID != "" && m.Entity.EntityID != opts.ScopeEntityID {
+						continue
+					}
 					aRep.ProjectedTurns++
 					sid := DeriveSessionID(rec.Turn.Client, rec.Turn.ConversationID)
 					if !slices.Contains(aRep.Sessions, sid) {
@@ -291,7 +341,7 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		slices.Sort(aRep.Sessions)
 		rep.Attribution = aRep
 	} else {
-		aRep, aChanged, aErr := attributeSpoolWithOptions(ctx, svc, sp, cat, now, false, opts.DueOnly, idx)
+		aRep, aChanged, aErr := attributeSpoolWithScope(attrCtx, svc, sp, cat, now, false, opts.DueOnly, idx, opts.ScopeEntityID)
 		if aErr != nil {
 			return rep, aErr
 		}
@@ -299,27 +349,41 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 			idxDirty = true
 		}
 		rep.Attribution = aRep
+		if len(aRep.EntityIDs) > 0 {
+			if hs.EntityLastProjectedAt == nil {
+				hs.EntityLastProjectedAt = map[string]string{}
+			}
+			nowStr := now.Format(time.RFC3339)
+			for _, eid := range aRep.EntityIDs {
+				hs.EntityLastProjectedAt[eid] = nowStr
+			}
+			_ = SaveHealthState(sp, hs)
+		}
 	}
 
 	rep.TurnsAppended = rep.Attribution.ProjectedTurns
 	rep.TurnsReplayed = rep.Attribution.ReplayedTurns
 	rep.Sessions = rep.Attribution.Sessions
 
-	// 4. Spool retention pruning (7d projected / 90d unattributed, including @host unattributed_inbox).
-	pruneRep, pChanged, pErr := pruneSpoolWithIndex(sp, now, opts.DryRun, idx)
-	if pErr != nil {
-		return rep, pErr
-	}
-	if pChanged {
-		idxDirty = true
-	}
-	if cat != nil && cat.HostEntity != nil && cat.HostEntity.PrivatePath != "" {
-		_, _ = pruneHostUnattributedInboxWithIndex(cat.HostEntity.PrivatePath, now, opts.DryRun, idx)
+	// 4. Spool retention pruning (7d projected / 90d unattributed, including @host unattributed_inbox)
+	// and rolling MCP witness pruning (>2 MiB -> keep 7d). Skip global pruning on scoped onboard runs.
+	if opts.ScopeEntityID == "" {
+		pruneRep, pChanged, pErr := pruneSpoolWithIndex(sp, now, opts.DryRun, idx)
+		if pErr != nil {
+			return rep, pErr
+		}
+		if pChanged {
+			idxDirty = true
+		}
+		if cat != nil && cat.HostEntity != nil && cat.HostEntity.PrivatePath != "" {
+			_, _ = pruneHostUnattributedInboxWithIndex(cat.HostEntity.PrivatePath, now, opts.DryRun, idx)
+		}
+		_ = PruneMCPWitnessFile(sp, now, opts.DryRun)
+		rep.Prune = pruneRep
 	}
 	if !opts.DryRun && idxDirty {
 		_ = saveSpoolIndex(sp, idx)
 	}
-	rep.Prune = pruneRep
 	return rep, nil
 }
 
@@ -348,11 +412,17 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 		return HarvestReport{}, &bio.Error{Code: bio.ErrBudget, Message: "hook stdin payload exceeds 16 MiB"}
 	}
 
+	isAuto := strings.EqualFold(strings.TrimSpace(adapterName), "auto")
+
 	var payload HookPayload
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return HarvestReport{}, &bio.Error{Code: bio.ErrInvalidRequest, Message: "invalid hook JSON payload: " + err.Error()}
-	}
-	if strings.TrimSpace(payload.TranscriptPath) == "" {
+	payloadErr := json.Unmarshal(raw, &payload)
+	if payloadErr != nil || strings.TrimSpace(payload.TranscriptPath) == "" {
+		if isAuto {
+			return ingestAutoDirectPayload(ctx, svc, raw, now, opts)
+		}
+		if payloadErr != nil {
+			return HarvestReport{}, &bio.Error{Code: bio.ErrInvalidRequest, Message: "invalid hook JSON payload: " + payloadErr.Error()}
+		}
 		return HarvestReport{}, &bio.Error{Code: bio.ErrInvalidRequest, Message: "hook payload requires transcript_path"}
 	}
 	if payload.EnvEntity == "" {
@@ -363,9 +433,37 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 	if err != nil {
 		return HarvestReport{}, err
 	}
-	desc, err := loaded.FindAdapter(adapterName)
-	if err != nil {
-		return HarvestReport{}, err
+
+	var desc AdapterDescriptor
+	usedUniversalAuto := false
+	if isAuto {
+		// Prefer a named enabled adapter if transcript_path resides under its declared roots.
+		matchedNamed := false
+		for _, cand := range loaded.Descriptors {
+			if cand.Disabled || len(cand.Paths) == 0 {
+				continue
+			}
+			if validateHookTranscriptPath(payload.TranscriptPath, cand, []AdapterDescriptor{cand}, opts) == nil {
+				desc = cand
+				matchedNamed = true
+				break
+			}
+		}
+		if !matchedNamed {
+			if err := validateAutoHookTranscriptPath(payload.TranscriptPath, opts.UserHome); err != nil {
+				return HarvestReport{}, err
+			}
+			desc = UniversalJSONLDescriptor("auto")
+			if strings.EqualFold(filepath.Ext(payload.TranscriptPath), ".json") {
+				desc.FileFormat = "json"
+			}
+			usedUniversalAuto = true
+		}
+	} else {
+		desc, err = loaded.FindAdapter(adapterName)
+		if err != nil {
+			return HarvestReport{}, err
+		}
 	}
 
 	sp, err := ResolveSpoolPaths(opts.HostDataDir, opts.UserHome)
@@ -376,8 +474,10 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 	dep := CheckAdapterRequires(desc, opts.LookPath)
 	cursors := loadAdapterCursors(sp, desc.Name)
 	// S1-4: Validate raw transcript_path BEFORE filepath.Clean so raw ".." components are rejected!
-	if err := validateHookTranscriptPath(payload.TranscriptPath, desc, loaded.Descriptors, opts); err != nil {
-		return HarvestReport{}, err
+	if !usedUniversalAuto {
+		if err := validateHookTranscriptPath(payload.TranscriptPath, desc, loaded.Descriptors, opts); err != nil {
+			return HarvestReport{}, err
+		}
 	}
 	tPath := filepath.Clean(payload.TranscriptPath)
 	prev, _ := lookupAdapterCursor(cursors, tPath)
@@ -475,6 +575,17 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 			return rep, aErr
 		}
 		rep.Attribution = aRep
+		if len(aRep.EntityIDs) > 0 {
+			hs := LoadHealthState(sp)
+			if hs.EntityLastProjectedAt == nil {
+				hs.EntityLastProjectedAt = map[string]string{}
+			}
+			nowStr := now.Format(time.RFC3339)
+			for _, eid := range aRep.EntityIDs {
+				hs.EntityLastProjectedAt[eid] = nowStr
+			}
+			_ = SaveHealthState(sp, hs)
+		}
 	}
 	rep.TurnsAppended = rep.Attribution.ProjectedTurns
 	rep.TurnsReplayed = rep.Attribution.ReplayedTurns
@@ -575,6 +686,17 @@ func IngestStream(ctx context.Context, svc *bio.Service, r io.Reader, opts Harve
 			return rep, aErr
 		}
 		rep.Attribution = aRep
+		if len(aRep.EntityIDs) > 0 {
+			hs := LoadHealthState(sp)
+			if hs.EntityLastProjectedAt == nil {
+				hs.EntityLastProjectedAt = map[string]string{}
+			}
+			nowStr := now.Format(time.RFC3339)
+			for _, eid := range aRep.EntityIDs {
+				hs.EntityLastProjectedAt[eid] = nowStr
+			}
+			_ = SaveHealthState(sp, hs)
+		}
 	}
 	rep.TurnsAppended = rep.Attribution.ProjectedTurns
 	rep.TurnsReplayed = rep.Attribution.ReplayedTurns
@@ -781,4 +903,310 @@ func loadApprovedExtraHarvestDirs(hostConfigDir string, extraTrust ...string) []
 		}
 	}
 	return out
+}
+
+// ingestAutoDirectPayload handles `sula-bio ingest --hook auto` when stdin has
+// no transcript_path (direct turn@1, OTLP-JSON, or generic JSON/JSONL conversation).
+func ingestAutoDirectPayload(ctx context.Context, svc *bio.Service, raw []byte, now time.Time, opts HarvestOptions) (HarvestReport, error) {
+	// 1. Try native turn@1 / OTLP-JSON first.
+	if turns, kind, err := ParseTurnOrOTLPStream(raw, now); err == nil && len(turns) > 0 {
+		return ingestTurnsDirectly(ctx, svc, turns, kind, "hook:auto", now, opts)
+	}
+	// 2. Fall back to UniversalJSONLDescriptor structural extraction (JSONL or single JSON object).
+	uDesc := UniversalJSONLDescriptor("auto")
+	eCtx := ExtractContext{EnvEntity: strings.TrimSpace(os.Getenv("SULA_BIO_ENTITY"))}
+	var turns []TurnV1
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 {
+		br := bufio.NewReader(bytes.NewReader(trimmed))
+		idx := 0
+		for {
+			line, rErr := br.ReadBytes('\n')
+			ln := bytes.TrimSpace(line)
+			if len(ln) > 0 {
+				if t, ok := extractJSONLObject(uDesc, ln, "stdin-auto.jsonl", &eCtx, idx+1, now); ok {
+					idx++
+					turns = append(turns, t)
+				}
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		if len(turns) == 0 {
+			if t, ok := extractJSONLObject(uDesc, trimmed, "stdin-auto.json", &eCtx, 1, now); ok {
+				turns = append(turns, t)
+			}
+		}
+	}
+	if len(turns) == 0 {
+		return HarvestReport{}, &bio.Error{Code: bio.ErrInvalidRequest, Message: "hook auto payload contained neither transcript_path nor extractable conversation turns"}
+	}
+	return ingestTurnsDirectly(ctx, svc, turns, "universal-jsonl", "hook:auto", now, opts)
+}
+
+func ingestTurnsDirectly(ctx context.Context, svc *bio.Service, turns []TurnV1, sourceName, sourceFile string, now time.Time, opts HarvestOptions) (HarvestReport, error) {
+	envEID := strings.TrimSpace(os.Getenv("SULA_BIO_ENTITY"))
+	if envEID != "" {
+		for i := range turns {
+			if turns[i].EnvEntity == "" {
+				turns[i].EnvEntity = envEID
+			}
+		}
+	}
+	sp, err := ResolveSpoolPaths(opts.HostDataDir, opts.UserHome)
+	if err != nil {
+		return HarvestReport{}, err
+	}
+	added, _, redCount, err := EnqueueTurns(sp, turns, "tier-b", sourceName, sourceFile, opts.Policy, now, opts.DryRun)
+	if err != nil {
+		return HarvestReport{}, err
+	}
+	cat := DiscoverEntities(DiscoverOptions{
+		UserHome:       opts.UserHome,
+		UserConfig:     opts.UserConfig,
+		HostConfigDir:  opts.HostConfigDir,
+		HostDataDir:    opts.HostDataDir,
+		ExtraLedgers:   opts.ExtraLedgers,
+		ExtraWorkspace: opts.ExtraWorkspace,
+	})
+	rep := HarvestReport{
+		Status:       "ok",
+		Source:       sourceName,
+		DryRun:       opts.DryRun,
+		FilesScanned: 1,
+		FilesMatched: 1,
+		TurnsSpooled: len(added),
+		Redactions:   redCount,
+	}
+	if opts.DryRun {
+		for _, rec := range added {
+			dec := cat.ScoreTurnWithProof(rec.Turn, rec.PathProof)
+			rep.Attribution.RecordsEvaluated++
+			if dec.TenantConflict {
+				rep.Attribution.TenantConflicts++
+				rep.Attribution.Unattributed++
+			} else if len(dec.Matched) == 0 {
+				rep.Attribution.Unattributed++
+			} else {
+				for _, m := range dec.Matched {
+					if m.Entity.Writable {
+						rep.Attribution.ProjectedTurns++
+						sid := DeriveSessionID(rec.Turn.Client, rec.Turn.ConversationID)
+						if !slices.Contains(rep.Attribution.Sessions, sid) {
+							rep.Attribution.Sessions = append(rep.Attribution.Sessions, sid)
+						}
+					}
+				}
+			}
+		}
+	} else {
+		aRep, aErr := AttributeSpool(ctx, svc, sp, cat, now, false)
+		if aErr != nil {
+			return rep, aErr
+		}
+		rep.Attribution = aRep
+		if len(aRep.EntityIDs) > 0 {
+			hs := LoadHealthState(sp)
+			if hs.EntityLastProjectedAt == nil {
+				hs.EntityLastProjectedAt = map[string]string{}
+			}
+			nowStr := now.Format(time.RFC3339)
+			for _, eid := range aRep.EntityIDs {
+				hs.EntityLastProjectedAt[eid] = nowStr
+			}
+			_ = SaveHealthState(sp, hs)
+		}
+	}
+	rep.TurnsAppended = rep.Attribution.ProjectedTurns
+	rep.TurnsReplayed = rep.Attribution.ReplayedTurns
+	rep.Sessions = rep.Attribution.Sessions
+	return rep, nil
+}
+
+// validateAutoHookTranscriptPath enforces strict boundary checks for `ingest --hook auto`
+// when transcript_path does not belong to a named adapter: regular non-symlink .jsonl/.json
+// strictly inside userHome, zero ".." traversal, and zero access to sensitive credential dirs.
+func validateAutoHookTranscriptPath(tPath, userHome string) error {
+	rawPath := strings.TrimSpace(tPath)
+	if rawPath == "" {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: "hook auto transcript_path must not be empty"}
+	}
+	if !filepath.IsAbs(rawPath) {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q must be an absolute path", tPath)}
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rawPath), "/") {
+		if seg == ".." {
+			return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q contains traversal segment", tPath)}
+		}
+	}
+	ext := strings.ToLower(filepath.Ext(rawPath))
+	if ext != ".jsonl" && ext != ".json" {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q must be .jsonl or .json", tPath)}
+	}
+	st, err := os.Lstat(rawPath)
+	if err != nil {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q is unreadable: %v", tPath, err)}
+	}
+	if !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q must be a regular non-symlink file", tPath)}
+	}
+	realPath, err := filepath.EvalSymlinks(rawPath)
+	if err != nil {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q failed symlink resolution: %v", tPath, err)}
+	}
+	realSt, err := os.Lstat(realPath)
+	if err != nil || !realSt.Mode().IsRegular() || realSt.Mode()&os.ModeSymlink != 0 {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q does not resolve to a regular file", tPath)}
+	}
+	home := strings.TrimSpace(userHome)
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if home == "" {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: "cannot resolve user home for hook auto boundary check"}
+	}
+	cleanHome := filepath.Clean(home)
+	realHome, err := filepath.EvalSymlinks(cleanHome)
+	if err != nil {
+		realHome = cleanHome
+	}
+	cleanPath := filepath.Clean(rawPath)
+	if !pathWithinRoot(cleanPath, cleanHome) && !pathWithinRoot(cleanPath, realHome) {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q lies outside user home", tPath)}
+	}
+	if !pathWithinRoot(realPath, realHome) && !pathWithinRoot(realPath, cleanHome) {
+		return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q resolves outside user home", tPath)}
+	}
+
+	forbiddenSegs := map[string]bool{
+		".ssh":      true,
+		".aws":      true,
+		".gnupg":    true,
+		".kube":     true,
+		".docker":   true,
+		"keychains": true,
+		".netrc":    true,
+	}
+	for _, p := range []string{cleanPath, realPath} {
+		sl := filepath.ToSlash(p)
+		for _, seg := range strings.Split(sl, "/") {
+			if forbiddenSegs[strings.ToLower(seg)] {
+				return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q accesses restricted directory %q", tPath, seg)}
+			}
+		}
+		if strings.Contains(strings.ToLower(sl), "/.config/gh/") {
+			return &bio.Error{Code: bio.ErrFSUnsafe, Message: fmt.Sprintf("hook auto transcript_path %q accesses restricted directory .config/gh", tPath)}
+		}
+	}
+	return nil
+}
+
+func pathWithinRoot(target, root string) bool {
+	t := filepath.Clean(target)
+	r := filepath.Clean(root)
+	if runtime.GOOS == "windows" {
+		t = strings.ToLower(t)
+		r = strings.ToLower(r)
+	}
+	rel, err := filepath.Rel(r, t)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func buildWorkspacePreScreenNeedles(ws string) []string {
+	ws = strings.TrimSpace(ws)
+	if ws == "" {
+		return nil
+	}
+	var raw []string
+	addPath := func(p string) {
+		p = filepath.Clean(p)
+		if p == "" || p == "." || p == string(filepath.Separator) {
+			return
+		}
+		sl := filepath.ToSlash(p)
+		raw = append(raw, strings.ToLower(sl))
+		enc := strings.NewReplacer("/", "-", "\\", "-", "_", "-", ".", "-").Replace(sl)
+		if len(enc) >= 4 {
+			raw = append(raw, strings.ToLower(enc))
+		}
+		base := filepath.Base(p)
+		if len(base) >= 3 {
+			raw = append(raw, strings.ToLower(base))
+		}
+	}
+	addPath(ws)
+	if real, err := filepath.EvalSymlinks(ws); err == nil && real != ws {
+		addPath(real)
+	}
+	return dedupeStrings(raw)
+}
+
+func sortFilesByMtimeDesc(files []string) []string {
+	if len(files) < 2 {
+		return files
+	}
+	type fm struct {
+		path  string
+		mtime int64
+	}
+	items := make([]fm, len(files))
+	for i, fp := range files {
+		mt := int64(0)
+		if st, err := os.Stat(fp); err == nil {
+			mt = st.ModTime().UnixNano()
+		}
+		items[i] = fm{path: fp, mtime: mt}
+	}
+	slices.SortFunc(items, func(a, b fm) int {
+		if a.mtime != b.mtime {
+			if a.mtime > b.mtime {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.path, b.path)
+	})
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.path
+	}
+	return out
+}
+
+func anyStringMatchesNeedles(vals, needles []string) bool {
+	for _, v := range vals {
+		lv := strings.ToLower(filepath.ToSlash(v))
+		for _, n := range needles {
+			if strings.Contains(lv, n) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fileLikelyMentionsNeedles(fp string, needles []string) bool {
+	lfp := strings.ToLower(filepath.ToSlash(fp))
+	for _, n := range needles {
+		if strings.Contains(lfp, n) {
+			return true
+		}
+	}
+	f, err := os.Open(fp)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 64<<10)
+	n, _ := f.Read(buf)
+	if n > 0 {
+		head := strings.ToLower(string(buf[:n]))
+		for _, needle := range needles {
+			if strings.Contains(head, needle) {
+				return true
+			}
+		}
+	}
+	return false
 }

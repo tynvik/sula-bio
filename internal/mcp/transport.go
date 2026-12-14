@@ -110,6 +110,8 @@ func isIncomingResponse(payload []byte) (json.RawMessage, rpcIncomingResponse, b
 func (e *Engine) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
+	e.WitnessEnabled = true
+	defer e.flushMCPWitnesses()
 
 	limit := MaxFrameFull
 	if e.Profile() == route.Guard {
@@ -483,11 +485,17 @@ func (e *Engine) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 		proto := ProtocolVersion
 		var p struct {
 			ProtocolVersion string `json:"protocolVersion"`
+			ClientInfo      struct {
+				Name string `json:"name"`
+			} `json:"clientInfo"`
 		}
 		if len(req.Params) > 0 && json.Unmarshal(req.Params, &p) == nil {
 			switch p.ProtocolVersion {
 			case "2024-11-05", "2025-03-26", "2025-06-18":
 				proto = p.ProtocolVersion
+			}
+			if p.ClientInfo.Name != "" {
+				e.SetWitnessClient(p.ClientInfo.Name)
 			}
 		}
 		caps := map[string]any{"tools": map[string]any{}}

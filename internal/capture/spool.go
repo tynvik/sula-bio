@@ -199,6 +199,7 @@ type SpoolPaths struct {
 	Unattributed string
 	MCPTraces    string
 	HealthFile   string
+	WitnessFile  string
 }
 
 // ResolveSpoolPaths returns deterministic host spool paths under hostDataDir
@@ -220,6 +221,7 @@ func ResolveSpoolPaths(hostDataDir, userHome string) (SpoolPaths, error) {
 		Unattributed: filepath.Join(root, "unattributed"),
 		MCPTraces:    filepath.Join(root, "mcp"),
 		HealthFile:   filepath.Join(root, "health.json"),
+		WitnessFile:  filepath.Join(root, "mcp", "witness.jsonl"),
 	}, nil
 }
 

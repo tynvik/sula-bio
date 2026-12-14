@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -360,6 +361,145 @@ func RunArchaeology(ctx context.Context, s *bio.Service, h *store.Home, cfg bio.
 		}
 	}
 	return batches, nil
+}
+
+// OnboardArchaeologyReport summarizes bounded high-signal milestone archaeology
+// executed during `sula-bio onboard` / `sula-bio init --bootstrap`.
+type OnboardArchaeologyReport struct {
+	ScannedCommits int      `json:"scanned_commits"`
+	ScannedTags    int      `json:"scanned_tags"`
+	Created        int      `json:"created"`
+	Replayed       int      `json:"replayed"`
+	SkippedReasons []string `json:"skipped_reasons,omitempty"`
+}
+
+var reMilestoneTitle = regexp.MustCompile(`(?i)\b(release|init|initial|architecture|breaking|migrate|migration|v\d+\.\d+)\b|feat!:`)
+
+// RunOnboardArchaeology inspects up to maxCommits first-parent commits and tags
+// and records ONLY high-signal milestones (initial root, up to 5 recent tags,
+// and up to 3 milestone commits, falling back to HEAD on tiny repos) as `grain`
+// so `= State` is never flooded with mundane daily commits.
+func RunOnboardArchaeology(ctx context.Context, s *bio.Service, h *store.Home, cfg bio.ConfigV3, maxCommits int) (OnboardArchaeologyReport, error) {
+	if maxCommits < 1 {
+		maxCommits = 20
+	}
+	if maxCommits > 200 {
+		maxCommits = 200
+	}
+	rep := OnboardArchaeologyReport{}
+	env := SubjectForHome(cfg, h.Path())
+	var gitAd gitObserver
+	foundGit := false
+	for _, a := range adapters(env) {
+		if ga, ok := a.(gitObserver); ok {
+			gitAd = ga
+			foundGit = true
+			break
+		}
+	}
+	if !foundGit {
+		return rep, nil
+	}
+
+	cur := Cursor{EntityID: cfg.EntityID, Adapter: gitAd.ID(), BudgetVer: 1}
+	commitBatch, err := gitAd.Page(ctx, env, cur, maxCommits)
+	if err != nil {
+		return rep, err
+	}
+	if commitBatch.SkippedReason != "" {
+		rep.SkippedReasons = append(rep.SkippedReasons, gitAd.ID()+": "+commitBatch.SkippedReason)
+		return rep, nil
+	}
+	rep.ScannedCommits = len(commitBatch.Items)
+
+	tagCur := Cursor{EntityID: cfg.EntityID, Adapter: gitAd.ID(), BudgetVer: 1, Phase: "tags"}
+	tagBatch, tErr := gitAd.Page(ctx, env, tagCur, maxCommits)
+	if tErr == nil {
+		if tagBatch.SkippedReason != "" {
+			rep.SkippedReasons = append(rep.SkippedReasons, "tags: "+tagBatch.SkippedReason)
+		} else {
+			rep.ScannedTags = len(tagBatch.Items)
+		}
+	}
+
+	var selected []TraceItem
+	seenKey := make(map[string]bool)
+	addItem := func(it TraceItem) {
+		if seenKey[it.SourceKey] {
+			return
+		}
+		seenKey[it.SourceKey] = true
+		selected = append(selected, it)
+	}
+
+	// 1. Up to 5 most recent tags (prefer annotated tags with known timestamps).
+	if len(tagBatch.Items) > 0 {
+		tags := slices.Clone(tagBatch.Items)
+		slices.SortFunc(tags, func(a, b TraceItem) int {
+			if a.Event.Time != b.Event.Time {
+				return strings.Compare(b.Event.Time, a.Event.Time)
+			}
+			return strings.Compare(b.SourceKey, a.SourceKey)
+		})
+		for i := 0; i < len(tags) && i < 5; i++ {
+			addItem(tags[i])
+		}
+	}
+
+	// 2. Initial root commit (if reached within maxCommits) + up to 3 high-signal milestone commits.
+	milestoneCount := 0
+	for _, it := range commitBatch.Items {
+		if strings.HasPrefix(it.SourceKey, "git:root:") {
+			addItem(it)
+			continue
+		}
+		if milestoneCount < 3 && reMilestoneTitle.MatchString(it.Title) {
+			addItem(it)
+			milestoneCount++
+		}
+	}
+
+	// 3. If the repo has no tags and no milestone-titled commits yet, record HEAD so
+	// cold-start repos still surface a clean carrier anchor.
+	if len(selected) == 0 && len(commitBatch.Items) > 0 {
+		addItem(commitBatch.Items[0])
+	}
+
+	capMax := min(maxCommits, 8)
+	if len(selected) > capMax {
+		selected = selected[:capMax]
+	}
+	if len(selected) == 0 {
+		return rep, nil
+	}
+
+	reqs := make([]bio.RecordInput, len(selected))
+	for i, item := range selected {
+		reqs[i] = bio.RecordInput{
+			Kind:           item.Kind,
+			Topic:          item.Topic,
+			TemporalLaw:    "grain",
+			Title:          item.Title,
+			Body:           item.Body,
+			Actor:          "sula-bio",
+			Tags:           item.Tags,
+			EventTime:      item.Event,
+			IdempotencyKey: item.SourceKey,
+			EvidenceRefs:   item.Evidence,
+		}
+	}
+	receipts, err := s.RecordTraceBatch(ctx, h, cfg.EntityID, gitAd.ID(), reqs)
+	if err != nil {
+		return rep, err
+	}
+	for _, r := range receipts {
+		if r.Replayed {
+			rep.Replayed++
+		} else {
+			rep.Created++
+		}
+	}
+	return rep, nil
 }
 
 func readCache(h *store.Home, name string, v any) error {

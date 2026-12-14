@@ -282,7 +282,7 @@ func TestSpecVectorsPythonVerifierAndRegistries(t *testing.T) {
 	scriptPath := filepath.Join(root, "verifiers", "python", "sbverify.py")
 	vectorsDir := filepath.Join(root, "spec", "vectors")
 
-	// 1. Enforce <= 300 physical lines on verifiers/python/sbverify.py.
+	// 1. Enforce <= 650 physical lines on readable PEP-8 verifiers/python/sbverify.py.
 	pyRaw, err := os.ReadFile(scriptPath)
 	if err != nil {
 		t.Fatalf("read sbverify.py: %v", err)
@@ -291,8 +291,8 @@ func TestSpecVectorsPythonVerifierAndRegistries(t *testing.T) {
 	if len(pyRaw) > 0 && pyRaw[len(pyRaw)-1] != '\n' {
 		lineCount++
 	}
-	if lineCount > 300 {
-		t.Fatalf("verifiers/python/sbverify.py has %d lines; hard limit is <= 300", lineCount)
+	if lineCount > 650 {
+		t.Fatalf("verifiers/python/sbverify.py has %d lines; hard limit is <= 650", lineCount)
 	}
 
 	// 2. Verify all 3 normative JSON registries parse cleanly.

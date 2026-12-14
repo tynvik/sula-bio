@@ -74,7 +74,15 @@ All conforming implementations **MUST** uphold six non-negotiable invariants:
 5. **Client-Agnostic Capture & Read Purity**: Read operations **MUST NOT** trigger ledger writes or transcript scraping. Capture is decoupled from attribution via a host spool so improved attribution rules can re-project historical turns.
 6. **Zero-Daemon, Zero-Clock-Trust Core**: Core protocol verification **MUST NOT** depend on wall-clock trust, external timestamp authorities (TSAs), cloud services, or persistent background daemons.
 
-### 1.3 Conformance Levels
+### 1.3 Three-Layer Architecture (`L1 × L2 × L3`)
+
+Sula Bio separates normative protocol truth from deterministic quantization and non-normative cognitive heuristics:
+
+- **L1 — Normative Cryptographic Ledger Core**: Immutable plain-text format (`FORMAT`, `bio.json`, `entry@4`, `law-event@4`, `session-turn@2`, `controller-event@1`, `erasure@1`), Restricted JCS, `FrameTuple`, salted content commitments, `SSHSIG` controller pre-rotation, and order-independent DAG folding (`state` × `grain`, `Contested` detection). Any conforming reader or independent verifier (`sbverify.py`) **MUST** agree bit-for-bit on L1 state.
+- **L2 — Deterministic Discrete Quantization Algebra**: Pure, reproducible projections over L1 entries that require no wall-clock trust or probabilistic models — governance-gated `amend` overlays (`told:human✓` / `told:human` vs `told:agent`), `Shape@1` structural fingerprints, `KeyDSU` slot equivalence classes, and explicit (`[⊃n]`) vs inferred (`[⊃~n]`) fold provenance tags.
+- **L3 — Non-Normative Reference Cognitive Heuristics**: Disposable, budget-bounded ranking and synthesis over L1+L2 — `Portrait v2` synthesis, Drain-style declarative template clustering, Challenger / tension detection, `ore@2` session prospecting, and Bounded-Budget Block-Max WAND search over `turn_index.bin`. Implementations **MAY** improve or replace L3 heuristics without affecting L1 validity.
+
+### 1.4 Conformance Levels
 
 Implementations declare conformance against one or more cumulative profiles:
 
@@ -770,7 +778,7 @@ Sula Bio **MUST NOT** implement a cross-host bidirectional sync engine. Inter-ma
 
 1. **Transport**: Stdio JSON-RPC 2.0 (strict **NDJSON** — one JSON object per `\n`-terminated line). `Content-Length` framing **MUST NOT** be accepted in Standard 1.0 stdio mode. Maximum frame size: `4 MiB` (`core`/`full`/`readonly`), `4 KiB` (`guard`).
 2. **URI Scheme**: All MCP resources use the dedicated scheme **`sula-bio://`** (e.g., `sula-bio://entity/<handle>/world`, `sula-bio://entity/<handle>/laws`). The generic `bio://` scheme is retired.
-3. **Default `core` Profile & Tool Annotations**: The default MCP profile is `core` (6 high-frequency tools: `bio_describe`, `bio_associate`, `bio_recall`, `bio_trace`, `bio_record`, `bio_laws`; `tools/list <= 3.5 KiB`), while `full`, `readonly`, and `guard` remain selectable via `--profile`. Every read-only tool **MUST** declare `annotations: {readOnlyHint: true}` and **MUST** perform zero truth-layer writes (disposable caches under `PrivateRoot/local/` may atomically self-heal only for local writable entities when not locked read-only, silently degrading to in-memory on read-only/cross-entity/locked targets).
+3. **Default `core` Profile & Tool Annotations**: The default MCP profile is `core` (6 high-frequency tools: `bio_describe`, `bio_associate`, `bio_recall`, `bio_trace`, `bio_record`, `bio_laws`; `tools/list <= 4.2 KiB (4,304 B)`), while `full`, `readonly`, and `guard` remain selectable via `--profile`. Every read-only tool **MUST** declare `annotations: {readOnlyHint: true}` and **MUST** perform zero truth-layer writes (disposable caches under `PrivateRoot/local/` may atomically self-heal only for local writable entities when not locked read-only, silently degrading to in-memory on read-only/cross-entity/locked targets).
 4. **Batch Command Timeouts**: Interactive CLI reads/writes default to `5s`; batch I/O maintenance commands (`harvest`, `ingest`, `reattribute`, `index`, `doctor`, `purge`, `bundle`, `upgrade`, `recover`, `archaeology`, `views`, `migrate`) and OS timers (`setup --timer`) default to `5m` unless overridden by `--timeout`.
 
 ### 9.2 Per-Call Multi-Root Disambiguation & Tenant Firewall

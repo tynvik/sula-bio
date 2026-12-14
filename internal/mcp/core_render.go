@@ -108,7 +108,7 @@ func renderPortraitV2Spotlighted(nonce, entityID, roleKind string, pv bio.Portra
 
 // renderCoreAssociate renders a single lean Markdown association payload with
 // merged consecutive same-provenance Spotlighting envelopes (zero JSON+text duplication).
-func renderCoreAssociate(nonce, entityID, roleKind string, res bio.AssociateResult, hitchhike string) string {
+func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio.AssociateResult, hitchhike string) string {
 	if res.Quiet || len(res.Items) == 0 {
 		if len(res.SlotCards) == 0 && len(res.PremiseMirrors) == 0 {
 			if len(res.VocabHint) > 0 {
@@ -134,7 +134,7 @@ func renderCoreAssociate(nonce, entityID, roleKind string, res bio.AssociateResu
 		if it.Kind == "session" {
 			prov = "sessions/"
 		}
-		untrusted := roleKind == "peer" || it.Kind == "session" || IsUntrustedProvenance(prov, it.SourceType, roleKind)
+		untrusted := roleKind == "peer" || it.Kind == "session" || IsUntrustedProvenanceWithGovernance(prov, it.SourceType, roleKind, hasCtrl)
 		if untrusted {
 			if prov == "" {
 				prov = "told:agent"
@@ -156,6 +156,12 @@ func renderCoreAssociate(nonce, entityID, roleKind string, res bio.AssociateResu
 			title = strings.TrimSpace(it.Snippet)
 		}
 		fmt.Fprintf(&item, "- %s [%s %.1f] %s", it.Ref, meta, it.Score, title)
+		if it.Superseded {
+			item.WriteString(" [superseded]")
+		}
+		if it.Contested {
+			item.WriteString(" [contested]")
+		}
 		if snip := strings.TrimSpace(it.Snippet); snip != "" && snip != title {
 			item.WriteString("\n  ")
 			item.WriteString(bio.LimitUTF8(strings.ReplaceAll(snip, "\n", " "), 240))
@@ -177,7 +183,7 @@ func renderCoreAssociate(nonce, entityID, roleKind string, res bio.AssociateResu
 
 // renderCoreRecall renders a single lean Markdown recall payload with merged
 // consecutive same-provenance Spotlighting envelopes and post-Spotlighting budget control.
-func renderCoreRecall(nonce, defaultEntityID, roleKind string, page bio.RecallPage, filter bio.RecallOptions, origSeals []string, budget int, hitchhike string) string {
+func renderCoreRecall(nonce, defaultEntityID, roleKind string, hasCtrl bool, page bio.RecallPage, filter bio.RecallOptions, origSeals []string, budget int, hitchhike string) string {
 	if page.Distill != nil {
 		return WrapSpotlighting(nonce, "sessions/", defaultEntityID, page.Distill.Text) + "\n"
 	}
@@ -219,7 +225,7 @@ func renderCoreRecall(nonce, defaultEntityID, roleKind string, page bio.RecallPa
 			if e.EntityHandle != "" && strings.HasPrefix(e.EntityHandle, "path:") {
 				effRole = "peer"
 			}
-			untrusted := IsUntrustedProvenance(e.Provenance, e.SourceType, effRole)
+			untrusted := IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, effRole, hasCtrl)
 			prov := effectiveEntryProvenance(e.EntryV3, effRole)
 			var block strings.Builder
 			when := e.EventTime.Time
@@ -361,7 +367,15 @@ func renderCoreRecall(nonce, defaultEntityID, roleKind string, page bio.RecallPa
 func renderCoreTrace(nonce, entityID, roleKind string, cfg bio.ConfigV3, entries []bio.EntryV3, laws bio.LawLedger, res bio.TraceResult) string {
 	w := newSpotlightMarkdownWriter(nonce)
 	sessProv := sessionProvenance(roleKind)
+	hasCtrl := len(cfg.ActiveControllers()) > 0
 	untrustedByID := buildEntryProvMap(entries, roleKind)
+	if hasCtrl {
+		for _, e := range entries {
+			if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, true) {
+				untrustedByID[e.ID] = effectiveEntryProvenance(e, roleKind)
+			}
+		}
+	}
 
 	writeSummary := func(heading string, list []bio.TraceEntrySummary) {
 		if len(list) == 0 {
@@ -444,7 +458,7 @@ func renderCoreTrace(nonce, entityID, roleKind string, cfg bio.ConfigV3, entries
 				block.WriteString("\n")
 				block.WriteString(e.Body)
 			}
-			if IsUntrustedProvenance(e.Provenance, e.SourceType, roleKind) {
+			if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
 				w.writeUntrusted(effectiveEntryProvenance(e.EntryV3, roleKind), entityID, block.String())
 			} else {
 				w.writeTrusted(block.String())

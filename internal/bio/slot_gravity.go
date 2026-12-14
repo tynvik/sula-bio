@@ -15,19 +15,18 @@ import (
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
-// slotAttrSynonyms maps ~42 bilingual (EN/ZH) attribute aliases to canonical slot attribute names.
+// slotAttrSynonyms maps bilingual (EN/ZH) general-purpose infrastructure attribute aliases
+// to canonical slot attribute names. Domain-specific synonyms belong in per-ledger amend.alias.
 var slotAttrSynonyms = map[string]string{
 	// 1. version
-	"version": "version", "ver": "version", "release": "version", "rel": "version", "rev": "version", "版本": "version", "版本号": "version",
+	"version": "version", "ver": "version", "release": "version", "rel": "version", "rev": "version", "版本": "version", "版本号": "version", "发布": "version",
 	// 2. proxy
 	"proxy": "proxy", "proxies": "proxy", "代理": "proxy",
 	// 3. port
 	"port": "port", "ports": "port", "端口": "port", "端口号": "port",
 	// 4. model
 	"model": "model", "models": "model", "llm": "model", "模型": "model",
-	// 5. camera
-	"camera": "camera", "cam": "camera", "lens": "camera", "相机": "camera", "镜头": "camera",
-	// 6. config
+	// 5. config
 	"config": "config", "cfg": "config", "conf": "config", "settings": "config", "setting": "config", "prefs": "config", "配置": "config", "设置": "config",
 	// 7. endpoint/host/url
 	"host": "endpoint", "hostname": "endpoint", "url": "endpoint", "uri": "endpoint", "endpoint": "endpoint", "addr": "endpoint", "address": "endpoint", "地址": "endpoint", "域名": "endpoint",
@@ -68,7 +67,7 @@ var slotAttrSynonyms = map[string]string{
 	// 25. network
 	"network": "network", "net": "network", "vpn": "network", "dns": "network", "网络": "network",
 	// 26. deploy
-	"deploy": "deploy", "deployment": "deploy", "rollout": "deploy", "部署": "deploy", "发布": "deploy",
+	"deploy": "deploy", "deployment": "deploy", "rollout": "deploy", "部署": "deploy", "上线": "deploy",
 	// 27. ci
 	"ci": "ci", "pipeline": "ci", "workflow": "ci", "构建": "ci", "流水线": "ci",
 	// 28. test
@@ -90,7 +89,7 @@ var slotAttrSynonyms = map[string]string{
 	// 36. hardware
 	"gpu": "hardware", "accelerator": "hardware", "chip": "hardware", "cpu": "hardware", "硬件": "hardware", "芯片": "hardware",
 	// 37. editor
-	"editor": "editor", "ide": "editor", "client": "editor", "编辑器": "editor", "客户端": "editor",
+	"editor": "editor", "ide": "editor", "编辑器": "editor",
 	// 38. theme
 	"theme": "theme", "style": "theme", "ui": "theme", "外观": "theme", "主题": "theme",
 	// 39. lang
@@ -281,7 +280,8 @@ var (
 
 	// Assignment RHS patterns (EN + ZH). Allow internal dots (v4.0.0, 127.0.0.1, example.com); trailing punctuation trimmed in addVal.
 	// Note: keep [A-Z] case-sensitive via (?-i:...) so "v4.0.0 today" captures "v4.0.0" while "Postgres 17" / "Claude Opus" stays intact.
-	reAssignEN     = regexp.MustCompile(`(?i)(?:=|:=|:|\bis\b|\bare\b|\buses?\b|\busing\b|\bset\s+to\b|\bswitched\s+to\b|\bmigrated\s+to\b|\bupgraded\s+to\b|\bchanged\s+to\b|\bnow\s+uses?\b|->|→)\s*([^\s,;!?()\[\]{}]+(?:\s+(?:v?\d+(?:\.\d+)*|(?-i:[A-Z][A-Za-z0-9._-]+)))?)`)
+	// Bare "is"/"are" are intentionally excluded to avoid false extractions on ordinary prose ("The cache is warm today").
+	reAssignEN     = regexp.MustCompile(`(?i)(?:=|:=|:|\buses?\b|\busing\b|\bset\s+to\b|\bswitched\s+to\b|\bmigrated\s+to\b|\bupgraded\s+to\b|\bchanged\s+to\b|\bnow\s+uses?\b|->|→)\s*([^\s,;!?()\[\]{}]+(?:\s+(?:v?\d+(?:\.\d+)*|(?-i:[A-Z][A-Za-z0-9._-]+)))?)`)
 	reAssignZH     = regexp.MustCompile(`(?:：|:|=|:=|是|为|改为|换成|迁至|迁移到|升至|升级到|降级为|降回|切换为|切换到|改用|使用|采用|->|→)\s*([^\s,;，。；！？()（）\[\]【】]+)`)
 	reNamedVersion = regexp.MustCompile(`(?i)\b([A-Za-z][A-Za-z0-9_-]{1,24})\s+(v?\d+(?:\.\d+)*)\b`)
 
@@ -302,7 +302,7 @@ var (
 		"qa": true, "uat": true, "local": true, "preview": true,
 		"生产": true, "生产环境": true, "预发": true, "测试环境": true, "开发环境": true, "本地": true,
 	}
-	reHostQualifier = regexp.MustCompile(`(?i)\b(?:host|node|server|cluster|box|region|env)[-_]?[a-z0-9]+\b`)
+	reHostQualifier = regexp.MustCompile(`(?i)\b(?:host|node|server|cluster|box|region|env)(?:[-_][a-z0-9]+|[0-9]+[a-z0-9]*)\b`)
 )
 
 // DeclarativeTemplate captures the Drain-masked template and extracted values
@@ -481,6 +481,7 @@ func ExtractDeclarativeTemplate(title, body string) DeclarativeTemplate {
 	maskWith(reMaskQuote)
 	maskWith(reMaskDate)
 	maskWith(reMaskVersion)
+	maskWith(reNamedVersion)
 	maskWith(reMaskNumUnit)
 	maskWith(reMaskHexHash)
 	maskWith(reMaskBareNum)
@@ -857,8 +858,9 @@ type Slot struct {
 	HeadTitle      string    `json:"head_title,omitempty"`
 	HeadValue      string    `json:"head_value,omitempty"`
 	HeadProvenance string    `json:"head_provenance,omitempty"`
-	Chain          []string  `json:"chain,omitempty"`      // folded older entry IDs, newest -> oldest
-	ChainValues    []string  `json:"chain_values,omitempty"` // historical values corresponding to Chain
+	Chain          []string  `json:"chain,omitempty"`         // folded older entry IDs, newest -> oldest
+	ChainValues    []string  `json:"chain_values,omitempty"`  // historical values corresponding to Chain
+	InferredFold   bool      `json:"inferred_fold,omitempty"` // true if any Chain member was shadow-folded without explicit supersedes/resolves
 	Tpl            uint64    `json:"tpl,omitempty"`
 	TemplateTokens []string  `json:"template_tokens,omitempty"`
 	Qualifiers     []string  `json:"qualifiers,omitempty"`
@@ -921,8 +923,16 @@ type slotMember struct {
 	ts    time.Time
 }
 
-// BuildSlotIndex folds all canonical state entries into explicit & implicit slots (A1+A2+A4).
+// BuildSlotIndex folds all canonical state entries into explicit & implicit slots (A1+A2+A4)
+// assuming an ungoverned/personal ledger (no active controllers). Callers holding ConfigV3
+// should use BuildSlotIndexWithGovernance.
 func BuildSlotIndex(entries []EntryV4, amend AmendOverlay, conceptAliases map[string]string) *SlotIndex {
+	return BuildSlotIndexWithGovernance(entries, amend, conceptAliases, false)
+}
+
+// BuildSlotIndexWithGovernance folds all canonical state entries into explicit & implicit slots
+// while applying controller-aware human provenance tie-breaking (told:human✓ > told:human > told:agent).
+func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, conceptAliases map[string]string, hasActiveControllers bool) *SlotIndex {
 	si := &SlotIndex{
 		ByKey:        make(map[string]int),
 		ShadowFolded: make(map[string]string),
@@ -1238,10 +1248,10 @@ func BuildSlotIndex(entries []EntryV4, amend AmendOverlay, conceptAliases map[st
 				}
 				return 1
 			}
-			aH := strings.HasPrefix(a.entry.Provenance, "told:human")
-			bH := strings.HasPrefix(b.entry.Provenance, "told:human")
-			if aH != bH {
-				if aH {
+			aTier := humanTrustTier(a.entry, hasActiveControllers)
+			bTier := humanTrustTier(b.entry, hasActiveControllers)
+			if aTier != bTier {
+				if aTier > bTier {
 					return -1
 				}
 				return 1
@@ -1301,6 +1311,9 @@ func BuildSlotIndex(entries []EntryV4, amend AmendOverlay, conceptAliases map[st
 		for _, m := range members[1:] {
 			sl.Chain = append(sl.Chain, m.entry.ID)
 			sl.ChainValues = append(sl.ChainValues, firstNonEmptyString(m.tpl.PrimaryVal, truncateRunes(m.entry.Title, 32)))
+			if !supBy[m.entry.ID] && !fold.SupersededSet[m.entry.ID] {
+				sl.InferredFold = true
+			}
 			// Shadow-fold older entries unless part of an unresolved concurrent split.
 			if !slices.Contains(sl.SplitHeads, m.entry.ID) {
 				si.ShadowFolded[m.entry.ID] = head.entry.ID
@@ -1336,6 +1349,9 @@ func BuildSlotIndex(entries []EntryV4, amend AmendOverlay, conceptAliases map[st
 			conf = 0.85
 		}
 		sl := finalizeSlot(ck, false, conf, grp)
+		if fold.SupersededSet[sl.Head] {
+			continue
+		}
 		si.ByKey[sl.Key] = len(si.Slots)
 		si.Slots = append(si.Slots, sl)
 	}
@@ -1355,6 +1371,9 @@ func BuildSlotIndex(entries []EntryV4, amend AmendOverlay, conceptAliases map[st
 			key = fmt.Sprintf("~t:%08x", uint32(fp))
 		}
 		sl := finalizeSlot(key, true, cl.conf, cl.members)
+		if fold.SupersededSet[sl.Head] {
+			continue
+		}
 		si.ByKey[sl.Key] = len(si.Slots)
 		si.Slots = append(si.Slots, sl)
 	}
@@ -1901,7 +1920,11 @@ func FormatSlotAnswerCard(sl Slot, premiseMirror string) string {
 	}
 	if len(sl.ChainValues) > 0 {
 		limit := min(3, len(sl.ChainValues))
-		fmt.Fprintf(&b, "\n  ⊃ folded %d: %s", len(sl.ChainValues), strings.Join(sl.ChainValues[:limit], " · "))
+		if sl.InferredFold {
+			fmt.Fprintf(&b, "\n  ⊃~ inferred %d: %s", len(sl.ChainValues), strings.Join(sl.ChainValues[:limit], " · "))
+		} else {
+			fmt.Fprintf(&b, "\n  ⊃ folded %d: %s", len(sl.ChainValues), strings.Join(sl.ChainValues[:limit], " · "))
+		}
 	}
 	if sl.Challenger != nil {
 		fmt.Fprintf(&b, "\n  ⟂ challenger %s: %q (unrecorded)", sl.Challenger.Ref, sl.Challenger.Quote)

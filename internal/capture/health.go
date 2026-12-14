@@ -32,9 +32,10 @@ type AdapterHealthState struct {
 
 // HealthStateFile is the on-disk schema of $SULA_BIO_DATA/spool/health.json.
 type HealthStateFile struct {
-	Format        string                        `json:"format"`
-	LastHarvestAt string                        `json:"last_harvest_at,omitempty"`
-	Adapters      map[string]AdapterHealthState `json:"adapters,omitempty"`
+	Format                string                        `json:"format"`
+	LastHarvestAt         string                        `json:"last_harvest_at,omitempty"`
+	Adapters              map[string]AdapterHealthState `json:"adapters,omitempty"`
+	EntityLastProjectedAt map[string]string             `json:"entity_last_projected_at,omitempty"`
 }
 
 // CaptureHealthReport is the strictly read-only result of evaluating the
@@ -42,20 +43,22 @@ type HealthStateFile struct {
 type CaptureHealthReport struct {
 	Healthy                  bool     `json:"healthy"`
 	WarningCode              string   `json:"warning_code,omitempty"` // W_CAPTURE_HEALTH when !Healthy
-	Line                     string   `json:"line,omitempty"`         // single-line warning for line 1 of bio_context
+	Line                     string   `json:"line,omitempty"`         // single-line warning for line 1 of bio_context / bio_describe
 	Reasons                  []string `json:"reasons,omitempty"`
 	LaggingSources           []string `json:"lagging_sources,omitempty"`
 	UnattributedBacklogCount int      `json:"unattributed_backlog_count,omitempty"`
 	OldestUnattributedHours  int      `json:"oldest_unattributed_hours,omitempty"`
 	ExpiringSources          []string `json:"expiring_sources,omitempty"`
 	DegradedAdapters         []string `json:"degraded_adapters,omitempty"`
+	SilentWitnessClients     []string `json:"silent_witness_clients,omitempty"`
 }
 
 // LoadHealthState reads $SULA_BIO_DATA/spool/health.json strictly read-only.
 func LoadHealthState(sp SpoolPaths) HealthStateFile {
 	hs := HealthStateFile{
-		Format:   "sula-bio/capture-health@1",
-		Adapters: map[string]AdapterHealthState{},
+		Format:                "sula-bio/capture-health@1",
+		Adapters:              map[string]AdapterHealthState{},
+		EntityLastProjectedAt: map[string]string{},
 	}
 	raw, err := store.ReadRegular(sp.HealthFile)
 	if err != nil {
@@ -65,6 +68,9 @@ func LoadHealthState(sp SpoolPaths) HealthStateFile {
 	if json.Unmarshal(raw, &loaded) == nil {
 		if loaded.Adapters == nil {
 			loaded.Adapters = map[string]AdapterHealthState{}
+		}
+		if loaded.EntityLastProjectedAt == nil {
+			loaded.EntityLastProjectedAt = map[string]string{}
 		}
 		return loaded
 	}
@@ -85,7 +91,7 @@ func SaveHealthState(sp SpoolPaths, hs HealthStateFile) error {
 }
 
 // EvaluateCaptureHealth performs a strictly READ-ONLY evaluation of the
-// operational dead-man's switch (SPEC-1.0 §7.5). It performs ZERO filesystem writes.
+// operational dead-man's switch (SPEC-1.0 §7.5 + v1.1.2 Trigger 4). It performs ZERO filesystem writes.
 //
 // Triggers W_CAPTURE_HEALTH whenever ANY of the following holds:
 //  1. Any configured capture source has a source file mtime newer than its last
@@ -93,7 +99,15 @@ func SaveHealthState(sp SpoolPaths, hs HealthStateFile) error {
 //  2. Unattributed spool backlog age exceeds 72 hours (or exceeds 45 days / 50%
 //     of the 90-day retention cap).
 //  3. Any uncaptured source is within 7 days of its declared retention_days expiry.
+//  4. MCP Live Witness Reconciliation: active MCP client had >=2 distinct sessions or
+//     >=1 session with >=3 calls outside the 2h grace window with 0 captured turns in sessions/.
 func EvaluateCaptureHealth(hostConfigDir, hostDataDir, userHome string, now time.Time) CaptureHealthReport {
+	return EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome, now, "", time.Time{})
+}
+
+// EvaluateCaptureHealthForEntity evaluates Triggers 1-4, optionally scoped to entityID
+// with the entity's latest read-only session capture timestamp.
+func EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome string, now time.Time, entityID string, entityLatestCapturedAt time.Time) CaptureHealthReport {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -235,10 +249,90 @@ func EvaluateCaptureHealth(hostConfigDir, hostDataDir, userHome string, now time
 		}
 	}
 
+	// Trigger 4 (v1.1.2): MCP Live Witness Reconciliation — detect silent capture outages
+	// when active MCP clients call tools on a writable entity outside the 2h grace window
+	// while 0 matching turns arrive in sessions/.
+	hasWitnessTrigger := false
+	witnessRecs := ReadMCPWitnessRecords(sp)
+	if len(witnessRecs) > 0 {
+		graceCutoff := now.Add(-WitnessGraceWindow)
+		retentionCutoff := now.Add(-WitnessRetentionDays * 24 * time.Hour)
+		type witnessGroupKey struct {
+			eid    string
+			client string
+		}
+		// group -> mcp_sid -> maxCalls
+		uncovered := make(map[witnessGroupKey]map[string]int)
+		for _, rec := range witnessRecs {
+			if entityID != "" && rec.EntityID != entityID {
+				continue
+			}
+			ts, pErr := time.Parse(time.RFC3339, rec.TS)
+			if pErr != nil {
+				continue
+			}
+			// Ignore future / in-grace-window records and expired >7d records.
+			if ts.After(graceCutoff) || ts.Before(retentionCutoff) {
+				continue
+			}
+			var latestCap time.Time
+			if rawLast := hs.EntityLastProjectedAt[rec.EntityID]; rawLast != "" {
+				if pt, err := time.Parse(time.RFC3339, rawLast); err == nil {
+					latestCap = pt
+				}
+			}
+			if entityID != "" && rec.EntityID == entityID && entityLatestCapturedAt.After(latestCap) {
+				latestCap = entityLatestCapturedAt
+			}
+			if !latestCap.IsZero() && !ts.After(latestCap) {
+				continue
+			}
+			gk := witnessGroupKey{eid: rec.EntityID, client: SanitizeWitnessClient(rec.Client)}
+			if uncovered[gk] == nil {
+				uncovered[gk] = make(map[string]int)
+			}
+			if rec.Calls > uncovered[gk][rec.MCPSID] {
+				uncovered[gk][rec.MCPSID] = rec.Calls
+			}
+		}
+		var keys []witnessGroupKey
+		for k := range uncovered {
+			keys = append(keys, k)
+		}
+		slices.SortFunc(keys, func(a, b witnessGroupKey) int {
+			if a.client != b.client {
+				return strings.Compare(a.client, b.client)
+			}
+			return strings.Compare(a.eid, b.eid)
+		})
+		seenClient := make(map[string]bool)
+		for _, gk := range keys {
+			sids := uncovered[gk]
+			maxCalls := 0
+			for _, c := range sids {
+				if c > maxCalls {
+					maxCalls = c
+				}
+			}
+			if len(sids) >= 2 || maxCalls >= 3 {
+				hasWitnessTrigger = true
+				if !seenClient[gk.client] {
+					seenClient[gk.client] = true
+					rep.SilentWitnessClients = append(rep.SilentWitnessClients, gk.client)
+				}
+				rep.Reasons = append(rep.Reasons, fmt.Sprintf("active MCP client %q had %d session(s) (>2h ago) with 0 captured turns in sessions/", gk.client, len(sids)))
+			}
+		}
+	}
+
 	if len(rep.Reasons) > 0 {
 		rep.Healthy = false
 		rep.WarningCode = bio.WarnCaptureHealth
-		rep.Line = fmt.Sprintf("⚠ %s: capture_health degraded — %s; run `sula-bio harvest`", bio.WarnCaptureHealth, strings.Join(rep.Reasons, "; "))
+		if hasWitnessTrigger {
+			rep.Line = fmt.Sprintf("⚠ %s: capture_health degraded — %s; run `sula-bio harvest --discover` or `sula-bio harvest`", bio.WarnCaptureHealth, strings.Join(rep.Reasons, "; "))
+		} else {
+			rep.Line = fmt.Sprintf("⚠ %s: capture_health degraded — %s; run `sula-bio harvest`", bio.WarnCaptureHealth, strings.Join(rep.Reasons, "; "))
+		}
 	}
 	return rep
 }

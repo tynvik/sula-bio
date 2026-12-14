@@ -1524,8 +1524,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					mult = 1.00
 				}
 				// Provenance & overview-density calibration:
-				// elevate human-direct curated entries and damp long low-density bulk-imported overviews.
-				if strings.HasPrefix(e.Provenance, "told:human") || e.SourceType == "told:human" {
+				// elevate verified human > ungoverned human > agent, and damp long low-density bulk-imported overviews.
+				tier := humanTrustTier(e, len(cfg.ActiveControllers()) > 0)
+				if tier == 2 {
+					mult *= 1.24
+				} else if tier == 1 {
 					mult *= 1.18
 				} else if e.SourceType == "imported" && isArchivedOrOverviewEntry(e) && len(e.Body) > 400 {
 					mult *= 0.70
@@ -1951,15 +1954,18 @@ func formatAssociationItem(c AssociationCandidate) string {
 	case "law":
 		fmt.Fprintf(&b, "- [law/%s score=%.1f hop=%d channels=%d] %s [law:%s]\n", c.Scope, c.Score, hop, ch, c.Title, c.ID)
 	case "entry":
-		sup := ""
+		status := ""
 		if c.Superseded {
-			sup = " [superseded]"
+			status += " [superseded]"
+		}
+		if c.Contested {
+			status += " [contested]"
 		}
 		lin := FormatLineage(c.ActorRole, c.Model, c.Harness, c.Machine)
 		if lin != "" {
 			lin = " " + lin
 		}
-		fmt.Fprintf(&b, "- [%s/%s score=%.1f hop=%d channels=%d] %s (%s)%s%s\n", c.EntryKind, c.Topic, c.Score, hop, ch, c.Title, c.ID[:min(len(c.ID), 12)], lin, sup)
+		fmt.Fprintf(&b, "- [%s/%s score=%.1f hop=%d channels=%d] %s (%s)%s%s\n", c.EntryKind, c.Topic, c.Score, hop, ch, c.Title, c.ID[:min(len(c.ID), 12)], lin, status)
 		if c.Snippet != "" && c.Snippet != c.Title {
 			fmt.Fprintf(&b, "  %s\n", c.Snippet)
 		}

@@ -1056,7 +1056,8 @@ func CheckLawHumanOrigin(h *store.Home, cfg ConfigV3, sourceRefs []string, entri
 			byID[e.ID] = e
 		}
 	}
-	amend := ApplyAmendments(entries)
+	hasCtrl := len(cfg.ActiveControllers()) > 0
+	amend := ApplyAmendmentsWithGovernance(entries, hasCtrl)
 	visited := make(map[string]bool)
 	var roots []string
 
@@ -1070,7 +1071,7 @@ func CheckLawHumanOrigin(h *store.Home, cfg ConfigV3, sourceRefs []string, entri
 		if !ok {
 			return
 		}
-		if strings.HasPrefix(e.Provenance, "told:human") || amend.KeyHumanSet[e.ID] {
+		if humanTrustTier(e, hasCtrl) >= 1 || amend.KeyHumanSet[e.ID] {
 			roots = append(roots, "entry:"+e.ID)
 		}
 		for _, ref := range e.EvidenceRefs {

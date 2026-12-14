@@ -2,7 +2,7 @@ package bio
 
 import (
 	"fmt"
-	"math/bits"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -67,6 +67,9 @@ func DetectTensions(
 		if amend.VerdictByTarget[t.ID] == "false" {
 			t.Dismissed = true
 			return
+		}
+		if av := amend.AgentVerdictByTarget[t.ID]; av != "" && amend.VerdictByTarget[t.ID] == "" {
+			t.Summary = fmt.Sprintf("%s [agent:%s?]", t.Summary, av)
 		}
 		all = append(all, t)
 	}
@@ -167,67 +170,10 @@ func DetectTensions(
 		})
 	}
 
-	// 3. Dormant Law (休眠铁律): law core anchors active in >= 8 recent sessions (60d),
-	//    but zero subsequent entries reference law:<id> in evidence_refs.
-	if cat != nil && len(cat.Sessions) >= 8 && len(laws.Rules) > 0 {
-		citedLaws := make(map[string]bool)
-		for _, e := range fold.Canonical {
-			if e.Erased {
-				continue
-			}
-			for _, ref := range e.EvidenceRefs {
-				if lid, ok := strings.CutPrefix(ref, "law:"); ok {
-					citedLaws[lid] = true
-				}
-			}
-		}
-		cutoff60d := now.Add(-60 * 24 * time.Hour)
-		for _, r := range laws.Rules {
-			if citedLaws[r.ID] {
-				continue
-			}
-			lAnchors := ExtractLawAnchors(r)
-			var tokens []string
-			for _, a := range lAnchors {
-				if strings.HasPrefix(a, "topic:") || strings.HasPrefix(a, "tag:") {
-					continue
-				}
-				if _, val, ok := strings.Cut(a, ":"); ok && len(val) >= 3 {
-					tokens = append(tokens, strings.ToLower(val))
-				}
-			}
-			if len(tokens) == 0 {
-				continue
-			}
-			recentSess := map[int32]bool{}
-			for _, tok := range tokens {
-				pos, ok := slices.BinarySearch(cat.Tokens, tok)
-				if !ok || pos >= len(cat.Postings) {
-					continue
-				}
-				for _, sIdx := range cat.Postings[pos] {
-					if int(sIdx) >= len(cat.Sessions) {
-						continue
-					}
-					if lt, err := parseFlexibleTime(cat.Sessions[sIdx].LastTS); err == nil && !lt.Before(cutoff60d) {
-						recentSess[sIdx] = true
-					}
-				}
-			}
-			if len(recentSess) >= 8 {
-				tid := "X-dl-" + digest([]byte(r.ID))[:6]
-				addTension(Tension{
-					ID:       tid,
-					Kind:     "dormant-law",
-					Severity: 7.0 + mathLog1p(float64(len(recentSess))),
-					Summary:  fmt.Sprintf("%d sessions in 60d touched %s anchors, 0 citations (stale or ignored?)", len(recentSess), r.ID),
-					Refs:     []string{"law:" + r.ID},
-				})
-			}
-		}
-	}
-
-	// 4. Echo Inflation (回声膨胀): >= 3 near-duplicate active claims with grounding ratio g < 0.34.
+	// 3. Echo Inflation (回声膨胀): >= 3 near-duplicate active claims with grounding ratio g < 0.34.
+	// Note: citation-count "dormant-law" heuristic is intentionally excluded from default
+	// Portrait v2 tensions (avoids Goodhart citation-gaming on silently-obeyed laws);
+	// explicit offline audits may invoke DetectDormantLaws directly.
 	_, _, grounding := ComputeEntryEvidenceRoots(fold.Canonical)
 	type claimTok struct {
 		e      EntryV4
@@ -393,10 +339,72 @@ func DetectTensions(
 	return rep
 }
 
-func mathLog1p(x float64) float64 {
-	if x <= 0 {
-		return 0
+// DetectDormantLaws is an explicit offline governance audit helper (excluded from
+// default Portrait v2 tensions) that flags standing laws whose anchors appeared in
+// >= 8 sessions over the past 60 days without any explicit `law:<id>` entry citation.
+func DetectDormantLaws(entries []EntryV4, laws LawLedger, cat *SessionCatalog, now time.Time) []Tension {
+	if cat == nil || len(cat.Sessions) < 8 || len(laws.Rules) == 0 {
+		return nil
 	}
-	// Fast log2 approximation via bit length for deterministic tiny tie-breaking.
-	return float64(bits.Len64(uint64(x+1))) * 0.6931
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	fold := FoldEntriesV4(entries)
+	citedLaws := make(map[string]bool)
+	for _, e := range fold.Canonical {
+		if e.Erased {
+			continue
+		}
+		for _, ref := range e.EvidenceRefs {
+			if lid, ok := strings.CutPrefix(ref, "law:"); ok {
+				citedLaws[lid] = true
+			}
+		}
+	}
+	cutoff60d := now.Add(-60 * 24 * time.Hour)
+	var out []Tension
+	for _, r := range laws.Rules {
+		if citedLaws[r.ID] {
+			continue
+		}
+		lAnchors := ExtractLawAnchors(r)
+		var tokens []string
+		for _, a := range lAnchors {
+			if strings.HasPrefix(a, "topic:") || strings.HasPrefix(a, "tag:") {
+				continue
+			}
+			if _, val, ok := strings.Cut(a, ":"); ok && len(val) >= 3 {
+				tokens = append(tokens, strings.ToLower(val))
+			}
+		}
+		if len(tokens) == 0 {
+			continue
+		}
+		recentSess := map[int32]bool{}
+		for _, tok := range tokens {
+			pos, ok := slices.BinarySearch(cat.Tokens, tok)
+			if !ok || pos >= len(cat.Postings) {
+				continue
+			}
+			for _, sIdx := range cat.Postings[pos] {
+				if int(sIdx) >= len(cat.Sessions) {
+					continue
+				}
+				if lt, err := parseFlexibleTime(cat.Sessions[sIdx].LastTS); err == nil && !lt.Before(cutoff60d) {
+					recentSess[sIdx] = true
+				}
+			}
+		}
+		if len(recentSess) >= 8 {
+			tid := "X-dl-" + digest([]byte(r.ID))[:6]
+			out = append(out, Tension{
+				ID:       tid,
+				Kind:     "dormant-law",
+				Severity: 7.0 + math.Log1p(float64(len(recentSess))),
+				Summary:  fmt.Sprintf("%d sessions in 60d touched %s anchors, 0 citations (stale or ignored?)", len(recentSess), r.ID),
+				Refs:     []string{"law:" + r.ID},
+			})
+		}
+	}
+	return out
 }

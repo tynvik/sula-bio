@@ -89,12 +89,17 @@ func (c *cli) cmdHarvest(args []string) (any, error) {
 	dryRun := fs.Bool("dry-run", false, "preview captured and projected turns without writing")
 	dueOnly := fs.Bool("due", false, "skip adapter files unchanged since last cursor (for OS timers)")
 	backfill := fs.Bool("backfill", false, "re-scan adapter files from byte 0 (idempotent)")
+	discover := fs.Bool("discover", false, "read-only structural scan for active unmanaged local transcript streams")
+	adopt := fs.Bool("adopt", false, "generate & trust declarative adapters for discovered streams and harvest immediately")
 	source := fs.String("source", "all", "all or declarative adapter/client name")
 	useStdin := fs.Bool("stdin", false, "read turn@1 JSON/JSONL or OTLP-JSON stream from stdin")
 	dataDir := fs.String("data-dir", "", "override $SULA_BIO_DATA host spool root")
 	configDir := fs.String("config-dir", "", "override $SULA_BIO_CONFIG directory")
 	if err := c.parse(fs, args); err != nil {
 		return nil, err
+	}
+	if *discover && *adopt {
+		return nil, usage("--discover conflicts with --adopt")
 	}
 	ledgers, workspaces, userHome, userConfig, err := c.collectCaptureLedgers()
 	if err != nil {
@@ -111,6 +116,15 @@ func (c *cli) cmdHarvest(args []string) (any, error) {
 	if dDir == "" {
 		dDir = strings.TrimSpace(os.Getenv("SULA_BIO_DATA"))
 	}
+	extraTrust := collectLedgerTrustPaths(ledgers, userHome, cfgDir, dDir)
+	if *discover {
+		disc := capture.DiscoverUnmanagedConversationSources(capture.AutoDiscoverOptions{
+			UserHome:      userHome,
+			HostConfigDir: cfgDir,
+			ExtraTrust:    extraTrust,
+		})
+		return humanText{formatDiscoverReport(disc), disc}, nil
+	}
 	hOpts := capture.HarvestOptions{
 		UserHome:       userHome,
 		UserConfig:     userConfig,
@@ -122,7 +136,14 @@ func (c *cli) cmdHarvest(args []string) (any, error) {
 		DryRun:         *dryRun,
 		ExtraLedgers:   ledgers,
 		ExtraWorkspace: workspaces,
-		ExtraTrust:     collectLedgerTrustPaths(ledgers, userHome, cfgDir, dDir),
+		ExtraTrust:     extraTrust,
+	}
+	if *adopt {
+		aRep, aErr := capture.AdoptDiscoveredSources(ctx, c.svc, hOpts)
+		if aErr != nil {
+			return nil, aErr
+		}
+		return humanText{formatAdoptReport(aRep), aRep}, nil
 	}
 
 	var rep capture.HarvestReport
@@ -151,6 +172,33 @@ func formatHarvestReport(rep capture.HarvestReport) string {
 	}
 	for _, n := range rep.TrustNotices {
 		fmt.Fprintf(&b, "notice: %s: %s\n", n.Code, n.Message)
+	}
+	return b.String()
+}
+
+func formatDiscoverReport(rep capture.AutoDiscoverReport) string {
+	var b strings.Builder
+	if len(rep.Sources) == 0 {
+		fmt.Fprintf(&b, "discover: 0 unmanaged active transcript sources found (sampled %d files in %dms)\n", rep.FilesSampled, rep.DurationMs)
+		return b.String()
+	}
+	fmt.Fprintf(&b, "discover: %d unmanaged active transcript source(s) (sampled %d files in %dms):\n", len(rep.Sources), rep.FilesSampled, rep.DurationMs)
+	for _, s := range rep.Sources {
+		fmt.Fprintf(&b, "  - %s  [%s, files=%d, latest=%s]\n", s.Pattern, s.StructureType, s.ActiveFiles, s.LatestMtime)
+	}
+	b.WriteString("next: run `sula-bio harvest --adopt` to trust and ingest these sources\n")
+	return b.String()
+}
+
+func formatAdoptReport(rep capture.AdoptReport) string {
+	var b strings.Builder
+	if len(rep.Adopted) == 0 {
+		b.WriteString("adopt: 0 unmanaged active transcript sources found\n")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "adopt: registered %d adapter(s) (%s) in %s\n", len(rep.Adopted), strings.Join(rep.Adopted, ", "), rep.TrustFile)
+	if rep.Harvest != nil {
+		b.WriteString(formatHarvestReport(*rep.Harvest))
 	}
 	return b.String()
 }

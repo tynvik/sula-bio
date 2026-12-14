@@ -682,8 +682,11 @@ func TestFullToolsListSchemaContractsAndBudget(t *testing.T) {
 	if rec["source_type"].(map[string]any)["enum"] == nil || !strings.Contains(rec["source_type"].(map[string]any)["description"].(string), "told:agent") {
 		t.Fatalf("bio_record.source_type missing enum/hint: %v", rec["source_type"])
 	}
-	if !strings.Contains(rec["relayed_by"].(map[string]any)["description"].(string), "told:human") {
-		t.Fatalf("bio_record.relayed_by missing hint: %v", rec["relayed_by"])
+	if !strings.Contains(rec["relayed_by"].(map[string]any)["description"].(string), "told:agent") {
+		t.Fatalf("bio_record.relayed_by missing MCP ceiling hint: %v", rec["relayed_by"])
+	}
+	if strings.Contains(rec["relayed_by"].(map[string]any)["description"].(string), "source_type=told:human") {
+		t.Fatalf("bio_record.relayed_by must not contradict told:human MCP rejection: %v", rec["relayed_by"])
 	}
 	if rec["temporal_law"].(map[string]any)["enum"] == nil || rec["confidence"].(map[string]any)["enum"] == nil || rec["voice"].(map[string]any)["enum"] == nil || rec["actor_role"].(map[string]any)["enum"] == nil {
 		t.Fatalf("bio_record missing enum constraints: %v", rec)

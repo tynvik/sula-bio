@@ -38,6 +38,7 @@ type Engine struct {
 	HostConfigDir   string
 	HostDataDir     string
 	TraceWriter     *capture.TraceWriter
+	WitnessEnabled  bool
 
 	sessionMu          sync.RWMutex
 	multiRootAmbiguous bool
@@ -51,6 +52,11 @@ type Engine struct {
 	hostNoteKey        string
 	hostNoteAt         time.Time
 	hostNoteVal        string
+	witnessMu          sync.Mutex
+	witnessSID         string
+	witnessClient      string
+	witnessCalls       map[string]int
+	witnessEmitted     map[string]int
 }
 
 const maxSessionHitchhikes = 3
@@ -333,6 +339,10 @@ func (e *Engine) emitTrace(tool, entity, status, summary string) {
 }
 
 func (e *Engine) evaluateCaptureHealth() capture.CaptureHealthReport {
+	return e.evaluateCaptureHealthForEntity(nil, "")
+}
+
+func (e *Engine) evaluateCaptureHealthForEntity(h *store.Home, entityID string) capture.CaptureHealthReport {
 	sess := e.session()
 	userHome := ""
 	if sess != nil {
@@ -347,17 +357,30 @@ func (e *Engine) evaluateCaptureHealth() capture.CaptureHealthReport {
 		dataDir = store.DefaultDataDir(userHome)
 	}
 	now := e.now()
-	// Short 30s TTL keyed by (cfgDir, dataDir, health_state.json & unattributed mtime/size),
-	// active ONLY when health_state.json exists and is > 3s old (respecting the 3s racy window
-	// so freshly mutated files in tests or harvests always recompute immediately).
+	var latestCap time.Time
+	if h != nil && entityID != "" {
+		latestCap = capture.LatestEntitySessionCapturedAt(h)
+	}
+	// Short 30s TTL keyed by (cfgDir, dataDir, entityID, health.json, unattributed, witness.jsonl, latestCap),
+	// active ONLY when health_state.json exists and is > 3s old (respecting the 3s racy window).
 	hsStatKey := ""
 	if sp, err := capture.ResolveSpoolPaths(dataDir, userHome); err == nil {
 		if st, sErr := os.Stat(sp.HealthFile); sErr == nil && time.Since(st.ModTime()) > 3*time.Second {
-			uMtime := int64(0)
-			if ust, uErr := os.Stat(sp.Unattributed); uErr == nil {
-				uMtime = ust.ModTime().UnixNano()
+			wRacy := false
+			wKey := "w:0"
+			if wst, wErr := os.Stat(sp.WitnessFile); wErr == nil {
+				if time.Since(wst.ModTime()) <= 3*time.Second {
+					wRacy = true
+				}
+				wKey = fmt.Sprintf("w:%d:%d", wst.Size(), wst.ModTime().UnixNano())
 			}
-			hsStatKey = fmt.Sprintf("%s|%s|%d:%d|u:%d", cfgDir, dataDir, st.Size(), st.ModTime().UnixNano(), uMtime)
+			if !wRacy {
+				uMtime := int64(0)
+				if ust, uErr := os.Stat(sp.Unattributed); uErr == nil {
+					uMtime = ust.ModTime().UnixNano()
+				}
+				hsStatKey = fmt.Sprintf("%s|%s|%s|%d:%d|u:%d|%s|lc:%d", cfgDir, dataDir, entityID, st.Size(), st.ModTime().UnixNano(), uMtime, wKey, latestCap.UnixNano())
+			}
 		}
 	}
 	if hsStatKey != "" {
@@ -373,7 +396,7 @@ func (e *Engine) evaluateCaptureHealth() capture.CaptureHealthReport {
 		e.healthCacheMu.Unlock()
 	}
 
-	rep := capture.EvaluateCaptureHealth(cfgDir, dataDir, userHome, now)
+	rep := capture.EvaluateCaptureHealthForEntity(cfgDir, dataDir, userHome, now, entityID, latestCap)
 	if hsStatKey != "" {
 		e.healthCacheMu.Lock()
 		e.healthCacheKey = hsStatKey
@@ -382,6 +405,110 @@ func (e *Engine) evaluateCaptureHealth() capture.CaptureHealthReport {
 		e.healthCacheMu.Unlock()
 	}
 	return rep
+}
+
+// SetWitnessClient records the MCP clientInfo.name reported during initialize.
+func (e *Engine) SetWitnessClient(name string) {
+	e.witnessMu.Lock()
+	defer e.witnessMu.Unlock()
+	e.witnessClient = capture.SanitizeWitnessClient(name)
+}
+
+func (e *Engine) recordMCPWitness(bound route.BoundEntity) {
+	prof := e.Profile()
+	if prof != route.Core && prof != route.Full {
+		return
+	}
+	if bound.CrossEntity || bound.RoleKind == "peer" || !bound.Writable || bound.EntityID == "" {
+		return
+	}
+	if !e.WitnessEnabled && e.HostDataDir == "" {
+		return
+	}
+	sess := e.session()
+	userHome := ""
+	if sess != nil {
+		userHome = sess.Options().UserHome
+	}
+	dataDir := e.HostDataDir
+	if dataDir == "" {
+		dataDir = store.DefaultDataDir(userHome)
+	}
+	if dataDir == "" {
+		return
+	}
+	now := e.now()
+	e.witnessMu.Lock()
+	if e.witnessSID == "" {
+		e.witnessSID = capture.NewMCPSessionID()
+	}
+	if e.witnessCalls == nil {
+		e.witnessCalls = make(map[string]int)
+		e.witnessEmitted = make(map[string]int)
+	}
+	n := e.witnessCalls[bound.EntityID] + 1
+	e.witnessCalls[bound.EntityID] = n
+	shouldEmit := n == 1 || n == 3
+	if shouldEmit {
+		e.witnessEmitted[bound.EntityID] = n
+	}
+	sid := e.witnessSID
+	client := e.witnessClient
+	e.witnessMu.Unlock()
+	if !shouldEmit {
+		return
+	}
+	capture.AppendMCPWitness(dataDir, userHome, capture.MCPWitnessRecord{
+		MCPSID:   sid,
+		TS:       now.UTC().Format(time.RFC3339),
+		Client:   client,
+		EntityID: bound.EntityID,
+		Calls:    n,
+	})
+}
+
+func (e *Engine) flushMCPWitnesses() {
+	if !e.WitnessEnabled && e.HostDataDir == "" {
+		return
+	}
+	sess := e.session()
+	userHome := ""
+	if sess != nil {
+		userHome = sess.Options().UserHome
+	}
+	dataDir := e.HostDataDir
+	if dataDir == "" {
+		dataDir = store.DefaultDataDir(userHome)
+	}
+	if dataDir == "" {
+		return
+	}
+	now := e.now()
+	e.witnessMu.Lock()
+	sid := e.witnessSID
+	client := e.witnessClient
+	type pending struct {
+		eid   string
+		calls int
+	}
+	var toEmit []pending
+	for eid, calls := range e.witnessCalls {
+		emitted := e.witnessEmitted[eid]
+		if calls >= 2 && emitted < calls && emitted < 3 {
+			e.witnessEmitted[eid] = calls
+			toEmit = append(toEmit, pending{eid: eid, calls: calls})
+		}
+	}
+	e.witnessMu.Unlock()
+	for _, p := range toEmit {
+		capture.AppendMCPWitness(dataDir, userHome, capture.MCPWitnessRecord{
+			MCPSID:   sid,
+			TS:       now.UTC().Format(time.RFC3339),
+			Client:   client,
+			EntityID: p.eid,
+			Calls:    p.calls,
+		})
+	}
 }
 
 func (e *Engine) cachedHostNote(bound route.BoundEntity) string {
@@ -467,7 +594,7 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		cfg.Hidden = false
 	}
 	healthLine := ""
-	if health := e.evaluateCaptureHealth(); !health.Healthy && health.Line != "" {
+	if health := e.evaluateCaptureHealthForEntity(h, cfg.EntityID); !health.Healthy && health.Line != "" {
 		healthLine = health.Line
 	}
 	refresh := "skipped:read-purity"
@@ -761,7 +888,7 @@ func readOpenArchaeology(h *store.Home) []string {
 }
 
 // Call executes one tool after the profile registry admits it.
-func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (any, error) {
+func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ any, retErr error) {
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
 	}
@@ -902,6 +1029,11 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 			Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
 		}
 	}
+	defer func() {
+		if retErr == nil {
+			e.recordMCPWitness(bound)
+		}
+	}()
 	switch spec.Name {
 	case "bio_describe":
 		var args struct {
@@ -1041,7 +1173,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		if e.Profile() == route.Core {
 			e.emitTrace("bio_associate", bound.EntityID, "ok", "core")
 			hitch := e.takeHitchhike(res.Hitchhike)
-			return renderCoreAssociate(nonce, cfg.EntityID, bound.RoleKind, res, hitch), nil
+			return renderCoreAssociate(nonce, cfg.EntityID, bound.RoleKind, len(cfg.ActiveControllers()) > 0, res, hitch), nil
 		}
 		if res.Hitchhike != "" {
 			res.Hitchhike = e.takeHitchhike(res.Hitchhike)
@@ -1091,7 +1223,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (an
 		}
 		if e.Profile() == route.Core {
 			hitch := e.takeHitchhike(page.Hitchhike)
-			return renderCoreRecall(nonce, cfg.EntityID, bound.RoleKind, page, filter, origSeals, effectiveBudget, hitch), nil
+			return renderCoreRecall(nonce, cfg.EntityID, bound.RoleKind, len(cfg.ActiveControllers()) > 0, page, filter, origSeals, effectiveBudget, hitch), nil
 		}
 		if page.Distill != nil {
 			return map[string]any{"distill": page.Distill, "text": WrapSpotlighting(nonce, "sessions/", cfg.EntityID, page.Distill.Text), "refresh": refresh}, nil
@@ -1741,7 +1873,7 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 		out.SessionHits = out.SessionHits[:min(len(out.SessionHits), filter.Limit)]
 	}
 	if e.Profile() == route.Core {
-		return renderCoreRecall(nonce, "", "primary", out, filter, nil, effectiveBudget, ""), nil
+		return renderCoreRecall(nonce, "", "primary", false, out, filter, nil, effectiveBudget, ""), nil
 	}
 	applyPostSpotlightingRecallBudget(&out, "", "", filter, nil, effectiveBudget)
 	return out, nil

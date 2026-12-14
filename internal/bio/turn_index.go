@@ -5,6 +5,7 @@ import (
 	"container/heap"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -196,7 +197,7 @@ type turnPostBlockHeader struct {
 }
 
 // BuildTurnIndexBytes serializes files + turn docs into a compact, random-access,
-// Block-Max WAND seekable binary index (SBTI01).
+// Block-Max WAND seekable binary index (SBTI02 format v1).
 func BuildTurnIndexBytes(meta TurnIndexMeta, files []TurnFileRec, docs []TurnIndexInputDoc) ([]byte, error) {
 	numDocs := len(docs)
 	var sumDocLen float64
@@ -1385,7 +1386,8 @@ func (r *TurnIndexReader) QueryTopK(queryTerms []string, topK int, filter TurnDo
 		upperSum := 0.0
 		for i, c := range cursors {
 			upperSum += c.termMaxScore
-			if upperSum > threshold || h.Len() < topK {
+			coordUpper := upperSum * (1.0 + 0.35*float64(i))
+			if coordUpper > threshold || h.Len() < topK {
 				pivot = i
 				break
 			}
@@ -1410,8 +1412,9 @@ func (r *TurnIndexReader) QueryTopK(queryTerms []string, topK int, filter TurnDo
 				shallowEnd = bend
 			}
 		}
+		coordMax := 1.0 + 0.35*float64(pivot)
 		quantSlack := float64(pivot+1) / 256.0
-		if h.Len() >= topK && blkUpper <= threshold+quantSlack {
+		if h.Len() >= topK && blkUpper*coordMax <= threshold+quantSlack*coordMax {
 			nextTarget := shallowEnd + 1
 			if nextTarget <= pivotDoc {
 				nextTarget = pivotDoc + 1
@@ -1710,6 +1713,7 @@ func parseSingleTurnLineFast(line []byte, entityID, expectedSessionID string, ex
 	var wire struct {
 		ChainHash  string         `json:"chain_hash"`
 		Erased     bool           `json:"erased"`
+		Salt       string         `json:"salt"`
 		Sig        string         `json:"sig"`
 		Signer     string         `json:"signer"`
 		Env        map[string]any `json:"env"`
@@ -1737,8 +1741,26 @@ func parseSingleTurnLineFast(line []byte, entityID, expectedSessionID string, ex
 	ts := stringField(wire.Env, "recorded_at")
 	var contentText, title, summary, actor, agent string
 	if wire.Erased {
+		if wire.Salt != "" || wire.ContentObj != nil {
+			return SessionTurn{}, fail(ErrSessionCorrupt, fmt.Sprintf("session %s erased turn %d retains salt/content_obj", expectedSessionID, expectedSeq))
+		}
 		contentText = "[ERASED]"
-	} else if wire.ContentObj != nil {
+	} else {
+		if !hex32.MatchString(wire.Salt) || wire.ContentObj == nil {
+			return SessionTurn{}, fail(ErrSessionCorrupt, fmt.Sprintf("session %s missing salt/content_obj at turn %d", expectedSessionID, expectedSeq))
+		}
+		saltBytes, err := hex.DecodeString(wire.Salt)
+		if err != nil || len(saltBytes) != 16 {
+			return SessionTurn{}, fail(ErrSessionCorrupt, fmt.Sprintf("session %s invalid salt hex at turn %d", expectedSessionID, expectedSeq))
+		}
+		cJCS, err := MarshalJCS(wire.ContentObj, false)
+		if err != nil {
+			return SessionTurn{}, fail(ErrSessionCorrupt, fmt.Sprintf("session %s non-canonical content_obj at turn %d: %v", expectedSessionID, expectedSeq, err))
+		}
+		wantC := "sha256:" + DomainSHA256Hex(DomainTurnContent, saltBytes, cJCS)
+		if stringField(wire.Env, "content") != wantC {
+			return SessionTurn{}, fail(ErrSessionCorrupt, fmt.Sprintf("session %s salted content commitment mismatch at turn %d", expectedSessionID, expectedSeq))
+		}
 		contentText = extractContentPartsText(wire.ContentObj)
 		title = stringField(wire.ContentObj, "title")
 		summary = stringField(wire.ContentObj, "summary")
@@ -1747,6 +1769,10 @@ func parseSingleTurnLineFast(line []byte, entityID, expectedSessionID string, ex
 		if cts := stringField(wire.ContentObj, "timestamp"); cts != "" {
 			ts = cts
 		}
+	}
+	signer := wire.Signer
+	if signer == "" {
+		signer = stringField(wire.Env, "signer")
 	}
 	client := stringField(wire.Env, "client")
 	harness := stringField(wire.Env, "harness")
@@ -1781,7 +1807,7 @@ func parseSingleTurnLineFast(line []byte, entityID, expectedSessionID string, ex
 		ChainHash:      wire.ChainHash,
 		SHA256:         hexHash,
 		Sig:            wire.Sig,
-		Signer:         wire.Signer,
+		Signer:         signer,
 		Erased:         wire.Erased,
 	}, nil
 }
@@ -1898,8 +1924,14 @@ func (s *Service) searchSessionsViaTurnIndex(
 	if !until.IsZero() {
 		filter.UntilUnix = until.UTC().Unix()
 	}
-	if len(cfg.ActiveControllers()) > 0 {
-		filter.RequireSig = false // verified below on pread turns against active controllers
+	var ctrlPubKeys map[string]string
+	hasActiveCtrls := len(cfg.ActiveControllers()) > 0
+	if hasActiveCtrls {
+		// Unsigned session turns remain searchable (matching ParseSessionFileWithOptions);
+		// every non-erased pread turn verifies its salted c_i content commitment, and any
+		// signed pread turn verifies its SSHSIG signature against controller/known pubkeys below.
+		filter.RequireSig = false
+		ctrlPubKeys = mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(h.Root()))
 	}
 
 	candPool := max(limit+6, 12)
@@ -1988,6 +2020,17 @@ func (s *Service) searchSessionsViaTurnIndex(
 				if pErr != nil {
 					_ = f.Close()
 					return nil, nil, pErr
+				}
+				if hasActiveCtrls && t.Sig != "" {
+					pk := ctrlPubKeys[t.Signer]
+					if pk == "" {
+						_ = f.Close()
+						return nil, nil, fail(ErrBadSignature, fmt.Sprintf("missing public key for session turn signer %q", t.Signer))
+					}
+					if sErr := VerifySSHSIG(t.Sig, []byte(t.ChainHash), SSHSIGNamespaceSession, pk); sErr != nil {
+						_ = f.Close()
+						return nil, nil, sErr
+					}
 				}
 				if t.Erased {
 					continue

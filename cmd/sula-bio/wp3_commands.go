@@ -2,9 +2,11 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/capture"
 )
 
 func (c *cli) cmdPurge(args []string) (any, error) {
@@ -44,6 +46,8 @@ func (c *cli) cmdPurge(args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	userHome, _ := os.UserHomeDir()
+	_ = capture.PurgeMCPWitnessForEntity(os.Getenv("SULA_BIO_DATA"), userHome, bound.EntityID)
 	var b strings.Builder
 	fmt.Fprintf(&b, "purged %d entry(s), %d session turn(s)\n", len(res.PurgedEntries), len(res.PurgedTurns))
 	if res.SharedTombstone != "" {

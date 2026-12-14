@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,7 +17,7 @@ import (
 )
 
 const (
-	PortraitCacheVersion  = "sula-bio/portrait-v2@2"
+	PortraitCacheVersion  = "sula-bio/portrait-v2@3"
 	PortraitCacheFileName = "portrait.cache"
 	maxPortraitCacheBytes = 1 << 20
 
@@ -86,8 +85,8 @@ func ComputePortraitFingerprint(h *store.Home, cfg ConfigV3, hostNote string, no
 	}
 	caps := h.Caps()
 	hasher := sha256.New()
-	_, _ = fmt.Fprintf(hasher, "%s|%s|%s|%s|%t|%s\n",
-		PortraitCacheVersion, cfg.EntityID, cfg.DisplayName, cfg.EntityKind, cfg.Hidden, digest([]byte(hostNote)))
+	_, _ = fmt.Fprintf(hasher, "%s|%s|%s|%s|%t|%t|%s\n",
+		PortraitCacheVersion, cfg.EntityID, cfg.DisplayName, cfg.EntityKind, cfg.Hidden, len(cfg.ActiveControllers()) > 0, digest([]byte(hostNote)))
 
 	racy := false
 	checkTime := func(mt time.Time) {
@@ -235,10 +234,12 @@ func submodularSelect(cands []portraitCandidate, tokenBudget, maxItems int) []po
 	copy(remaining, cands)
 	var chosen []portraitCandidate
 	usedToks := 0
+	greedyVal := 0.0
 
 	for len(chosen) < maxItems && len(remaining) > 0 {
 		bestIdx := -1
 		bestGain := -1.0
+		bestMarg := 0.0
 		for i, c := range remaining {
 			cost := max(1, c.cost)
 			if usedToks+cost > tokenBudget && len(chosen) > 0 {
@@ -254,10 +255,12 @@ func submodularSelect(cands []portraitCandidate, tokenBudget, maxItems int) []po
 					maxRed = r
 				}
 			}
-			gain := (c.value * (1.0 - 0.75*maxRed)) / float64(cost)
+			marg := c.value * (1.0 - 0.75*maxRed)
+			gain := marg / float64(cost)
 			if bestIdx < 0 || gain > bestGain || (gain == bestGain && c.id < remaining[bestIdx].id) {
 				bestIdx = i
 				bestGain = gain
+				bestMarg = marg
 			}
 		}
 		if bestIdx < 0 {
@@ -266,7 +269,18 @@ func submodularSelect(cands []portraitCandidate, tokenBudget, maxItems int) []po
 		picked := remaining[bestIdx]
 		chosen = append(chosen, picked)
 		usedToks += max(1, picked.cost)
+		greedyVal += bestMarg
 		remaining = append(remaining[:bestIdx], remaining[bestIdx+1:]...)
+	}
+	// Budgeted submodular maximization guarantee: compare greedy solution against the best single feasible element.
+	bestSingleIdx := -1
+	for i, c := range cands {
+		if max(1, c.cost) <= tokenBudget && (bestSingleIdx < 0 || c.value > cands[bestSingleIdx].value || (c.value == cands[bestSingleIdx].value && c.id < cands[bestSingleIdx].id)) {
+			bestSingleIdx = i
+		}
+	}
+	if bestSingleIdx >= 0 && cands[bestSingleIdx].value > greedyVal {
+		return []portraitCandidate{cands[bestSingleIdx]}
 	}
 	return chosen
 }
@@ -399,11 +413,16 @@ func AssemblePortraitV2(
 		return policy.Redact(s).Text
 	}
 
+	hasCtrl := len(cfg.ActiveControllers()) > 0
 	fold := FoldEntriesV4(entries)
+	entryByID := make(map[string]EntryV4, len(fold.Canonical))
+	for _, e := range fold.Canonical {
+		entryByID[e.ID] = e
+	}
 	bulkBuckets := detectBulkImportBuckets(fold.ActiveEntries)
 	aliases := ExtractTrustedConceptAliases(fold)
-	amend := ApplyAmendments(fold.Canonical)
-	slots := BuildSlotIndex(fold.Canonical, amend, aliases)
+	amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
+	slots := BuildSlotIndexWithGovernance(fold.Canonical, amend, aliases, hasCtrl)
 	shapes := BuildShapeIndex(cfg.EntityID, fold.Canonical, amend.ShapeByTarget)
 	tensions := DetectTensions(cfg.EntityID, fold.Canonical, laws, amend, slots, shapes, cat, now)
 
@@ -488,6 +507,130 @@ func AssemblePortraitV2(
 		}
 	}
 
+	// 1b. ⚠ Contested (top-level structural conflicts above § Laws, <= 60 tokens, max 2 lines)
+	type contestedItem struct {
+		text    string
+		prov    string
+		trusted bool
+	}
+	var contestedItems []contestedItem
+	seenConflictKey := map[string]bool{}
+	shortID := func(id string) string {
+		if len(id) > 12 {
+			return id[:12]
+		}
+		return id
+	}
+	conflictTrust := func(ids []string) (bool, string) {
+		allTrusted := len(ids) > 0
+		prov := "told:agent"
+		for _, id := range ids {
+			if e, ok := entryByID[id]; ok {
+				if humanTrustTier(e, hasCtrl) < 1 {
+					allTrusted = false
+					if e.Provenance != "" {
+						prov = e.Provenance
+					}
+				}
+			} else {
+				allTrusted = false
+			}
+		}
+		return allTrusted, prov
+	}
+	for _, grp := range fold.ConflictGroups {
+		if grp.Reason != ConflictExplicit && grp.Reason != ConflictSameKeyDiverge && grp.Reason != ConflictSupersedeFork {
+			continue
+		}
+		if len(grp.EntryIDs) == 0 {
+			continue
+		}
+		dedupKey := strings.Join(grp.EntryIDs, "|")
+		if seenConflictKey[dedupKey] {
+			continue
+		}
+		seenConflictKey[dedupKey] = true
+		trusted, prov := conflictTrust(grp.EntryIDs)
+		var line string
+		switch grp.Reason {
+		case ConflictExplicit:
+			idA := shortID(grp.EntryIDs[0])
+			idB := ""
+			if len(grp.EntryIDs) > 1 {
+				idB = shortID(grp.EntryIDs[1])
+			}
+			titleA := truncateTokensConservative(red(entryByID[grp.EntryIDs[0]].Title), 8)
+			if titleA != "" {
+				line = fmt.Sprintf(" conflict: %s (%s) vs %s", titleA, idA, idB)
+			} else {
+				line = fmt.Sprintf(" conflict: %s vs %s", idA, idB)
+			}
+		case ConflictSameKeyDiverge:
+			line = fmt.Sprintf(" key-diverge: %s (%d variants)", shortID(grp.Key), len(grp.EntryIDs))
+		case ConflictSupersedeFork:
+			id1 := shortID(grp.EntryIDs[0])
+			id2 := ""
+			if len(grp.EntryIDs) > 1 {
+				id2 = shortID(grp.EntryIDs[1])
+			}
+			line = fmt.Sprintf(" fork on %s: %s vs %s", shortID(grp.Key), id1, id2)
+		}
+		if line != "" {
+			contestedItems = append(contestedItems, contestedItem{text: line, prov: prov, trusted: trusted})
+		}
+	}
+	for _, sl := range slots.Slots {
+		if !sl.Split || len(sl.SplitHeads) < 2 {
+			continue
+		}
+		sortedHeads := slices.Clone(sl.SplitHeads)
+		slices.Sort(sortedHeads)
+		dedupKey := strings.Join(sortedHeads, "|")
+		if seenConflictKey[dedupKey] {
+			continue
+		}
+		seenConflictKey[dedupKey] = true
+		trusted, prov := conflictTrust(sl.SplitHeads)
+		keyDisp := sl.Key
+		if sl.Implicit {
+			keyDisp = truncateTokensConservative(red(sl.HeadTitle), 10)
+		}
+		line := fmt.Sprintf(" split %s: %s vs %s", keyDisp, shortID(sl.SplitHeads[0]), shortID(sl.SplitHeads[1]))
+		contestedItems = append(contestedItems, contestedItem{text: line, prov: prov, trusted: trusted})
+	}
+	if len(contestedItems) > 0 && budgetLeft() >= 16 {
+		cBudget := min(60, budgetLeft())
+		cUsed := 0
+		shown := 0
+		for i, ci := range contestedItems {
+			if shown >= 2 {
+				break
+			}
+			txt := ci.text
+			rem := len(contestedItems) - (i + 1)
+			if shown == 1 && rem > 0 {
+				txt += fmt.Sprintf(" (+%d more)", rem)
+			}
+			cost := EstimateConservativeTokens(txt) + 1
+			if cUsed+cost > cBudget && shown > 0 {
+				if rem+1 > 0 && len(lines) > 0 {
+					lines[len(lines)-1].Text += fmt.Sprintf(" (+%d more)", len(contestedItems)-shown)
+				}
+				break
+			}
+			lines = append(lines, PortraitLine{
+				Section:    "⚠ Contested",
+				Text:       txt,
+				Provenance: ci.prov,
+				SourceType: "contested",
+				Trusted:    ci.trusted,
+			})
+			cUsed += cost
+			used += cost
+			shown++
+		}
+	}
+
 	// 2. § 铁律 (budget <= 170 tokens; core laws + ethos/boundaries with !Avoid)
 	var lawCands []portraitCandidate
 	// Precompute trap anchor set to boost laws overlapping with visitor traps.
@@ -547,7 +690,7 @@ func AssemblePortraitV2(
 			text:       txt,
 			provenance: e.Provenance,
 			sourceType: e.SourceType,
-			trusted:    strings.HasPrefix(e.Provenance, "told:human"),
+			trusted:    humanTrustTier(e, hasCtrl) >= 1,
 			value:      1.5 + float64(len(e.EvidenceRefs))*0.3,
 			cost:       EstimateConservativeTokens(txt),
 			anchors:    ExtractEntryAnchors(e),
@@ -558,10 +701,6 @@ func AssemblePortraitV2(
 
 	// 3. = State (budget <= 125 tokens when grain Pulse exists, else <= 140; <= 6..8 hot folded slots)
 	var slotCands []portraitCandidate
-	entryByID := make(map[string]EntryV4, len(fold.Canonical))
-	for _, e := range fold.Canonical {
-		entryByID[e.ID] = e
-	}
 	// Pre-scan grain Pulse candidates so = State and ◇ Pulse share balanced dual-timeline seats.
 	var pulseCands []portraitCandidate
 	for _, e := range fold.ActiveEntries {
@@ -583,12 +722,14 @@ func AssemblePortraitV2(
 				dateTag = " " + actTS.Format("2006-01")
 			}
 		}
+		tier := humanTrustTier(e, hasCtrl)
 		provW := 1.0
-		isHuman := strings.HasPrefix(e.Provenance, "told:human") || e.SourceType == "told:human"
-		if isHuman {
-			provW = 2.6
-		} else if e.SourceType == "told:agent" || strings.HasPrefix(e.Provenance, "told:agent") {
-			provW = 1.2
+		if tier == 2 {
+			provW = 2.85
+		} else if tier == 1 {
+			provW = 2.50
+		} else if e.SourceType == "told:agent" || strings.HasPrefix(e.Provenance, "told:agent") || (hasCtrl && e.Provenance == "told:human") {
+			provW = 1.20
 		} else if e.SourceType == "imported" {
 			provW = 0.55
 			if actTS.IsZero() {
@@ -610,7 +751,7 @@ func AssemblePortraitV2(
 			text:       txt,
 			provenance: e.Provenance,
 			sourceType: e.SourceType,
-			trusted:    isHuman,
+			trusted:    tier >= 1,
 			value:      recency * provW * kindW,
 			cost:       EstimateConservativeTokens(txt),
 			anchors:    ExtractEntryAnchors(e),
@@ -647,7 +788,11 @@ func AssemblePortraitV2(
 			fmt.Fprintf(&sb, " %s=%s%s", keyLabel, valStr, asOf)
 		}
 		if len(sl.Chain) > 0 {
-			fmt.Fprintf(&sb, " [⊃%d]", len(sl.Chain))
+			if sl.InferredFold {
+				fmt.Fprintf(&sb, " [⊃~%d]", len(sl.Chain))
+			} else {
+				fmt.Fprintf(&sb, " [⊃%d]", len(sl.Chain))
+			}
 		}
 		if sl.Split {
 			sb.WriteString(" ⟂split")
@@ -668,10 +813,12 @@ func AssemblePortraitV2(
 		if sl.Split || sl.Challenger != nil {
 			v += 3.0
 		}
-		isHuman := strings.HasPrefix(headEntry.Provenance, "told:human") || headEntry.SourceType == "told:human"
-		if isHuman {
-			v *= 1.55
-		} else if strings.HasPrefix(headEntry.Provenance, "observed") || headEntry.SourceType == "observed" || headEntry.SourceType == "told:agent" {
+		tier := humanTrustTier(headEntry, hasCtrl)
+		if tier == 2 {
+			v *= 1.65
+		} else if tier == 1 {
+			v *= 1.50
+		} else if strings.HasPrefix(headEntry.Provenance, "observed") || headEntry.SourceType == "observed" || headEntry.SourceType == "told:agent" || (hasCtrl && headEntry.Provenance == "told:human") {
 			v *= 1.20
 		} else if headEntry.SourceType == "imported" {
 			if actTS.IsZero() {
@@ -697,7 +844,7 @@ func AssemblePortraitV2(
 			text:       txt,
 			provenance: headEntry.Provenance,
 			sourceType: headEntry.SourceType,
-			trusted:    isHuman || strings.HasPrefix(headEntry.Provenance, "observed:"),
+			trusted:    tier >= 1 || strings.HasPrefix(headEntry.Provenance, "observed:"),
 			value:      v,
 			cost:       EstimateConservativeTokens(txt),
 			anchors:    sl.CoreAnchors,
@@ -743,8 +890,11 @@ func AssemblePortraitV2(
 				continue
 			}
 			val := 1.2
-			if strings.HasPrefix(e.Provenance, "told:human") || e.SourceType == "told:human" {
-				val *= 1.55
+			tier := humanTrustTier(e, hasCtrl)
+			if tier == 2 {
+				val *= 1.65
+			} else if tier == 1 {
+				val *= 1.50
 			} else if e.SourceType == "imported" && actTS.IsZero() {
 				val *= 0.35
 			}
@@ -758,7 +908,7 @@ func AssemblePortraitV2(
 				text:       txt,
 				provenance: e.Provenance,
 				sourceType: e.SourceType,
-				trusted:    strings.HasPrefix(e.Provenance, "told:human") || strings.HasPrefix(e.Provenance, "observed:"),
+				trusted:    tier >= 1 || strings.HasPrefix(e.Provenance, "observed:"),
 				value:      val,
 				cost:       EstimateConservativeTokens(txt),
 				anchors:    ExtractEntryAnchors(e),
@@ -869,23 +1019,14 @@ func AssemblePortraitV2(
 		q := tensions.AgedQuestions[0]
 		qLine := fmt.Sprintf("? %s (open %dd, %dx/30d)", truncateTokensConservative(red(q.Title), 22), q.AgeDays, q.RecentMentions)
 		if budgetLeft() >= EstimateConservativeTokens(qLine) {
-			lines = append(lines, PortraitLine{Section: "? Open", Text: qLine, Provenance: entryByID[q.EntryID].Provenance, Trusted: strings.HasPrefix(entryByID[q.EntryID].Provenance, "told:human")})
+			lines = append(lines, PortraitLine{Section: "? Open", Text: qLine, Provenance: entryByID[q.EntryID].Provenance, Trusted: humanTrustTier(entryByID[q.EntryID], hasCtrl) >= 1})
 			used += EstimateConservativeTokens(qLine) + 1
 		}
 	}
 
-	// Build hitchhike EVI candidate (<= 30 tokens) if any high-value ambiguity exists.
-	var eviCands []EVICandidate
-	if len(tensions.Tensions) > 0 {
-		t0 := tensions.Tensions[0]
-		eviCands = append(eviCands, EVICandidate{
-			Kind:       "tension",
-			ObjectID:   t0.ID,
-			EVI:        8.0,
-			PromptLine: fmt.Sprintf("↳ adjudicate %s: bio_record{amend:[{t:%q,verdict:\"real|false\"}]}", t0.ID, t0.ID),
-		})
-	}
-	hitch := SelectTopEVIPrompt(eviCands, 30)
+	// Portrait v2 intentionally never invites visiting agents to adjudicate tensions
+	// (human sovereignty over verdicts); low-tax EVI prompts stay on associate/recall/record.
+	hitch := ""
 
 	pv := PortraitV2{
 		Version:     PortraitCacheVersion,
@@ -1133,6 +1274,3 @@ func (s *Service) PrecomputePortraitBestEffort(h *store.Home, cfg ConfigV3) {
 	InvalidatePortraitCache(h)
 	_, _ = s.BuildPortraitV2(h, cfg, "", "", DefaultPortraitTokenBudget, true)
 }
-
-// unused path import guard
-var _ = path.Base

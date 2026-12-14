@@ -688,6 +688,10 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 }
 
 func attributeSpoolWithOptions(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *EntityCatalog, now time.Time, dryRun, dueOnly bool, idx *spoolIndex) (AttributionReport, bool, error) {
+	return attributeSpoolWithScope(ctx, svc, sp, cat, now, dryRun, dueOnly, idx, "")
+}
+
+func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *EntityCatalog, now time.Time, dryRun, dueOnly bool, idx *spoolIndex, scopeEntityID string) (AttributionReport, bool, error) {
 	var rep AttributionReport
 	if svc == nil {
 		svc = &bio.Service{}
@@ -843,7 +847,7 @@ func attributeSpoolWithOptions(ctx context.Context, svc *bio.Service, sp SpoolPa
 			} else {
 				rec.CandidateEntities = matchedEntityIDs(dec.Matched)
 			}
-			if !dryRun && prevStatus != SpoolStatusUnattributedTenantConflict {
+			if !dryRun && scopeEntityID == "" && prevStatus != SpoolStatusUnattributedTenantConflict {
 				_ = saveSpoolRecordRaw(sp, rec)
 				writeHostUnattributedInbox(cat, rec)
 				idx.putRecord(rec)
@@ -860,7 +864,7 @@ func attributeSpoolWithOptions(ctx context.Context, svc *bio.Service, sp SpoolPa
 			rec.CandidateEntities = nil
 			// Avoid rewriting thousands of already-unattributed JSON files on disk when
 			// only the catalog fingerprint changed; spool_index.json tracks the watermark.
-			if !dryRun && prevStatus != SpoolStatusUnattributed {
+			if !dryRun && scopeEntityID == "" && prevStatus != SpoolStatusUnattributed {
 				_ = saveSpoolRecordRaw(sp, rec)
 				writeHostUnattributedInbox(cat, rec)
 				idx.putRecord(rec)
@@ -874,8 +878,15 @@ func attributeSpoolWithOptions(ctx context.Context, svc *bio.Service, sp SpoolPa
 			rec.ProjectedEntities = make(map[string]string)
 		}
 		projectedAny := false
+		skippedOtherWritable := false
 		for _, m := range dec.Matched {
 			if !m.Entity.Writable {
+				continue
+			}
+			if scopeEntityID != "" && m.Entity.EntityID != scopeEntityID {
+				if _, already := rec.ProjectedEntities[m.Entity.EntityID]; !already {
+					skippedOtherWritable = true
+				}
 				continue
 			}
 			sid := DeriveSessionID(rec.Turn.Client, rec.Turn.ConversationID)
@@ -916,15 +927,17 @@ func attributeSpoolWithOptions(ctx context.Context, svc *bio.Service, sp SpoolPa
 		}
 
 		if projectedAny && !dryRun {
-			rec.Status = SpoolStatusProjected
-			rec.ProjectedAt = now.UTC().Format(time.RFC3339)
-			rec.ConflictCode = ""
-			rec.ConflictTenants = nil
-			rec.CandidateEntities = nil
+			if !skippedOtherWritable {
+				rec.Status = SpoolStatusProjected
+				rec.ProjectedAt = now.UTC().Format(time.RFC3339)
+				rec.ConflictCode = ""
+				rec.ConflictTenants = nil
+				rec.CandidateEntities = nil
+				removeHostUnattributedInbox(cat, rec.SpoolRef)
+			}
 			if err := saveSpoolRecordRaw(sp, rec); err != nil {
 				return rep, idxChanged, err
 			}
-			removeHostUnattributedInbox(cat, rec.SpoolRef)
 			idx.putRecord(rec)
 			idxChanged = true
 		}

@@ -5,9 +5,13 @@
   "description": "Declarative descriptor for multi-workspace IDE agent JSONL transcripts with optional SQLite metadata degradation.",
   "file_format": "jsonl",
   "paths": [
-    "~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl",
-    "~/.gemini/antigravity/conversations/**/*.jsonl"
+    "~/.gemini/antigravity*/brain/{conversation_id}/.system_generated/logs/transcript_full.jsonl",
+    "~/.gemini/antigravity*/brain/{conversation_id}/.system_generated/logs/transcript.jsonl",
+    "~/.gemini/antigravity*/conversations/**/{conversation_id}.jsonl"
   ],
+  "prefer_siblings": {
+    "transcript.jsonl": "transcript_full.jsonl"
+  },
   "retention_days": 30,
   "requires": ["sqlite3"],
   "context_selectors": [
@@ -37,7 +41,14 @@
     "title": ["/title"]
   },
   "turn_selector": {
+    "exclude_field_in": {
+      "/type": ["GENERIC", "TOOL_RESULT", "TOOL_OUTPUT"]
+    },
     "role_map": {
+      "USER_EXPLICIT": "user",
+      "USER_INPUT": "user",
+      "MODEL": "assistant",
+      "PLANNER_RESPONSE": "assistant",
       "model": "assistant",
       "agent": "assistant",
       "human": "user"
@@ -45,7 +56,8 @@
   },
   "fields": {
     "conversation_id": ["/conversation_id", "/conversationId", "/session_id"],
-    "role": ["/role", "/author", "/type"],
+    "turn_index": ["/turn_index", "/step_index"],
+    "role": ["/role", "/author", "/source", "/type"],
     "content": ["/content_parts", "/content", "/parts", "/text", "/message/content"],
     "ts": ["/ts", "/timestamp", "/created_at"],
     "model": ["/model", "/metadata/model"],
@@ -62,8 +74,14 @@
       "/files_touched/*",
       "/tool_calls/*/args/Path",
       "/tool_calls/*/args/path",
-      "/tool_calls/*/arguments/path"
+      "/tool_calls/*/arguments/path",
+      "/tool_calls/**/Path",
+      "/tool_calls/**/path",
+      "/tool_calls/**/TargetFile",
+      "/tool_calls/**/DirectoryPath",
+      "/tool_calls/**/SearchPath"
     ],
+    "file_uris_from": ["/content"],
     "tool_calls_from": ["/tool_calls/*", "/toolCalls/*"],
     "turn_id": ["/turn_id", "/id", "/uuid"],
     "title": ["/title"]

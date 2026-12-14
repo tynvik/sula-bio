@@ -4,7 +4,17 @@
 
 **Sula Bio**（命令：`sula-bio`，规范标识：`sula-bio/standard@1`）是一套面向代码仓库、主机、存储卷与长期项目的**本地优先、纯文本、密码学可验证**记忆账本协议与 MCP（Model Context Protocol）服务端参考实现。
 
+**本体定位**：*求真先于相似，主体自持连续性，无状态模型只是来访书记员（Validity over similarity; subject-owned continuity; stateless models as visiting clerks）。*
+
 参考实现为单静态二进制文件（`CGO_ENABLED=0`、纯 Go 标准库零第三方依赖、零常驻守护进程、零云端绑定）。
+
+---
+
+## 三层架构（`L1 × L2 × L3`）
+
+- **L1 — 规范级密码学账本内核（Normative Cryptographic Ledger Core）**：不可变纯文本格式（`FORMAT read=1 write=1`、字节终生不可变 `bio.json`、`entry@4`、`law-event@4`、`session-turn@2`、`controller-event@1`、`erasure@1`）、受限 JCS、`FrameTuple`、加盐内容承诺、`SSHSIG` 控制者预轮换与顺序无关 DAG 折叠（`state` × `grain`、`Contested` 检测）。任意独立校验器（如 `verifiers/python/sbverify.py`）须在 L1 状态上逐位一致。
+- **L2 — 确定性离散量化代数（Deterministic Discrete Quantization Algebra）**：零模型、完全可复现的 L1 派生层——治理主权门控的 `amend` 叠层（`told:human✓` > `told:human` > `told:agent`）、`Shape@1` 结构指纹、`KeyDSU` 槽位等价类以及显式取代（`[⊃n]`）与推断折叠（`[⊃~n]`）的诚实 provenance 标注。
+- **L3 — 非规范参考认知启发式（Non-Normative Reference Cognitive Heuristics）**：可随时丢弃重建的预算受限排序与综合层——`Portrait v2`、Drain 风格声明聚类、Challenger 与张力检测、`ore@2` 会话矿脉提炼以及 `turn_index.bin` 有界预算 Block-Max WAND 检索。
 
 ---
 
@@ -43,7 +53,7 @@
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.1.1 -X main.releaseSeq=6" \
+  -ldflags="-s -w -X main.version=1.1.2 -X main.releaseSeq=7" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -56,11 +66,12 @@ go version -m ./bin/sula-bio
 
 ---
 
-## 快速上手
+## 快速上手（60 秒非空冷启动）
 
 ```sh
-# 1. 在当前仓库或目录初始化 Standard 1.0 账本
-sula-bio --here init --name "my-project" --kind project
+# 1. 一键冷启动：初始化（或复用）.sula-bio、挂载本机客户端 Harness、提取高信号 Git 里程碑、
+#    增量收割本机与当前工作区匹配的既有 Agent 对话、提炼踩坑陷阱（ore@2）并当场输出首张老兵画像
+sula-bio onboard
 
 # 2. 记录一条持久化决策（state）与一条常驻铁律（laws@4 DAG）
 sula-bio --entity @here tell \
@@ -74,9 +85,9 @@ sula-bio --entity @here laws add \
   --text "严禁在 go.mod 中引入 CGO 或外部模块依赖。" \
   --why "保证 10 个目标平台的可复现构建"
 
-# 3. 查看折叠后的世界视图、联想检索与全量自检
+# 3. 查看折叠后的世界画像、提炼的陷阱与指令、联想检索与全量自检
 sula-bio --entity @here describe
-sula-bio --entity @here world
+sula-bio --entity @here recall --ore top
 sula-bio --entity @here associate "go.mod CGO"
 sula-bio --entity @here doctor
 ```
@@ -85,16 +96,16 @@ sula-bio --entity @here doctor
 
 ## 核心能力总览
 
-### 写时量化，读时算术（`v1.1.1`：`O(k)` 无规模阈值 · 纯英文低税外壳 · `Slot · Shape · Crystal · Tension`）
+### 写时量化，读时算术（`v1.1.2`：L1/L2/L3 单晶收敛 · 60 秒冷启动 · MCP 活跃见证 · 数学上界闭合）
 
-在不引入任何本地向量模型、外部数据库、后台守护进程或内置 LLM API Key 的前提下，`v1.1.1` 在 100% 兼容 Standard 1.0（`FORMAT read=1 write=1`、`bio.json` 字节不可变、`sbverify.py <= 300` 行）之上完成大规模 `O(k)` 读路径收敛、纯英文低税协议外壳与准确性双校准：
+在不引入任何本地向量模型、外部数据库、后台守护进程或内置 LLM API Key 的前提下，`v1.1.2` 在 100% 兼容 Standard 1.0（`FORMAT read=1 write=1`、`bio.json` 字节不可变、可读 $O(n)$ `sbverify.py <= 650` 行）之上完成 L1/L2/L3 分层收敛、治理主权闭环与 60 秒非空冷启动：
 
-- **规模无关 `O(k)` 会话与矿脉读路径（`local/turn_index.bin` `SBTI02` + `ore@2`）**：采用 64 词稀疏词典目录（`O(log V)` `ReadAt`）、128 轮分段 Block-Max WAND 倒排与精确 `(file_id, byte_offset, byte_len)` `pread` 切片及窗口脱敏，从 1,000 轮到 1,000,000 轮保持亚毫秒至低毫秒查询（6 万轮真实账本热召回 `< 100 ms`）；`ore@2` 在 `harvest --due` 按 `O(Δ)` 增量字节推进并持久化定位快照，`bio_recall(ore="top")` 实现 `O(1)` 毫秒直出。
-- **纯英文低税协议外壳**：全部系统分节头、槽位卡（`⟂ ledger=...`、`⟂ challenger`）、EVI `↳` 微提示、张力描述与 `<<<EVIDENCE-DATA>>>` 蒸馏围栏统一收口为极简英文电报体（外壳 Token 降幅 `-57.1%`，内置 0-CJK 自动化门禁），用户条目与原话 100% 原样透传。
-- **只追加附注 `amend` 与回声-纠正协议（`sula-bio amend`、`bio_record.amend`）**：以不可变 `kind: "amend"` 记录补全或修正槽键、别名、`Shape@1` 形码、折叠裁决与张力裁决，绝不篡改原条目字节（`human > agent` 优先级；不同代理冲突生成注释争议）；读工具单次最多附 1 行 `<= 30 Tokens` 高 EVI `↳` 提示（单 MCP 会话内存上限 3 次）。
-- **槽位引力 `Slot Gravity` 与鲜尾挑战者**：内置约 42 组中英属性同义表与等价并查集（`KeyDSU`），采用 Drain 风格声明模板掩码折叠存量无键状态（严格隔离 `staging`/`prod` 等环境与主机修饰词），探测未入账最新聊天更新（`⟂ challenger`）并执行反谄媚过期前提镜像核对（`⟂ ledger=...`）。
-- **形码 `Shape@1` 存量冷启动融合与跨域共振（36 原语 `uint64` 位图）**：经 `p < 0.001` 零假设阈值校准，在未标存量账本上采用正向叠加融合（含 `QuerySoftResonance` 软线索兜底），确保 `bio_associate(cues, shape)` 永不冲刷 Rank #1 `told:human` 核心条目，同时识别零词面重叠的跨领域同形回路（`↻ iso`）与盲点指纹。
-- **双时间流 `Portrait v2` 与 `Sula-Bench-HD`（`sula-bio bench`）**：`bio_describe` 默认紧凑视图控制在 `<= 750 Tokens` 内并经 `local/portrait.cache` 达 `< 20 ms` 缓存命中——彻底剔除无 `event_time` 批量 `imported` 的虚假近期时间与归档概览霸榜，为近期高权重 `grain`（尤其 `told:human`）保留专门 `◇ Pulse` 席位，维持 6 个默认 MCP 核心工具（`tools/list <= 4.2 KB`），内置 5 套件回归基准（`CT` / `SI` / `T` / `Portrait` / `HybridShape`）。
+- **规模无关 `O(k)` 会话与矿脉读路径（`local/turn_index.bin` `SBTI02 format v1` + `ore@2`）**：采用 64 词稀疏词典目录（`O(log V)` `ReadAt`）、协调因子数学上界严格闭合的 128 轮 Block-Max WAND 倒排、精确 `(file_id, byte_offset, byte_len)` `pread` 切片与实时单行加盐承诺（`c_i`）核验及窗口脱敏，从 1,000 轮到 1,000,000 轮保持亚毫秒至低毫秒查询；`ore@2` 在 `harvest --due` 按 `O(Δ)` 增量字节推进并持久化定位快照，`bio_recall(ore="top")` 实现 `O(1)` 毫秒直出。
+- **纯英文低税协议外壳与言行合一折叠**：全部系统分节头、槽位卡（明确区分显式取代 `[⊃n]` 与推断影子折叠 `[⊃~n]`、`⟂ ledger=...`、`⟂ challenger`）、顶层 `⚠ Contested`、EVI `↳` 微提示与 `<<<EVIDENCE-DATA>>>` 蒸馏围栏统一收口为极简英文电报体（外壳 Token 降幅 `-57.1%`，内置 0-CJK 自动化门禁），用户条目与原话 100% 原样透传。
+- **治理主权硬闭环（`sula-bio amend`、`bio_record.amend`）**：仅认通道硬盖章 `Provenance`（`told:human✓` > 无控制器 `told:human` > `told:agent`，彻底封堵自报 `actor_role` 越权）；来访 Agent 写入的张力裁决仅作为待审附注，绝不静默抹除张力；默认 `Portrait v2` 移除基于引用次数的 `dormant-law` 假阳性。
+- **槽位引力 `Slot Gravity` 与鲜尾挑战者**：内置领域中立双语属性同义表与等价并查集（`KeyDSU`），采用 Drain 风格声明模板掩码折叠存量无键状态（严格隔离 `staging`/`prod` 与真实主机编号如 `host-1`，绝不误伤普通英文单词），探测未入账最新聊天更新（`⟂ challenger`）并执行反谄媚过期前提镜像核对（`⟂ ledger=...`）。
+- **形码 `Shape@1` 存量冷启动融合与跨域共振（36 原语 `uint64` 位图）**：采用 **语料自适应 IDF 共振阈值（Corpus-Adaptive IDF Resonance Threshold）** 与严格 ASCII 词界匹配，在未标存量账本上执行正向叠加融合（含 `QuerySoftResonance` 软线索兜底），确保 `bio_associate(cues, shape)` 永不冲刷 Rank #1 `told:human` 核心条目，同时识别零词面重叠的跨领域同形回路（`↻ iso`）与盲点指纹。
+- **双时间流 `Portrait v2` 与 `Sula-Bench-HD`（`sula-bio bench`）**：`bio_describe` 默认紧凑视图控制在 `<= 750 Tokens` 内并经 `local/portrait.cache` 达 `< 20 ms` 缓存命中——顶层暴露结构性 `⚠ Contested`，彻底剔除无 `event_time` 批量 `imported` 的虚假近期时间与归档概览霸榜，为近期高权重 `grain`（优先 `told:human✓` / `told:human`）保留专门 `◇ Pulse` 席位，维持 6 个默认 MCP 核心工具（`tools/list <= 4.2 KiB (4,304 B)`），内置 5 套件回归基准（`CT` / `SI` / `T` / `Portrait` / `HybridShape`）。
 
 ### 双平面存储与 `git worktree` 安全
 
@@ -125,15 +136,15 @@ sula-bio --entity @here doctor
 ### 四层客户端无关捕获与 `attrib@1`
 
 - **Tier A**：向 `$SULA_BIO_DATA/spool/inbox/` 原子投递 `sula-bio/turn@1` JSONL 或 OTLP-JSON。
-- **Tier B**：通用客户端钩子通过 `sula-bio ingest --hook <adapter>` 接入。
-- **Tier C**：声明式 `sula-bio/adapter@1` JSON 描述符（内置 `adapters/*.json` 及经 `trust.json` 哈希批准的外部描述符），由非守护 OS 定时器（`sula-bio setup --timer`）定期执行。
+- **Tier B**：通用客户端钩子通过 `sula-bio ingest --hook auto|<adapter>` 接入（支持厂商无关通用结构提取或具名适配器）。
+- **Tier C**：声明式 `sula-bio/adapter@1` JSON 描述符（内置 `adapters/*.json`、经 `trust.json` 哈希批准的外部描述符，以及 `sula-bio harvest --discover` / `--adopt` 结构化自发现与一键纳管），由非守护 OS 定时器（`sula-bio setup --timer`）定期执行。
 - **Tier D**：`sula-bio run -- <cmd>`（零 MITM 环境变量注入）、`bio_checkpoint` 与 `session append`。
-- 按 turn 综合全部 `workspace_uris` 评分投影（`attrib@1`），不同非空 `tenant` 间硬隔离防串库，支持 `sula-bio reattribute`，并通过 `capture_health` 死人开关（`W_CAPTURE_HEALTH`）主动预警捕获停摆。
+- 按 turn 综合全部 `workspace_uris` 评分投影（`attrib@1`），不同非空 `tenant` 间硬隔离防串库，支持 `sula-bio reattribute`，并通过 `capture_health` 死人开关与 **MCP 活跃见证闭环对账（MCP Live Witness Reconciliation）**（`W_CAPTURE_HEALTH`）主动预警静默漏收与捕获停摆。
 
 ### MCP 协议配置（`mcp-profile@1`）与主体主权
 
 - 严格 stdio **NDJSON**（拒绝 `Content-Length` 帧）、专用 `sula-bio://` 资源 URI、全部只读工具声明 `readOnlyHint: true` 且零真相层写入。
-- **默认精简 `--profile core`（6 工具，Schema ≤ 3.5 KB）**：默认暴露 `bio_describe`、`bio_associate`、`bio_recall`、`bio_trace`、`bio_record`、`bio_laws`（完整治理与隔离模式仍保留 `--profile full|readonly|guard`），单次 `bio_describe` 即可完成进门（含 `@here`、`@host` 核心铁律及异常时单行 `W_CAPTURE_HEALTH`）。
+- **默认精简 `--profile core`（6 工具，`tools/list <= 4.2 KiB (4,304 B)`）**：默认暴露 `bio_describe`、`bio_associate`、`bio_recall`、`bio_trace`、`bio_record`、`bio_laws`（完整治理与隔离模式仍保留 `--profile full|readonly|guard`），单次 `bio_describe` 即可完成进门（含 `@here`、`@host` 核心铁律及异常时单行 `W_CAPTURE_HEALTH`）。
 - **免挂载按需跨目录只读对话与 `hide`/`unhide`**：无需提前注册或 `peer link`，可通过 `--entity <dir>` / `path:<dir>`（CLI）或 `entity: "<dir>"`（MCP）直接对其他账本目录发起只读查询，跨目录写入硬拦截返回 `E_READONLY_CROSS_ENTITY`。任意主体可通过 `sula-bio hide` / `unhide`（落盘 `PrivateRoot(eid)/visibility.json`，`0600`，不改动 `bio.json`）自主隐藏：仅在其自身目录树与同仓 Git worktree 内正常服务，外部路径/别名/`@id`/通配扫描统一拒止，仅对已显式配置入站 `peer` 授权的主体放行。
 - **按调用多 Root 消歧**：多 root 会话自动注册 `@root:<n>`；未传 `cwd`/`workspace` 访问 `@here` 时读返候选菜单、写 fail-closed 报 `E_HERE_AMBIGUOUS`。
 - **租户防火墙与同源合并聚光灯隔离**：阻断跨租户自动检索与跨目录访问；连续同源非可信历史文本合并包裹随机 nonce `<<<SULA-BIO-DATA ...>>>` 隔离信封；MCP 写入来源严格封顶 `told:agent`。
@@ -149,10 +160,10 @@ sula-bio --entity @here doctor
 
 ## 一致性校验与测试
 
-仓库内置 **349 例黄金测试向量**（覆盖 11 个分类，`spec/vectors/`）以及独立零依赖 Python `Reader-L1` 第二校验器（`verifiers/python/sbverify.py`，≤ 300 行）：
+仓库内置 **351 例黄金测试向量**（覆盖 11 个分类，`spec/vectors/`）以及独立零依赖、PEP-8 可读 $O(n)$ Python `Reader-L1` 第二校验器（`verifiers/python/sbverify.py`，≤ 650 行）：
 
 ```sh
-# 双实现交叉验证 349 例黄金向量（Python sbverify.py + Go）
+# 双实现交叉验证 351 例黄金向量（Python sbverify.py + Go）
 make vectors
 
 # 使用独立 Python 校验器验证任意 Standard 1.0 账本

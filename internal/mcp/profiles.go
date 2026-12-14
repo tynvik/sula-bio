@@ -16,7 +16,7 @@ type toolSpec struct {
 }
 
 // coreTools is the default lean 6-tool MCP profile (--profile core) designed
-// to keep tools/list schema overhead <= 4.2 KB (<= 4300 bytes) while exposing
+// to keep tools/list schema overhead <= 4.2 KiB (4,304 B) while exposing
 // all v1.1 capabilities (Portrait v2, Slot Gravity, Shape@1, Ore Distill, Amend).
 var coreTools = []toolSpec{
 	{"bio_describe", false, nil, []string{"entity", "cwd", "mode", "budget_bytes"}, "Entity Portrait v2 (laws, hot slots, traps, tensions)."},
@@ -105,7 +105,7 @@ var (
 	enumRecordSource = []string{"told:agent", "inferred"}
 	enumWorldFormat  = []string{"text", "json"}
 	enumAllSources   = []string{"observed", "signal", "imported", "told:human", "told:agent", "inferred", "unspecified"}
-	enumConfidence   = []string{"reported", "likely", "speculative"}
+	enumConfidence   = []string{"high", "medium", "low"}
 	enumAllKinds     = []string{"fact", "observation", "event", "decision", "boundary", "incident", "correction", "annotation", "resolution", "ethos", "impression", "reflection", "question", "amend"}
 	enumRecordKinds  = []string{"fact", "event", "decision", "boundary", "incident", "correction", "annotation", "resolution", "ethos", "impression", "reflection", "question", "amend"}
 	enumPrecision    = []string{"exact", "second", "minute", "hour", "day", "month", "year", "range", "unknown"}
@@ -244,10 +244,10 @@ func applyBioFieldSchema(toolName, field string, profile route.Profile, shape ma
 		shape["enum"] = enumRecordSource
 		shape["description"] = "MCP ceiling: told:agent or inferred (told:human rejected E_PROVENANCE)"
 	case "relayed_by":
-		shape["description"] = "Required when source_type=told:human over MCP (relaying agent/model id)"
+		shape["description"] = "Optional relaying agent/model id (audit metadata; MCP source_type remains capped at told:agent)"
 	case "confidence":
 		shape["enum"] = enumConfidence
-		shape["description"] = "reported for told:*; likely|speculative required for inferred"
+		shape["description"] = "high|medium|low (SPEC-1.0 §5.2; required for inferred, legacy likely|speculative accepted)"
 	case "kind":
 		if toolName == "bio_record" {
 			shape["enum"] = enumRecordKinds

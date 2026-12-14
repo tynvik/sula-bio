@@ -627,7 +627,7 @@ func (s *Service) writeEntryV4(h *store.Home, tx *store.Tx, cfg Config, req Reco
 				}
 				if len(existing) > 0 {
 					fold := FoldEntriesV4(existing)
-					amend := ApplyAmendments(fold.Canonical)
+					amend := ApplyAmendmentsForConfig(cfg, fold.Canonical)
 					aliases := ExtractTrustedConceptAliases(fold)
 					keyComp = CompleteSlotKeyOnWrite(req, fold.Canonical, amend, aliases)
 				} else {

@@ -2147,26 +2147,11 @@ func invalidateDerivedCachesBeforePurge(h *store.Home, tx *store.Tx) (int, error
 	return cleared, nil
 }
 
-func isKnownDerivedCacheFile(name string) bool {
-	switch name {
-	case indexManifestFileName,
-		worldIndexBinFileName,
-		worldIndexFileName,
-		EntryCatalogFileName,
-		sessionCatalogFileName,
-		sessionMetaFileName,
-		sessionPostingsBinFileName,
-		turnIndexBinFileName,
-		PortraitCacheFileName,
-		OreFileName,
-		QuantizeCacheFileName,
-		"fscaps.json",
-		"index_meta.json":
-		return true
-	}
-	return isValidDeltaSegmentFile(name)
-}
-
+// clearDerivedCachesDirWithTx wipes ALL regular derived cache files under
+// PrivateRoot/local/ (or legacy CachePath) in O(1) maintenance complexity without
+// relying on a hardcoded filename allowlist, preserving only the active purge
+// recovery marker until verifyPurgeInProgressCompleted clears it and rejecting
+// any symbolic link inside the cache directory with E_FS_UNSAFE.
 func clearDerivedCachesDirWithTx(tx *store.Tx, dir string) (int, error) {
 	if dir == "" {
 		return 0, nil
@@ -2179,7 +2164,7 @@ func clearDerivedCachesDirWithTx(tx *store.Tx, dir string) (int, error) {
 		return 0, err
 	}
 	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-		return 0, fail("E_FS_UNSAFE", "derived cache directory is not a regular directory")
+		return 0, fail(ErrFSUnsafe, "derived cache directory is not a regular directory")
 	}
 	root, err := store.OpenDirPinned(dir)
 	if err != nil {
@@ -2199,10 +2184,29 @@ func clearDerivedCachesDirWithTx(tx *store.Tx, dir string) (int, error) {
 	var firstErr error
 	for _, e := range entries {
 		name := e.Name()
-		if !isKnownDerivedCacheFile(name) {
+		if name == purgeInProgressFileName {
 			continue
 		}
-		if e.Type()&os.ModeSymlink != 0 || e.IsDir() {
+		if e.Type()&os.ModeSymlink != 0 {
+			return cleared, fail(ErrFSUnsafe, fmt.Sprintf("symbolic link rejected inside derived cache directory: %s", name))
+		}
+		if e.IsDir() {
+			continue
+		}
+		lst, lErr := root.Lstat(name)
+		if errors.Is(lErr, os.ErrNotExist) {
+			continue
+		}
+		if lErr != nil {
+			if firstErr == nil {
+				firstErr = lErr
+			}
+			continue
+		}
+		if lst.Mode()&os.ModeSymlink != 0 {
+			return cleared, fail(ErrFSUnsafe, fmt.Sprintf("symbolic link rejected inside derived cache directory: %s", name))
+		}
+		if !lst.Mode().IsRegular() {
 			continue
 		}
 		var rErr error

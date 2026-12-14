@@ -36,14 +36,14 @@ func TestArchitecture(t *testing.T) {
 		}
 	}
 
-	// 3. Verify independent Python Reader-L1 verifier stays <= 300 lines.
+	// 3. Verify independent PEP-8 O(n) Python Reader-L1 verifier stays <= 650 lines.
 	sbverifyRaw, err := os.ReadFile(filepath.Join(root, "verifiers", "python", "sbverify.py"))
 	if err != nil {
 		t.Errorf("missing verifiers/python/sbverify.py: %v", err)
 	} else {
 		lines := strings.Count(string(sbverifyRaw), "\n")
-		if lines > 300 {
-			t.Errorf("verifiers/python/sbverify.py has %d lines (must be <= 300)", lines)
+		if lines > 650 {
+			t.Errorf("verifiers/python/sbverify.py has %d lines (must be <= 650)", lines)
 		}
 	}
 

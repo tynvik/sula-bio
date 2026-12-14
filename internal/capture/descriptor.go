@@ -3,6 +3,7 @@ package capture
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -34,6 +35,7 @@ type AdapterDescriptor struct {
 	FileFormat             string            `json:"file_format"`                         // "jsonl" | "json"
 	RecordsPointer         string            `json:"records_pointer,omitempty"`           // for file_format=="json"
 	Paths                  []string          `json:"paths"`
+	PreferSiblings         map[string]string `json:"prefer_siblings,omitempty"`           // basename -> preferred sibling basename in same dir
 	ConversationIDFromPath string            `json:"conversation_id_from_path,omitempty"` // "parent:<N>" | "basename" | "regex:<re>" | path template with {conversation_id}
 	RetentionDays          int               `json:"retention_days,omitempty"`
 	Requires               []string          `json:"requires,omitempty"`
@@ -71,10 +73,11 @@ type SidecarSpec struct {
 
 // TurnSelector filters which objects become turns and maps vendor role names.
 type TurnSelector struct {
-	FieldEquals map[string]string   `json:"field_equals,omitempty"`
-	FieldIn     map[string][]string `json:"field_in,omitempty"`
-	SkipIfTrue  []string            `json:"skip_if_true,omitempty"`
-	RoleMap     map[string]string   `json:"role_map,omitempty"`
+	FieldEquals    map[string]string   `json:"field_equals,omitempty"`
+	FieldIn        map[string][]string `json:"field_in,omitempty"`
+	ExcludeFieldIn map[string][]string `json:"exclude_field_in,omitempty"`
+	SkipIfTrue     []string            `json:"skip_if_true,omitempty"`
+	RoleMap        map[string]string   `json:"role_map,omitempty"`
 }
 
 // AdapterFieldMap lists JSON Pointer expressions for extracting turn fields.
@@ -452,7 +455,39 @@ func DiscoverAdapterFiles(d AdapterDescriptor, userHome string) []string {
 		}
 	}
 	slices.Sort(found)
-	return found
+	return filterPreferredSiblings(found, d.PreferSiblings)
+}
+
+// filterPreferredSiblings drops lower-priority transcript files when a higher-priority
+// sibling (for example transcript_full.jsonl over transcript.jsonl) is present in the
+// same directory, preventing both truncation and duplicate ingestion.
+func filterPreferredSiblings(files []string, prefer map[string]string) []string {
+	if len(files) < 2 {
+		return files
+	}
+	rules := prefer
+	if len(rules) == 0 {
+		rules = map[string]string{"transcript.jsonl": "transcript_full.jsonl"}
+	}
+	byDir := make(map[string]map[string]bool)
+	for _, fp := range files {
+		dir := filepath.Dir(fp)
+		if byDir[dir] == nil {
+			byDir[dir] = make(map[string]bool)
+		}
+		byDir[dir][filepath.Base(fp)] = true
+	}
+	out := make([]string, 0, len(files))
+	for _, fp := range files {
+		base := filepath.Base(fp)
+		if preferred, ok := rules[base]; ok && preferred != "" && preferred != base {
+			if byDir[filepath.Dir(fp)][preferred] {
+				continue
+			}
+		}
+		out = append(out, fp)
+	}
+	return out
 }
 
 // expandAdapterPattern expands leading ~ and $VAR / ${VAR} environment references
@@ -773,6 +808,21 @@ func ExtractFileWithAdapter(d AdapterDescriptor, filePath string, prev AdapterFi
 		loadSidecarContext(d.MetadataSidecar, filePath, &ctx)
 	}
 	mergeExtractContext(&ctx, seed)
+	// Single-file fallback hydration for brain/<conv_id>/.system_generated/logs/transcript*.jsonl
+	// when caller (e.g., direct ExtractFileWithAdapter or IngestHook) did not batch-hydrate.
+	if len(ctx.WorkspaceURIs) == 0 {
+		if _, _, ok := parseAgyBrainTranscriptPath(cleaned); ok {
+			sqliteOK := false
+			if _, err := safeexec.LookPath("sqlite3"); err == nil {
+				sqliteOK = true
+			}
+			if hydrated := hydrateAgyMetadataBatch(context.Background(), []string{cleaned}, sqliteOK, safeexec.SystemRunner{}); len(hydrated) > 0 {
+				if hctx, ok := hydrated[cleaned]; ok {
+					mergeExtractContext(&ctx, hctx)
+				}
+			}
+		}
+	}
 
 	var turns []TurnV1
 	next := AdapterFileCursor{
@@ -1041,6 +1091,12 @@ func buildTurnFromObject(d AdapterDescriptor, doc any, filePath string, ctx *Ext
 				return TurnV1{}, false
 			}
 		}
+		for ptr, blocked := range d.TurnSelector.ExcludeFieldIn {
+			got := evalFirstString(doc, []string{ptr})
+			if got != "" && slices.Contains(blocked, got) {
+				return TurnV1{}, false
+			}
+		}
 		for _, ptr := range d.TurnSelector.SkipIfTrue {
 			for _, v := range evalPointer(doc, ptr) {
 				if b, ok := v.(bool); ok && b {
@@ -1064,6 +1120,9 @@ func buildTurnFromObject(d AdapterDescriptor, doc any, filePath string, ctx *Ext
 	role := normalizeTurnRole(rawRole)
 
 	parts := extractContentParts(doc, d.Fields.Content)
+	if role == "user" && len(parts) > 0 {
+		parts = cleanUserTurnParts(parts)
+	}
 	toolCalls := extractToolCalls(doc, d.Fields.ToolCallsFrom)
 	if len(parts) == 0 && len(toolCalls) == 0 {
 		return TurnV1{}, false

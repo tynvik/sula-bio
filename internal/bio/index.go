@@ -743,10 +743,10 @@ func entryNodeRef(e EntryV4, multiSeal map[string]bool) string {
 	return e.ID
 }
 
-func (b *worldIndexBuilder) addEntriesAndLaws(entries []EntryV4, laws LawLedger) {
+func (b *worldIndexBuilder) addEntriesAndLaws(cfg ConfigV3, entries []EntryV4, laws LawLedger) {
 	fold := FoldEntriesV4(entries)
 	aliases := ExtractTrustedConceptAliases(fold)
-	amend := ApplyAmendments(fold.Canonical)
+	amend := ApplyAmendmentsForConfig(cfg, fold.Canonical)
 	multiSeal := multiSealEntryIDs(fold.Canonical)
 	for _, r := range laws.Rules {
 		b.stats.IndexedLaws++
@@ -788,7 +788,7 @@ func BuildWorldIndex(cfg ConfigV3, entries []EntryV3, laws LawLedger, sessions [
 	b := &worldIndexBuilder{
 		anchorSet: map[string]struct{}{},
 	}
-	b.addEntriesAndLaws(entries, laws)
+	b.addEntriesAndLaws(cfg, entries, laws)
 	for _, rec := range sessions {
 		if len(rec.Parsed.Turns) == 0 {
 			continue
@@ -812,7 +812,7 @@ func BuildWorldIndexFromCatalog(cfg ConfigV3, entries []EntryV3, laws LawLedger,
 	b := &worldIndexBuilder{
 		anchorSet: map[string]struct{}{},
 	}
-	b.addEntriesAndLaws(entries, laws)
+	b.addEntriesAndLaws(cfg, entries, laws)
 	var sessDigest string
 	if cat != nil {
 		sessDigest = cat.SessionsDigest

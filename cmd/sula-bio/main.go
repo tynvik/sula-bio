@@ -96,7 +96,7 @@ const (
 
 func defaultTimeoutForCommand(sub string) time.Duration {
 	switch sub {
-	case "harvest", "ingest", "reattribute", "index", "doctor", "purge", "bundle", "upgrade", "recover", "archaeology", "views", "migrate":
+	case "onboard", "harvest", "ingest", "reattribute", "index", "doctor", "purge", "bundle", "upgrade", "recover", "archaeology", "views", "migrate":
 		return defaultBatchTimeout
 	default:
 		return defaultInteractiveTimeout
@@ -179,6 +179,7 @@ func runWithTTY(args []string, stdin io.Reader, stdout, stderr io.Writer, isTTY 
 		c.g.timeout = g.timeout
 	}
 	commands := map[string]func([]string) (any, error){
+		"onboard": c.cmdOnboard,
 		"init": c.cmdInit, "context": c.cmdContext, "register": c.cmdRegister, "unregister": c.cmdUnregister,
 		"hide": c.cmdHide, "unhide": c.cmdUnhide,
 		"rebind": c.cmdRebind, "peer": c.cmdPeer, "link-workspace": c.cmdLinkWorkspace,
@@ -473,11 +474,40 @@ func (c *cli) cmdInit(args []string) (any, error) {
 	noArch := fs.Bool("no-archaeology", false, "skip bounded archaeology")
 	noGit := fs.Bool("no-git", false, "skip git init of the ledger")
 	ownGit := fs.Bool("own-git", false, "initialize a nested git repository even inside a parent git repo")
+	bootstrap := fs.Bool("bootstrap", false, "run full onboarding pipeline (setup, bounded milestones, scoped transcript harvest, ore, Portrait v2)")
+	noSetup := fs.Bool("no-setup", false, "with --bootstrap: skip local agent harness setup")
+	maxCommits := fs.Int("max-commits", 20, "with --bootstrap: max Git commits scanned for milestones")
+	harvestTimeout := fs.Duration("harvest-timeout", 20*time.Second, "with --bootstrap: bounded transcript harvest budget")
 	if err := c.parse(fs, args); err != nil {
 		return nil, err
 	}
 	if *noGit && *ownGit {
 		return nil, usage("--no-git conflicts with --own-git")
+	}
+	if *bootstrap {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+		target := strings.TrimSpace(c.g.home)
+		if target == "" {
+			target = filepath.Join(cwd, ".sula-bio")
+		}
+		k := strings.TrimSpace(*kind)
+		if k == "" {
+			k = "project"
+		}
+		return c.runOnboard(onboardOptions{
+			TargetDir:      target,
+			WorkspaceDir:   cwd,
+			Name:           strings.TrimSpace(*name),
+			Kind:           k,
+			NoSetup:        *noSetup,
+			NoGit:          *noGit,
+			OwnGit:         *ownGit,
+			MaxCommits:     *maxCommits,
+			HarvestTimeout: *harvestTimeout,
+		})
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	cwd, err := os.Getwd()
@@ -2253,6 +2283,18 @@ func (c *cli) cmdDoctor(args []string) (any, error) {
 	ctx, cancel := c.timeoutCtx()
 	defer cancel()
 	rep := doctor.Run(ctx, opts)
+	if userHome, hErr := os.UserHomeDir(); hErr == nil && userHome != "" {
+		cfgDir := strings.TrimSpace(os.Getenv("SULA_BIO_CONFIG"))
+		if cfgDir == "" {
+			cfgDir = store.DefaultConfigDir(userHome)
+		}
+		if disc := capture.DiscoverUnmanagedConversationSources(capture.AutoDiscoverOptions{
+			UserHome:      userHome,
+			HostConfigDir: cfgDir,
+		}); len(disc.Sources) > 0 {
+			rep.Advisory = append(rep.Advisory, fmt.Sprintf("discovered %d unmanaged active transcript source(s); run `sula-bio harvest --adopt`", len(disc.Sources)))
+		}
+	}
 	var b strings.Builder
 	for _, ch := range rep.Checks {
 		fmt.Fprintf(&b, "%-15s %-6s %s\n", ch.Name, ch.Status, ch.Summary)
@@ -2335,7 +2377,8 @@ func printUsage(w io.Writer) {
        sula-bio help <command> [subcommand]
 
 Core commands
-  init        initialize an entity ledger (--kind, --name, --subject, --trusted-git)
+  onboard     one-click 60-second project bootstrap (init, setup, milestones, transcript harvest, ore & Portrait v2)
+  init        initialize an entity ledger (--kind, --name, --subject, --trusted-git, --bootstrap)
   setup       detect and attach local agent harnesses (--dry-run, --only, --init-host)
   describe    compact entity portrait with due reviews & grain (--mode compact|full, --budget)
   world       folded world state + coexisting grain (--topic, --subject, --layer, --scope, --model, --role)
@@ -2357,7 +2400,8 @@ func printUsageAll(w io.Writer) {
        sula-bio help <command> [subcommand]
 
 Entities and routing
-  init            create a ledger (--kind, --name, --role-kind, --subject, --trusted-git, --no-git, --own-git, --fork-from H --why W)
+  onboard         one-click bootstrap: init/reuse ledger, harness setup, bounded milestones, scoped transcript harvest & Portrait v2 (--name, --kind, --no-setup, --max-commits, --harvest-timeout)
+  init            create a ledger (--kind, --name, --role-kind, --subject, --trusted-git, --no-git, --own-git, --bootstrap, --fork-from H --why W)
   context         list authorized entities and handles (@host, @here, verified peers, aliases, @id:<hex>)
   peer            target-verified peer authorization (link --from A --as B --to P [--back-as A] [--access readonly|readwrite], list, revoke --target T)
   link-workspace  manage 0600 .sula-bio-link pointer (--workspace DIR --home LEDGER | --unlink)
@@ -2378,8 +2422,8 @@ Read & retrieval
 
 Write & capture (always names its target when several entities are in context)
   tell | note | infer | correct | resolve | annotate     record knowledge with provenance, temporal law & lineage
-  harvest [--due] [--backfill] [--dry-run] [--source all|<adapter>] [--stdin]  four-tier capture, spool & attrib@1 projection
-  ingest [--hook <adapter>] [--file P] [--dry-run]       Tier B hook or direct turn@1 / OTLP-JSON ingestion
+  harvest [--due] [--backfill] [--discover|--adopt] [--dry-run] [--source all|<adapter>] [--stdin]  four-tier capture, structural auto-discovery, spool & attrib@1 projection
+  ingest [--hook auto|<adapter>] [--file P] [--dry-run]  Tier B hook (vendor-agnostic auto or named) or direct turn@1 / OTLP-JSON ingestion
   reattribute [--dry-run]                                re-score turns with attrib@1 & purge obsolete projections
   run [--entity H] -- <cmd> [args...]                    zero-MITM process wrapper injecting SULA_BIO_ENTITY & OTEL attrs
   index rebuild                                          rebuild derived world index in local/

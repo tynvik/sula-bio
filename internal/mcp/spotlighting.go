@@ -53,6 +53,26 @@ func IsUntrustedProvenance(provenance, sourceType, roleKind string) bool {
 	}
 }
 
+// IsUntrustedProvenanceWithGovernance extends IsUntrustedProvenance with
+// controller-signature awareness: when active controllers are configured,
+// unsigned "told:human" entries are downgraded to untrusted and wrapped in
+// Spotlighting envelopes (only "told:human✓" remains bare).
+func IsUntrustedProvenanceWithGovernance(provenance, sourceType, roleKind string, hasActiveControllers bool) bool {
+	if IsUntrustedProvenance(provenance, sourceType, roleKind) {
+		return true
+	}
+	if hasActiveControllers {
+		p := strings.TrimSpace(provenance)
+		if p == "" {
+			p = strings.TrimSpace(sourceType)
+		}
+		if p == "told:human" {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeSpotlightingAttr(v string) string {
 	var b strings.Builder
 	b.Grow(len(v))

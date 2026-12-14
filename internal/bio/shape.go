@@ -262,35 +262,68 @@ var shapeCueLexicon = []shapeCueRule{
 	{4, []string{"indirection", "wrapper", "abstraction tax", "middleman", "过度封装", "间接税", "层层代理", "套娃"}},
 	{5, []string{"copy divergence", "duplicate copy", "out of sync", "mirror drift", "副本漂移", "双份拷贝", "同步漂移", "两份配置"}},
 	{6, []string{"race condition", "ordering race", "toctou", "out of order", "data race", "竞态", "时序竞争", "乱序", "并发竞争"}},
-	{7, []string{"feedback lag", "delayed feedback", "latency", "stale metric", "反馈滞后", "延迟反馈", "滞后"}},
+	{7, []string{"feedback lag", "delayed feedback", "high latency", "latency spike", "stale metric", "反馈滞后", "延迟反馈", "滞后"}},
 	{8, []string{"slow accumulation", "memory leak", "debt pileup", "gradual buildup", "缓慢累积", "日积月累", "逐步堆积", "技术债堆积"}},
 	{9, []string{"stale", "staleness", "outdated cache", "expired", "dirty read", "陈旧", "过期", "缓存过期", "脏读"}},
 	{10, []string{"irreversible", "no rollback", "destructive", "drop table", "rm -rf", "不可逆", "无法回滚", "不可撤销", "破坏性变更"}},
 	{11, []string{"scale threshold", "o(n^2)", "quadratic", "hit limit", "quota limit", "规模阈值", "量级拐点", "膨胀崩溃", "性能拐点"}},
-	{12, []string{"hidden assumption", "assumed", "unverified premise", "took for granted", "隐含假设", "默认假设", "想当然", "隐性前提"}},
+	{12, []string{"hidden assumption", "unverified assumption", "false assumption", "unverified premise", "took for granted", "隐含假设", "默认假设", "想当然", "隐性前提"}},
 	{13, []string{"silent default", "fallback silently", "implicit default", "zero value", "静默默认", "隐式默认", "悄悄回退", "默认行为"}},
 	{14, []string{"proxy metric", "goodhart", "vanity metric", "surrogate", "代理指标", "表面指标", "唯指标论"}},
 	{15, []string{"unobserved", "blind spot", "no telemetry", "silent failure", "swallowed error", "未观测", "黑盒状态", "静默失败", "吞掉错误"}},
 	{16, []string{"name reality", "misleading name", "outdated doc", "doc drift", "名实不符", "挂羊头", "文档过期", "命名误导"}},
 	{17, []string{"false confirmation", "false positive", "green test", "mock hides", "虚假确认", "假绿", "误报通过", "空跑通过"}},
-	{18, []string{"ownership gap", "nobody owns", "orphan", "unowned", "权责真空", "无人认领", "三不管", "归属不清"}},
+	{18, []string{"ownership gap", "nobody owns", "orphaned", "unowned", "权责真空", "无人认领", "三不管", "归属不清"}},
 	{19, []string{"misaligned incentive", "perverse incentive", "metric gaming", "激励错位", "利益冲突", "动机背离"}},
 	{20, []string{"asymmetric goodwill", "one-sided trust", "free rider", "善意不对等", "单向付出", "信任透支"}},
 	{21, []string{"premise manipulation", "loaded question", "moving goalpost", "sycophancy", "前提操纵", "偷换前提", "诱导前提", "顺从误导"}},
 	{22, []string{"sunk cost", "too invested", "already spent", "沉没成本", "舍不得放弃", "路径依赖"}},
-	{23, []string{"overcommit", "overcommitment", "burnout", "promise too much", "过度承诺", "透支", "超负荷", "承诺过多"}},
+	{23, []string{"overcommit", "overcommitment", "burnout", "promise too much", "过度承诺", "精力透支", "承诺透支", "超负荷", "承诺过多"}},
 	{24, []string{"partial migration", "half migrated", "dual stack", "unfinished migration", "半途迁移", "部分迁移", "迁移未完", "双轨遗留"}},
 	{25, []string{"version skew", "incompatible version", "protocol mismatch", "abi mismatch", "版本偏移", "版本不兼容", "协议错配"}},
 	{26, []string{"fix displaces", "whack-a-mole", "shifted the bug", "regression elsewhere", "按葫芦起瓢", "拆东墙补西墙", "修复转移问题"}},
 	{27, []string{"environment drift", "works on my machine", "staging vs prod", "env mismatch", "环境漂移", "本地正常线上挂", "环境不一致"}},
-	{28, []string{"workaround", "temporary hack", "hotfix", "band-aid", "权宜固化", "临时方案变永久", "补丁堆叠", "临时绕过"}},
+	{28, []string{"workaround", "temporary hack", "repeated hotfix", "band-aid", "权宜固化", "临时方案变永久", "补丁堆叠", "临时绕过"}},
 	{29, []string{"deferred cost", "kick the can", "tech debt", "pay later", "延迟代价", "赊账", "先欠着", "透支未来"}},
-	{30, []string{"cascade", "cascading failure", "avalanche", "domino", "级联", "雪崩", "连锁故障", "多米诺"}},
+	{30, []string{"cascading", "cascade failure", "cascading failure", "avalanche", "domino", "级联", "雪崩", "连锁故障", "多米诺"}},
 	{31, []string{"oscillation", "flapping", "ping-pong", "thrashing", "震荡", "反复横跳", "来回抖动", "摆动"}},
 	{32, []string{"lock-in", "vendor lock", "trapped", "cannot exit", "锁定", "厂商绑定", "生态锁死"}},
 	{33, []string{"runaway", "infinite loop", "retry storm", "positive feedback", "失控回路", "重试风暴", "死循环", "正反馈失控"}},
 	{34, []string{"slack removal", "no buffer", "zero headroom", "100% utilization", "去冗余", "无缓冲", "打满余量", "零余量"}},
 	{35, []string{"echo chamber", "echo amplification", "self-reinforcing", "circular citation", "回音放大", "回音壁", "循环引用", "自我强化"}},
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// matchShapeCue performs strict ASCII word-boundary matching for ASCII cues
+// (preventing e.g. "stale" from matching "stalemate") and substring matching
+// for CJK / non-ASCII cues.
+func matchShapeCue(lowText, cue string) bool {
+	if cue == "" || lowText == "" {
+		return false
+	}
+	if containsNonASCII(cue) {
+		return strings.Contains(lowText, cue)
+	}
+	needLeft := isASCIIWordByte(cue[0])
+	needRight := isASCIIWordByte(cue[len(cue)-1])
+	for off := 0; off+len(cue) <= len(lowText); {
+		rel := strings.Index(lowText[off:], cue)
+		if rel < 0 {
+			return false
+		}
+		idx := off + rel
+		end := idx + len(cue)
+		leftOK := !needLeft || idx == 0 || !isASCIIWordByte(lowText[idx-1])
+		rightOK := !needRight || end == len(lowText) || !isASCIIWordByte(lowText[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = idx + 1
+	}
+	return false
 }
 
 // SuggestShapesFromText returns up to maxOut weak Shape@1 primitive suggestions
@@ -311,7 +344,7 @@ func SuggestShapesFromText(text string, maxOut int) []string {
 	for _, rule := range shapeCueLexicon {
 		score := 0
 		for _, cue := range rule.cues {
-			if strings.Contains(low, cue) {
+			if matchShapeCue(low, cue) {
 				score++
 			}
 		}
@@ -379,7 +412,7 @@ func EnumerateShapeSubsets(mask uint64) (t2 []uint64, t3 []uint64) {
 }
 
 // ShapeIndex stores compiled Shape@1 bitmaps, T2/T3 subset IDF weights, and the
-// p < 0.001 (99.9th percentile) null-hypothesis calibration threshold.
+// Corpus-Adaptive IDF Resonance Threshold (99.9th percentile empirical calibration).
 type ShapeIndex struct {
 	N             int                  `json:"n"`
 	Entries       map[string]ShapeCode `json:"entries,omitempty"` // entryID -> effective ShapeCode
@@ -421,8 +454,8 @@ type BlindspotLift struct {
 	CorpusN    int     `json:"corpus_n"`
 }
 
-// BuildShapeIndex builds IDF tables and performs deterministic p < 0.001 null-hypothesis
-// calibration across all effective resonance-eligible shaped entries.
+// BuildShapeIndex builds IDF tables and computes the deterministic Corpus-Adaptive
+// IDF Resonance Threshold across all effective resonance-eligible shaped entries.
 func BuildShapeIndex(entityID string, entries []EntryV4, effectiveShapes map[string]ShapeCode) *ShapeIndex {
 	si := &ShapeIndex{
 		Entries: make(map[string]ShapeCode),
@@ -571,7 +604,7 @@ func (si *ShapeIndex) calibrateNullThreshold(entityID string, bitCounts []int) f
 		scores[i] = si.Score(a, b)
 	}
 	slices.Sort(scores)
-	// 99.9th percentile (p < 0.001).
+	// 99.9th percentile Corpus-Adaptive IDF Resonance Threshold.
 	p999Idx := int(float64(numSamples) * 0.999)
 	if p999Idx >= numSamples {
 		p999Idx = numSamples - 1
@@ -590,7 +623,7 @@ func (si *ShapeIndex) calibrateNullThreshold(entityID string, bitCounts []int) f
 }
 
 // QueryResonance finds up to topK entries whose Shape@1 structural similarity exceeds
-// the p < 0.001 null threshold (restricted to resonance-eligible kinds).
+// the Corpus-Adaptive IDF Resonance Threshold (restricted to resonance-eligible kinds).
 func (si *ShapeIndex) QueryResonance(q ShapeCode, entries []EntryV4, excludeIDs map[string]bool, topK int) []ShapeMatch {
 	if si == nil || (bits.OnesCount64(q.Has) < 2 && len(q.ExtHas) == 0) {
 		return nil
@@ -697,7 +730,7 @@ func QuerySoftResonance(q ShapeCode, entries []EntryV4, excludeIDs map[string]bo
 		for _, rule := range activeRules {
 			ruleHits := 0
 			for _, cue := range rule.cues {
-				if strings.Contains(low, cue) {
+				if matchShapeCue(low, cue) {
 					ruleHits++
 				}
 			}

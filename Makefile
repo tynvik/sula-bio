@@ -8,8 +8,8 @@ RELEASE_SEQ ?= 0
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.releaseSeq=$(RELEASE_SEQ)
 DIST_DIR := dist
 FUZZTIME ?= 15s
-REPRO_VERSION ?= 1.1.1
-REPRO_SEQ ?= 6
+REPRO_VERSION ?= 1.1.2
+REPRO_SEQ ?= 7
 
 # All 10 Standard 1.0 CGO_ENABLED=0 release targets (T1 + T2 + T3).
 PLATFORMS := \
@@ -80,8 +80,8 @@ vet:
 # Dual-verifier conformance gate: Go Standard 1.0 vector suite + independent Python Reader-L1 verifier.
 vectors:
 	@lines=$$(wc -l < verifiers/python/sbverify.py | tr -d '[:space:]'); \
-	echo "verifiers/python/sbverify.py: $$lines lines (limit <= 300)"; \
-	test "$$lines" -le 300
+	echo "verifiers/python/sbverify.py: $$lines lines (limit <= 650)"; \
+	test "$$lines" -le 650
 	python3 verifiers/python/sbverify.py --vectors spec/vectors
 	go test -count=1 -v -run '^TestSpecVectors' ./internal/bio
 

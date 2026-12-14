@@ -4,7 +4,17 @@
 
 **Sula Bio** (`sula-bio`, `sula-bio/standard@1`) is a portable, plain-text, cryptographically verifiable, local-first memory ledger and Model Context Protocol (MCP) server for software repositories, machines, volumes, and long-lived projects.
 
+**Ontology**: *Validity over similarity; subject-owned continuity; stateless models as visiting clerks.*
+
 It ships as a single static binary (`CGO_ENABLED=0`, zero external Go dependencies, zero background daemon, zero cloud lock-in).
+
+---
+
+## Three-Layer Architecture (`L1 × L2 × L3`)
+
+- **L1 — Normative Cryptographic Ledger Core**: Immutable plain-text format (`FORMAT read=1 write=1`, byte-immutable `bio.json`, `entry@4`, `law-event@4`, `session-turn@2`, `controller-event@1`, `erasure@1`), Restricted JCS, `FrameTuple`, salted content commitments, `SSHSIG` controller pre-rotation, and order-independent DAG folding (`state` × `grain`, `Contested` detection). Independent verifiers (`verifiers/python/sbverify.py`) agree bit-for-bit on L1 state.
+- **L2 — Deterministic Discrete Quantization Algebra**: Reproducible, zero-LLM projections over L1 — governance-gated `amend` overlays (`told:human✓` > `told:human` > `told:agent`), `Shape@1` structural fingerprints, `KeyDSU` slot equivalence classes, and explicit (`[⊃n]`) vs inferred (`[⊃~n]`) fold provenance tags.
+- **L3 — Non-Normative Reference Cognitive Heuristics**: Disposable, budget-bounded ranking and synthesis — `Portrait v2`, Drain-style declarative clustering, Challenger / tension detection, `ore@2` session prospecting, and Bounded-Budget Block-Max WAND search over `turn_index.bin`.
 
 ---
 
@@ -43,7 +53,7 @@ It ships as a single static binary (`CGO_ENABLED=0`, zero external Go dependenci
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.1.1 -X main.releaseSeq=6" \
+  -ldflags="-s -w -X main.version=1.1.2 -X main.releaseSeq=7" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -56,11 +66,13 @@ go version -m ./bin/sula-bio
 
 ---
 
-## Quickstart
+## Quickstart (60-Second Cold Start)
 
 ```sh
-# 1. Initialize a Standard 1.0 ledger in the current repository or directory
-sula-bio --here init --name "my-project" --kind project
+# 1. One-click bootstrap: initialize (or reuse) .sula-bio, wire local agent harnesses,
+#    extract high-signal Git milestones, harvest matching local agent transcripts,
+#    prospect visitor traps & orphan directives (ore@2), and print Portrait v2
+sula-bio onboard
 
 # 2. Record a durable decision (state) and a standing law (laws@4 DAG)
 sula-bio --entity @here tell \
@@ -74,9 +86,9 @@ sula-bio --entity @here laws add \
   --text "Never introduce CGO or external module dependencies in go.mod." \
   --why "Reproducible cross-OS builds across 10 targets"
 
-# 3. Inspect active world state, associations, and verify integrity
+# 3. Inspect active world state, extracted traps/directives, associations, and verify integrity
 sula-bio --entity @here describe
-sula-bio --entity @here world
+sula-bio --entity @here recall --ore top
 sula-bio --entity @here associate "go.mod CGO"
 sula-bio --entity @here doctor
 ```
@@ -85,16 +97,16 @@ sula-bio --entity @here doctor
 
 ## Core Capabilities
 
-### Quantize on Write, Arithmetic on Read (`v1.1.1`: O(k) Scale · English Wire · Slot · Shape · Crystal · Tension)
+### Quantize on Write, Arithmetic on Read (`v1.1.2`: L1/L2/L3 Convergence · 60s Onboard · MCP Live Witness · Hardened Bounds)
 
-Without introducing embeddings, external databases, background daemons, or LLM API keys inside `sula-bio`, v1.1.1 converges the four deterministic coordinates on top of Standard 1.0 (`FORMAT read=1 write=1`, byte-immutable `bio.json`, `sbverify.py <= 300` lines) with scale-agnostic `O(k)` read paths and pure English low-tax wire chrome:
+Without introducing embeddings, external databases, background daemons, or LLM API keys inside `sula-bio`, v1.1.2 converges L1/L2/L3 cleanly on top of Standard 1.0 (`FORMAT read=1 write=1`, byte-immutable `bio.json`, readable `O(n)` `sbverify.py <= 650` lines) with scale-agnostic `O(k)` read paths, governance-sovereign folding, and 60-second cold-start onboarding:
 
-- **Scale-Agnostic `O(k)` Session & Ore Reads (`local/turn_index.bin` `SBTI02` + `ore@2`)**: Seekable binary turn-level inverted index with 64-term sparse dictionary directory (`O(log V)` `ReadAt`), 128-doc Block-Max WAND postings, exact `(file_id, byte_offset, byte_len)` `pread` of only winning turns + `±ctxTurns`, and windowed redaction — keeping single-term and multi-term retrieval sub-millisecond to low-millisecond from 1k to 1,000,000 turns (`< 100 ms` warm on 60k-turn ledgers). `ore@2` prospects incrementally in `O(Δ new bytes)` with `O(1)` snapshot reads for `bio_recall(ore="top")`.
-- **Pure English Low-Tax Wire Chrome**: System headers, slot cards (`⟂ ledger=...`, `⟂ challenger`), EVI `↳` hints, tension summaries, and `<<<EVIDENCE-DATA>>>` distillation fences use terse English telegraph style (`-57.1%` wire-chrome tokens, automated 0-CJK chrome gate) while preserving 100% of user text verbatim.
-- **Append-Only `amend` & Echo-Amend (`sula-bio amend`, `bio_record.amend`)**: Refines slot keys, key aliases, `Shape@1` codes, fold decisions, and tension verdicts via immutable `kind: "amend"` records without touching target entry bytes (`human > agent` precedence; conflicting agent amends surface as annotation disputes). Read responses carry at most one `<= 30`-token EVI `↳` prompt (capped at 3 per stdio MCP session).
-- **Slot Gravity & Fresh-Tail Challenger**: Normalizes keys via ~42 bilingual attribute synonyms and Union-Find (`KeyDSU`), folds unkeyed declarative statements via Drain-style value masking while strictly isolating environment/host qualifiers (`staging` vs `prod`), surfaces newer unrecorded session updates (`⟂ challenger`), and checks user queries against current slot heads to counter stale-premise sycophancy (`⟂ ledger=...`).
-- **Shape@1 Structural Resonance (`uint64`, 6 families × 6 primitives = 36 primitives)**: Encodes domain-independent failure/decision structures as 36-primitive bitmaps (`Has` and `!Avoid`) plus optional `x-<slug>` local extensions, calibrated via a `p < 0.001` null-hypothesis threshold with additive cold-start fusion on untagged legacy ledgers (`QuerySoftResonance`) so `bio_associate(cues, shape)` never washes out Rank #1 `told:human` hits while surfacing zero-overlap cross-domain recurrences (`↻ iso`).
-- **Dual-Timeline `Portrait v2` (`bio_describe`, `<= 750` tokens, `< 20 ms` warm hit) & `Sula-Bench-HD` (`sula-bio bench`)**: Submodular greedy compact portrait cached in `local/portrait.cache` — strips false `recorded_at` recency from undated/bulk-`imported` entries, demotes archived/overview imports, reserves a dedicated `◇ Pulse` seat for recent high-value `grain` entries (`told:human`), preserves the 6-tool core MCP profile (`tools/list <= 4.2 KB`), and verifies all 5 regression suites (`CT`, `SI`, `T`, `Portrait`, `HybridShape`) via `sula-bio bench --score`.
+- **Scale-Agnostic `O(k)` Session & Ore Reads (`local/turn_index.bin` `SBTI02 format v1` + `ore@2`)**: Seekable binary turn-level inverted index with 64-term sparse dictionary directory (`O(log V)` `ReadAt`), mathematically closed multi-term Block-Max WAND coordination upper bounds, exact `(file_id, byte_offset, byte_len)` `pread` with real-time per-line salted commitment (`c_i`) verification, and windowed redaction — keeping retrieval sub-millisecond to low-millisecond from 1k to 1,000,000 turns. `ore@2` prospects incrementally in `O(Δ new bytes)` with `O(1)` snapshot reads for `bio_recall(ore="top")`.
+- **Pure English Low-Tax Wire Chrome**: System headers, slot cards (`[⊃n]` explicit vs `[⊃~n]` inferred fold, `⟂ ledger=...`, `⟂ challenger`), top-level `⚠ Contested`, EVI `↳` hints, tension summaries, and `<<<EVIDENCE-DATA>>>` distillation fences use terse English telegraph style (`-57.1%` wire-chrome tokens, automated 0-CJK chrome gate) while preserving 100% of user text verbatim.
+- **Governance-Sovereign `amend` & Anti-Echo Closure (`sula-bio amend`, `bio_record.amend`)**: Strictly enforces channel-stamped `Provenance` (`told:human✓` > ungoverned `told:human` > `told:agent`; self-reported `actor_role` never escalates privilege). Visiting agents cannot silently dismiss tensions (`verdict` is recorded only as an advisory note; only human verdicts dismiss), and default `Portrait v2` eliminates citation-count `dormant-law` false alarms.
+- **Slot Gravity & Fresh-Tail Challenger**: Normalizes keys via domain-neutral bilingual attribute synonyms and Union-Find (`KeyDSU`), folds unkeyed declarative statements via Drain-style value masking while strictly isolating environment/host qualifiers (`staging` vs `prod`, `host-1` without matching ordinary English words), surfaces newer unrecorded session updates (`⟂ challenger`), and checks user queries against current slot heads to counter stale-premise sycophancy (`⟂ ledger=...`).
+- **Shape@1 Structural Resonance (`uint64`, 6 families × 6 primitives = 36 primitives)**: Encodes domain-independent failure/decision structures as 36-primitive bitmaps (`Has` and `!Avoid`) plus optional `x-<slug>` local extensions, calibrated via a **Corpus-Adaptive IDF Resonance Threshold** with word-bounded ASCII cues and additive cold-start fusion (`QuerySoftResonance`) so `bio_associate(cues, shape)` never washes out Rank #1 `told:human` hits while surfacing zero-overlap cross-domain recurrences (`↻ iso`).
+- **Dual-Timeline `Portrait v2` (`bio_describe`, `<= 750` tokens, `< 20 ms` warm hit) & `Sula-Bench-HD` (`sula-bio bench`)**: Submodular greedy compact portrait cached in `local/portrait.cache` — surfaces structural `⚠ Contested` at top, strips false `recorded_at` recency from undated/bulk-`imported` entries, demotes archived/overview imports, reserves a dedicated `◇ Pulse` seat for recent high-value `grain` entries (`told:human✓` / `told:human`), preserves the 6-tool core MCP profile (`tools/list <= 4.2 KiB (4,304 B)`), and verifies all 5 regression suites (`CT`, `SI`, `T`, `Portrait`, `HybridShape`) via `sula-bio bench --score`.
 
 ### Two-Plane Storage & `git worktree` Safety
 
@@ -125,15 +137,15 @@ Without introducing embeddings, external databases, background daemons, or LLM A
 ### 4-Tier Client-Agnostic Capture & `attrib@1`
 
 - **Tier A**: Drop `sula-bio/turn@1` JSONL or OTLP-JSON payloads atomically into `$SULA_BIO_DATA/spool/inbox/`.
-- **Tier B**: Pipe generic client hooks into `sula-bio ingest --hook <adapter>`.
-- **Tier C**: Declarative `sula-bio/adapter@1` JSON descriptors (`adapters/*.json` built-in, plus `trust.json`-approved external descriptors) driven by non-daemon OS timers (`sula-bio setup --timer`).
+- **Tier B**: Pipe generic client hooks into `sula-bio ingest --hook auto|<adapter>` (vendor-agnostic structural auto-extraction or named adapter).
+- **Tier C**: Declarative `sula-bio/adapter@1` JSON descriptors (`adapters/*.json` built-in, plus `trust.json`-approved external descriptors and structural auto-discovery via `sula-bio harvest --discover` / `--adopt`) driven by non-daemon OS timers (`sula-bio setup --timer`).
 - **Tier D**: `sula-bio run -- <cmd>` (zero-MITM env injection), `bio_checkpoint`, and `session append`.
-- Per-turn multi-projection (`attrib@1`) evaluates all `workspace_uris`, isolates distinct non-empty `tenant` boundaries automatically, supports `sula-bio reattribute`, and surfaces capture lag via the `capture_health` dead-man's switch (`W_CAPTURE_HEALTH`).
+- Per-turn multi-projection (`attrib@1`) evaluates all `workspace_uris`, isolates distinct non-empty `tenant` boundaries automatically, supports `sula-bio reattribute`, and detects both adapter lag and silent capture outages via the `capture_health` dead-man's switch + **MCP Live Witness Reconciliation** (`W_CAPTURE_HEALTH`).
 
 ### MCP Server (`mcp-profile@1`) & Subject Sovereignty
 
 - Strictly stdio **NDJSON** (`Content-Length` rejected), dedicated `sula-bio://` resource URIs, `readOnlyHint: true` and zero truth-layer writes on all read tools.
-- **Lean default `--profile core` (6 tools, `<= 3.5 KB` schema)**: Exposes `bio_describe`, `bio_associate`, `bio_recall`, `bio_trace`, `bio_record`, and `bio_laws` by default (`--profile full|readonly|guard` retained for full governance and quarantine), with single-call `bio_describe` onboarding (`@here` + `@host` core laws + conditional `W_CAPTURE_HEALTH`) and single-payload rendering.
+- **Lean default `--profile core` (6 tools, `tools/list <= 4.2 KiB (4,304 B)`)**: Exposes `bio_describe`, `bio_associate`, `bio_recall`, `bio_trace`, `bio_record`, and `bio_laws` by default (`--profile full|readonly|guard` retained for full governance and quarantine), with single-call `bio_describe` onboarding (`@here` + `@host` core laws + conditional `W_CAPTURE_HEALTH`) and single-payload rendering.
 - **On-demand cross-directory read-only queries & `hide`/`unhide`**: Any directory carrying `.sula-bio` can be queried read-only without pre-registration via `--entity <dir>` / `path:<dir>` (CLI) or `entity: "<dir>"` (MCP); cross-directory writes fail closed with `E_READONLY_CROSS_ENTITY`. Entities may opt out of external discovery and cross-directory access via `sula-bio hide` / `unhide` (`PrivateRoot(eid)/visibility.json`, `0600`, `bio.json` untouched), remaining fully active inside their own directory/worktree or for explicitly authorized inbound peers.
 - **Per-call multi-root disambiguation**: Multi-root sessions register `@root:<n>` handles; ambiguous `@here` reads return a candidate menu and ambiguous `@here` writes fail closed with `E_HERE_AMBIGUOUS`.
 - **Tenant firewall & merged Spotlighting**: Cross-tenant `associate`, cross-directory queries, and wildcard `recall` are blocked (`E_TENANT_ISOLATION`); consecutive same-provenance untrusted historical outputs are enclosed in shared CSPRNG-nonce `<<<SULA-BIO-DATA ...>>>` Spotlighting envelopes; MCP writes are channel-capped at `told:agent`.
@@ -149,7 +161,7 @@ Without introducing embeddings, external databases, background daemons, or LLM A
 
 ## Conformance & Verification
 
-Sula Bio Standard 1.0 ships with **349 golden test vectors** across 11 categories (`spec/vectors/`) and an independent, zero-dependency Python `Reader-L1` verifier (`verifiers/python/sbverify.py`, <= 300 lines):
+Sula Bio Standard 1.0 ships with **351 golden test vectors** across 11 categories (`spec/vectors/`) and an independent, zero-dependency, PEP-8 `O(n)` Python `Reader-L1` verifier (`verifiers/python/sbverify.py`, <= 650 lines):
 
 ```sh
 # Run dual-verifier golden vector suite (Python sbverify.py + Go)

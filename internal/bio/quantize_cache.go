@@ -16,20 +16,21 @@ import (
 )
 
 const (
-	QuantizeCacheVersion  = "sula-bio/quantize-cache@1"
+	QuantizeCacheVersion  = "sula-bio/quantize-cache@2"
 	QuantizeCacheFileName = "quantize_v1.cache"
 	maxQuantizeCacheBytes = 16 << 20
 	maxQuantizeMemEntries = 8
 )
 
 type quantizeDiskCache struct {
-	Version     string       `json:"version"`
-	EntityID    string       `json:"entity_id"`
-	LedgerHead  string       `json:"ledger_head"`
-	AliasDigest string       `json:"alias_digest"`
-	Amend       AmendOverlay `json:"amend"`
-	Slots       *SlotIndex   `json:"slots"`
-	Shapes      *ShapeIndex  `json:"shapes"`
+	Version        string       `json:"version"`
+	EntityID       string       `json:"entity_id"`
+	LedgerHead     string       `json:"ledger_head"`
+	AliasDigest    string       `json:"alias_digest"`
+	HasControllers bool         `json:"has_controllers,omitempty"`
+	Amend          AmendOverlay `json:"amend"`
+	Slots          *SlotIndex   `json:"slots"`
+	Shapes         *ShapeIndex  `json:"shapes"`
 }
 
 type quantizeMemEntry struct {
@@ -124,7 +125,12 @@ func LoadOrBuildQuantizeCaches(
 ) (*SlotIndex, *ShapeIndex, AmendOverlay) {
 	lHead := LedgerHead(canonical)
 	aDig := aliasMapDigest(aliases)
-	memKey := cfg.EntityID + "|" + lHead + "|" + aDig
+	hasCtrl := len(cfg.ActiveControllers()) > 0
+	ctrlTag := "0"
+	if hasCtrl {
+		ctrlTag = "1"
+	}
+	memKey := cfg.EntityID + "|" + lHead + "|" + aDig + "|" + ctrlTag
 
 	// Tier 1: process-local LRU hit (~0.005 ms).
 	quantizeMemMu.RLock()
@@ -148,6 +154,7 @@ func LoadOrBuildQuantizeCaches(
 					dc.EntityID == cfg.EntityID &&
 					dc.LedgerHead == lHead &&
 					dc.AliasDigest == aDig &&
+					dc.HasControllers == hasCtrl &&
 					dc.Slots != nil && dc.Shapes != nil {
 					hydrateSlotIndexMaps(dc.Slots)
 					putQuantizeMem(memKey, dc.Amend, dc.Slots, dc.Shapes)
@@ -158,8 +165,8 @@ func LoadOrBuildQuantizeCaches(
 	}
 
 	// Cache miss: build deterministically from canonical entries.
-	amend := ApplyAmendments(canonical)
-	slots := BuildSlotIndex(canonical, amend, aliases)
+	amend := ApplyAmendmentsWithGovernance(canonical, hasCtrl)
+	slots := BuildSlotIndexWithGovernance(canonical, amend, aliases, hasCtrl)
 	shapes := BuildShapeIndex(cfg.EntityID, canonical, amend.ShapeByTarget)
 	putQuantizeMem(memKey, amend, slots, shapes)
 
@@ -175,13 +182,14 @@ func LoadOrBuildQuantizeCaches(
 		}
 		if !racy {
 			dc := quantizeDiskCache{
-				Version:     QuantizeCacheVersion,
-				EntityID:    cfg.EntityID,
-				LedgerHead:  lHead,
-				AliasDigest: aDig,
-				Amend:       amend,
-				Slots:       slots,
-				Shapes:      shapes,
+				Version:        QuantizeCacheVersion,
+				EntityID:       cfg.EntityID,
+				LedgerHead:     lHead,
+				AliasDigest:    aDig,
+				HasControllers: hasCtrl,
+				Amend:          amend,
+				Slots:          slots,
+				Shapes:         shapes,
 			}
 			if raw, err := json.Marshal(dc); err == nil {
 				trySelfHealDerivedCache(h, cfg, true, func(writeFn func(string, []byte) error) error {
