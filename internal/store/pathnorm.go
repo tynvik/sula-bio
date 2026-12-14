@@ -1,19 +1,33 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 )
 
+func stripWindowsExtendedPrefix(p string) string {
+	if strings.HasPrefix(p, `\\?\UNC\`) || strings.HasPrefix(p, `\\?\unc\`) {
+		return `\\` + p[len(`\\?\UNC\`):]
+	}
+	if strings.HasPrefix(p, `\\?\`) && len(p) > 4 {
+		return p[4:]
+	}
+	return p
+}
+
 // CanonicalPath resolves symlinks and OS-level canonical casing/normalization
 // (e.g. macOS F_GETPATH for APFS/HFS+ case & Unicode NFD/NFC) along the longest
 // existing prefix of p.
 func CanonicalPath(p string) string {
-	if strings.TrimSpace(p) == "" {
+	p = strings.TrimSpace(p)
+	if p == "" {
 		return ""
 	}
+	p = stripWindowsExtendedPrefix(p)
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return filepath.Clean(p)
@@ -27,7 +41,7 @@ func CanonicalPath(p string) string {
 	for {
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return abs
+			return canonicalOSPath(abs)
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
@@ -41,6 +55,140 @@ func CanonicalPath(p string) string {
 			return filepath.Clean(filepath.Join(parts...))
 		}
 	}
+}
+
+// PathMatchHashFromCanon computes the canonical 32-hex path-match hash for an
+// already-canonicalized absolute path.
+func PathMatchHashFromCanon(canon string) string {
+	canon = strings.TrimSpace(canon)
+	if canon == "" {
+		return ""
+	}
+	canon = filepath.Clean(stripWindowsExtendedPrefix(canon))
+	if runtime.GOOS == "windows" {
+		canon = strings.ToLower(canon)
+	}
+	sum := sha256.Sum256([]byte("sula-bio:path-match@1:" + canon))
+	return hex.EncodeToString(sum[:16])
+}
+
+// PathMatchHash canonicalizes p via CanonicalPath (including deepest-existing-ancestor
+// symlink resolution for deleted paths) and returns its 32-hex path-match hash.
+func PathMatchHash(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	return PathMatchHashFromCanon(CanonicalPath(p))
+}
+
+// AncestorCanonPaths returns the ordered canonical ancestor paths starting at
+// depth 0 = CanonicalPath(p) and walking upward to /, stopping at:
+//   - $HOME (included ONLY at depth 0 for exact-anchor $HOME checks; never included as a tree ancestor)
+//   - volume/mount boundary (when an existing ancestor's filesystem device differs)
+//   - an embedded .sula-bio/ directory (inclusive: the directory owning .sula-bio/ is included, then walk stops)
+func AncestorCanonPaths(p, userHome string) []string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return nil
+	}
+	canon := filepath.Clean(CanonicalPath(p))
+	if canon == "" {
+		return nil
+	}
+	canonHome := ""
+	if strings.TrimSpace(userHome) != "" {
+		canonHome = filepath.Clean(CanonicalPath(userHome))
+	}
+
+	var out []string
+	var baseDev uint64
+	hasBaseDev := false
+	cur := canon
+	for depth := 0; depth < 32; depth++ {
+		if depth > 0 && canonHome != "" && SamePath(cur, canonHome) {
+			break
+		}
+		if st, err := os.Stat(cur); err == nil {
+			if dev, ok := FileDev(st); ok {
+				if !hasBaseDev {
+					baseDev = dev
+					hasBaseDev = true
+				} else if dev != baseDev {
+					break
+				}
+			}
+		}
+		out = append(out, cur)
+		if depth == 0 && canonHome != "" && SamePath(cur, canonHome) {
+			break
+		}
+		if st, err := os.Lstat(filepath.Join(cur, ".sula-bio")); err == nil && st.IsDir() {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return out
+}
+
+// AncestorPathHashes returns the ordered, deduplicated path-match hashes for
+// AncestorCanonPaths(p, userHome).
+func AncestorPathHashes(p, userHome string) []string {
+	anc := AncestorCanonPaths(p, userHome)
+	if len(anc) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(anc))
+	out := make([]string, 0, len(anc))
+	for _, a := range anc {
+		h := PathMatchHashFromCanon(a)
+		if h != "" && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// DeepestExistingDir finds the deepest existing directory at or above p,
+// bounded by 32 levels and stopping before crossing userHome (unless p itself
+// is userHome) or filesystem root. targetExists reports whether p itself (or
+// its immediate parent if p is an existing regular file) existed on disk.
+func DeepestExistingDir(p, userHome string) (dir string, targetExists bool) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", false
+	}
+	canon := filepath.Clean(CanonicalPath(p))
+	if st, err := os.Stat(canon); err == nil {
+		if st.IsDir() {
+			return canon, true
+		}
+		return filepath.Dir(canon), true
+	}
+	canonHome := ""
+	if strings.TrimSpace(userHome) != "" {
+		canonHome = filepath.Clean(CanonicalPath(userHome))
+	}
+	cur := filepath.Dir(canon)
+	for depth := 0; depth < 32; depth++ {
+		if canonHome != "" && SamePath(cur, canonHome) {
+			return "", false
+		}
+		if st, err := os.Stat(cur); err == nil && st.IsDir() {
+			return cur, false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		cur = parent
+	}
+	return "", false
 }
 
 // SamePath reports whether a and b refer to the same filesystem path, handling

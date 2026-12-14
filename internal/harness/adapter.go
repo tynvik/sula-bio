@@ -131,7 +131,7 @@ func (a agyAdapter) legacyMCPPath(env Env) string {
 }
 
 func (a agyAdapter) expectedFiles(env Env) map[string]string {
-	pluginJSON := "{\n  \"name\": \"sula-bio\",\n  \"version\": \"1.1.3\",\n  \"description\": \"Plain-text entity biography: universal filesystem engine, state and grain dual time, Slot Gravity, Shape@1 structural resonance, append-only amend, Portrait v2, O(k) turn_index.bin, deterministic tension detection, MCP workspace roots, passive session harvest, trace, live observer, and standing laws.\"\n}\n"
+	pluginJSON := "{\n  \"name\": \"sula-bio\",\n  \"version\": \"1.1.4\",\n  \"description\": \"Plain-text entity biography: universal filesystem engine, state and grain dual time, Slot Gravity, Shape@1 structural resonance, append-only amend, Portrait v2, O(k) turn_index.bin, deterministic tension detection, MCP workspace roots, real-time event-driven attribution, trace, live observer, and standing laws.\"\n}\n"
 	rulesMD := "# Sula Bio\n\n" + RenderFencedBlock(DefaultPointerBody()) + "\n"
 	return map[string]string{
 		"plugin.json":     pluginJSON,
@@ -597,11 +597,39 @@ func (a claudeAdapter) Status(env Env) AdapterStatus {
 		return st
 	}
 	targets := a.targets(env)
-	st.Targets = targets
-	st.State, st.Issues = markdownStatus(env, targets)
+	settingsPath := claudeSettingsPath(env)
+	st.Targets = append(targets, settingsPath)
+	mdState, mdIssues := markdownStatus(env, targets)
+	st.Issues = append(st.Issues, mdIssues...)
+
+	hookState, hookErr := checkClaudeHooksState(env)
+	switch hookState {
+	case "missing":
+		st.Issues = append(st.Issues, "missing sula-bio lifecycle hooks in ~/.claude/settings.json")
+	case "drifted":
+		st.Issues = append(st.Issues, "drifted sula-bio lifecycle hooks in ~/.claude/settings.json")
+	case "malformed":
+		st.Issues = append(st.Issues, fmt.Sprintf("malformed ~/.claude/settings.json: %v", hookErr))
+	case "permission_blocked":
+		st.Issues = append(st.Issues, fmt.Sprintf("permission denied reading %s", settingsPath))
+	}
+
+	switch {
+	case mdState == "permission_blocked" || hookState == "permission_blocked":
+		st.State = "permission_blocked"
+	case mdState == "malformed" || hookState == "malformed":
+		st.State = "malformed"
+	case mdState == "attached" && hookState == "ok":
+		st.State = "attached"
+	case mdState == "missing" && hookState == "missing":
+		st.State = "missing"
+	default:
+		st.State = "drifted"
+	}
 
 	// Read-only check for MCP registration in ~/.claude.json or ~/.claude/settings.json.
-	if !fileContainsAny(env.HomeDir, []string{".claude.json", ".claude/settings.json"}, "sula-bio") {
+	if !fileContainsAny(env.HomeDir, []string{".claude.json", ".claude/settings.json"}, `"mcpServers"`) ||
+		!fileContainsAny(env.HomeDir, []string{".claude.json", ".claude/settings.json"}, "sula-bio") {
 		st.Guidance = fmt.Sprintf("MCP not detected in Claude config; register with: claude mcp add sula-bio -- %s mcp", env.effectiveBin())
 	}
 	return st
@@ -609,14 +637,44 @@ func (a claudeAdapter) Status(env Env) AdapterStatus {
 
 func (a claudeAdapter) Attach(env Env, dryRun bool) (ActionResult, error) {
 	res, err := attachMarkdownTargets(env.HomeDir, a.Name(), a.targets(env), dryRun)
-	if err == nil && !fileContainsAny(env.HomeDir, []string{".claude.json", ".claude/settings.json"}, "sula-bio") {
+	if err != nil {
+		return res, err
+	}
+	hChanged, hPath, hNote, hErr := upsertClaudeHooks(env, dryRun)
+	if hErr != nil {
+		return res, hErr
+	}
+	if hNote != "" {
+		res.Notes = append(res.Notes, hNote)
+	}
+	if hChanged {
+		res.Changed = true
+		res.Files = append(res.Files, hPath)
+	}
+	if !fileContainsAny(env.HomeDir, []string{".claude.json", ".claude/settings.json"}, `"mcpServers"`) ||
+		!fileContainsAny(env.HomeDir, []string{".claude.json", ".claude/settings.json"}, "sula-bio") {
 		res.Notes = append(res.Notes, fmt.Sprintf("MCP guidance: claude mcp add sula-bio -- %s mcp", env.effectiveBin()))
 	}
-	return res, err
+	return res, nil
 }
 
 func (a claudeAdapter) Detach(env Env, dryRun bool) (ActionResult, error) {
-	return detachMarkdownTargets(env.HomeDir, a.Name(), a.targets(env), dryRun)
+	res, err := detachMarkdownTargets(env.HomeDir, a.Name(), a.targets(env), dryRun)
+	if err != nil {
+		return res, err
+	}
+	hChanged, hPath, hNote, hErr := removeClaudeHooks(env, dryRun)
+	if hErr != nil {
+		return res, hErr
+	}
+	if hNote != "" {
+		res.Notes = append(res.Notes, hNote)
+	}
+	if hChanged {
+		res.Changed = true
+		res.Files = append(res.Files, hPath)
+	}
+	return res, nil
 }
 
 // --- Codex adapter ---

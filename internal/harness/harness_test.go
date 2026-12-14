@@ -88,9 +88,9 @@ func TestBuiltinAdaptersInTempHome(t *testing.T) {
 		}
 	}
 
-	// Verify agy plugin manifest reports v1.1.3 and MCP lives in global mcp_config.json (not plugin dir).
-	if pjson, err := os.ReadFile(filepath.Join(home, ".gemini/config/plugins/sula-bio/plugin.json")); err != nil || !strings.Contains(string(pjson), `"version": "1.1.3"`) {
-		t.Fatalf("expected agy plugin.json version 1.1.3, got %q err=%v", string(pjson), err)
+	// Verify agy plugin manifest reports v1.1.4 and MCP lives in global mcp_config.json (not plugin dir).
+	if pjson, err := os.ReadFile(filepath.Join(home, ".gemini/config/plugins/sula-bio/plugin.json")); err != nil || !strings.Contains(string(pjson), `"version": "1.1.4"`) {
+		t.Fatalf("expected agy plugin.json version 1.1.4, got %q err=%v", string(pjson), err)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".gemini/config/plugins/sula-bio/mcp_config.json")); !os.IsNotExist(err) {
 		t.Fatalf("plugin dir must not contain mcp_config.json")
@@ -171,7 +171,7 @@ func TestSetupAutoDetectDryRunUpgradeIdempotentAndDetach(t *testing.T) {
 		t.Fatal("dry-run modified CLAUDE.md")
 	}
 
-	// 2. Real setup upgrades agy smoothly to 1.1.3, attaches claude with MCP hint and optional hook script, ignores codex/hermes.
+	// 2. Real setup upgrades agy smoothly to 1.1.4, attaches claude with MCP hint and lifecycle hooks, ignores codex/hermes.
 	rep, err := RunSetup(env, SetupOptions{})
 	if err != nil {
 		t.Fatalf("setup: %v", err)
@@ -179,7 +179,7 @@ func TestSetupAutoDetectDryRunUpgradeIdempotentAndDetach(t *testing.T) {
 	if rep.Detected != 2 || rep.Changed != 2 {
 		t.Fatalf("unexpected setup report: %+v", rep)
 	}
-	if pjson, _ := os.ReadFile(filepath.Join(agyDir, "plugin.json")); !strings.Contains(string(pjson), `"version": "1.1.3"`) {
+	if pjson, _ := os.ReadFile(filepath.Join(agyDir, "plugin.json")); !strings.Contains(string(pjson), `"version": "1.1.4"`) {
 		t.Fatalf("agy plugin.json not upgraded smoothly: %s", string(pjson))
 	}
 	rulesRaw, _ := os.ReadFile(filepath.Join(agyDir, "rules", "AGENTS.md"))
@@ -190,7 +190,7 @@ func TestSetupAutoDetectDryRunUpgradeIdempotentAndDetach(t *testing.T) {
 	if strings.Contains(rulesStr, "bio_session_append") {
 		t.Fatalf("v0.5 fence must not instruct main model to call bio_session_append: %s", rulesStr)
 	}
-	// Verify optional Claude Stop hook script generated cleanly without touching ~/.claude/settings.json.
+	// Verify Claude lifecycle hooks wired non-destructively into ~/.claude/settings.json and legacy script updated.
 	hookPath := filepath.Join(home, ".cache", "sula-bio", "hooks", "claude-stop.sh")
 	hookInfo, err := os.Stat(hookPath)
 	if err != nil {
@@ -199,8 +199,17 @@ func TestSetupAutoDetectDryRunUpgradeIdempotentAndDetach(t *testing.T) {
 	if runtime.GOOS != "windows" && hookInfo.Mode().Perm() != 0o700 {
 		t.Fatalf("expected claude-stop.sh perm 0700, got %o", hookInfo.Mode().Perm())
 	}
-	if _, err := os.Stat(filepath.Join(home, ".claude", "settings.json")); !os.IsNotExist(err) {
-		t.Fatal("setup must never overwrite or create ~/.claude/settings.json")
+	settingsRaw, sErr := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	if sErr != nil {
+		t.Fatalf("expected ~/.claude/settings.json lifecycle hooks wired: %v", sErr)
+	}
+	for _, ev := range []string{"SessionStart", "Stop", "SubagentStop", "SessionEnd"} {
+		if !strings.Contains(string(settingsRaw), ev) {
+			t.Fatalf("expected %s hook in ~/.claude/settings.json, got:\n%s", ev, string(settingsRaw))
+		}
+	}
+	if !strings.Contains(string(settingsRaw), "ingest --hook auto --quiet") {
+		t.Fatalf("expected ingest --hook auto --quiet command in ~/.claude/settings.json, got:\n%s", string(settingsRaw))
 	}
 	foundClaudeHint := false
 	for _, it := range rep.Items {

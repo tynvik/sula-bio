@@ -205,6 +205,9 @@ func (c *cli) runOnboard(opts onboardOptions) (any, error) {
 		return nil, err
 	}
 	defer h.Close()
+	if gs := h.GitState(); gs.IsGit && gs.GitCommonDir != "" {
+		capture.RecordKnownGitDir(dataDir, userHome, gs.GitCommonDir)
+	}
 
 	// Refresh live carrier observation snapshot.
 	_, _ = observe.ObserveSubject(c.ctx, c.svc, h, cfg, true, true, false)

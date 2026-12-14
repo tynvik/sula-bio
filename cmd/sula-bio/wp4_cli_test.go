@@ -100,7 +100,8 @@ func TestWP4CLIRunIngestReattributeTimerAndContextHealth(t *testing.T) {
 		}
 	}
 
-	// 5. `sula-bio context` surfaces W_CAPTURE_HEALTH on line 1 when unattributed spool > 72h.
+	// 5. `sula-bio context` Trigger 2' (v1.1.4): stays silent on plain ownerless turns,
+	//    and surfaces W_CAPTURE_HEALTH on line 1 for genuine cross-tenant conflicts.
 	sp, err := capture.ResolveSpoolPaths(os.Getenv("SULA_BIO_DATA"), os.Getenv("HOME"))
 	if err != nil {
 		t.Fatal(err)
@@ -109,8 +110,26 @@ func TestWP4CLIRunIngestReattributeTimerAndContextHealth(t *testing.T) {
 		Format:    capture.SpoolRecordFormat,
 		SpoolRef:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		SpooledAt: time.Now().UTC().Add(-96 * time.Hour).Format(time.RFC3339),
-		Status:    capture.SpoolStatusUnattributed,
-		Turn:      capture.TurnV1{Client: "cli", ConversationID: "stale", TurnIndex: 1},
+		Status:    capture.SpoolStatusOwnerless,
+		Turn:      capture.TurnV1{Client: "cli", ConversationID: "ownerless", TurnIndex: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctxQuiet, ctxQErr, ctxQCode := cliRun(t, "", "context")
+	if ctxQCode != 0 {
+		t.Fatalf("context (quiet) failed: code=%d err=%q", ctxQCode, ctxQErr)
+	}
+	if strings.Contains(ctxQuiet, bio.WarnCaptureHealth) {
+		t.Fatalf("expected silent context for plain ownerless turns, got %q", ctxQuiet)
+	}
+	if err := capture.SaveSpoolRecord(sp, capture.SpoolRecord{
+		Format:          capture.SpoolRecordFormat,
+		SpoolRef:        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		SpooledAt:       time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339),
+		Status:          capture.SpoolStatusUnattributedTenantConflict,
+		ConflictCode:    bio.ErrTenantIsolation,
+		ConflictTenants: []string{"tenant-a", "tenant-b"},
+		Turn:            capture.TurnV1{Client: "cli", ConversationID: "conflict", TurnIndex: 1},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -119,8 +138,8 @@ func TestWP4CLIRunIngestReattributeTimerAndContextHealth(t *testing.T) {
 		t.Fatalf("context failed: code=%d err=%q", ctxCode, ctxErr)
 	}
 	line1, _, _ := strings.Cut(ctxOut, "\n")
-	if !strings.Contains(line1, bio.WarnCaptureHealth) {
-		t.Fatalf("expected W_CAPTURE_HEALTH on line 1 of `sula-bio context`, got %q", line1)
+	if !strings.Contains(line1, bio.WarnCaptureHealth) || !strings.Contains(line1, "spool triage") {
+		t.Fatalf("expected W_CAPTURE_HEALTH on line 1 of `sula-bio context` for conflict, got %q", line1)
 	}
 }
 

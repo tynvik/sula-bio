@@ -16,19 +16,25 @@ import (
 )
 
 const (
-	spoolIndexFormat   = "sula-bio/spool-index@1"
+	spoolIndexFormat   = "sula-bio/spool-index@2"
 	spoolIndexFileName = "spool_index.json"
 	maxSpoolIndexBytes = 64 << 20
 )
 
 type spoolIndexEntry struct {
-	Status      string `json:"s"`
-	SpooledAt   string `json:"sa"`
-	ProjectedAt string `json:"pa,omitempty"`
-	DedupKey    string `json:"dk"`
-	AttribRule  string `json:"ar,omitempty"`
-	AttribFP    string `json:"af,omitempty"`
-	CWD         string `json:"cwd,omitempty"`
+	Status            string   `json:"s"`
+	SpooledAt         string   `json:"sa"`
+	ProjectedAt       string   `json:"pa,omitempty"`
+	DismissedAt       string   `json:"da,omitempty"`
+	DedupKey          string   `json:"dk"`
+	AttribRule        string   `json:"ar,omitempty"`
+	AttribFP          string   `json:"af,omitempty"`
+	CWD               string   `json:"cwd,omitempty"`
+	Client            string   `json:"cl,omitempty"`
+	ConversationID    string   `json:"cid,omitempty"`
+	UnownedGitHash    string   `json:"ug,omitempty"`
+	CandidateEntities []string `json:"ce,omitempty"`
+	SizeBytes         int64    `json:"sz,omitempty"`
 }
 
 // spoolIndex is a disposable, rebuildable metadata index of
@@ -43,6 +49,7 @@ type spoolIndex struct {
 	LastAttribRule         string                     `json:"last_attrib_rule,omitempty"`
 	LastAttribFP           string                     `json:"last_attrib_fingerprint,omitempty"`
 	LastUnattribDirProbeFP string                     `json:"last_unattrib_dir_probe_fp,omitempty"`
+	LastEpoch              string                     `json:"last_epoch,omitempty"`
 	Entries                map[string]spoolIndexEntry `json:"entries"`
 
 	dedup map[string]string // lazily populated in-memory TurnDedupKey -> SpoolRef lookup
@@ -61,19 +68,37 @@ func invalidateSpoolIndex(sp SpoolPaths) {
 	}
 }
 
+// BumpSpoolEpoch clears the cached attribution epoch watermark so the next
+// incremental harvest re-evaluates undecided and ownerless spool records.
+func BumpSpoolEpoch(sp SpoolPaths) {
+	idx, err := loadOrBuildSpoolIndex(sp, false)
+	if err != nil || idx == nil {
+		invalidateSpoolIndex(sp)
+		return
+	}
+	idx.LastEpoch = ""
+	idx.LastAttribFP = ""
+	_ = saveSpoolIndex(sp, idx)
+}
+
 func indexEntryFromRecord(rec SpoolRecord) spoolIndexEntry {
 	cwd := strings.TrimSpace(rec.Turn.CWD)
 	if strings.Contains(cwd, "[REDACTED") || !filepath.IsAbs(cwd) {
 		cwd = ""
 	}
 	return spoolIndexEntry{
-		Status:      rec.Status,
-		SpooledAt:   rec.SpooledAt,
-		ProjectedAt: rec.ProjectedAt,
-		DedupKey:    TurnDedupKey(rec.Turn),
-		AttribRule:  rec.LastAttribRule,
-		AttribFP:    rec.LastAttribFingerprint,
-		CWD:         cwd,
+		Status:            rec.Status,
+		SpooledAt:         rec.SpooledAt,
+		ProjectedAt:       rec.ProjectedAt,
+		DismissedAt:       rec.DismissedAt,
+		DedupKey:          TurnDedupKey(rec.Turn),
+		AttribRule:        rec.LastAttribRule,
+		AttribFP:          rec.LastAttribFingerprint,
+		CWD:               cwd,
+		Client:            rec.Turn.Client,
+		ConversationID:    rec.Turn.ConversationID,
+		UnownedGitHash:    rec.UnownedGitHash,
+		CandidateEntities: slices.Clone(rec.CandidateEntities),
 	}
 }
 
@@ -179,8 +204,12 @@ func loadOrBuildSpoolIndex(sp SpoolPaths, persist bool) (*spoolIndex, error) {
 	if idxPath := spoolIndexPath(sp); idxPath != "" {
 		if raw, rErr := store.ReadRegular(idxPath); rErr == nil && len(raw) <= maxSpoolIndexBytes {
 			var parsed spoolIndex
-			if json.Unmarshal(raw, &parsed) == nil && parsed.Format == spoolIndexFormat && parsed.Entries != nil {
-				prev = &parsed
+			validFmt := parsed.Format == ""
+			if json.Unmarshal(raw, &parsed) == nil && parsed.Entries != nil {
+				validFmt = parsed.Format == spoolIndexFormat || (!persist && parsed.Format == "sula-bio/spool-index@1")
+				if validFmt {
+					prev = &parsed
+				}
 			}
 		}
 	}
@@ -213,6 +242,7 @@ func loadOrBuildSpoolIndex(sp SpoolPaths, persist bool) (*spoolIndex, error) {
 		idx.LastAttribRule = prev.LastAttribRule
 		idx.LastAttribFP = prev.LastAttribFP
 		idx.LastUnattribDirProbeFP = prev.LastUnattribDirProbeFP
+		idx.LastEpoch = prev.LastEpoch
 	}
 
 	recordsRoot, err := store.OpenDirPinned(sp.Records)
@@ -230,7 +260,9 @@ func loadOrBuildSpoolIndex(sp SpoolPaths, persist bool) (*spoolIndex, error) {
 		if json.Unmarshal(raw, &rec) != nil || rec.SpoolRef == "" {
 			continue
 		}
-		idx.Entries[rec.SpoolRef] = indexEntryFromRecord(rec)
+		ie := indexEntryFromRecord(rec)
+		ie.SizeBytes = int64(len(raw))
+		idx.Entries[rec.SpoolRef] = ie
 	}
 	idx.RecordCount = len(idx.Entries)
 
@@ -320,7 +352,7 @@ func computeUnattributedDirProbeFP(idx *spoolIndex) string {
 	}
 	seenDirs := make(map[string]struct{}, 32)
 	for _, e := range idx.Entries {
-		if (e.Status != SpoolStatusUnattributed && e.Status != SpoolStatusUnattributedTenantConflict) || e.CWD == "" {
+		if e.Status == SpoolStatusProjected || e.CWD == "" {
 			continue
 		}
 		seenDirs[e.CWD] = struct{}{}

@@ -201,10 +201,10 @@ func ensureClaudeStopHook(env Env, dryRun bool) (string, string, error) {
 	}
 	bin := strings.ReplaceAll(env.effectiveBin(), `"`, `\"`)
 	content := "#!/bin/sh\n" +
-		"# Sula Bio optional Claude Code Stop hook (targeted incremental harvest, <10ms).\n" +
-		"# Safe & non-blocking: exits 0 if no entity ledger is attached.\n" +
-		fmt.Sprintf("\"%s\" harvest --stdin --format claude-hook >/dev/null 2>&1 || true\n", bin)
-	hint := fmt.Sprintf(`Optional Claude Stop hook (~/.claude/settings.json -> hooks.Stop): %s`, scriptPath)
+		"# Sula Bio optional Claude Code lifecycle hook (real-time witness & incremental ingest).\n" +
+		"# Safe & non-blocking: exits 0 with 0 stdout bytes.\n" +
+		fmt.Sprintf("\"%s\" ingest --hook auto --quiet || true\n", bin)
+	hint := fmt.Sprintf(`Claude lifecycle hooks wired in ~/.claude/settings.json (legacy helper: %s)`, scriptPath)
 	if dryRun {
 		return scriptPath, hint, nil
 	}

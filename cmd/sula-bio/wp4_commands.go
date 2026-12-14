@@ -18,6 +18,7 @@ func (c *cli) cmdIngest(args []string) (any, error) {
 	hookAdapter := fs.String("hook", "", "declarative adapter name for Tier B lifecycle hook JSON on stdin")
 	filePath := fs.String("file", "", "read turn@1/OTLP-JSON or hook payload from file instead of stdin")
 	dryRun := fs.Bool("dry-run", false, "preview ingested and projected turns without writing")
+	quiet := fs.Bool("quiet", false, "suppress stdout and exit 0 on hook errors (for non-blocking lifecycle hooks)")
 	dataDir := fs.String("data-dir", "", "override $SULA_BIO_DATA host spool root")
 	configDir := fs.String("config-dir", "", "override $SULA_BIO_CONFIG directory")
 	if err := c.parse(fs, args); err != nil {
@@ -28,6 +29,9 @@ func (c *cli) cmdIngest(args []string) (any, error) {
 	if strings.TrimSpace(*filePath) != "" {
 		f, err := os.Open(*filePath)
 		if err != nil {
+			if *quiet && strings.TrimSpace(*hookAdapter) != "" {
+				return exitResult{code: 0}, nil
+			}
 			return nil, err
 		}
 		defer f.Close()
@@ -36,6 +40,9 @@ func (c *cli) cmdIngest(args []string) (any, error) {
 
 	ledgers, workspaces, userHome, userConfig, err := c.collectCaptureLedgers()
 	if err != nil {
+		if *quiet && strings.TrimSpace(*hookAdapter) != "" {
+			return exitResult{code: 0}, nil
+		}
 		return nil, err
 	}
 	ctx, cancel := c.timeoutCtx()
@@ -67,7 +74,13 @@ func (c *cli) cmdIngest(args []string) (any, error) {
 		rep, err = capture.IngestStream(ctx, c.svc, reader, hOpts)
 	}
 	if err != nil {
+		if *quiet && strings.TrimSpace(*hookAdapter) != "" {
+			return exitResult{code: 0}, nil
+		}
 		return nil, err
+	}
+	if *quiet && !c.g.json {
+		return exitResult{code: 0}, nil
 	}
 	return humanText{formatHarvestReport(rep), rep}, nil
 }

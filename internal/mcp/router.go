@@ -57,6 +57,14 @@ type Engine struct {
 	witnessClient      string
 	witnessCalls       map[string]int
 	witnessEmitted     map[string]int
+	witnessProcStart   int64
+	witnessBirths      map[string]witnessBirthEntry // key: p|g|ib
+	witnessedRootDirs  map[string]bool
+}
+
+type witnessBirthEntry struct {
+	obs          capture.WitnessObsRecord
+	gitCommonDir string
 }
 
 const maxSessionHitchhikes = 3
@@ -171,6 +179,7 @@ func (e *Engine) applyClientRoots(roots []mcpRoot, initialWorkspace string) erro
 		e.multiRootAmbiguous = true
 		e.rootCandidates = analysis.Candidates
 		e.sessionMu.Unlock()
+		e.witnessClientRoots(roots)
 		return nil
 	}
 
@@ -196,6 +205,7 @@ func (e *Engine) applyClientRoots(roots []mcpRoot, initialWorkspace string) erro
 	e.multiRootAmbiguous = false
 	e.rootCandidates = analysis.Candidates
 	e.sessionMu.Unlock()
+	e.witnessClientRoots(roots)
 	return nil
 }
 
@@ -339,10 +349,14 @@ func (e *Engine) emitTrace(tool, entity, status, summary string) {
 }
 
 func (e *Engine) evaluateCaptureHealth() capture.CaptureHealthReport {
-	return e.evaluateCaptureHealthForEntity(nil, "")
+	return e.evaluateCaptureHealthWithBound(nil, route.BoundEntity{}, "")
 }
 
 func (e *Engine) evaluateCaptureHealthForEntity(h *store.Home, entityID string) capture.CaptureHealthReport {
+	return e.evaluateCaptureHealthWithBound(h, route.BoundEntity{EntityID: entityID}, entityID)
+}
+
+func (e *Engine) evaluateCaptureHealthWithBound(h *store.Home, bound route.BoundEntity, entityID string) capture.CaptureHealthReport {
 	sess := e.session()
 	userHome := ""
 	if sess != nil {
@@ -361,7 +375,10 @@ func (e *Engine) evaluateCaptureHealthForEntity(h *store.Home, entityID string) 
 	if h != nil && entityID != "" {
 		latestCap = capture.LatestEntitySessionCapturedAt(h)
 	}
-	// Short 30s TTL keyed by (cfgDir, dataDir, entityID, health.json, unattributed, witness.jsonl, latestCap),
+	isHost := entityID == "" || bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host")
+	allowLocalNearMiss := !isHost && entityID != "" && !bound.CrossEntity && bound.RoleKind != "peer"
+
+	// Short 30s TTL keyed by (cfgDir, dataDir, entityID, isHost, allowLocalNearMiss, health.json, unattributed, witness.jsonl, latestCap),
 	// active ONLY when health_state.json exists and is > 3s old (respecting the 3s racy window).
 	hsStatKey := ""
 	if sp, err := capture.ResolveSpoolPaths(dataDir, userHome); err == nil {
@@ -379,7 +396,9 @@ func (e *Engine) evaluateCaptureHealthForEntity(h *store.Home, entityID string) 
 				if ust, uErr := os.Stat(sp.Unattributed); uErr == nil {
 					uMtime = ust.ModTime().UnixNano()
 				}
-				hsStatKey = fmt.Sprintf("%s|%s|%s|%d:%d|u:%d|%s|lc:%d", cfgDir, dataDir, entityID, st.Size(), st.ModTime().UnixNano(), uMtime, wKey, latestCap.UnixNano())
+				hsStatKey = fmt.Sprintf("%s|%s|%s|%t|%t|%d:%d|u:%d|%s|lc:%d",
+					cfgDir, dataDir, entityID, isHost, allowLocalNearMiss,
+					st.Size(), st.ModTime().UnixNano(), uMtime, wKey, latestCap.UnixNano())
 			}
 		}
 	}
@@ -396,7 +415,12 @@ func (e *Engine) evaluateCaptureHealthForEntity(h *store.Home, entityID string) 
 		e.healthCacheMu.Unlock()
 	}
 
-	rep := capture.EvaluateCaptureHealthForEntity(cfgDir, dataDir, userHome, now, entityID, latestCap)
+	rep := capture.EvaluateCaptureHealthWithOptions(cfgDir, dataDir, userHome, now, capture.HealthEvalOptions{
+		EntityID:               entityID,
+		IsHost:                 isHost,
+		AllowLocalNearMiss:     allowLocalNearMiss,
+		EntityLatestCapturedAt: latestCap,
+	})
 	if hsStatKey != "" {
 		e.healthCacheMu.Lock()
 		e.healthCacheKey = hsStatKey
@@ -414,27 +438,104 @@ func (e *Engine) SetWitnessClient(name string) {
 	e.witnessClient = capture.SanitizeWitnessClient(name)
 }
 
-func (e *Engine) recordMCPWitness(bound route.BoundEntity) {
+func (e *Engine) witnessDataPaths() (dataDir, userHome string, ok bool) {
 	prof := e.Profile()
 	if prof != route.Core && prof != route.Full {
-		return
-	}
-	if bound.CrossEntity || bound.RoleKind == "peer" || !bound.Writable || bound.EntityID == "" {
-		return
+		return "", "", false
 	}
 	if !e.WitnessEnabled && e.HostDataDir == "" {
-		return
+		return "", "", false
 	}
 	sess := e.session()
-	userHome := ""
 	if sess != nil {
 		userHome = sess.Options().UserHome
 	}
-	dataDir := e.HostDataDir
+	dataDir = e.HostDataDir
 	if dataDir == "" {
 		dataDir = store.DefaultDataDir(userHome)
 	}
 	if dataDir == "" {
+		return "", "", false
+	}
+	return dataDir, userHome, true
+}
+
+// witnessWorkspaceBirth inspects dir purely via filesystem (zero subprocesses),
+// appends an obs(ev:"birth") line, caches the birth struct in memory for death
+// emission immune to concurrent rm -rf, and runs a <0.2ms symbiotic sibling scan.
+func (e *Engine) witnessWorkspaceBirth(dir, src string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	dataDir, userHome, ok := e.witnessDataPaths()
+	if !ok {
+		return
+	}
+	now := e.now()
+	e.witnessMu.Lock()
+	if e.witnessProcStart == 0 {
+		e.witnessProcStart = now.Unix()
+	}
+	pst := e.witnessProcStart
+	e.witnessMu.Unlock()
+
+	pid := os.Getpid()
+	obs, gitCommonDir, observed := capture.ObserveGitPath(dataDir, userHome, dir, "birth", src, "", pid, pst, now)
+	if !observed {
+		return
+	}
+	key := fmt.Sprintf("%s|%s|%d", obs.P, obs.G, obs.IB)
+	e.witnessMu.Lock()
+	if e.witnessBirths == nil {
+		e.witnessBirths = make(map[string]witnessBirthEntry)
+	}
+	e.witnessBirths[key] = witnessBirthEntry{obs: obs, gitCommonDir: gitCommonDir}
+	e.witnessMu.Unlock()
+
+	if gitCommonDir != "" {
+		capture.EmitSiblingWorktreeObs(dataDir, userHome, gitCommonDir, now)
+		if route.HasWorkspaceLedger(dir, userHome) {
+			capture.RecordKnownGitDir(dataDir, userHome, gitCommonDir)
+		}
+	}
+}
+
+func (e *Engine) witnessClientRoots(roots []mcpRoot) {
+	if len(roots) == 0 {
+		return
+	}
+	if _, _, ok := e.witnessDataPaths(); !ok {
+		return
+	}
+	var fresh []string
+	e.witnessMu.Lock()
+	if e.witnessedRootDirs == nil {
+		e.witnessedRootDirs = make(map[string]bool)
+	}
+	for _, r := range roots {
+		dir, ok := parseFileURI(r.URI)
+		if !ok {
+			continue
+		}
+		canon := store.CanonicalPath(dir)
+		if canon != "" && !e.witnessedRootDirs[canon] {
+			e.witnessedRootDirs[canon] = true
+			fresh = append(fresh, canon)
+		}
+	}
+	e.witnessMu.Unlock()
+	for _, dir := range fresh {
+		e.witnessWorkspaceBirth(dir, "mcp.root")
+	}
+}
+
+func (e *Engine) recordMCPWitness(bound route.BoundEntity) {
+	if bound.CrossEntity || bound.RoleKind == "peer" || !bound.Writable || bound.EntityID == "" {
+		return
+	}
+	dataDir, userHome, ok := e.witnessDataPaths()
+	if !ok {
 		return
 	}
 	now := e.now()
@@ -448,7 +549,10 @@ func (e *Engine) recordMCPWitness(bound route.BoundEntity) {
 	}
 	n := e.witnessCalls[bound.EntityID] + 1
 	e.witnessCalls[bound.EntityID] = n
-	shouldEmit := n == 1 || n == 3
+	// Law 5 Strengthening (v1.1.4): ZERO disk writes on call #1 (e.g. bio_describe)!
+	// Only write mid-session when n == 3 (catching long-running >2h sessions for Trigger 4);
+	// calls == 1 or 2 are flushed cleanly at EOF/shutdown in flushMCPWitnesses().
+	shouldEmit := n == 3
 	if shouldEmit {
 		e.witnessEmitted[bound.EntityID] = n
 	}
@@ -468,25 +572,19 @@ func (e *Engine) recordMCPWitness(bound route.BoundEntity) {
 }
 
 func (e *Engine) flushMCPWitnesses() {
-	if !e.WitnessEnabled && e.HostDataDir == "" {
-		return
-	}
-	sess := e.session()
-	userHome := ""
-	if sess != nil {
-		userHome = sess.Options().UserHome
-	}
-	dataDir := e.HostDataDir
-	if dataDir == "" {
-		dataDir = store.DefaultDataDir(userHome)
-	}
-	if dataDir == "" {
+	dataDir, userHome, ok := e.witnessDataPaths()
+	if !ok {
 		return
 	}
 	now := e.now()
 	e.witnessMu.Lock()
 	sid := e.witnessSID
 	client := e.witnessClient
+	births := make([]witnessBirthEntry, 0, len(e.witnessBirths))
+	for _, b := range e.witnessBirths {
+		births = append(births, b)
+	}
+	e.witnessBirths = nil
 	type pending struct {
 		eid   string
 		calls int
@@ -494,12 +592,31 @@ func (e *Engine) flushMCPWitnesses() {
 	var toEmit []pending
 	for eid, calls := range e.witnessCalls {
 		emitted := e.witnessEmitted[eid]
-		if calls >= 2 && emitted < calls && emitted < 3 {
+		if calls >= 1 && emitted < calls && emitted < 3 {
 			e.witnessEmitted[eid] = calls
 			toEmit = append(toEmit, pending{eid: eid, calls: calls})
 		}
 	}
 	e.witnessMu.Unlock()
+
+	// 1. FIRST action on exit: emit death obs strictly from in-memory cached birth structs
+	//    (ZERO disk reads of the worktree, 100% immune to concurrent rm -rf!).
+	seenGitDirs := make(map[string]bool)
+	for _, b := range births {
+		death := b.obs
+		death.Ev = "death"
+		death.T = now.Unix()
+		capture.AppendWitnessObs(dataDir, userHome, death)
+		if b.gitCommonDir != "" {
+			seenGitDirs[b.gitCommonDir] = true
+		}
+	}
+	// 2. Symbiotic sibling scan after death emission.
+	for gcd := range seenGitDirs {
+		capture.EmitSiblingWorktreeObs(dataDir, userHome, gcd, now)
+	}
+	// 3. Flush call witness records ONLY for entities that actually received >= 1 tool call
+	//    (idle 0-call MCP tabs emit 0 call records and never false-trigger Trigger 4!).
 	for _, p := range toEmit {
 		capture.AppendMCPWitness(dataDir, userHome, capture.MCPWitnessRecord{
 			MCPSID:   sid,
@@ -594,7 +711,7 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		cfg.Hidden = false
 	}
 	healthLine := ""
-	if health := e.evaluateCaptureHealthForEntity(h, cfg.EntityID); !health.Healthy && health.Line != "" {
+	if health := e.evaluateCaptureHealthWithBound(h, bound, cfg.EntityID); !health.Healthy && health.Line != "" {
 		healthLine = health.Line
 	}
 	refresh := "skipped:read-purity"

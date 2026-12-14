@@ -256,7 +256,8 @@ func TestV103SingleCallEntryTokenBudgetAndHealthBanner(t *testing.T) {
 			totalTokens, len(ruleBlock), len(reqPayload), len(descTxt), descTxt)
 	}
 
-	// Trigger unhealthy capture health condition (stale unattributed spool record > 45d) and verify single-line banner at top!
+	// Trigger entity-local unhealthy capture health condition (Trigger 2' near-miss for this entity)
+	// and verify single-line W_CAPTURE_HEALTH banner at top, while unrelated ownerless turns stay silent!
 	sp, err := capture.ResolveSpoolPaths(dataDir, home)
 	if err != nil {
 		t.Fatal(err)
@@ -265,24 +266,43 @@ func TestV103SingleCallEntryTokenBudgetAndHealthBanner(t *testing.T) {
 	if _, _, _, err := capture.EnqueueTurns(sp, []capture.TurnV1{{
 		Format: capture.TurnV1Format, Client: "claude-code", ConversationID: "stale-s1", TurnIndex: 0,
 		Role: "user", CWD: filepath.Join(base, "no-ledger-dir"), Completeness: "complete",
-		ContentParts: []capture.ContentPart{{Type: "text", Text: "stale turn"}},
+		ContentParts: []capture.ContentPart{{Type: "text", Text: "unrelated scratch turn"}},
 		TS:           oldTS.Format(time.RFC3339), IdempotencyKey: "stale-turn-k1",
 	}}, "tier-c", "claude-code", "", redact.Policy{}, oldTS, false); err != nil {
 		t.Fatal(err)
 	}
-	// Mark record as unattributed via AttributeSpool so Trigger 2 fires.
 	cat := capture.DiscoverEntities(capture.DiscoverOptions{UserHome: home, HostConfigDir: cfgDir, HostDataDir: dataDir})
 	if _, err := capture.AttributeSpool(ctx, svc, sp, cat, time.Now().UTC(), false); err != nil {
 		t.Fatal(err)
 	}
-	resp2 := roundTrip(t, eng, call(2, "bio_describe", map[string]any{}))
+	// Unrelated scratch turn must NOT pollute this project's bio_describe!
+	respQuiet := roundTrip(t, eng, call(2, "bio_describe", map[string]any{}))
+	descQuiet, isErrQuiet := text(t, respQuiet[0])
+	if isErrQuiet {
+		t.Fatalf("bio_describe (quiet) failed: %s", descQuiet)
+	}
+	if strings.Contains(strings.SplitN(descQuiet, "\n", 2)[0], "W_CAPTURE_HEALTH:") {
+		t.Fatalf("unrelated scratch turn polluted project bio_describe: %q", strings.SplitN(descQuiet, "\n", 2)[0])
+	}
+	// Now record an entity-local near-miss turn targeting this entity -> Trigger 2' banner fires on line 1!
+	if err := capture.SaveSpoolRecord(sp, capture.SpoolRecord{
+		Format:            capture.SpoolRecordFormat,
+		SpoolRef:          "cccccccccccccccccccccccccccccccc",
+		SpooledAt:         oldTS.Format(time.RFC3339),
+		Status:            capture.SpoolStatusUnresolved,
+		CandidateEntities: []string{cfgProj.EntityID},
+		Turn:              capture.TurnV1{Client: "claude-code", ConversationID: "nm-1", TurnIndex: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp2 := roundTrip(t, eng, call(3, "bio_describe", map[string]any{}))
 	descTxt2, isErr2 := text(t, resp2[0])
 	if isErr2 {
 		t.Fatalf("bio_describe (unhealthy) failed: %s", descTxt2)
 	}
 	firstLine := strings.SplitN(descTxt2, "\n", 2)[0]
-	if !strings.Contains(firstLine, "W_CAPTURE_HEALTH:") {
-		t.Fatalf("expected single-line W_CAPTURE_HEALTH banner on line 1, got first line %q", firstLine)
+	if !strings.Contains(firstLine, "W_CAPTURE_HEALTH:") || !strings.Contains(firstLine, "near-miss") {
+		t.Fatalf("expected single-line W_CAPTURE_HEALTH near-miss banner on line 1, got first line %q", firstLine)
 	}
 }
 

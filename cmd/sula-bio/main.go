@@ -17,7 +17,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/bio"
@@ -96,7 +95,7 @@ const (
 
 func defaultTimeoutForCommand(sub string) time.Duration {
 	switch sub {
-	case "onboard", "harvest", "ingest", "reattribute", "index", "doctor", "purge", "bundle", "upgrade", "recover", "archaeology", "views", "migrate":
+	case "onboard", "harvest", "ingest", "reattribute", "index", "doctor", "purge", "bundle", "upgrade", "recover", "archaeology", "views", "migrate", "link", "spool":
 		return defaultBatchTimeout
 	default:
 		return defaultInteractiveTimeout
@@ -170,7 +169,7 @@ func runWithTTY(args []string, stdin io.Reader, stdout, stderr io.Writer, isTTY 
 		printUsage(stdout)
 		return 0
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
 	defer stop()
 	c := &cli{g: g, stdin: stdin, stdout: stdout, stderr: stderr, svc: &bio.Service{}, ctx: ctx, stdinIsTTY: isTTY}
 	sub, subArgs := rest[0], rest[1:]
@@ -182,13 +181,13 @@ func runWithTTY(args []string, stdin io.Reader, stdout, stderr io.Writer, isTTY 
 		"onboard": c.cmdOnboard,
 		"init": c.cmdInit, "context": c.cmdContext, "register": c.cmdRegister, "unregister": c.cmdUnregister,
 		"hide": c.cmdHide, "unhide": c.cmdUnhide,
-		"rebind": c.cmdRebind, "peer": c.cmdPeer, "link-workspace": c.cmdLinkWorkspace,
+		"rebind": c.cmdRebind, "peer": c.cmdPeer, "link": c.cmdLink, "unlink": c.cmdUnlink, "link-workspace": c.cmdLinkWorkspace,
 		"describe": c.cmdDescribe, "live": c.cmdLive, "probe": c.cmdLive,
 		"observe": c.cmdObserve, "archaeology": c.cmdArchaeology, "tell": c.cmdTell, "note": c.cmdNote,
 		"infer": c.cmdInfer, "correct": c.cmdCorrect, "resolve": c.cmdResolve, "annotate": c.cmdAnnotate,
 		"amend": c.cmdAmend, "distill": c.cmdDistill, "bench": c.cmdBench,
 		"signal": c.cmdSignal, "recall": c.cmdRecall, "world": c.cmdWorld, "associate": c.cmdAssociate,
-		"harvest": c.cmdHarvest, "ingest": c.cmdIngest, "reattribute": c.cmdReattribute, "run": c.cmdRun,
+		"harvest": c.cmdHarvest, "ingest": c.cmdIngest, "reattribute": c.cmdReattribute, "spool": c.cmdSpool, "run": c.cmdRun,
 		"index": c.cmdIndex, "session": c.cmdSession, "trace": c.cmdTrace,
 		"laws": c.cmdLaws, "proposals": c.cmdProposals, "guard": c.cmdGuard, "purge": c.cmdPurge,
 		"views": c.cmdViews, "redact": c.cmdRedact, "topics": c.cmdTopics, "status": c.cmdStatus,
@@ -626,6 +625,15 @@ func (c *cli) cmdInit(args []string) (any, error) {
 		return result, nil
 	}
 	defer h.Close()
+	if userHome, uhErr := os.UserHomeDir(); uhErr == nil {
+		dataDir := strings.TrimSpace(os.Getenv("SULA_BIO_DATA"))
+		if gs := h.GitState(); gs.IsGit && gs.GitCommonDir != "" {
+			capture.RecordKnownGitDir(dataDir, userHome, gs.GitCommonDir)
+		}
+		if sp, spErr := capture.ResolveSpoolPaths(dataDir, userHome); spErr == nil {
+			capture.BumpSpoolEpoch(sp)
+		}
+	}
 	if obs, err := observe.ObserveSubject(c.ctx, c.svc, h, created, true, true, false); err == nil {
 		result["observation"] = obs.EntryID
 	} else {
@@ -2404,6 +2412,7 @@ Entities and routing
   init            create a ledger (--kind, --name, --role-kind, --subject, --trusted-git, --no-git, --own-git, --bootstrap, --fork-from H --why W)
   context         list authorized entities and handles (@host, @here, verified peers, aliases, @id:<hex>)
   peer            target-verified peer authorization (link --from A --as B --to P [--back-as A] [--access readonly|readwrite], list, revoke --target T)
+  link | unlink   bind or remove workspace/host links (link <path> <entity|@host|none> [--host] [--exact] [--yes]; unlink <path> [--host])
   link-workspace  manage 0600 .sula-bio-link pointer (--workspace DIR --home LEDGER | --unlink)
   register        register --alias A --home P;  unregister --alias A
   hide | unhide   toggle local private visibility (blocks external discovery & cross-directory queries)
@@ -2423,8 +2432,9 @@ Read & retrieval
 Write & capture (always names its target when several entities are in context)
   tell | note | infer | correct | resolve | annotate     record knowledge with provenance, temporal law & lineage
   harvest [--due] [--backfill] [--discover|--adopt] [--dry-run] [--source all|<adapter>] [--stdin]  four-tier capture, structural auto-discovery, spool & attrib@1 projection
-  ingest [--hook auto|<adapter>] [--file P] [--dry-run]  Tier B hook (vendor-agnostic auto or named) or direct turn@1 / OTLP-JSON ingestion
-  reattribute [--dry-run]                                re-score turns with attrib@1 & purge obsolete projections
+  ingest [--hook auto|<adapter>] [--file P] [--dry-run] [--quiet]  Tier B hook (vendor-agnostic auto or named) or direct turn@1 / OTLP-JSON ingestion
+  spool status|triage|assign|dismiss                               inspect, triage, assign, or dismiss host spool backlog
+  reattribute [--dry-run]                                          re-score turns with attrib@1 & purge obsolete projections
   run [--entity H] -- <cmd> [args...]                    zero-MITM process wrapper injecting SULA_BIO_ENTITY & OTEL attrs
   index rebuild                                          rebuild derived world index in local/
   session append                                         append redacted, hash-chained turn to sessions/

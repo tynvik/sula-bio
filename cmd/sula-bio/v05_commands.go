@@ -164,9 +164,11 @@ func formatHarvestReport(rep capture.HarvestReport) string {
 	if rep.DryRun {
 		mode = "dry-run"
 	}
-	fmt.Fprintf(&b, "%s (%s, status=%s): %d appended, %d replayed, %d redactions (files: %d scanned, %d matched, %d skipped, unattributed=%d, tenant_conflicts=%d)\n",
+	fmt.Fprintf(&b, "%s (%s, status=%s): %d appended, %d replayed, %d redactions (files: %d scanned, %d matched, %d skipped, unattributed=%d [ownerless=%d unowned=%d unresolved=%d], tenant_conflicts=%d)\n",
 		mode, rep.Source, rep.Status, rep.TurnsAppended, rep.TurnsReplayed, rep.Redactions,
-		rep.FilesScanned, rep.FilesMatched, rep.FilesSkipped, rep.Attribution.Unattributed, rep.Attribution.TenantConflicts)
+		rep.FilesScanned, rep.FilesMatched, rep.FilesSkipped,
+		rep.Attribution.Unattributed, rep.Attribution.Ownerless, rep.Attribution.Unowned, rep.Attribution.Unresolved,
+		rep.Attribution.TenantConflicts)
 	if len(rep.Sessions) > 0 {
 		fmt.Fprintf(&b, "sessions: %s\n", strings.Join(rep.Sessions, ", "))
 	}

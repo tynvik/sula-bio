@@ -16,6 +16,7 @@ import (
 
 	"github.com/tynvik/sula-bio/internal/bio"
 	"github.com/tynvik/sula-bio/internal/redact"
+	"github.com/tynvik/sula-bio/internal/route"
 	"github.com/tynvik/sula-bio/internal/safeexec"
 	"github.com/tynvik/sula-bio/internal/store"
 )
@@ -128,6 +129,10 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		Adapters: make(map[string]AdapterRunReport),
 	}
 
+	if !opts.DryRun {
+		_ = route.EnsureDefaultHostLinks(opts.HostConfigDir, opts.UserHome)
+	}
+
 	// Load disposable spool index ONCE for the entire harvest run so dedup,
 	// incremental attribution, and retention pruning avoid O(N) repeated JSON scans.
 	idx, err := loadOrBuildSpoolIndex(sp, !opts.DryRun)
@@ -137,7 +142,7 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 	idxDirty := false
 
 	// 1. Tier A: Process host spool/inbox/.
-	inboxRep, inboxAdded, err := processInboxWithIndex(sp, pol, now, opts.DryRun, idx)
+	inboxRep, inboxAdded, err := processInboxWithIndex(sp, opts.UserHome, pol, now, opts.DryRun, idx)
 	if err != nil {
 		return rep, err
 	}
@@ -246,7 +251,7 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 			if len(turns) > 0 {
 				aRep.FilesUpdated++
 				rep.FilesMatched++
-				added, dupes, rCount, enqErr := enqueueTurnsWithIndex(sp, turns, "tier-c", desc.Name, fp, pol, now, opts.DryRun, idx)
+				added, dupes, rCount, enqErr := enqueueTurnsWithIndex(sp, turns, "tier-c", desc.Name, fp, opts.UserHome, pol, now, opts.DryRun, idx)
 				if enqErr != nil {
 					return rep, enqErr
 				}
@@ -289,7 +294,8 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		_ = SaveHealthState(sp, hs)
 	}
 
-	// 3. Discover entities & run per-turn attrib@1 projection.
+	// 3. Discover entities, fold temporal Witness + scan surviving sibling worktrees,
+	//    and run per-turn attrib@1 projection.
 	cat := DiscoverEntities(DiscoverOptions{
 		UserHome:       opts.UserHome,
 		UserConfig:     opts.UserConfig,
@@ -298,6 +304,15 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		ExtraLedgers:   opts.ExtraLedgers,
 		ExtraWorkspace: opts.ExtraWorkspace,
 	})
+	var knownGitDirs []string
+	for _, ent := range cat.List {
+		if !ent.IsHost && ent.Writable && ent.GitCommonDir != "" {
+			knownGitDirs = append(knownGitDirs, ent.GitCommonDir)
+		}
+	}
+	if foldedIdx, _, wErr := FoldAndRotateWitness(sp, knownGitDirs, now, opts.DryRun); wErr == nil && foldedIdx != nil {
+		cat.WitnessIdx = foldedIdx
+	}
 
 	attrCtx := ctx
 	var attrCancel context.CancelFunc
@@ -315,13 +330,12 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 			return rep, aErr
 		}
 		for _, rec := range dryRunRecords {
-			dec := cat.ScoreTurnWithProof(rec.Turn, rec.PathProof)
+			dec := cat.ScoreTurnWithContext(rec.Turn, rec.PathProof, now, now)
 			aRep.RecordsEvaluated++
 			if dec.TenantConflict {
-				aRep.TenantConflicts++
-				aRep.Unattributed++
+				aRep.tallyNonProjectedStatus(SpoolStatusUnattributedTenantConflict)
 			} else if len(dec.Matched) == 0 {
-				aRep.Unattributed++
+				aRep.tallyNonProjectedStatus(dec.Status)
 			} else {
 				for _, m := range dec.Matched {
 					if !m.Entity.Writable {
@@ -382,8 +396,8 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 	rep.TurnsReplayed = rep.Attribution.ReplayedTurns
 	rep.Sessions = rep.Attribution.Sessions
 
-	// 4. Spool retention pruning (7d projected / 90d unattributed, including @host unattributed_inbox)
-	// and rolling MCP witness pruning (>2 MiB -> keep 7d). Skip global pruning on scoped onboard runs.
+	// 4. Two-clock spool retention pruning (7d projected/ownerless, 90d unowned/unresolved/conflict)
+	//    and health.json derived residue refresh. Skip global pruning on scoped onboard runs.
 	if opts.ScopeEntityID == "" {
 		pruneRep, pChanged, pErr := pruneSpoolWithIndex(sp, now, opts.DryRun, idx)
 		if pErr != nil {
@@ -395,11 +409,13 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		if cat != nil && cat.HostEntity != nil && cat.HostEntity.PrivatePath != "" {
 			_, _ = pruneHostUnattributedInboxWithIndex(cat.HostEntity.PrivatePath, now, opts.DryRun, idx)
 		}
-		_ = PruneMCPWitnessFile(sp, now, opts.DryRun)
 		rep.Prune = pruneRep
 	}
-	if !opts.DryRun && idxDirty {
-		_ = saveSpoolIndex(sp, idx)
+	if !opts.DryRun {
+		if idxDirty {
+			_ = saveSpoolIndex(sp, idx)
+		}
+		RefreshHealthResidueFromIndex(sp, idx)
 	}
 	return rep, nil
 }
@@ -433,9 +449,63 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 
 	var payload HookPayload
 	payloadErr := json.Unmarshal(raw, &payload)
+
+	// Emit real-time pure-file temporal Witness obs immediately while the hook's
+	// CWD / workspace_uris are still alive on disk (even for SessionStart without transcript_path).
+	witnessedAny := false
+	emitHookWitness := func(clientName string) {
+		if opts.DryRun || payloadErr != nil {
+			return
+		}
+		convID := firstNonEmptyStr(payload.ConversationID, payload.SessionID)
+		sk := SessionKeyHash(clientName, convID)
+		ev := "seen"
+		switch strings.ToLower(strings.TrimSpace(payload.HookEventName)) {
+		case "sessionstart", "subagentstart":
+			ev = "birth"
+		case "sessionend", "stop", "subagentstop":
+			ev = "death"
+		}
+		seenGit := make(map[string]bool)
+		observeDir := func(rawDir string) {
+			p := resolveWorkspacePath(rawDir)
+			if p == "" {
+				return
+			}
+			if _, gcd, ok := ObserveGitPath(opts.HostDataDir, opts.UserHome, p, ev, "hook", sk, 0, 0, now); ok {
+				witnessedAny = true
+				if gcd != "" && !seenGit[gcd] {
+					seenGit[gcd] = true
+					EmitSiblingWorktreeObs(opts.HostDataDir, opts.UserHome, gcd, now)
+				}
+			}
+		}
+		if payload.CWD != "" {
+			observeDir(payload.CWD)
+		}
+		for _, u := range payload.WorkspaceURIs {
+			observeDir(u)
+		}
+	}
+
 	if payloadErr != nil || strings.TrimSpace(payload.TranscriptPath) == "" {
+		if payloadErr == nil {
+			emitHookWitness(firstNonEmptyStr(adapterName, "hook"))
+		}
 		if isAuto {
-			return ingestAutoDirectPayload(ctx, svc, raw, now, opts)
+			rep, dErr := ingestAutoDirectPayload(ctx, svc, raw, now, opts)
+			if dErr == nil {
+				return rep, nil
+			}
+			// Lifecycle events without transcript_path (e.g. SessionStart) succeed cleanly after witnessing!
+			if payloadErr == nil && (witnessedAny || strings.TrimSpace(payload.HookEventName) != "") {
+				return HarvestReport{
+					Status: "ok",
+					Source: "hook:witness",
+					DryRun: opts.DryRun,
+				}, nil
+			}
+			return HarvestReport{}, dErr
 		}
 		if payloadErr != nil {
 			return HarvestReport{}, &bio.Error{Code: bio.ErrInvalidRequest, Message: "invalid hook JSON payload: " + payloadErr.Error()}
@@ -483,6 +553,9 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 		}
 	}
 
+	// Emit keyed hook witness obs using the resolved adapter's client identifier.
+	emitHookWitness(firstNonEmptyStr(desc.Client, desc.Name))
+
 	sp, err := ResolveSpoolPaths(opts.HostDataDir, opts.UserHome)
 	if err != nil {
 		return HarvestReport{}, err
@@ -512,7 +585,7 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 	if err != nil {
 		return HarvestReport{}, err
 	}
-	added, dupes, redCount, err := EnqueueTurns(sp, turns, "tier-b", desc.Name, tPath, pol, now, opts.DryRun)
+	added, dupes, redCount, err := EnqueueTurnsWithHome(sp, turns, "tier-b", desc.Name, tPath, opts.UserHome, pol, now, opts.DryRun)
 	if err != nil {
 		return HarvestReport{}, err
 	}
@@ -652,7 +725,7 @@ func IngestStream(ctx context.Context, svc *bio.Service, r io.Reader, opts Harve
 		return HarvestReport{}, err
 	}
 
-	added, _, redCount, err := EnqueueTurns(sp, turns, "tier-b", kind, "stdin", pol, now, opts.DryRun)
+	added, _, redCount, err := EnqueueTurnsWithHome(sp, turns, "tier-b", kind, "stdin", opts.UserHome, pol, now, opts.DryRun)
 	if err != nil {
 		return HarvestReport{}, err
 	}
@@ -975,7 +1048,7 @@ func ingestTurnsDirectly(ctx context.Context, svc *bio.Service, turns []TurnV1, 
 	if err != nil {
 		return HarvestReport{}, err
 	}
-	added, _, redCount, err := EnqueueTurns(sp, turns, "tier-b", sourceName, sourceFile, opts.Policy, now, opts.DryRun)
+	added, _, redCount, err := EnqueueTurnsWithHome(sp, turns, "tier-b", sourceName, sourceFile, opts.UserHome, opts.Policy, now, opts.DryRun)
 	if err != nil {
 		return HarvestReport{}, err
 	}

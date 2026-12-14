@@ -30,6 +30,14 @@ type AdapterHealthState struct {
 	DegradedReason string `json:"degraded_reason,omitempty"`
 }
 
+// HostResidueCounts summarizes settled non-projected spool counts in health.json.
+type HostResidueCounts struct {
+	Unresolved int `json:"unresolved,omitempty"`
+	Unowned    int `json:"unowned,omitempty"`
+	Conflict   int `json:"conflict,omitempty"`
+	Ownerless  int `json:"ownerless,omitempty"`
+}
+
 // HealthStateFile is the on-disk schema of $SULA_BIO_DATA/spool/health.json.
 type HealthStateFile struct {
 	Format                string                        `json:"format"`
@@ -38,23 +46,37 @@ type HealthStateFile struct {
 	LastHarvestErrorAt    string                        `json:"last_harvest_error_at,omitempty"`
 	Adapters              map[string]AdapterHealthState `json:"adapters,omitempty"`
 	EntityLastProjectedAt map[string]string             `json:"entity_last_projected_at,omitempty"`
+	EntityNearMissCounts  map[string]int                `json:"entity_near_miss_counts,omitempty"`
+	HostResidue           HostResidueCounts             `json:"host_residue,omitempty"`
+	ResidueUpdatedAt      string                        `json:"residue_updated_at,omitempty"`
+}
+
+// HealthEvalOptions controls entity-scoped read-only capture_health evaluation.
+type HealthEvalOptions struct {
+	EntityID               string
+	IsHost                 bool
+	AllowLocalNearMiss     bool
+	EntityLatestCapturedAt time.Time
 }
 
 // CaptureHealthReport is the strictly read-only result of evaluating the
-// SPEC-1.0 §7.5 operational dead-man's switch.
+// SPEC-1.0 §7.5 + v1.1.4 Trigger 2' operational dead-man's switch.
 type CaptureHealthReport struct {
-	Healthy                  bool     `json:"healthy"`
-	WarningCode              string   `json:"warning_code,omitempty"` // W_CAPTURE_HEALTH when !Healthy
-	Line                     string   `json:"line,omitempty"`         // single-line warning for line 1 of bio_context / bio_describe
-	Reasons                  []string `json:"reasons,omitempty"`
-	LaggingSources           []string `json:"lagging_sources,omitempty"`
-	UnattributedBacklogCount int      `json:"unattributed_backlog_count,omitempty"`
-	OldestUnattributedHours  int      `json:"oldest_unattributed_hours,omitempty"`
-	ExpiringSources          []string `json:"expiring_sources,omitempty"`
-	DegradedAdapters         []string `json:"degraded_adapters,omitempty"`
-	SilentWitnessClients     []string `json:"silent_witness_clients,omitempty"`
-	LastHarvestError         string   `json:"last_harvest_error,omitempty"`
-	LastHarvestErrorAt       string   `json:"last_harvest_error_at,omitempty"`
+	Healthy                  bool              `json:"healthy"`
+	WarningCode              string            `json:"warning_code,omitempty"` // W_CAPTURE_HEALTH when !Healthy
+	Line                     string            `json:"line,omitempty"`         // single-line warning for line 1 of bio_context / bio_describe
+	Reasons                  []string          `json:"reasons,omitempty"`
+	LaggingSources           []string          `json:"lagging_sources,omitempty"`
+	UnattributedBacklogCount int               `json:"unattributed_backlog_count,omitempty"`
+	OldestUnattributedHours  int               `json:"oldest_unattributed_hours,omitempty"`
+	EntityNearMissCount      int               `json:"entity_near_miss_count,omitempty"`
+	ConflictCount            int               `json:"conflict_count,omitempty"`
+	HostResidue              HostResidueCounts `json:"host_residue,omitempty"`
+	ExpiringSources          []string          `json:"expiring_sources,omitempty"`
+	DegradedAdapters         []string          `json:"degraded_adapters,omitempty"`
+	SilentWitnessClients     []string          `json:"silent_witness_clients,omitempty"`
+	LastHarvestError         string            `json:"last_harvest_error,omitempty"`
+	LastHarvestErrorAt       string            `json:"last_harvest_error_at,omitempty"`
 }
 
 // LoadHealthState reads $SULA_BIO_DATA/spool/health.json strictly read-only.
@@ -63,6 +85,7 @@ func LoadHealthState(sp SpoolPaths) HealthStateFile {
 		Format:                "sula-bio/capture-health@1",
 		Adapters:              map[string]AdapterHealthState{},
 		EntityLastProjectedAt: map[string]string{},
+		EntityNearMissCounts:  map[string]int{},
 	}
 	raw, err := store.ReadRegular(sp.HealthFile)
 	if err != nil {
@@ -76,9 +99,107 @@ func LoadHealthState(sp SpoolPaths) HealthStateFile {
 		if loaded.EntityLastProjectedAt == nil {
 			loaded.EntityLastProjectedAt = map[string]string{}
 		}
+		if loaded.EntityNearMissCounts == nil {
+			loaded.EntityNearMissCounts = map[string]int{}
+		}
 		return loaded
 	}
 	return hs
+}
+
+// computeResidueFromIndex derives entity near-miss counts and host residue
+// totals from spoolIndex without mutating disk.
+func computeResidueFromIndex(idx *spoolIndex) (map[string]int, HostResidueCounts) {
+	nearMiss := make(map[string]int)
+	var res HostResidueCounts
+	if idx == nil {
+		return nearMiss, res
+	}
+	for _, ie := range idx.Entries {
+		switch ie.Status {
+		case SpoolStatusOwnerless:
+			res.Ownerless++
+		case SpoolStatusUnowned:
+			res.Unowned++
+		case SpoolStatusUnattributedTenantConflict:
+			res.Conflict++
+		case SpoolStatusUnresolved, SpoolStatusUnattributed:
+			res.Unresolved++
+			if ie.Status == SpoolStatusUnresolved {
+				for _, ceid := range ie.CandidateEntities {
+					if ceid != "" {
+						nearMiss[ceid]++
+					}
+				}
+			}
+		}
+	}
+	return nearMiss, res
+}
+
+// RefreshHealthResidueFromIndex recomputes EntityNearMissCounts and HostResidue
+// from idx and persists health.json (called ONLY from write paths).
+func RefreshHealthResidueFromIndex(sp SpoolPaths, idx *spoolIndex) {
+	if sp.Root == "" {
+		return
+	}
+	if idx == nil {
+		var err error
+		idx, err = loadOrBuildSpoolIndex(sp, false)
+		if err != nil || idx == nil {
+			return
+		}
+	}
+	nearMiss, res := computeResidueFromIndex(idx)
+	hs := LoadHealthState(sp)
+	hs.EntityNearMissCounts = nearMiss
+	hs.HostResidue = res
+	hs.ResidueUpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	_ = SaveHealthState(sp, hs)
+}
+
+func healthResidueIsFresh(sp SpoolPaths, hs HealthStateFile) bool {
+	if hs.ResidueUpdatedAt == "" {
+		return false
+	}
+	hst, err := os.Stat(sp.HealthFile)
+	if err != nil {
+		return false
+	}
+	if rst, rErr := os.Stat(sp.Records); rErr == nil && rst.ModTime().After(hst.ModTime()) {
+		return false
+	}
+	return true
+}
+
+// PurgeHealthForEntity removes entityID from EntityLastProjectedAt and
+// EntityNearMissCounts in health.json during cascading `sula-bio purge`.
+func PurgeHealthForEntity(hostDataDir, userHome, entityID string) error {
+	entityID = strings.TrimSpace(entityID)
+	if entityID == "" {
+		return nil
+	}
+	sp, err := ResolveSpoolPaths(hostDataDir, userHome)
+	if err != nil || sp.HealthFile == "" {
+		return nil
+	}
+	if _, sErr := os.Lstat(sp.HealthFile); os.IsNotExist(sErr) {
+		return nil
+	}
+	hs := LoadHealthState(sp)
+	changed := false
+	if _, ok := hs.EntityLastProjectedAt[entityID]; ok {
+		delete(hs.EntityLastProjectedAt, entityID)
+		changed = true
+	}
+	if _, ok := hs.EntityNearMissCounts[entityID]; ok {
+		delete(hs.EntityNearMissCounts, entityID)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return SaveHealthState(sp, hs)
 }
 
 // SaveHealthState atomically persists $SULA_BIO_DATA/spool/health.json (called ONLY by write paths).
@@ -95,26 +216,32 @@ func SaveHealthState(sp SpoolPaths, hs HealthStateFile) error {
 }
 
 // EvaluateCaptureHealth performs a strictly READ-ONLY evaluation of the
-// operational dead-man's switch (SPEC-1.0 §7.5 + v1.1.2 Trigger 4). It performs ZERO filesystem writes.
-//
-// Triggers W_CAPTURE_HEALTH whenever ANY of the following holds:
-//  1. Any configured capture source has a source file mtime newer than its last
-//     successful capture by > 24 hours.
-//  2. Unattributed spool backlog age exceeds 72 hours (or exceeds 45 days / 50%
-//     of the 90-day retention cap).
-//  3. Any uncaptured source is within 7 days of its declared retention_days expiry.
-//  4. MCP Live Witness Reconciliation: active MCP client had >=2 distinct sessions or
-//     >=1 session with >=3 calls outside the 2h grace window with 0 captured turns in sessions/.
+// operational dead-man's switch (Triggers 1, 2', 3, 4, 5) in host/global scope.
+// Performs ZERO filesystem writes.
 func EvaluateCaptureHealth(hostConfigDir, hostDataDir, userHome string, now time.Time) CaptureHealthReport {
-	return EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome, now, "", time.Time{})
+	return EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome, now, HealthEvalOptions{
+		IsHost: true,
+	})
 }
 
-// EvaluateCaptureHealthForEntity evaluates Triggers 1-4, optionally scoped to entityID
-// with the entity's latest read-only session capture timestamp.
+// EvaluateCaptureHealthForEntity evaluates Triggers 1-5 scoped to entityID
+// (local @here context) with the entity's latest read-only session capture timestamp.
 func EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome string, now time.Time, entityID string, entityLatestCapturedAt time.Time) CaptureHealthReport {
+	return EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome, now, HealthEvalOptions{
+		EntityID:               entityID,
+		IsHost:                 entityID == "",
+		AllowLocalNearMiss:     entityID != "",
+		EntityLatestCapturedAt: entityLatestCapturedAt,
+	})
+}
+
+// EvaluateCaptureHealthWithOptions evaluates Triggers 1, 2', 3, 4, and 5 strictly read-only.
+func EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome string, now time.Time, opts HealthEvalOptions) CaptureHealthReport {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	entityID := strings.TrimSpace(opts.EntityID)
+	entityLatestCapturedAt := opts.EntityLatestCapturedAt
 	rep := CaptureHealthReport{Healthy: true}
 	sp, err := ResolveSpoolPaths(hostDataDir, userHome)
 	if err != nil {
@@ -169,9 +296,6 @@ func EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome string,
 			cur, hasCur := lookupAdapterCursor(cursors, fp)
 			capturedUpToDate := hasCur && cur.Offset >= st.Size() && cur.Size == st.Size()
 
-			// Condition 1: uncaptured transcript lag measured against wall-clock `now`
-			// (as well as mtime ahead of lastCap) so dead timers or unrelated hooks on
-			// other files never mask stale uncaptured transcripts.
 			if !capturedUpToDate {
 				fileRef := mtime
 				if hasCur && cur.UpdatedAt != "" {
@@ -189,7 +313,6 @@ func EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome string,
 					newestUncapturedLag = lag
 				}
 
-				// Condition 3: uncaptured source within 7 days of declared retention_days expiry.
 				retDays := desc.RetentionDays
 				if retDays <= 0 && aState.RetentionDays > 0 {
 					retDays = aState.RetentionDays
@@ -222,34 +345,46 @@ func EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome string,
 		}
 	}
 
-	// Trigger 2: Check unattributed spool backlog age (>72h or >45d half-retention)
-	// via disposable spool_index.json strictly read-only (zero writes, O(1) warm read).
-	var oldestUnattrib time.Duration
-	unattribCount := 0
-	if idx, iErr := loadOrBuildSpoolIndex(sp, false); iErr == nil && idx != nil {
-		for _, ie := range idx.Entries {
-			if ie.Status != SpoolStatusUnattributed && ie.Status != SpoolStatusUnattributedTenantConflict && ie.Status != SpoolStatusPending {
-				continue
+	// Trigger 2' (v1.1.4): Entity-Local & Fixable Capture Health.
+	//   - Project / non-host entity E: fire ONLY when called in local @here context
+	//     (opts.AllowLocalNearMiss) AND E has near-miss unresolved turns (never fire on
+	//     global unresolved, unowned, ownerless, or other entities' conflicts!).
+	//   - @host / global scope: fire ONLY on genuine cross-tenant CONFLICT > 0 (P0 isolation).
+	//     Plain UNRESOLVED{}, UNOWNED, and OWNERLESS never degrade W_CAPTURE_HEALTH.
+	hasNearMissTrigger := false
+	hasConflictTrigger := false
+	residueFresh := healthResidueIsFresh(sp, hs)
+	if entityID != "" && !opts.IsHost {
+		if opts.AllowLocalNearMiss {
+			nmCount := hs.EntityNearMissCounts[entityID]
+			if nmCount == 0 && !residueFresh {
+				// Read-only fallback when spool records were written directly without a harvest health refresh.
+				if idx, iErr := loadOrBuildSpoolIndex(sp, false); iErr == nil && idx != nil {
+					nmMap, _ := computeResidueFromIndex(idx)
+					nmCount = nmMap[entityID]
+				}
 			}
-			unattribCount++
-			ts, err := time.Parse(time.RFC3339, ie.SpooledAt)
-			if err != nil {
-				continue
-			}
-			age := now.Sub(ts)
-			if age > oldestUnattrib {
-				oldestUnattrib = age
+			if nmCount > 0 {
+				rep.EntityNearMissCount = nmCount
+				rep.UnattributedBacklogCount = nmCount
+				hasNearMissTrigger = true
+				rep.Reasons = append(rep.Reasons, fmt.Sprintf("%d near-miss unattributed turn(s) for this entity", nmCount))
 			}
 		}
-	}
-	if unattribCount > 0 {
-		rep.UnattributedBacklogCount = unattribCount
-		rep.OldestUnattributedHours = int(oldestUnattrib.Hours())
-		halfCap := time.Duration(UnattributedHalfRetentionDays) * 24 * time.Hour
-		if oldestUnattrib >= halfCap {
-			rep.Reasons = append(rep.Reasons, fmt.Sprintf("%d unattributed spool turn(s) aged %dd (>=45d half-retention)", unattribCount, int(oldestUnattrib.Hours()/24)))
-		} else if oldestUnattrib > UnattributedBacklogThreshold {
-			rep.Reasons = append(rep.Reasons, fmt.Sprintf("%d unattributed spool turn(s) aged %dh (>72h)", unattribCount, int(oldestUnattrib.Hours())))
+	} else {
+		residue := hs.HostResidue
+		if !residueFresh {
+			if idx, iErr := loadOrBuildSpoolIndex(sp, false); iErr == nil && idx != nil && len(idx.Entries) > 0 {
+				_, idxRes := computeResidueFromIndex(idx)
+				residue = idxRes
+			}
+		}
+		rep.HostResidue = residue
+		rep.ConflictCount = residue.Conflict
+		rep.UnattributedBacklogCount = residue.Conflict + residue.Unresolved + residue.Unowned
+		if residue.Conflict > 0 {
+			hasConflictTrigger = true
+			rep.Reasons = append(rep.Reasons, fmt.Sprintf("%d cross-tenant conflict turn(s) in spool", residue.Conflict))
 		}
 	}
 
@@ -265,7 +400,6 @@ func EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome string,
 			eid    string
 			client string
 		}
-		// group -> mcp_sid -> maxCalls
 		uncovered := make(map[witnessGroupKey]map[string]int)
 		for _, rec := range witnessRecs {
 			if entityID != "" && rec.EntityID != entityID {
@@ -275,7 +409,6 @@ func EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome string,
 			if pErr != nil {
 				continue
 			}
-			// Ignore future / in-grace-window records and expired >7d records.
 			if ts.After(graceCutoff) || ts.Before(retentionCutoff) {
 				continue
 			}
@@ -329,8 +462,7 @@ func EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome string,
 		}
 	}
 
-	// Trigger 5 (v1.1.3): Non-silent harvest/projection error surfacing — ensure background
-	// harvest failures or poison-pill projection errors immediately surface in W_CAPTURE_HEALTH.
+	// Trigger 5 (v1.1.3): Non-silent harvest/projection error surfacing.
 	if errMsg := strings.TrimSpace(hs.LastHarvestError); errMsg != "" {
 		rep.LastHarvestError = errMsg
 		rep.LastHarvestErrorAt = hs.LastHarvestErrorAt
@@ -341,11 +473,20 @@ func EvaluateCaptureHealthForEntity(hostConfigDir, hostDataDir, userHome string,
 	if len(rep.Reasons) > 0 {
 		rep.Healthy = false
 		rep.WarningCode = bio.WarnCaptureHealth
-		if hasWitnessTrigger {
-			rep.Line = fmt.Sprintf("⚠ %s: capture_health degraded — %s; run `sula-bio harvest --discover` or `sula-bio harvest`", bio.WarnCaptureHealth, strings.Join(rep.Reasons, "; "))
-		} else {
-			rep.Line = fmt.Sprintf("⚠ %s: capture_health degraded — %s; run `sula-bio harvest`", bio.WarnCaptureHealth, strings.Join(rep.Reasons, "; "))
+		var hints []string
+		if hasNearMissTrigger {
+			hints = append(hints, "`sula-bio spool triage --entity @here`")
 		}
+		if hasConflictTrigger {
+			hints = append(hints, "`sula-bio spool triage`")
+		}
+		if hasWitnessTrigger {
+			hints = append(hints, "`sula-bio harvest --discover`")
+		}
+		if len(hints) == 0 || len(rep.LaggingSources) > 0 || len(rep.ExpiringSources) > 0 || rep.LastHarvestError != "" {
+			hints = append(hints, "`sula-bio harvest`")
+		}
+		rep.Line = fmt.Sprintf("⚠ %s: capture_health degraded — %s; run %s", bio.WarnCaptureHealth, strings.Join(rep.Reasons, "; "), strings.Join(hints, " or "))
 	}
 	return rep
 }

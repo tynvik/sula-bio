@@ -1,14 +1,11 @@
 package capture
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -35,9 +32,25 @@ const (
 const (
 	SpoolStatusPending                    = "pending"
 	SpoolStatusProjected                  = "projected"
-	SpoolStatusUnattributed               = "unattributed"
+	SpoolStatusOwnerless                  = "ownerless"
+	SpoolStatusUnowned                    = "unowned"
+	SpoolStatusUnresolved                 = "unresolved"
+	SpoolStatusUnattributed               = "unattributed" // legacy v1.0-v1.1.3; re-classified on next epoch
 	SpoolStatusUnattributedTenantConflict = "unattributed_tenant_conflict"
 )
+
+func isUndecidedSpoolStatus(s string) bool {
+	switch s {
+	case SpoolStatusUnowned, SpoolStatusUnresolved, SpoolStatusUnattributed, SpoolStatusUnattributedTenantConflict:
+		return true
+	default:
+		return false
+	}
+}
+
+func isDecidedSpoolStatus(s string) bool {
+	return s == SpoolStatusProjected || s == SpoolStatusOwnerless
+}
 
 // SpoolPathProof stores non-reversible SHA-256 ancestor/worktree path hashes
 // computed from raw turn paths BEFORE per-segment secret redaction (S0-2).
@@ -71,59 +84,50 @@ type SpoolRecord struct {
 	ConflictCode          string            `json:"conflict_code,omitempty"`
 	ConflictTenants       []string          `json:"conflict_tenants,omitempty"`
 	CandidateEntities     []string          `json:"candidate_entities,omitempty"`
+	UnownedGitHash        string            `json:"unowned_git_hash,omitempty"`
+	DismissedAt           string            `json:"dismissed_at,omitempty"`
 	RedactionCount        int               `json:"redaction_count,omitempty"`
 	PathProof             *SpoolPathProof   `json:"path_proof,omitempty"`
 	Turn                  TurnV1            `json:"turn"`
 }
 
 func pathMatchHash(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	canon := filepath.Clean(store.CanonicalPath(p))
-	if runtime.GOOS == "windows" {
-		canon = strings.ToLower(canon)
-	}
-	sum := sha256.Sum256([]byte("sula-bio:path-match@1:" + canon))
-	return hex.EncodeToString(sum[:16])
+	return store.PathMatchHash(p)
 }
 
-func collectPathProofHashes(resolved string) ([]string, string, string) {
+func collectPathProofHashes(resolved, userHome string) ([]string, string, string) {
 	if resolved == "" {
 		return nil, "", ""
 	}
-	var hashes []string
-	cur := filepath.Clean(resolved)
-	for depth := 0; depth < 32; depth++ {
-		if h := pathMatchHash(cur); h != "" {
-			hashes = append(hashes, h)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	probe := resolved
-	if st, err := os.Stat(probe); err != nil || !st.IsDir() {
-		probe = filepath.Dir(probe)
-	}
+	hashes := store.AncestorPathHashes(resolved, userHome)
 	gitHash := ""
-	gs := store.InspectGitWorktreeState(probe)
-	if gs.IsGit && gs.GitCommonDir != "" {
-		gitHash = pathMatchHash(gs.GitCommonDir)
-	}
 	linkedEID := ""
-	if linkDir, _, found := route.FindWorkspaceLink(probe, ""); found {
-		if link, _, err := route.VerifyWorkspaceLink(linkDir, ""); err == nil && link.EntityID != "" {
-			linkedEID = link.EntityID
+	// Only stamp live spool-time git common dir / in-tree link when resolved
+	// itself (or its parent if resolved is an existing regular file) exists on disk.
+	// Deleted paths rely on temporal Witness [ib, t] or explicit tree Links.
+	if st, err := os.Stat(resolved); err == nil {
+		probe := resolved
+		if !st.IsDir() {
+			probe = filepath.Dir(resolved)
+		}
+		gs := store.InspectGitWorktreeState(probe)
+		if gs.IsGit && gs.GitCommonDir != "" {
+			gitHash = pathMatchHash(gs.GitCommonDir)
+		}
+		if linkDir, _, found := route.FindWorkspaceLink(probe, userHome); found {
+			if link, _, err := route.VerifyWorkspaceLink(linkDir, userHome); err == nil && link.EntityID != "" {
+				linkedEID = link.EntityID
+			}
 		}
 	}
 	return dedupeStrings(hashes), gitHash, linkedEID
 }
 
 func buildSpoolPathProof(rawTurn TurnV1) *SpoolPathProof {
+	return buildSpoolPathProofWithHome(rawTurn, "")
+}
+
+func buildSpoolPathProofWithHome(rawTurn TurnV1, userHome string) *SpoolPathProof {
 	var proof SpoolPathProof
 	var linked []string
 
@@ -131,7 +135,7 @@ func buildSpoolPathProof(rawTurn TurnV1) *SpoolPathProof {
 	if strings.TrimSpace(rawTurn.CWD) != "" {
 		resolvedCWD = resolveWorkspacePath(rawTurn.CWD)
 		if resolvedCWD != "" {
-			h, gh, le := collectPathProofHashes(resolvedCWD)
+			h, gh, le := collectPathProofHashes(resolvedCWD, userHome)
 			proof.CWDHashes = h
 			proof.CWDGitCommonHash = gh
 			if le != "" {
@@ -141,7 +145,7 @@ func buildSpoolPathProof(rawTurn TurnV1) *SpoolPathProof {
 	}
 	for _, rawURI := range rawTurn.WorkspaceURIs {
 		if wp := resolveWorkspacePath(rawURI); wp != "" {
-			h, gh, le := collectPathProofHashes(wp)
+			h, gh, le := collectPathProofHashes(wp, userHome)
 			proof.WorkspaceHashes = append(proof.WorkspaceHashes, h...)
 			if gh != "" {
 				proof.WorkspaceGitCommonHashes = append(proof.WorkspaceGitCommonHashes, gh)
@@ -165,7 +169,7 @@ func buildSpoolPathProof(rawTurn TurnV1) *SpoolPathProof {
 			rp = store.CanonicalPath(filepath.Join(resolvedCWD, filepath.FromSlash(pt)))
 		}
 		if rp != "" {
-			h, gh, le := collectPathProofHashes(rp)
+			h, gh, le := collectPathProofHashes(rp, userHome)
 			proof.PathsTouchedHashes = append(proof.PathsTouchedHashes, h...)
 			if gh != "" {
 				proof.PathsTouchedGitCommonHashes = append(proof.PathsTouchedGitCommonHashes, gh)
@@ -336,7 +340,7 @@ func saveSpoolRecordRaw(sp SpoolPaths, rec SpoolRecord) error {
 	}
 	// Mirror or remove from unattributed inbox view based on status.
 	unattribPath := filepath.Join(sp.Unattributed, rec.SpoolRef+".json")
-	if rec.Status == SpoolStatusUnattributed || rec.Status == SpoolStatusUnattributedTenantConflict {
+	if isUndecidedSpoolStatus(rec.Status) {
 		_ = store.WriteFileAtomic(unattribPath, raw, 0o600)
 	} else {
 		_ = os.Remove(unattribPath)
@@ -348,6 +352,11 @@ func saveSpoolRecordRaw(sp SpoolPaths, rec SpoolRecord) error {
 // structural (client, conversation_id, turn_index) key, mints a fresh CSPRNG
 // 128-bit spool_ref for each new turn, and persists them to host spool.
 func EnqueueTurns(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile string, pol redact.Policy, now time.Time, dryRun bool) (added []SpoolRecord, skipped int, redactions int, err error) {
+	return EnqueueTurnsWithHome(sp, turns, tier, adapterName, sourceFile, "", pol, now, dryRun)
+}
+
+// EnqueueTurnsWithHome is EnqueueTurns with explicit userHome for $HOME boundary enforcement.
+func EnqueueTurnsWithHome(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile, userHome string, pol redact.Policy, now time.Time, dryRun bool) (added []SpoolRecord, skipped int, redactions int, err error) {
 	if len(turns) == 0 {
 		return nil, 0, 0, nil
 	}
@@ -355,14 +364,14 @@ func EnqueueTurns(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile s
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	added, skipped, redactions, err = enqueueTurnsWithIndex(sp, turns, tier, adapterName, sourceFile, pol, now, dryRun, idx)
+	added, skipped, redactions, err = enqueueTurnsWithIndex(sp, turns, tier, adapterName, sourceFile, userHome, pol, now, dryRun, idx)
 	if err == nil && !dryRun && len(added) > 0 {
 		_ = saveSpoolIndex(sp, idx)
 	}
 	return added, skipped, redactions, err
 }
 
-func enqueueTurnsWithIndex(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile string, pol redact.Policy, now time.Time, dryRun bool, idx *spoolIndex) (added []SpoolRecord, skipped int, redactions int, err error) {
+func enqueueTurnsWithIndex(sp SpoolPaths, turns []TurnV1, tier, adapterName, sourceFile, userHome string, pol redact.Policy, now time.Time, dryRun bool, idx *spoolIndex) (added []SpoolRecord, skipped int, redactions int, err error) {
 	if len(turns) == 0 {
 		return nil, 0, 0, nil
 	}
@@ -379,7 +388,7 @@ func enqueueTurnsWithIndex(sp SpoolPaths, turns []TurnV1, tier, adapterName, sou
 	idx.ensureDedup()
 
 	for _, rawTurn := range turns {
-		pathProof := buildSpoolPathProof(rawTurn)
+		pathProof := buildSpoolPathProofWithHome(rawTurn, userHome)
 		cleanTurn, rCount := SanitizeTurn(rawTurn, pol, now)
 		redactions += rCount
 		if strings.TrimSpace(cleanTurn.PlainText()) == "" && len(cleanTurn.ToolCalls) == 0 {
@@ -525,14 +534,14 @@ func ProcessInbox(sp SpoolPaths, pol redact.Policy, now time.Time, dryRun bool) 
 	if err != nil {
 		return InboxReport{}, nil, err
 	}
-	rep, added, err := processInboxWithIndex(sp, pol, now, dryRun, idx)
+	rep, added, err := processInboxWithIndex(sp, "", pol, now, dryRun, idx)
 	if err == nil && !dryRun && len(added) > 0 {
 		_ = saveSpoolIndex(sp, idx)
 	}
 	return rep, added, err
 }
 
-func processInboxWithIndex(sp SpoolPaths, pol redact.Policy, now time.Time, dryRun bool, idx *spoolIndex) (InboxReport, []SpoolRecord, error) {
+func processInboxWithIndex(sp SpoolPaths, userHome string, pol redact.Policy, now time.Time, dryRun bool, idx *spoolIndex) (InboxReport, []SpoolRecord, error) {
 	var rep InboxReport
 	entries, err := os.ReadDir(sp.Inbox)
 	if errors.Is(err, os.ErrNotExist) {
@@ -571,7 +580,7 @@ func processInboxWithIndex(sp SpoolPaths, pol redact.Policy, now time.Time, dryR
 			rep.FilesSkipped++
 			continue
 		}
-		added, dupes, redCount, eErr := enqueueTurnsWithIndex(sp, turns, "tier-a", kind, fullPath, pol, now, dryRun, idx)
+		added, dupes, redCount, eErr := enqueueTurnsWithIndex(sp, turns, "tier-a", kind, fullPath, userHome, pol, now, dryRun, idx)
 		if eErr != nil {
 			return rep, allAdded, eErr
 		}
@@ -590,12 +599,13 @@ func processInboxWithIndex(sp SpoolPaths, pol redact.Policy, now time.Time, dryR
 // PruneReport summarizes host spool retention pruning.
 type PruneReport struct {
 	PrunedProjected    int `json:"pruned_projected"`
+	PrunedOwnerless    int `json:"pruned_ownerless,omitempty"`
 	PrunedUnattributed int `json:"pruned_unattributed"`
 }
 
-// PruneSpool enforces the owner-locked retention policy (SPEC-1.0 §7.4):
-//   - Projected raw spool turns older than 7 days are pruned.
-//   - Unattributed spool turns older than 90 days are pruned.
+// PruneSpool enforces the two-clock retention policy:
+//   - Decided (projected, ownerless) turns older than 7 days are pruned.
+//   - Undecided (unowned, unresolved, unattributed_tenant_conflict, legacy unattributed) turns older than 90 days are pruned.
 func PruneSpool(sp SpoolPaths, now time.Time, dryRun bool) (PruneReport, error) {
 	idx, err := loadOrBuildSpoolIndex(sp, false)
 	if err != nil {
@@ -620,8 +630,8 @@ func pruneSpoolWithIndex(sp SpoolPaths, now time.Time, dryRun bool, idx *spoolIn
 			return rep, false, lErr
 		}
 	}
-	projCutoff := now.Add(-time.Duration(DefaultProjectedRetentionDays) * 24 * time.Hour)
-	unattribCutoff := now.Add(-time.Duration(DefaultUnattributedRetentionDays) * 24 * time.Hour)
+	decidedCutoff := now.Add(-time.Duration(DefaultProjectedRetentionDays) * 24 * time.Hour)
+	undecidedCutoff := now.Add(-time.Duration(DefaultUnattributedRetentionDays) * 24 * time.Hour)
 
 	prunedRefs := make(map[string]bool)
 	changed := false
@@ -629,6 +639,8 @@ func pruneSpoolWithIndex(sp SpoolPaths, now time.Time, dryRun bool, idx *spoolIn
 		var ts time.Time
 		if ie.Status == SpoolStatusProjected && ie.ProjectedAt != "" {
 			ts, _ = time.Parse(time.RFC3339, ie.ProjectedAt)
+		} else if ie.Status == SpoolStatusOwnerless && ie.DismissedAt != "" {
+			ts, _ = time.Parse(time.RFC3339, ie.DismissedAt)
 		}
 		if ts.IsZero() {
 			ts, _ = time.Parse(time.RFC3339, ie.SpooledAt)
@@ -639,12 +651,17 @@ func pruneSpoolWithIndex(sp SpoolPaths, now time.Time, dryRun bool, idx *spoolIn
 		shouldPrune := false
 		switch ie.Status {
 		case SpoolStatusProjected:
-			if ts.Before(projCutoff) {
+			if ts.Before(decidedCutoff) {
 				shouldPrune = true
 				rep.PrunedProjected++
 			}
-		case SpoolStatusUnattributed, SpoolStatusUnattributedTenantConflict:
-			if ts.Before(unattribCutoff) {
+		case SpoolStatusOwnerless:
+			if ts.Before(decidedCutoff) {
+				shouldPrune = true
+				rep.PrunedOwnerless++
+			}
+		case SpoolStatusUnowned, SpoolStatusUnresolved, SpoolStatusUnattributed, SpoolStatusUnattributedTenantConflict:
+			if ts.Before(undecidedCutoff) {
 				shouldPrune = true
 				rep.PrunedUnattributed++
 				prunedRefs[ref] = true

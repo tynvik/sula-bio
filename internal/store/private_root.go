@@ -1112,6 +1112,122 @@ func SameGitCommonDir(dirA, dirB string) bool {
 	return SamePath(a.gitCommonDir, b.gitCommonDir)
 }
 
+// InspectGitInstanceBirth reads ONLY the unix timestamp integer from the first
+// line of <gitDir>/logs/HEAD (zero subprocesses, NEVER parses or stores author
+// name/email). If logs/HEAD is absent or unparseable, returns 0 (-inf) for main
+// checkouts (!isWorktree) or nowUnix for linked worktrees (isWorktree).
+func InspectGitInstanceBirth(gitDir string, isWorktree bool, nowUnix int64) int64 {
+	fallback := int64(0)
+	if isWorktree {
+		fallback = nowUnix
+	}
+	gitDir = strings.TrimSpace(gitDir)
+	if gitDir == "" {
+		return fallback
+	}
+	f, err := os.Open(filepath.Join(gitDir, "logs", "HEAD"))
+	if err != nil {
+		return fallback
+	}
+	defer f.Close()
+	if st, sErr := f.Stat(); sErr != nil || !st.Mode().IsRegular() {
+		return fallback
+	}
+	buf := make([]byte, 4096)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return fallback
+	}
+	line := string(buf[:n])
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	line = strings.TrimRight(line, "\r")
+	if tab := strings.IndexByte(line, '\t'); tab >= 0 {
+		line = line[:tab]
+	}
+	gt := strings.LastIndexByte(line, '>')
+	if gt < 0 || gt+1 >= len(line) {
+		return fallback
+	}
+	fields := strings.Fields(line[gt+1:])
+	if len(fields) == 0 {
+		return fallback
+	}
+	var ts int64
+	if _, err := fmt.Sscanf(fields[0], "%d", &ts); err != nil || ts <= 0 {
+		return fallback
+	}
+	return ts
+}
+
+// ListGitSiblingWorktrees performs a fast pure-file scan of
+// <gitCommonDir>/worktrees/*/gitdir (zero subprocesses, <0.2ms) and returns
+// surviving linked worktrees with canonical RepoRoot, GitDir, GitCommonDir,
+// and Branch metadata.
+func ListGitSiblingWorktrees(gitCommonDir string) []GitWorktreeState {
+	gitCommonDir = strings.TrimSpace(gitCommonDir)
+	if gitCommonDir == "" {
+		return nil
+	}
+	canonCommon := CanonicalPath(gitCommonDir)
+	wtBase := filepath.Join(canonCommon, "worktrees")
+	entries, err := os.ReadDir(wtBase)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	var out []GitWorktreeState
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		wtGitDir := filepath.Join(wtBase, e.Name())
+		raw, rErr := readSmallRegularFile(filepath.Join(wtGitDir, "gitdir"), 4096)
+		if rErr != nil {
+			continue
+		}
+		target := strings.TrimSpace(string(raw))
+		if idx := strings.IndexAny(target, "\r\n"); idx >= 0 {
+			target = strings.TrimSpace(target[:idx])
+		}
+		if target == "" || containsControlOrNul(target) {
+			continue
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(wtGitDir, target)
+		}
+		dotGitPath := filepath.Clean(target)
+		wtRoot := filepath.Dir(dotGitPath)
+		st, sErr := os.Stat(wtRoot)
+		if sErr != nil || !st.IsDir() {
+			continue
+		}
+		state := GitWorktreeState{
+			IsGit:        true,
+			RepoRoot:     CanonicalPath(wtRoot),
+			GitDir:       CanonicalPath(wtGitDir),
+			GitCommonDir: canonCommon,
+			IsWorktree:   true,
+		}
+		if headRaw, hErr := readSmallRegularFile(filepath.Join(wtGitDir, "HEAD"), 4096); hErr == nil {
+			head := strings.TrimSpace(string(headRaw))
+			if idx := strings.IndexAny(head, "\r\n"); idx >= 0 {
+				head = strings.TrimSpace(head[:idx])
+			}
+			if strings.HasPrefix(head, "ref:") {
+				ref := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
+				state.Branch = strings.TrimPrefix(ref, "refs/heads/")
+			} else if head != "" {
+				state.Detached = true
+				state.HeadSHA = head
+				state.ShortSHA = shortGitSHA(head)
+			}
+		}
+		out = append(out, state)
+	}
+	return out
+}
+
 func normalizeEntityDir(dir string) string {
 	clean := filepath.Clean(dir)
 	if filepath.Base(clean) == ".sula-bio" {

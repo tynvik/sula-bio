@@ -108,6 +108,7 @@ Description=Hourly Sula Bio non-daemon session harvest timer
 
 [Timer]
 OnCalendar=hourly
+AccuracySec=15min
 Persistent=true
 RandomizedDelaySec=120
 

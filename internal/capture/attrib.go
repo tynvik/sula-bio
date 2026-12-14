@@ -35,6 +35,7 @@ type CandidateEntity struct {
 	Tenant       string // active entity.tenant state value (may be "")
 	IsHost       bool
 	Writable     bool
+	Hidden       bool
 	PrivatePath  string
 }
 
@@ -50,12 +51,18 @@ type AttributionMatch struct {
 
 // AttributionDecision is the deterministic per-turn outcome of sula-bio/attrib@1.
 type AttributionDecision struct {
-	Rule            string
-	Matched         []AttributionMatch
-	TenantConflict  bool
-	ConflictTenants []string
-	RejectedEnvEID  string
-	Evidence        map[string]any
+	Rule              string
+	Matched           []AttributionMatch
+	NearMiss          []AttributionMatch
+	Status            string // projected | ownerless | unowned | unresolved | unattributed_tenant_conflict
+	Ambiguous         bool
+	ExplicitNullLink  bool
+	PresumedNullLink  bool
+	UnownedGitHash    string
+	TenantConflict    bool
+	ConflictTenants   []string
+	RejectedEnvEID    string
+	Evidence          map[string]any
 }
 
 // DiscoverOptions controls how attrib@1 discovers candidate entities.
@@ -71,20 +78,25 @@ type DiscoverOptions struct {
 type discoverResult struct {
 	linkedEID string
 	linkPath  string
+	linkDir   string
 }
 
 // EntityCatalog holds discovered entities indexed for fast per-turn attribution.
 type EntityCatalog struct {
-	ByID          map[string]CandidateEntity
-	List          []CandidateEntity
-	HostEntity    *CandidateEntity
-	Fingerprint   string
-	opts          DiscoverOptions
-	discoverCache map[string]discoverResult
+	ByID            map[string]CandidateEntity
+	List            []CandidateEntity
+	HostEntity      *CandidateEntity
+	HostLinks       []route.HostLink
+	HostLinksDigest string
+	WitnessIdx      *WitnessIndex
+	Fingerprint     string
+	opts            DiscoverOptions
+	discoverCache   map[string]discoverResult
 }
 
-// DiscoverEntities builds an EntityCatalog from registry.json, active workspaces,
-// explicit session ledgers, and @host without mutating any ledger.
+// DiscoverEntities builds an EntityCatalog from registry.json, host links.json,
+// witness.idx.json/witness.jsonl (read-only), active workspaces, explicit session
+// ledgers, and @host without mutating any ledger or file.
 func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 	if opts.UserHome == "" {
 		if uh, err := os.UserHomeDir(); err == nil {
@@ -150,6 +162,28 @@ func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 				cat.ByID[cand.EntityID] = cand
 			}
 		}
+	}
+
+	// 5. Host links ($SULA_BIO_CONFIG/links.json, strictly read-only with in-memory presumed defaults).
+	if hlStore, hlDigest, err := route.ReadHostLinks(opts.HostConfigDir, opts.UserHome); err == nil {
+		cat.HostLinks = hlStore.Links
+		cat.HostLinksDigest = hlDigest
+		for _, hl := range hlStore.Links {
+			if hl.To == nil || hl.Home == "" {
+				continue
+			}
+			isHostTarget := *hl.To == "@host"
+			if cand, ok := cat.loadCandidate(hl.Home, isHostTarget); ok {
+				if isHostTarget || cand.EntityID == *hl.To {
+					cat.addLedgerPath(hl.Home, isHostTarget)
+				}
+			}
+		}
+	}
+
+	// 6. Temporal Witness index (strictly read-only overlay of witness.idx.json + witness.jsonl).
+	if sp, err := ResolveSpoolPaths(opts.HostDataDir, opts.UserHome); err == nil {
+		cat.WitnessIdx = LoadWitnessIndexReadOnly(sp, time.Now().UTC())
 	}
 
 	cat.rebuildListAndFingerprint()
@@ -225,52 +259,58 @@ func (c *EntityCatalog) loadCandidate(ledgerPath string, isHostHint bool) (Candi
 		Tenant:       strings.TrimSpace(cfg.Tenant),
 		IsHost:       isHost,
 		Writable:     cfg.FormatAccess.CanWrite() && cfg.RoleKind != "backup_readonly" && !h.Caps().ReadOnly,
+		Hidden:       cfg.Hidden,
 		PrivatePath:  h.PrivatePath(),
 	}, true
 }
 
-// discoverFromPath dynamically discovers an entity attached to p (or its parent
-// directory up to 5 levels, or via .sula-bio-link, or via Git common-dir main repo).
-func (c *EntityCatalog) discoverFromPath(p string) (linkedEID string, linkPath string) {
+// discoverFromPath dynamically discovers an entity attached to p (walking up to
+// the deepest existing ancestor directory when p or intermediate dirs were deleted,
+// stopping at $HOME, /, or mount boundary) via embedded .sula-bio/, .sula-bio-link,
+// or Git common-dir main repo.
+func (c *EntityCatalog) discoverFromPath(p string) (linkedEID string, linkPath string, linkDir string) {
 	p = strings.TrimSpace(p)
 	if p == "" {
-		return "", ""
+		return "", "", ""
 	}
 	cleanP := filepath.Clean(p)
 	if c.discoverCache != nil {
 		if res, ok := c.discoverCache[cleanP]; ok {
-			return res.linkedEID, res.linkPath
+			return res.linkedEID, res.linkPath, res.linkDir
 		}
 	}
 	defer func() {
 		if c.discoverCache == nil {
 			c.discoverCache = make(map[string]discoverResult, 32)
 		}
-		c.discoverCache[cleanP] = discoverResult{linkedEID: linkedEID, linkPath: linkPath}
+		c.discoverCache[cleanP] = discoverResult{linkedEID: linkedEID, linkPath: linkPath, linkDir: linkDir}
 	}()
-	// If p is a file (or doesn't exist yet), walk up to existing directory.
-	dir := p
-	if st, err := os.Stat(dir); err == nil {
-		if !st.IsDir() {
-			dir = filepath.Dir(dir)
-		}
-	} else {
-		dir = filepath.Dir(dir)
-		if st2, err2 := os.Stat(dir); err2 != nil || !st2.IsDir() {
-			return "", ""
-		}
+
+	dir, _ := store.DeepestExistingDir(p, c.opts.UserHome)
+	if dir == "" {
+		return "", "", ""
 	}
 
 	canonHome := ""
 	if c.opts.UserHome != "" {
 		canonHome = store.CanonicalPath(c.opts.UserHome)
 	}
+	var baseDev uint64
+	hasBaseDev := false
+	if st, err := os.Stat(dir); err == nil {
+		baseDev, hasBaseDev = store.FileDev(st)
+	}
 
-	// 1. Walk up looking for embedded .sula-bio/ (stopping at userHome).
+	// 1. Walk up looking for embedded .sula-bio/ (stopping at $HOME / mount boundary).
 	cur := filepath.Clean(dir)
-	for depth := 0; depth < 6; depth++ {
+	for depth := 0; depth < 12; depth++ {
 		if canonHome != "" && store.SamePath(store.CanonicalPath(cur), canonHome) {
 			break
+		}
+		if st, err := os.Stat(cur); err == nil {
+			if d, ok := store.FileDev(st); hasBaseDev && ok && d != baseDev {
+				break
+			}
 		}
 		candidateLedger := filepath.Join(cur, ".sula-bio")
 		if st, err := os.Lstat(candidateLedger); err == nil && st.IsDir() {
@@ -287,20 +327,20 @@ func (c *EntityCatalog) discoverFromPath(p string) (linkedEID string, linkPath s
 	}
 
 	// 2. Check .sula-bio-link binding for this path.
-	if linkDir, lp, found := route.FindWorkspaceLink(dir, c.opts.UserHome); found {
-		if link, _, err := route.VerifyWorkspaceLink(linkDir, c.opts.UserHome); err == nil {
+	if ld, lp, found := route.FindWorkspaceLink(dir, c.opts.UserHome); found {
+		if link, _, err := route.VerifyWorkspaceLink(ld, c.opts.UserHome); err == nil {
 			if _, ok := c.addLedgerPath(link.Home, false); ok {
 				c.rebuildListAndFingerprint()
 			}
 			linkedEID = link.EntityID
 			linkPath = lp
+			linkDir = store.CanonicalPath(ld)
 		}
 	}
 
 	// 3. Check Git worktree common-dir -> main repo checkout (.sula-bio in parent of .git).
 	gs := store.InspectGitWorktreeState(dir)
 	if gs.IsGit && gs.GitCommonDir != "" {
-		// If git_common_dir is <main_repo>/.git, check <main_repo>/.sula-bio.
 		if filepath.Base(gs.GitCommonDir) == ".git" {
 			mainRepo := filepath.Dir(gs.GitCommonDir)
 			mainLedger := filepath.Join(mainRepo, ".sula-bio")
@@ -311,7 +351,7 @@ func (c *EntityCatalog) discoverFromPath(p string) (linkedEID string, linkPath s
 			}
 		}
 	}
-	return linkedEID, linkPath
+	return linkedEID, linkPath, linkDir
 }
 
 func (c *EntityCatalog) rebuildListAndFingerprint() {
@@ -333,7 +373,7 @@ func (c *EntityCatalog) rebuildListAndFingerprint() {
 }
 
 // ScoreTurn evaluates a single TurnV1 against all discovered entities per
-// SPEC-1.0 §7.4 (sula-bio/attrib@1).
+// SPEC-1.0 §7.4 (sula-bio/attrib@1) with v1.1.4 P1–P3 temporal witness & links.
 func (c *EntityCatalog) ScoreTurn(t TurnV1) AttributionDecision {
 	return c.ScoreTurnWithProof(t, nil)
 }
@@ -342,6 +382,152 @@ func (c *EntityCatalog) ScoreTurn(t TurnV1) AttributionDecision {
 // and optional non-reversible SpoolPathProof hashes computed from raw paths
 // before S0-2 per-segment redaction.
 func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) AttributionDecision {
+	return c.ScoreTurnWithContext(t, proof, time.Time{}, time.Now().UTC())
+}
+
+func extractTurnBranch(t TurnV1) string {
+	if len(t.Extra) == 0 {
+		return ""
+	}
+	for _, k := range []string{"gitBranch", "git_branch", "branch"} {
+		if s, ok := t.Extra[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func parseTurnUnix(t TurnV1, spooledAt time.Time) int64 {
+	if ts := strings.TrimSpace(t.TS); ts != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+			return parsed.UTC().Unix()
+		}
+		if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
+			return parsed.UTC().Unix()
+		}
+	}
+	if !spooledAt.IsZero() {
+		return spooledAt.UTC().Unix()
+	}
+	return 0
+}
+
+type linkMatchOutcome struct {
+	TargetEID    string // entity_id (resolved for @host too); "" for ∅
+	LinkRef      string
+	IsNull       bool
+	ExplicitNull bool
+	PresumedNull bool
+	Ambiguous    bool
+	ConflictEIDs []string
+}
+
+func (c *EntityCatalog) resolveBestLink(ancHashes []string, inTreeEID, inTreePath, inTreeDir string) (linkMatchOutcome, bool) {
+	const infDepth = 1 << 20
+	inTreeDepth := infDepth
+	if inTreeEID != "" {
+		inTreeDepth = 0
+		if inTreeDir != "" {
+			dirHash := pathMatchHash(inTreeDir)
+			if idx := slices.Index(ancHashes, dirHash); idx >= 0 {
+				inTreeDepth = idx
+			}
+		}
+	}
+
+	hostDepth := infDepth
+	var bestHost *route.HostLink
+	if len(ancHashes) > 0 && len(c.HostLinks) > 0 {
+		for i := range c.HostLinks {
+			hl := &c.HostLinks[i]
+			if hl.Hash == "" {
+				continue
+			}
+			d := infDepth
+			if hl.Scope == route.LinkScopeExact {
+				if ancHashes[0] == hl.Hash {
+					d = 0
+				}
+			} else {
+				if idx := slices.Index(ancHashes, hl.Hash); idx >= 0 {
+					d = idx
+				}
+			}
+			if d < hostDepth || (d == hostDepth && bestHost != nil && hl.Scope == route.LinkScopeExact && bestHost.Scope != route.LinkScopeExact) {
+				hostDepth = d
+				bestHost = hl
+			}
+		}
+	}
+
+	if inTreeDepth == infDepth && bestHost == nil {
+		return linkMatchOutcome{}, false
+	}
+
+	hostTargetEID := func(hl *route.HostLink) string {
+		if hl == nil || hl.To == nil {
+			return ""
+		}
+		if *hl.To == "@host" {
+			if c.HostEntity != nil {
+				return c.HostEntity.EntityID
+			}
+			return ""
+		}
+		return *hl.To
+	}
+
+	// Same-anchor conflict between in-tree .sula-bio-link and host links.json.
+	if inTreeDepth == hostDepth && bestHost != nil {
+		ht := hostTargetEID(bestHost)
+		if ht != inTreeEID {
+			var conflicts []string
+			if inTreeEID != "" {
+				conflicts = append(conflicts, inTreeEID)
+			}
+			if ht != "" {
+				conflicts = append(conflicts, ht)
+			}
+			return linkMatchOutcome{
+				Ambiguous:    true,
+				ConflictEIDs: dedupeStrings(conflicts),
+			}, true
+		}
+	}
+
+	if inTreeDepth < hostDepth {
+		return linkMatchOutcome{
+			TargetEID: inTreeEID,
+			LinkRef:   inTreePath,
+		}, true
+	}
+
+	// Host link wins (or agrees with in-tree at same depth).
+	if bestHost.To == nil {
+		return linkMatchOutcome{
+			IsNull:       true,
+			ExplicitNull: !bestHost.Presumed,
+			PresumedNull: bestHost.Presumed,
+			LinkRef:      "host-link:" + bestHost.At,
+		}, true
+	}
+	return linkMatchOutcome{
+		TargetEID: hostTargetEID(bestHost),
+		LinkRef:   "host-link:" + bestHost.At,
+	}, true
+}
+
+// ScoreTurnWithContext evaluates a single TurnV1 using sanitized turn paths,
+// non-reversible SpoolPathProof hashes, temporal Witness intervals, and unified
+// Link routing (.sula-bio-link + $SULA_BIO_CONFIG/links.json).
+func (c *EntityCatalog) ScoreTurnWithContext(t TurnV1, proof *SpoolPathProof, spooledAt, now time.Time) AttributionDecision {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowUnix := now.Unix()
+	turnTS := parseTurnUnix(t, spooledAt)
+	turnBranch := extractTurnBranch(t)
+
 	// Resolve all spatial evidence paths from the turn.
 	var resolvedWS []string
 	for _, rawURI := range t.WorkspaceURIs {
@@ -374,57 +560,173 @@ func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) Attr
 	}
 	resolvedTouched = dedupeStrings(resolvedTouched)
 
-	// Dynamically discover entities, sibling worktrees, and .sula-bio-link bindings
-	// across ALL workspace_uris, cwd, and paths_touched!
-	linkedByEID := make(map[string][]string)
-	registerLink := func(eid, lp string) {
-		if eid != "" && lp != "" {
-			linkedByEID[eid] = dedupeStrings(append(linkedByEID[eid], lp))
-		}
-	}
-	if resolvedCWD != "" {
-		eid, lp := c.discoverFromPath(resolvedCWD)
-		registerLink(eid, lp)
-	}
-	for _, wp := range resolvedWS {
-		eid, lp := c.discoverFromPath(wp)
-		registerLink(eid, lp)
-	}
-	for _, tp := range resolvedTouched {
-		eid, lp := c.discoverFromPath(tp)
-		registerLink(eid, lp)
+	// Helper to get ordered ancestor hashes for a path (preferring pre-redaction proof when available).
+	cwdAncHashes := []string(nil)
+	if proof != nil && len(proof.CWDHashes) > 0 {
+		cwdAncHashes = proof.CWDHashes
+	} else if resolvedCWD != "" {
+		cwdAncHashes = store.AncestorPathHashes(resolvedCWD, c.opts.UserHome)
 	}
 
-	// Precompute GitCommonDir for each resolved path (pure filesystem, zero subprocesses).
-	pathCommonDir := make(map[string]string)
-	getCommonDir := func(p string) string {
+	// Dynamically discover entities, sibling worktrees, and unified link bindings
+	// across ALL cwd, workspace_uris, and paths_touched!
+	linkedByEID := make(map[string][]string)
+	ambiguousEIDs := make(map[string]bool)
+	explicitNullLink := false
+	presumedNullLink := false
+	linkAmbiguous := false
+
+	applyLinkOutcome := func(out linkMatchOutcome, ok bool) {
+		if !ok {
+			return
+		}
+		if out.Ambiguous {
+			linkAmbiguous = true
+			for _, eid := range out.ConflictEIDs {
+				ambiguousEIDs[eid] = true
+			}
+			return
+		}
+		if out.IsNull {
+			if out.ExplicitNull {
+				explicitNullLink = true
+			} else if out.PresumedNull {
+				presumedNullLink = true
+			}
+			return
+		}
+		if out.TargetEID != "" {
+			linkedByEID[out.TargetEID] = dedupeStrings(append(linkedByEID[out.TargetEID], out.LinkRef))
+		}
+	}
+
+	if resolvedCWD != "" {
+		eid, lp, ld := c.discoverFromPath(resolvedCWD)
+		applyLinkOutcome(c.resolveBestLink(cwdAncHashes, eid, lp, ld))
+	} else if len(cwdAncHashes) > 0 {
+		applyLinkOutcome(c.resolveBestLink(cwdAncHashes, "", "", ""))
+	}
+
+	for _, wp := range resolvedWS {
+		eid, lp, ld := c.discoverFromPath(wp)
+		anc := store.AncestorPathHashes(wp, c.opts.UserHome)
+		applyLinkOutcome(c.resolveBestLink(anc, eid, lp, ld))
+	}
+	if len(resolvedWS) == 0 && proof != nil && len(proof.WorkspaceHashes) > 0 {
+		applyLinkOutcome(c.resolveBestLink(proof.WorkspaceHashes, "", "", ""))
+	}
+
+	for _, tp := range resolvedTouched {
+		eid, lp, ld := c.discoverFromPath(tp)
+		anc := store.AncestorPathHashes(tp, c.opts.UserHome)
+		applyLinkOutcome(c.resolveBestLink(anc, eid, lp, ld))
+	}
+	if len(resolvedTouched) == 0 && proof != nil && len(proof.PathsTouchedHashes) > 0 {
+		applyLinkOutcome(c.resolveBestLink(proof.PathsTouchedHashes, "", "", ""))
+	}
+
+	// Precompute GitCommonDir for each resolved path (pure filesystem, zero subprocesses),
+	// distinguishing live path existence from surviving-ancestor-only inference (P1 safety guard).
+	type gitDirProbe struct {
+		gcd                   string
+		gitHash               string
+		fromSurvivingAncestor bool
+	}
+	pathCommonDir := make(map[string]gitDirProbe)
+	getCommonDir := func(p string) gitDirProbe {
 		if p == "" {
-			return ""
+			return gitDirProbe{}
 		}
 		if v, ok := pathCommonDir[p]; ok {
 			return v
 		}
-		probe := p
-		if st, err := os.Stat(probe); err != nil || !st.IsDir() {
-			probe = filepath.Dir(probe)
+		existDir, exists := store.DeepestExistingDir(p, c.opts.UserHome)
+		if existDir == "" {
+			pathCommonDir[p] = gitDirProbe{}
+			return gitDirProbe{}
 		}
-		gs := store.InspectGitWorktreeState(probe)
-		gcd := ""
+		gs := store.InspectGitWorktreeState(existDir)
+		var res gitDirProbe
 		if gs.IsGit && gs.GitCommonDir != "" {
-			gcd = store.CanonicalPath(gs.GitCommonDir)
+			res.gcd = store.CanonicalPath(gs.GitCommonDir)
+			res.gitHash = pathMatchHash(res.gcd)
+			res.fromSurvivingAncestor = !exists
 		}
-		pathCommonDir[p] = gcd
-		return gcd
+		pathCommonDir[p] = res
+		return res
+	}
+
+	// Precompute Witness proofs across CWD, WorkspaceURIs, and PathsTouched.
+	liveCWDProbe := getCommonDir(resolvedCWD)
+	liveCWDGitHash := ""
+	if !liveCWDProbe.fromSurvivingAncestor && liveCWDProbe.gitHash != "" {
+		liveCWDGitHash = liveCWDProbe.gitHash
+	} else if proof != nil && proof.CWDGitCommonHash != "" {
+		liveCWDGitHash = proof.CWDGitCommonHash
+	}
+	cwdWitness := WitnessProofResult{}
+	if c.WitnessIdx != nil {
+		cwdWitness = c.WitnessIdx.Prove(cwdAncHashes, turnTS, turnBranch, t.Client, t.ConversationID, liveCWDGitHash, nowUnix)
+	}
+	if cwdWitness.Contradicted {
+		liveCWDGitHash = ""
+	}
+
+	wsAncHashes := []string(nil)
+	if proof != nil && len(proof.WorkspaceHashes) > 0 {
+		wsAncHashes = proof.WorkspaceHashes
+	} else {
+		for _, wp := range resolvedWS {
+			wsAncHashes = append(wsAncHashes, store.AncestorPathHashes(wp, c.opts.UserHome)...)
+		}
+		wsAncHashes = dedupeStrings(wsAncHashes)
+	}
+	wsWitness := WitnessProofResult{}
+	if c.WitnessIdx != nil && len(wsAncHashes) > 0 {
+		wsWitness = c.WitnessIdx.Prove(wsAncHashes, turnTS, turnBranch, t.Client, t.ConversationID, "", nowUnix)
+	}
+
+	ptAncHashes := []string(nil)
+	if proof != nil && len(proof.PathsTouchedHashes) > 0 {
+		ptAncHashes = proof.PathsTouchedHashes
+	} else {
+		for _, tp := range resolvedTouched {
+			ptAncHashes = append(ptAncHashes, store.AncestorPathHashes(tp, c.opts.UserHome)...)
+		}
+		ptAncHashes = dedupeStrings(ptAncHashes)
+	}
+	ptWitness := WitnessProofResult{}
+	if c.WitnessIdx != nil && len(ptAncHashes) > 0 {
+		ptWitness = c.WitnessIdx.Prove(ptAncHashes, turnTS, turnBranch, t.Client, t.ConversationID, "", nowUnix)
+	}
+
+	witnessAmbiguous := cwdWitness.Ambiguous || wsWitness.Ambiguous || ptWitness.Ambiguous
+	ambiguousGitHashes := make(map[string]bool)
+	for _, gh := range cwdWitness.AmbiguousHashes {
+		ambiguousGitHashes[gh] = true
+	}
+	for _, gh := range wsWitness.AmbiguousHashes {
+		ambiguousGitHashes[gh] = true
+	}
+	for _, gh := range ptWitness.AmbiguousHashes {
+		ambiguousGitHashes[gh] = true
+	}
+
+	// Track known entity git hashes so we can detect UNOWNED{g}.
+	knownGitHashes := make(map[string]bool, len(c.List))
+	for _, ent := range c.List {
+		if !ent.IsHost && ent.GitCommonDir != "" {
+			if gh := pathMatchHash(ent.GitCommonDir); gh != "" {
+				knownGitHashes[gh] = true
+			}
+		}
 	}
 
 	// Score each candidate entity independently.
 	var matches []AttributionMatch
+	var nearMisses []AttributionMatch
 	rejectedEnvEID := ""
 
-	// Only allow spool-time LinkedEntityIDs fallback when the workspace location
-	// itself (CWD or WorkspaceURIs — NOT unrelated PathsTouched) was redacted so
-	// live .sula-bio-link lookup is genuinely impossible (S0-2). Never authorize
-	// @host without a live link!
 	hasRedactedWorkspace := strings.Contains(t.CWD, "[REDACTED:")
 	if !hasRedactedWorkspace {
 		for _, u := range t.WorkspaceURIs {
@@ -445,12 +747,11 @@ func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) Attr
 
 		// Never match @host by generic $HOME prefix (would swallow every project under $HOME).
 		if ent.IsHost {
-			// @host matches ONLY if explicitly linked via .sula-bio-link.
 			links := linkedByEID[ent.EntityID]
 			if len(links) > 0 || proofHasLink {
 				m := AttributionMatch{
 					Entity:     ent,
-					Score:      70,
+					Score:      65,
 					Signals:    []string{"workspace_link"},
 					LinkRefs:   links,
 					SpatialHit: true,
@@ -460,6 +761,12 @@ func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) Attr
 					m.Signals = append(m.Signals, "env_entity_corroborated")
 				}
 				matches = append(matches, m)
+			} else if ambiguousEIDs[ent.EntityID] {
+				nearMisses = append(nearMisses, AttributionMatch{
+					Entity:  ent,
+					Score:   40,
+					Signals: []string{"link_ambiguous"},
+				})
 			} else if t.EnvEntity != "" && t.EnvEntity == ent.EntityID {
 				rejectedEnvEID = ent.EntityID
 			}
@@ -469,44 +776,62 @@ func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) Attr
 		score := 0
 		var signals []string
 		spatialHit := false
+		ancestorNearMiss := false
 
 		// 1. Evaluate CWD.
 		cwdDirect := (resolvedCWD != "" && store.IsSameOrDescendant(ent.EntityRoot, resolvedCWD)) ||
 			(proof != nil && entRootHash != "" && slices.Contains(proof.CWDHashes, entRootHash))
-		cwdWorktree := !cwdDirect && ent.GitCommonDir != "" &&
-			((resolvedCWD != "" && store.SamePath(ent.GitCommonDir, getCommonDir(resolvedCWD))) ||
-				(proof != nil && entGitHash != "" && proof.CWDGitCommonHash == entGitHash))
+		cwdWitnessMatch := !cwdDirect && entGitHash != "" && cwdWitness.ProvenGitHash != "" && cwdWitness.ProvenGitHash == entGitHash
+		cwdLiveWorktree := !cwdDirect && !cwdWitnessMatch && !cwdWitness.Ambiguous && entGitHash != "" && liveCWDGitHash != "" && liveCWDGitHash == entGitHash
 		if cwdDirect {
 			score += 70
 			signals = append(signals, "cwd")
 			spatialHit = true
-		} else if cwdWorktree {
+		} else if cwdWitnessMatch {
+			score += 70
+			signals = append(signals, "cwd_witness_"+cwdWitness.Method)
+			spatialHit = true
+		} else if cwdLiveWorktree {
 			score += 70
 			signals = append(signals, "cwd_worktree")
 			spatialHit = true
+		} else if !cwdDirect && liveCWDProbe.fromSurvivingAncestor && entGitHash != "" && liveCWDProbe.gitHash == entGitHash {
+			ancestorNearMiss = true
 		}
 
 		// 2. Evaluate ALL workspace_uris (roots out Anomaly B uris[0] truncation!).
 		wsDirect := false
 		wsWorktree := false
+		wsWitnessMatch := entGitHash != "" && wsWitness.ProvenGitHash != "" && wsWitness.ProvenGitHash == entGitHash
 		for _, wp := range resolvedWS {
 			if store.IsSameOrDescendant(ent.EntityRoot, wp) {
 				wsDirect = true
-			} else if ent.GitCommonDir != "" && store.SamePath(ent.GitCommonDir, getCommonDir(wp)) {
-				wsWorktree = true
+			} else if entGitHash != "" {
+				pr := getCommonDir(wp)
+				if pr.gitHash == entGitHash {
+					if pr.fromSurvivingAncestor {
+						ancestorNearMiss = true
+					} else if !wsWitness.Ambiguous {
+						wsWorktree = true
+					}
+				}
 			}
 		}
 		if proof != nil {
 			if entRootHash != "" && slices.Contains(proof.WorkspaceHashes, entRootHash) {
 				wsDirect = true
 			}
-			if entGitHash != "" && slices.Contains(proof.WorkspaceGitCommonHashes, entGitHash) {
+			if !wsWitness.Ambiguous && entGitHash != "" && slices.Contains(proof.WorkspaceGitCommonHashes, entGitHash) {
 				wsWorktree = true
 			}
 		}
 		if wsDirect {
 			score += 60
 			signals = append(signals, "workspace_uri")
+			spatialHit = true
+		} else if wsWitnessMatch {
+			score += 60
+			signals = append(signals, "workspace_uri_witness_"+wsWitness.Method)
 			spatialHit = true
 		} else if wsWorktree {
 			score += 60
@@ -517,18 +842,26 @@ func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) Attr
 		// 3. Evaluate paths_touched.
 		ptDirect := false
 		ptWorktree := false
+		ptWitnessMatch := entGitHash != "" && ptWitness.ProvenGitHash != "" && ptWitness.ProvenGitHash == entGitHash
 		for _, tp := range resolvedTouched {
 			if store.IsSameOrDescendant(ent.EntityRoot, tp) {
 				ptDirect = true
-			} else if ent.GitCommonDir != "" && store.SamePath(ent.GitCommonDir, getCommonDir(tp)) {
-				ptWorktree = true
+			} else if entGitHash != "" {
+				pr := getCommonDir(tp)
+				if pr.gitHash == entGitHash {
+					if pr.fromSurvivingAncestor {
+						ancestorNearMiss = true
+					} else if !ptWitness.Ambiguous {
+						ptWorktree = true
+					}
+				}
 			}
 		}
 		if proof != nil {
 			if entRootHash != "" && slices.Contains(proof.PathsTouchedHashes, entRootHash) {
 				ptDirect = true
 			}
-			if entGitHash != "" && slices.Contains(proof.PathsTouchedGitCommonHashes, entGitHash) {
+			if !ptWitness.Ambiguous && entGitHash != "" && slices.Contains(proof.PathsTouchedGitCommonHashes, entGitHash) {
 				ptWorktree = true
 			}
 		}
@@ -536,13 +869,17 @@ func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) Attr
 			score += 55
 			signals = append(signals, "paths_touched")
 			spatialHit = true
+		} else if ptWitnessMatch {
+			score += 55
+			signals = append(signals, "paths_touched_witness_"+ptWitness.Method)
+			spatialHit = true
 		} else if ptWorktree {
 			score += 55
 			signals = append(signals, "paths_touched_worktree")
 			spatialHit = true
 		}
 
-		// 4. Evaluate active .sula-bio-link bindings.
+		// 4. Evaluate active unified Link bindings (.sula-bio-link + links.json).
 		links := linkedByEID[ent.EntityID]
 		if len(links) > 0 || proofHasLink {
 			score += 65
@@ -552,7 +889,6 @@ func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) Attr
 
 		// 5. Bounded-Evidence Rule for SULA_BIO_ENTITY (SPEC-1.0 §7.3):
 		// Strictly corroborating evidence ONLY when spatialHit is already true.
-		// NEVER grants cross-entity write authorization by itself (e.g. poisoned .envrc).
 		envRejected := false
 		if t.EnvEntity != "" && t.EnvEntity == ent.EntityID {
 			if spatialHit {
@@ -573,22 +909,42 @@ func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) Attr
 				SpatialHit:  spatialHit,
 				EnvRejected: envRejected,
 			})
+		} else if ancestorNearMiss {
+			nearMisses = append(nearMisses, AttributionMatch{
+				Entity:  ent,
+				Score:   40,
+				Signals: []string{"ancestor_git_near_miss"},
+			})
+		} else if ambiguousEIDs[ent.EntityID] {
+			nearMisses = append(nearMisses, AttributionMatch{
+				Entity:  ent,
+				Score:   40,
+				Signals: []string{"link_ambiguous"},
+			})
+		} else if entGitHash != "" && ambiguousGitHashes[entGitHash] {
+			nearMisses = append(nearMisses, AttributionMatch{
+				Entity:  ent,
+				Score:   40,
+				Signals: []string{"witness_ambiguous"},
+			})
 		}
 	}
 
-	slices.SortFunc(matches, func(a, b AttributionMatch) int {
-		if a.Score != b.Score {
-			if a.Score > b.Score {
-				return -1
+	sortMatches := func(list []AttributionMatch) {
+		slices.SortFunc(list, func(a, b AttributionMatch) int {
+			if a.Score != b.Score {
+				if a.Score > b.Score {
+					return -1
+				}
+				return 1
 			}
-			return 1
-		}
-		return strings.Compare(a.Entity.EntityID, b.Entity.EntityID)
-	})
+			return strings.Compare(a.Entity.EntityID, b.Entity.EntityID)
+		})
+	}
+	sortMatches(matches)
+	sortMatches(nearMisses)
 
-	// Cross-Tenant Hard Block (SPEC-1.0 §7.4, E_TENANT_ISOLATION):
-	// If >= 2 matched entities carry distinct non-empty tenant labels, block ALL
-	// automatic multi-projection and route to @host unattributed inbox.
+	// Cross-Tenant Hard Block (SPEC-1.0 §7.4, E_TENANT_ISOLATION).
 	tenantSet := make(map[string]bool)
 	for _, m := range matches {
 		if m.Entity.Tenant != "" {
@@ -601,6 +957,52 @@ func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) Attr
 	}
 	slices.Sort(distinctTenants)
 	tenantConflict := len(distinctTenants) >= 2
+
+	// Determine unowned_git_hash if any proven or live git repo matches NO known entity.
+	unownedGitHash := ""
+	checkUnownedGit := func(gh string) {
+		if unownedGitHash == "" && gh != "" && !knownGitHashes[gh] {
+			unownedGitHash = gh
+		}
+	}
+	checkUnownedGit(cwdWitness.ProvenGitHash)
+	checkUnownedGit(liveCWDGitHash)
+	checkUnownedGit(wsWitness.ProvenGitHash)
+	checkUnownedGit(ptWitness.ProvenGitHash)
+	if unownedGitHash == "" {
+		for _, wp := range resolvedWS {
+			if pr := getCommonDir(wp); !pr.fromSurvivingAncestor {
+				checkUnownedGit(pr.gitHash)
+			}
+		}
+	}
+
+	// Deterministic Residue Classifier (v1.1.4 P3 §3.3):
+	//   Gate 0: Cross-tenant conflict -> CONFLICT
+	//   Matches >= 50 -> PROJECTED
+	//   Otherwise:
+	//     1. Explicit L = ∅ (presumed == false) -> OWNERLESS
+	//     2. Any sub-threshold candidates C or Ambiguous -> UNRESOLVED{C}
+	//     3. Presumed L = ∅ (presumed == true) AND no repo signal -> OWNERLESS
+	//     4. Unowned Git repo (unowned_git_hash != "") -> UNOWNED{g}
+	//     5. Otherwise -> UNRESOLVED{}
+	status := SpoolStatusUnresolved
+	switch {
+	case tenantConflict:
+		status = SpoolStatusUnattributedTenantConflict
+	case len(matches) >= 1:
+		status = SpoolStatusProjected
+	case explicitNullLink:
+		status = SpoolStatusOwnerless
+	case len(nearMisses) > 0 || witnessAmbiguous || linkAmbiguous:
+		status = SpoolStatusUnresolved
+	case presumedNullLink && unownedGitHash == "":
+		status = SpoolStatusOwnerless
+	case unownedGitHash != "":
+		status = SpoolStatusUnowned
+	default:
+		status = SpoolStatusUnresolved
+	}
 
 	var allLinks []string
 	for _, ls := range linkedByEID {
@@ -637,12 +1039,18 @@ func (c *EntityCatalog) ScoreTurnWithProof(t TurnV1, proof *SpoolPathProof) Attr
 	}
 
 	return AttributionDecision{
-		Rule:            AttribRuleVersion,
-		Matched:         matches,
-		TenantConflict:  tenantConflict,
-		ConflictTenants: distinctTenants,
-		RejectedEnvEID:  rejectedEnvEID,
-		Evidence:        evidence,
+		Rule:             AttribRuleVersion,
+		Matched:          matches,
+		NearMiss:         nearMisses,
+		Status:           status,
+		Ambiguous:        witnessAmbiguous || linkAmbiguous,
+		ExplicitNullLink: explicitNullLink,
+		PresumedNullLink: presumedNullLink,
+		UnownedGitHash:   unownedGitHash,
+		TenantConflict:   tenantConflict,
+		ConflictTenants:  distinctTenants,
+		RejectedEnvEID:   rejectedEnvEID,
+		Evidence:         evidence,
 	}
 }
 
@@ -670,11 +1078,35 @@ type AttributionReport struct {
 	ProjectedTurns      int      `json:"projected_turns"`
 	ReplayedTurns       int      `json:"replayed_turns"`
 	Unattributed        int      `json:"unattributed"`
+	Ownerless           int      `json:"ownerless,omitempty"`
+	Unowned             int      `json:"unowned,omitempty"`
+	Unresolved          int      `json:"unresolved,omitempty"`
 	TenantConflicts     int      `json:"tenant_conflicts"`
 	ProjectionErrors    int      `json:"projection_errors,omitempty"`
 	LastProjectionError string   `json:"last_projection_error,omitempty"`
 	Sessions            []string `json:"sessions,omitempty"`
 	EntityIDs           []string `json:"entity_ids,omitempty"`
+}
+
+func computeAttribEpoch(sp SpoolPaths, initialCatFP, hostLinksDigest, dirProbeFP string) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "v114|%s|%s|%s|%s|%s\n",
+		AttribRuleVersion, initialCatFP, hostLinksDigest, WitnessStateFingerprint(sp), dirProbeFP)
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+func (r *AttributionReport) tallyNonProjectedStatus(status string) {
+	r.Unattributed++
+	switch status {
+	case SpoolStatusOwnerless:
+		r.Ownerless++
+	case SpoolStatusUnowned:
+		r.Unowned++
+	case SpoolStatusUnattributedTenantConflict:
+		r.TenantConflicts++
+	default:
+		r.Unresolved++
+	}
 }
 
 // AttributeSpool scores all pending or invalidated unattributed records in host
@@ -688,6 +1120,7 @@ func AttributeSpool(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *E
 	rep, _, err := attributeSpoolWithOptions(ctx, svc, sp, cat, now, dryRun, false, idx)
 	if err == nil && !dryRun {
 		_ = saveSpoolIndex(sp, idx)
+		RefreshHealthResidueFromIndex(sp, idx)
 	}
 	return rep, err
 }
@@ -705,8 +1138,10 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 		now = time.Now().UTC()
 	}
 	initialCatFP := ""
+	linksDigest := ""
 	if cat != nil {
 		initialCatFP = cat.Fingerprint
+		linksDigest = cat.HostLinksDigest
 	}
 	if idx == nil {
 		var lErr error
@@ -716,43 +1151,34 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 		}
 	}
 
-	// Incremental --due fast path: when initial routing topology (initialCatFP),
-	// rule version, and the Lstat probe fingerprint of unattributed CWDs are all
-	// unchanged, skip opening and re-scoring historical unattributed records
-	// entirely — evaluate ONLY newly spooled pending records (O(new)).
-	// Note: ScoreTurnWithProof may dynamically add ad-hoc entities via discoverFromPath
-	// and mutate cat.Fingerprint during a full pass, so we watermark against
-	// initialCatFP (the pre-scan DiscoverEntities topology) + dirProbeFP (the
-	// on-disk .sula-bio / .sula-bio-link state of unattributed CWDs).
+	// Incremental --due fast path (P4 Epoch-gated re-resolution):
+	// When Epoch (rule + entity catalog + links.json + witness state + dirProbeFP)
+	// is unchanged, skip re-opening historical non-projected records entirely —
+	// evaluate ONLY newly spooled pending records (O(new), <50ms).
 	dirProbeFP := computeUnattributedDirProbeFP(idx)
+	curEpoch := computeAttribEpoch(sp, initialCatFP, linksDigest, dirProbeFP)
 	skipHistoricalUnattrib := dueOnly &&
-		idx.LastAttribRule == AttribRuleVersion &&
-		idx.LastAttribFP != "" &&
-		idx.LastAttribFP == initialCatFP &&
-		idx.LastUnattribDirProbeFP != "" &&
-		idx.LastUnattribDirProbeFP == dirProbeFP
+		idx.LastEpoch != "" &&
+		idx.LastEpoch == curEpoch
 
 	var toLoad []string
 	for ref, ie := range idx.Entries {
 		if ie.Status == SpoolStatusProjected {
 			continue
 		}
-		if skipHistoricalUnattrib && ie.Status != SpoolStatusPending {
-			rep.Unattributed++
-			if ie.Status == SpoolStatusUnattributedTenantConflict {
-				rep.TenantConflicts++
-			}
+		if skipHistoricalUnattrib && ie.Status != SpoolStatusPending && ie.Status != SpoolStatusUnattributed {
+			rep.tallyNonProjectedStatus(ie.Status)
 			continue
 		}
 		toLoad = append(toLoad, ref)
 	}
 	if len(toLoad) == 0 {
-		// Nothing pending to evaluate; ensure watermark is recorded on first empty pass.
 		changed := false
-		if idx.LastAttribRule != AttribRuleVersion || idx.LastAttribFP != initialCatFP || idx.LastUnattribDirProbeFP != dirProbeFP {
+		if idx.LastAttribRule != AttribRuleVersion || idx.LastAttribFP != initialCatFP || idx.LastUnattribDirProbeFP != dirProbeFP || idx.LastEpoch != curEpoch {
 			idx.LastAttribRule = AttribRuleVersion
 			idx.LastAttribFP = initialCatFP
 			idx.LastUnattribDirProbeFP = dirProbeFP
+			idx.LastEpoch = curEpoch
 			changed = true
 		}
 		return rep, changed, nil
@@ -810,27 +1236,16 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 		if ctx != nil && ctx.Err() != nil {
 			return rep, idxChanged, ctx.Err()
 		}
-		// Skip already-projected records unless caller explicitly runs Reattribute.
 		if rec.Status == SpoolStatusProjected {
 			continue
 		}
-		// Never permanently negatively cache! Re-evaluate whenever pending OR
-		// rule/catalog fingerprint changed OR dynamically discovered links exist.
-		dec := cat.ScoreTurnWithProof(rec.Turn, rec.PathProof)
-		// Note: ScoreTurn may have discovered new entities/links and updated cat.Fingerprint.
-		if rec.Status != SpoolStatusPending &&
-			rec.LastAttribRule == AttribRuleVersion &&
-			rec.LastAttribFingerprint == cat.Fingerprint &&
-			len(dec.Matched) == 0 {
-			rep.Unattributed++
-			if rec.Status == SpoolStatusUnattributedTenantConflict {
-				rep.TenantConflicts++
-			}
-			continue
-		}
+		spooledAt, _ := time.Parse(time.RFC3339, rec.SpooledAt)
+		dec := cat.ScoreTurnWithContext(rec.Turn, rec.PathProof, spooledAt, now)
 		rep.RecordsEvaluated++
 
 		prevStatus := rec.Status
+		prevCandidates := rec.CandidateEntities
+		prevUnowned := rec.UnownedGitHash
 		rec.LastAttribRule = AttribRuleVersion
 		rec.LastAttribFingerprint = cat.Fingerprint
 
@@ -851,17 +1266,18 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 		}
 
 		if dec.TenantConflict {
-			rep.TenantConflicts++
-			rep.Unattributed++
+			rep.tallyNonProjectedStatus(SpoolStatusUnattributedTenantConflict)
 			rec.Status = SpoolStatusUnattributedTenantConflict
 			rec.ConflictCode = bio.ErrTenantIsolation
 			rec.ConflictTenants = dec.ConflictTenants
+			rec.UnownedGitHash = ""
 			if len(preservedCandidates) > 0 {
 				rec.CandidateEntities = preservedCandidates
 			} else {
 				rec.CandidateEntities = matchedEntityIDs(dec.Matched)
 			}
-			if !dryRun && scopeEntityID == "" && prevStatus != SpoolStatusUnattributedTenantConflict {
+			changedRec := prevStatus != rec.Status || !slices.Equal(prevCandidates, rec.CandidateEntities)
+			if !dryRun && scopeEntityID == "" && changedRec {
 				_ = saveSpoolRecordRaw(sp, rec)
 				writeHostUnattributedInbox(cat, rec)
 				idx.putRecord(rec)
@@ -871,16 +1287,36 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 		}
 
 		if len(dec.Matched) == 0 {
-			rep.Unattributed++
-			rec.Status = SpoolStatusUnattributed
+			nextStatus := dec.Status
+			if nextStatus == "" || nextStatus == SpoolStatusProjected {
+				nextStatus = SpoolStatusUnresolved
+			}
+			// Preserve explicit manual dismiss unless a real projection match appears.
+			if rec.Status == SpoolStatusOwnerless && rec.DismissedAt != "" {
+				nextStatus = SpoolStatusOwnerless
+			}
+			rep.tallyNonProjectedStatus(nextStatus)
+			rec.Status = nextStatus
 			rec.ConflictCode = ""
 			rec.ConflictTenants = nil
-			rec.CandidateEntities = nil
-			// Avoid rewriting thousands of already-unattributed JSON files on disk when
-			// only the catalog fingerprint changed; spool_index.json tracks the watermark.
-			if !dryRun && scopeEntityID == "" && prevStatus != SpoolStatusUnattributed {
+			if nextStatus == SpoolStatusUnresolved {
+				rec.CandidateEntities = matchedEntityIDs(dec.NearMiss)
+				rec.UnownedGitHash = ""
+			} else if nextStatus == SpoolStatusUnowned {
+				rec.CandidateEntities = nil
+				rec.UnownedGitHash = dec.UnownedGitHash
+			} else {
+				rec.CandidateEntities = nil
+				rec.UnownedGitHash = ""
+			}
+			changedRec := prevStatus != rec.Status || !slices.Equal(prevCandidates, rec.CandidateEntities) || prevUnowned != rec.UnownedGitHash
+			if !dryRun && scopeEntityID == "" && changedRec {
 				_ = saveSpoolRecordRaw(sp, rec)
-				writeHostUnattributedInbox(cat, rec)
+				if isUndecidedSpoolStatus(rec.Status) {
+					writeHostUnattributedInbox(cat, rec)
+				} else {
+					removeHostUnattributedInbox(cat, rec.SpoolRef)
+				}
 				idx.putRecord(rec)
 				idxChanged = true
 			}
@@ -976,6 +1412,8 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 				rec.ConflictCode = ""
 				rec.ConflictTenants = nil
 				rec.CandidateEntities = nil
+				rec.UnownedGitHash = ""
+				rec.DismissedAt = ""
 				removeHostUnattributedInbox(cat, rec.SpoolRef)
 			}
 			if err := saveSpoolRecordRaw(sp, rec); err != nil {
@@ -992,10 +1430,12 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 	}
 
 	postProbeFP := computeUnattributedDirProbeFP(idx)
-	if idx.LastAttribRule != AttribRuleVersion || idx.LastAttribFP != initialCatFP || idx.LastUnattribDirProbeFP != postProbeFP {
+	postEpoch := computeAttribEpoch(sp, initialCatFP, linksDigest, postProbeFP)
+	if idx.LastAttribRule != AttribRuleVersion || idx.LastAttribFP != initialCatFP || idx.LastUnattribDirProbeFP != postProbeFP || idx.LastEpoch != postEpoch {
 		idx.LastAttribRule = AttribRuleVersion
 		idx.LastAttribFP = initialCatFP
 		idx.LastUnattribDirProbeFP = postProbeFP
+		idx.LastEpoch = postEpoch
 		idxChanged = true
 	}
 
@@ -1532,7 +1972,8 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 	}
 	for _, rec := range spoolRecs {
 		rep.TurnsEvaluated++
-		dec := cat.ScoreTurnWithProof(rec.Turn, rec.PathProof)
+		spooledAt, _ := time.Parse(time.RFC3339, rec.SpooledAt)
+		dec := cat.ScoreTurnWithContext(rec.Turn, rec.PathProof, spooledAt, now)
 		rec.LastAttribRule = AttribRuleVersion
 		rec.LastAttribFingerprint = cat.Fingerprint
 
@@ -1621,10 +2062,23 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 
 		if len(dec.Matched) == 0 {
 			rep.Unattributed++
-			rec.Status = SpoolStatusUnattributed
+			nextStatus := dec.Status
+			if nextStatus == "" || nextStatus == SpoolStatusProjected {
+				nextStatus = SpoolStatusUnresolved
+			}
+			rec.Status = nextStatus
 			rec.ConflictCode = ""
 			rec.ConflictTenants = nil
-			rec.CandidateEntities = nil
+			if nextStatus == SpoolStatusUnresolved {
+				rec.CandidateEntities = matchedEntityIDs(dec.NearMiss)
+				rec.UnownedGitHash = ""
+			} else if nextStatus == SpoolStatusUnowned {
+				rec.CandidateEntities = nil
+				rec.UnownedGitHash = dec.UnownedGitHash
+			} else {
+				rec.CandidateEntities = nil
+				rec.UnownedGitHash = ""
+			}
 			for _, ob := range obsoleteOld {
 				purgePlan[ob.eid] = append(purgePlan[ob.eid], ob.turnID)
 				affected[ob.eid] = true
@@ -1634,7 +2088,11 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 				if sErr := SaveSpoolRecord(sp, rec); sErr != nil {
 					return rep, fmt.Errorf("save unattributed spool record %s: %w", rec.SpoolRef, sErr)
 				}
-				writeHostUnattributedInbox(cat, rec)
+				if isUndecidedSpoolStatus(rec.Status) {
+					writeHostUnattributedInbox(cat, rec)
+				} else {
+					removeHostUnattributedInbox(cat, rec.SpoolRef)
+				}
 			}
 			continue
 		}
@@ -1698,6 +2156,8 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 			rec.ConflictCode = ""
 			rec.ConflictTenants = nil
 			rec.CandidateEntities = nil
+			rec.UnownedGitHash = ""
+			rec.DismissedAt = ""
 			if sErr := SaveSpoolRecord(sp, rec); sErr != nil {
 				return rep, fmt.Errorf("save projected spool record %s: %w", rec.SpoolRef, sErr)
 			}
@@ -1751,10 +2211,17 @@ func Reattribute(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat *Enti
 
 	if !dryRun {
 		if idx, iErr := loadOrBuildSpoolIndex(sp, false); iErr == nil && idx != nil {
+			postProbe := computeUnattributedDirProbeFP(idx)
+			linksDigest := ""
+			if cat != nil {
+				linksDigest = cat.HostLinksDigest
+			}
 			idx.LastAttribRule = AttribRuleVersion
 			idx.LastAttribFP = initialCatFP
-			idx.LastUnattribDirProbeFP = computeUnattributedDirProbeFP(idx)
+			idx.LastUnattribDirProbeFP = postProbe
+			idx.LastEpoch = computeAttribEpoch(sp, initialCatFP, linksDigest, postProbe)
 			_ = saveSpoolIndex(sp, idx)
+			RefreshHealthResidueFromIndex(sp, idx)
 		}
 	}
 

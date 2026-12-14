@@ -555,6 +555,10 @@ func (c *cli) cmdSetup(args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !*dry && !*detach {
+		cfgDir := strings.TrimSpace(os.Getenv("SULA_BIO_CONFIG"))
+		_ = route.EnsureDefaultHostLinks(cfgDir, env.HomeDir)
+	}
 	if *initHost && !*detach {
 		hostPath := filepath.Join(env.HomeDir, ".sula-bio")
 		hi := &harness.HostInitStatus{Path: hostPath, DryRun: *dry}

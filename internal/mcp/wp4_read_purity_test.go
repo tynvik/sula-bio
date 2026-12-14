@@ -189,36 +189,44 @@ func TestWP4ReadPathZeroWriteAndCaptureHealthDeadMansSwitch(t *testing.T) {
 		t.Fatal("Trigger 1 missing structured capture_health field")
 	}
 
-	// Trigger 2: Unattributed spool backlog > 72 hours (and verify zero writes during bio_context).
-	os.Remove(claudeFile) // isolate Trigger 2
-	oldRec := capture.SpoolRecord{
+	// Trigger 2' (v1.1.4): Plain ownerless/unresolved does NOT alarm globally on bio_context;
+	// genuine cross-tenant CONFLICT alarms immediately with actionable `sula-bio spool triage` hint.
+	os.Remove(claudeFile) // isolate Trigger 2'
+	plainRec := capture.SpoolRecord{
 		Format:    capture.SpoolRecordFormat,
 		SpoolRef:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		SpooledAt: now.Add(-80 * time.Hour).Format(time.RFC3339),
-		Status:    capture.SpoolStatusUnattributed,
+		Status:    capture.SpoolStatusOwnerless,
 		Turn:      capture.TurnV1{Client: "test", ConversationID: "c1", TurnIndex: 1},
 	}
-	if err := capture.SaveSpoolRecord(sp, oldRec); err != nil {
+	if err := capture.SaveSpoolRecord(sp, plainRec); err != nil {
 		t.Fatal(err)
 	}
-	backlogCtx := callContext()
-	if line1 := firstLine(backlogCtx); !strings.Contains(line1, bio.WarnCaptureHealth) || !strings.Contains(line1, ">72h") {
-		t.Fatalf("Trigger 2 (>72h unattributed backlog) missing on line 1 of bio_context: %q", line1)
+	silentCtx := callContext()
+	if strings.Contains(firstLine(silentCtx), bio.WarnCaptureHealth) {
+		t.Fatalf("Trigger 2' must stay silent for plain ownerless records on bio_context, got %q", firstLine(silentCtx))
 	}
 
-	// Trigger 2b: Unattributed spool backlog >= 45 days half-retention.
-	oldRec.SpooledAt = now.Add(-50 * 24 * time.Hour).Format(time.RFC3339)
-	if err := capture.SaveSpoolRecord(sp, oldRec); err != nil {
+	conflictRec := capture.SpoolRecord{
+		Format:          capture.SpoolRecordFormat,
+		SpoolRef:        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		SpooledAt:       now.Add(-2 * time.Hour).Format(time.RFC3339),
+		Status:          capture.SpoolStatusUnattributedTenantConflict,
+		ConflictCode:    bio.ErrTenantIsolation,
+		ConflictTenants: []string{"alpha", "beta"},
+		Turn:            capture.TurnV1{Client: "test", ConversationID: "c1", TurnIndex: 1},
+	}
+	if err := capture.SaveSpoolRecord(sp, conflictRec); err != nil {
 		t.Fatal(err)
 	}
-	halfCapCtx := callContext()
-	if line1 := firstLine(halfCapCtx); !strings.Contains(line1, bio.WarnCaptureHealth) || !strings.Contains(line1, "45d") {
-		t.Fatalf("Trigger 2b (>=45d half-retention) missing on line 1 of bio_context: %q", line1)
+	conflictCtx := callContext()
+	if line1 := firstLine(conflictCtx); !strings.Contains(line1, bio.WarnCaptureHealth) || !strings.Contains(line1, "cross-tenant conflict") || !strings.Contains(line1, "spool triage") {
+		t.Fatalf("Trigger 2' (cross-tenant conflict) missing on line 1 of bio_context: %q", line1)
 	}
 
 	// Trigger 3: Uncaptured source within < 7 days of declared retention_days (30d retention, file 25d old -> 5d remaining).
-	os.Remove(filepath.Join(sp.Records, oldRec.SpoolRef+".json"))
-	os.Remove(filepath.Join(sp.Unattributed, oldRec.SpoolRef+".json"))
+	os.Remove(filepath.Join(sp.Records, conflictRec.SpoolRef+".json"))
+	os.Remove(filepath.Join(sp.Unattributed, conflictRec.SpoolRef+".json"))
 	os.WriteFile(claudeFile, []byte(`{"type":"user","sessionId":"exp-1","uuid":"e1","timestamp":"2026-11-14T12:00:00Z","message":{"role":"user","content":"Expiring soon"}}`+"\n"), 0o600)
 	expMtime := now.Add(-25 * 24 * time.Hour)
 	os.Chtimes(claudeFile, expMtime, expMtime)

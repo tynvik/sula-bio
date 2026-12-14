@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -414,6 +415,15 @@ func (e *Engine) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		}
 		if err := writeResponse(e.dispatch(serveCtx, req)); err != nil {
 			return err
+		}
+		if req.Method == "initialize" {
+			birthDir := initialWorkspace
+			if birthDir == "" {
+				if wd, wdErr := os.Getwd(); wdErr == nil {
+					birthDir = wd
+				}
+			}
+			e.witnessWorkspaceBirth(birthDir, "mcp.cwd")
 		}
 	}
 }

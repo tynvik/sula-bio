@@ -47,7 +47,13 @@ func (c *cli) cmdPurge(args []string) (any, error) {
 		return nil, err
 	}
 	userHome, _ := os.UserHomeDir()
-	_ = capture.PurgeMCPWitnessForEntity(os.Getenv("SULA_BIO_DATA"), userHome, bound.EntityID)
+	cfgDir := strings.TrimSpace(os.Getenv("SULA_BIO_CONFIG"))
+	dataDir := strings.TrimSpace(os.Getenv("SULA_BIO_DATA"))
+	gitCommonDir := ""
+	if gs := h.GitState(); gs.IsGit && gs.GitCommonDir != "" {
+		gitCommonDir = gs.GitCommonDir
+	}
+	_ = capture.PurgeSpoolAndStateForEntity(cfgDir, dataDir, userHome, bound.EntityID, h.Path(), gitCommonDir)
 	var b strings.Builder
 	fmt.Fprintf(&b, "purged %d entry(s), %d session turn(s)\n", len(res.PurgedEntries), len(res.PurgedTurns))
 	if res.SharedTombstone != "" {
