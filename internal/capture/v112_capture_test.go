@@ -99,7 +99,11 @@ func TestV112AgyCLIFullTranscriptAndSQLiteSidecar(t *testing.T) {
 	os.WriteFile(filepath.Join(logsDir, "transcript.jsonl"), []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-14T09:50:00Z","content":"TRUNCATED_DUPLICATE_MUST_BE_SKIPPED"}`+"\n"), 0o600)
 
 	dbPath := filepath.Join(appDir, "conversation_summaries.db")
-	projURI := "file://" + filepath.ToSlash(projDir)
+	projSlash := filepath.ToSlash(projDir)
+	if !strings.HasPrefix(projSlash, "/") {
+		projSlash = "/" + projSlash
+	}
+	projURI := "file://" + projSlash
 
 	// Case A: Real sqlite3 if installed on host (ro mode).
 	if sqliteBin, lErr := safeexec.LookPath("sqlite3"); lErr == nil {

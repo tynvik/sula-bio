@@ -185,7 +185,11 @@ func TestV112UnprojectedSpoolEnrichmentOnDedupHit(t *testing.T) {
 	}
 
 	// Pass 2: Same (client, conversation_id, turn_index) re-spooled from transcript_full.jsonl WITH workspace_uris & full text.
-	projURI := "file://" + filepath.ToSlash(projDir)
+	projSlash := filepath.ToSlash(projDir)
+	if !strings.HasPrefix(projSlash, "/") {
+		projSlash = "/" + projSlash
+	}
+	projURI := "file://" + projSlash
 	turnV1Full := TurnV1{
 		Format:         TurnV1Format,
 		Client:         "agy",

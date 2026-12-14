@@ -78,6 +78,7 @@ func TestV112OnboardFreshRepoWithSimulatedHistory(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	t.Setenv("SULA_BIO_DATA", dataDir)
 	t.Setenv("SULA_BIO_CONFIG", cfgDir)
 

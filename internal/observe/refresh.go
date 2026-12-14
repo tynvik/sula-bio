@@ -2,6 +2,7 @@ package observe
 
 import (
 	"context"
+	"runtime"
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/bio"
@@ -31,7 +32,11 @@ func MaybeRefresh(ctx context.Context, s *bio.Service, path, userHome string, cf
 	if now.Sub(state.LastAttempt) < time.Duration(cfg.Policy.RefreshCooldown)*time.Second {
 		return "skipped:cooldown", nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	refreshTimeout := 800 * time.Millisecond
+	if runtime.GOOS == "windows" {
+		refreshTimeout = 2 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
 	home, err := store.OpenHome(path, true, userHome)
 	if err != nil {

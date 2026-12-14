@@ -1484,8 +1484,10 @@ func loadOrBuildSessionCatalogWithWriter(
 	cat.GovDigest = govDig
 	curErasedDig := sessionCatalogErasedDigest(cat.Sessions)
 	if allowWriteCache && cfg.FormatAccess.CanWrite() && h.CachePath() != "" && h.PotentiallyWritable() && cfg.RoleKind != "backup_readonly" {
-		// Rewrite if missing, SessionsDigest changed, GovDigest changed, OR exact ErasedSeqs bitmap changed (B2).
-		if existingDigest == "" || existingDigest != cat.SessionsDigest || existingGov != govDig || existingErasedDig != curErasedDig {
+		_, metaFresh := loadSessionMetaIfFresh(h, cfg)
+		// Rewrite if missing, SessionsDigest changed, GovDigest changed, exact ErasedSeqs bitmap changed (B2),
+		// or session_meta.json on disk is stale/racy relative to current session file mtimes.
+		if existingDigest == "" || existingDigest != cat.SessionsDigest || existingGov != govDig || existingErasedDig != curErasedDig || !metaFresh {
 			if wErr := writeCachedSessionCatalogWithWriter(h.CachePath(), cat, writeFn); wErr != nil {
 				return cat, wErr
 			}

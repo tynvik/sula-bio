@@ -527,6 +527,13 @@ func TestV112PreadLineCommitmentTamperDetected(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	sessFile := filepath.Join(h.PrivatePath(), "sessions", now.Format("2006-01"), "tamper-sess.jsonl")
+	// Backdate session file mtime outside the fine/coarse racy-mtime window before
+	// building session_meta.json so fast Linux runners never classify it as racy.
+	pastMtime := time.Now().UTC().Add(-10 * time.Second)
+	if err := os.Chtimes(sessFile, pastMtime, pastMtime); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.CompactOrRefreshIndex(context.Background(), h, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -538,7 +545,6 @@ func TestV112PreadLineCommitmentTamperDetected(t *testing.T) {
 	}
 
 	// Same-size 1-byte tamper in raw session JSONL + restore exact mtime (bypassing mtime/size fingerprint).
-	sessFile := filepath.Join(h.PrivatePath(), "sessions", now.Format("2006-01"), "tamper-sess.jsonl")
 	stBefore, err := os.Stat(sessFile)
 	if err != nil {
 		t.Fatal(err)

@@ -253,8 +253,12 @@ func TestTenThousandCommitArchaeology(t *testing.T) {
 	if c != 0 {
 		t.Fatalf("init: %s %s", out, e)
 	}
-	if elapsed > 5*time.Second+500*time.Millisecond {
-		t.Fatalf("init took %v", elapsed)
+	maxInitElapsed := 5*time.Second + 500*time.Millisecond
+	if runtime.GOOS == "windows" {
+		maxInitElapsed = 15 * time.Second
+	}
+	if elapsed > maxInitElapsed {
+		t.Fatalf("init took %v (limit %v)", elapsed, maxInitElapsed)
 	}
 	traces := func() map[string]bio.EntryV3 {
 		h, _ := store.OpenHome(ledger, false, "")

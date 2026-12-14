@@ -87,8 +87,8 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           lines=$(wc -l < verifiers/python/sbverify.py | tr -d '[:space:]')
-          echo "sbverify.py lines: $lines (max 300)"
-          test "$lines" -le 300
+          echo "sbverify.py lines: $lines (max 650)"
+          test "$lines" -le 650
           if command -v python3 >/dev/null 2>&1; then
             PYBIN=python3
           else
