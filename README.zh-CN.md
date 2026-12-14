@@ -43,7 +43,7 @@
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.1.0 -X main.releaseSeq=5" \
+  -ldflags="-s -w -X main.version=1.1.1 -X main.releaseSeq=6" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -85,15 +85,16 @@ sula-bio --entity @here doctor
 
 ## 核心能力总览
 
-### 写时量化，读时算术（`v1.1.0` 四大高维坐标：`Slot · Shape · Crystal · Tension`）
+### 写时量化，读时算术（`v1.1.1`：`O(k)` 无规模阈值 · 纯英文低税外壳 · `Slot · Shape · Crystal · Tension`）
 
-在不引入任何本地向量模型、外部数据库、后台守护进程或内置 LLM API Key 的前提下，`v1.1.0` 在 100% 兼容 Standard 1.0（`FORMAT read=1 write=1`、`bio.json` 字节不可变、`sbverify.py <= 300` 行）之上落地四组确定性高维坐标：
+在不引入任何本地向量模型、外部数据库、后台守护进程或内置 LLM API Key 的前提下，`v1.1.1` 在 100% 兼容 Standard 1.0（`FORMAT read=1 write=1`、`bio.json` 字节不可变、`sbverify.py <= 300` 行）之上完成大规模 `O(k)` 读路径收敛、纯英文低税协议外壳与准确性双校准：
 
+- **规模无关 `O(k)` 会话与矿脉读路径（`local/turn_index.bin` `SBTI02` + `ore@2`）**：采用 64 词稀疏词典目录（`O(log V)` `ReadAt`）、128 轮分段 Block-Max WAND 倒排与精确 `(file_id, byte_offset, byte_len)` `pread` 切片及窗口脱敏，从 1,000 轮到 1,000,000 轮保持亚毫秒至低毫秒查询（6 万轮真实账本热召回 `< 100 ms`）；`ore@2` 在 `harvest --due` 按 `O(Δ)` 增量字节推进并持久化定位快照，`bio_recall(ore="top")` 实现 `O(1)` 毫秒直出。
+- **纯英文低税协议外壳**：全部系统分节头、槽位卡（`⟂ ledger=...`、`⟂ challenger`）、EVI `↳` 微提示、张力描述与 `<<<EVIDENCE-DATA>>>` 蒸馏围栏统一收口为极简英文电报体（外壳 Token 降幅 `-57.1%`，内置 0-CJK 自动化门禁），用户条目与原话 100% 原样透传。
 - **只追加附注 `amend` 与回声-纠正协议（`sula-bio amend`、`bio_record.amend`）**：以不可变 `kind: "amend"` 记录补全或修正槽键、别名、`Shape@1` 形码、折叠裁决与张力裁决，绝不篡改原条目字节（`human > agent` 优先级；不同代理冲突生成注释争议）；读工具单次最多附 1 行 `<= 30 Tokens` 高 EVI `↳` 提示（单 MCP 会话内存上限 3 次）。
-- **槽位引力 `Slot Gravity` 与鲜尾挑战者**：内置约 42 组中英属性同义表与等价并查集（`KeyDSU`），采用 Drain 风格声明模板掩码折叠存量无键状态（严格隔离 `staging`/`prod` 等环境与主机修饰词），结合二进制倒排表探测未入账最新聊天更新（`⟂ 挑战者`）并执行反谄媚过期前提镜像核对（`⟂ 账本现行值为 ...`）。
-- **形码 `Shape@1` 跨域结构共振（6 族 × 6 原语 = 36 原语 `uint64` 位图）**：以纯文本 slug（`!primitive` 记入 `Avoid`）刻画跨领域结构模式并支持账本本地 `x-<slug>` 扩展，经 `p < 0.001` 零假设阈值校准后接入 `splat.go` 结构通道，识别词面零重叠的跨时空同形回路（`↻ 同形回路`）与盲点指纹。
-- **矿 → 晶 → 丹勘探、反回音壁与确定性张力探测（`sula-bio distill`、`bio_recall.ore`）**：`harvest --due` 增量提取孤儿指令、`⚠ 访客陷阱` 与未结晶矿脉至 `local/ore.json`，提供 `<= 600 Tokens` 防注入围栏蒸馏包、纯标准库 `quote` 原文子串校验与立法权归人校验；`splat.go` 仅对根会话集合互不相交的多通道授予相干叠加奖励并对二手条目降权 `×0.7`；确定性探测言行背离（`Avoid & Has`）、槽位分裂、休眠铁律与回声膨胀。
-- **老兵直觉画像 `Portrait v2` 与 `Sula-Bench-HD`（`sula-bio bench`）**：`bio_describe` 默认紧凑视图采用子模贪心选择控制在 `<= 750 Tokens` 内并经 `local/portrait.cache` 达 `< 20 ms` 缓存命中，维持 6 个默认 MCP 核心工具（`tools/list <= 4.2 KB`），内置零合作 vs 合作双轨自动化基准套件（`sula-bio bench --score`）。
+- **槽位引力 `Slot Gravity` 与鲜尾挑战者**：内置约 42 组中英属性同义表与等价并查集（`KeyDSU`），采用 Drain 风格声明模板掩码折叠存量无键状态（严格隔离 `staging`/`prod` 等环境与主机修饰词），探测未入账最新聊天更新（`⟂ challenger`）并执行反谄媚过期前提镜像核对（`⟂ ledger=...`）。
+- **形码 `Shape@1` 存量冷启动融合与跨域共振（36 原语 `uint64` 位图）**：经 `p < 0.001` 零假设阈值校准，在未标存量账本上采用正向叠加融合（含 `QuerySoftResonance` 软线索兜底），确保 `bio_associate(cues, shape)` 永不冲刷 Rank #1 `told:human` 核心条目，同时识别零词面重叠的跨领域同形回路（`↻ iso`）与盲点指纹。
+- **双时间流 `Portrait v2` 与 `Sula-Bench-HD`（`sula-bio bench`）**：`bio_describe` 默认紧凑视图控制在 `<= 750 Tokens` 内并经 `local/portrait.cache` 达 `< 20 ms` 缓存命中——彻底剔除无 `event_time` 批量 `imported` 的虚假近期时间与归档概览霸榜，为近期高权重 `grain`（尤其 `told:human`）保留专门 `◇ Pulse` 席位，维持 6 个默认 MCP 核心工具（`tools/list <= 4.2 KB`），内置 5 套件回归基准（`CT` / `SI` / `T` / `Portrait` / `HybridShape`）。
 
 ### 双平面存储与 `git worktree` 安全
 

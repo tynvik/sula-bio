@@ -43,7 +43,7 @@ It ships as a single static binary (`CGO_ENABLED=0`, zero external Go dependenci
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.1.0 -X main.releaseSeq=5" \
+  -ldflags="-s -w -X main.version=1.1.1 -X main.releaseSeq=6" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -85,15 +85,16 @@ sula-bio --entity @here doctor
 
 ## Core Capabilities
 
-### Quantize on Write, Arithmetic on Read (`v1.1.0`: Slot · Shape · Crystal · Tension)
+### Quantize on Write, Arithmetic on Read (`v1.1.1`: O(k) Scale · English Wire · Slot · Shape · Crystal · Tension)
 
-Without introducing embeddings, external databases, background daemons, or LLM API keys inside `sula-bio`, v1.1.0 adds four deterministic coordinates directly on top of Standard 1.0 (`FORMAT read=1 write=1`, byte-immutable `bio.json`, `sbverify.py <= 300` lines):
+Without introducing embeddings, external databases, background daemons, or LLM API keys inside `sula-bio`, v1.1.1 converges the four deterministic coordinates on top of Standard 1.0 (`FORMAT read=1 write=1`, byte-immutable `bio.json`, `sbverify.py <= 300` lines) with scale-agnostic `O(k)` read paths and pure English low-tax wire chrome:
 
+- **Scale-Agnostic `O(k)` Session & Ore Reads (`local/turn_index.bin` `SBTI02` + `ore@2`)**: Seekable binary turn-level inverted index with 64-term sparse dictionary directory (`O(log V)` `ReadAt`), 128-doc Block-Max WAND postings, exact `(file_id, byte_offset, byte_len)` `pread` of only winning turns + `±ctxTurns`, and windowed redaction — keeping single-term and multi-term retrieval sub-millisecond to low-millisecond from 1k to 1,000,000 turns (`< 100 ms` warm on 60k-turn ledgers). `ore@2` prospects incrementally in `O(Δ new bytes)` with `O(1)` snapshot reads for `bio_recall(ore="top")`.
+- **Pure English Low-Tax Wire Chrome**: System headers, slot cards (`⟂ ledger=...`, `⟂ challenger`), EVI `↳` hints, tension summaries, and `<<<EVIDENCE-DATA>>>` distillation fences use terse English telegraph style (`-57.1%` wire-chrome tokens, automated 0-CJK chrome gate) while preserving 100% of user text verbatim.
 - **Append-Only `amend` & Echo-Amend (`sula-bio amend`, `bio_record.amend`)**: Refines slot keys, key aliases, `Shape@1` codes, fold decisions, and tension verdicts via immutable `kind: "amend"` records without touching target entry bytes (`human > agent` precedence; conflicting agent amends surface as annotation disputes). Read responses carry at most one `<= 30`-token EVI `↳` prompt (capped at 3 per stdio MCP session).
-- **Slot Gravity & Fresh-Tail Challenger**: Normalizes keys via ~42 bilingual attribute synonyms and Union-Find (`KeyDSU`), folds unkeyed declarative statements via Drain-style value masking while strictly isolating environment/host qualifiers (`staging` vs `prod`), surfaces newer unrecorded session updates (`⟂ 挑战者`), and checks user queries against current slot heads to counter stale-premise sycophancy (`⟂ 账本现行值为 ...`).
-- **Shape@1 Structural Resonance (`uint64`, 6 families × 6 primitives = 36 primitives)**: Encodes domain-independent failure/decision structures as 36-primitive bitmaps (`Has` and `!Avoid`) plus optional `x-<slug>` local extensions, calibrated via a `p < 0.001` null-hypothesis threshold to surface zero-lexical-overlap cross-domain recurrences (`↻ 同形回路`) and blindspot fingerprints inside `associate`.
-- **Ore → Crystal → Law, Anti-Echo-Chamber & Tension Detection (`sula-bio distill`, `bio_recall.ore`)**: Incrementally prospects raw sessions during `harvest --due` into `local/ore.json` (orphan directives, `⚠ Visitor Traps`, and uncrystallized ore veins), emits injection-fenced `<= 600`-token distillation packets, enforces deterministic verbatim `quote` substring checks and human-origin checks for standing laws, restricts multi-channel coherent boost to disjoint root session sets (downweighting secondhand echoes `×0.7`), and detects say-do gaps (`Avoid & Has`), slot splits, dormant laws, and echo inflation.
-- **Portrait v2 (`bio_describe`, `<= 750` tokens, `< 20 ms` warm cache hit) & `Sula-Bench-HD` (`sula-bio bench`)**: Submodular greedy compact portrait cached in `local/portrait.cache`, preserving the 6-tool core MCP profile (`tools/list <= 4.2 KB`) and verifiable with the built-in dual-track benchmark (`sula-bio bench --score`).
+- **Slot Gravity & Fresh-Tail Challenger**: Normalizes keys via ~42 bilingual attribute synonyms and Union-Find (`KeyDSU`), folds unkeyed declarative statements via Drain-style value masking while strictly isolating environment/host qualifiers (`staging` vs `prod`), surfaces newer unrecorded session updates (`⟂ challenger`), and checks user queries against current slot heads to counter stale-premise sycophancy (`⟂ ledger=...`).
+- **Shape@1 Structural Resonance (`uint64`, 6 families × 6 primitives = 36 primitives)**: Encodes domain-independent failure/decision structures as 36-primitive bitmaps (`Has` and `!Avoid`) plus optional `x-<slug>` local extensions, calibrated via a `p < 0.001` null-hypothesis threshold with additive cold-start fusion on untagged legacy ledgers (`QuerySoftResonance`) so `bio_associate(cues, shape)` never washes out Rank #1 `told:human` hits while surfacing zero-overlap cross-domain recurrences (`↻ iso`).
+- **Dual-Timeline `Portrait v2` (`bio_describe`, `<= 750` tokens, `< 20 ms` warm hit) & `Sula-Bench-HD` (`sula-bio bench`)**: Submodular greedy compact portrait cached in `local/portrait.cache` — strips false `recorded_at` recency from undated/bulk-`imported` entries, demotes archived/overview imports, reserves a dedicated `◇ Pulse` seat for recent high-value `grain` entries (`told:human`), preserves the 6-tool core MCP profile (`tools/list <= 4.2 KB`), and verifies all 5 regression suites (`CT`, `SI`, `T`, `Portrait`, `HybridShape`) via `sula-bio bench --score`.
 
 ### Two-Plane Storage & `git worktree` Safety
 
