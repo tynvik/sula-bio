@@ -60,9 +60,24 @@ All notable changes to **Sula Bio** (`sula-bio`) are documented in this file.
 
 ---
 
-# Pre-Standard Internal Prototype Epoch (Archived Pre-Genesis History, 2026-11 ~ 2026-12-08)
+# Pre-Standard Internal Prototype Epoch
 
-> **Version Line Clarification**: The entries below document internal pre-Standard prototype milestones (`v0.1.0`–`v1.2.1`) prior to the `sula-bio/standard@1` genesis reset on 2026-12-10. The public `tynvik/sula-bio` repository adopts a single strictly monotonic version line (`v1.0.0` → `v1.0.1` → `v1.0.2` → `v1.0.3` → `v1.1.0` → `v1.1.1` → `v1.1.2` ...) and strictly monotonic `release_seq` starting from Standard Edition 1.0 genesis, and has never reused any public release tag.
+> `v0.1.0` – `v1.2.1` · November – December 8, 2026 · Internal; not part of the public release sequence.
+
+Sula Bio was rebuilt in Go as an internal prototype between Sula Vector `v1.7.0` (November 7, 2026) and Standard Edition `v1.0.0` (December 10, 2026). The prototype's version numbers overlap the public ones and cannot be compared with them. Public numbering restarts at `v1.0.0`, `release_seq=1`, from the clean-room, single-root genesis of this repository. The prototype's commit history is deliberately absent here.
+
+Almost everything this repository now specifies came from that prototype. Each mechanism answered a pressure met while extending plain-text memory past code repositories, to machines (`@host`), volumes, devices, and a 24-year, 62,173-turn corpus:
+
+| What forced it | What `standard@1` carries |
+|---|---|
+| 2002–2015 bulk imports drowning out yesterday's live rule | Bone (`state`) × Heart (`grain`) dual temporal law; Portrait v2 dual-timeline ranking: ≤ 750 tokens, ~3 ms warm hit, bulk-import recency stripped |
+| Decades of evolving or conflicting claims | Explicit supersession `[⊃n]` vs. inferred shadow folds `[⊃~n]`; top-level `⚠ Contested`; stale-premise anti-sycophancy mirrors |
+| 11-second recall stalls across 62,173 turns | Zero-dependency pure-Go `SBTI02` Block-Max WAND + exact `pread`: < 100 ms warm recall on the 24-year ledger; 84 µs single-term / 2.06 ms multi-term at 1,000,000 turns |
+| Memory must not depend on the visiting model | Zero-LLM algebra `L1 × L2 × L3` (Quantize on Write, Arithmetic on Read); Slot Gravity (`KeyDSU`); 36-primitive `uint64` `Shape@1`; Sula-Bench-HD 500-slot dual-track: 100% current-truth hit, 0% stale leak, 100% R@5 resonance at Jaccard = 0, 100% anti-sycophancy; 6-tool default MCP, `tools/list` ≤ 4.2 KiB |
+| Drifting client logs and idle polling | 4-tier host spool capture; real-time MCP birth/death witness and lifecycle hooks; O(events), zero idle polling; 10 OS/arch targets |
+| 24 years of sensitive history | 128-bit CSPRNG salted commitments with provable cryptographic erasure (`sula-bio purge`); per-field Spotlighting against prompt injection; channel provenance caps; `sula-bio hide` / `unhide` |
+
+Continuity across the reset is proven by data rather than by history. All 70+ production ledgers on 8 hosts migrated losslessly into `FORMAT read=1 write=1`. They pass `sula-bio doctor` and `verifiers/python/sbverify.py` (647 lines, Python stdlib only, 351/351 golden vectors). This repository's own `.sula-bio/bio.json` carries the `migrated_from` genesis marker.
 
 ## [v1.2.1] — 2026-12-08
 
@@ -255,3 +270,33 @@ All notable changes to **Sula Bio** (`sula-bio`) are documented in this file.
   - `ENV-LINUX-FS` (partially closed): Native Linux `ext4` `ProbeCaps`, `host@1`, `2775` `S_ISGID` supplementary-group writes, and `tmpfs` Tier B rejection are verified on real Linux `x86_64`; root-privileged Linux loop mounts (`vfat`/`exfat`), bind-mount traversal, and two-OS-account concurrent group writes remain root-level CI tasks.
   - `ENV-POWERLOSS`: Physical power-cut / block-device cache-drop testing is outside software `SIGKILL` barrier verification.
   - `ENV-SMB-DUAL`: Dual-client live SMB2/NFS concurrent write interleaving is unverified; network and FUSE filesystems remain hard-locked to Tier B read-only (`E_FS_UNSAFE`).
+
+---
+
+# Predecessor Epochs — Sula (0.11–0.18.15) & Sula Vector (v1.0–v1.7.0, 2026-04 ~ 2026-11)
+
+These versions predate Sula Bio and are not part of its release sequence. They are recorded here for provenance. Their tags and history are public at <https://github.com/irihiyahnj/sula-vector>.
+
+## Sula — v0.11.0 – v0.18.15 (April – May 2026)
+
+- Built as an "AI-native project operating system."
+- By v0.18.x it had become:
+  - a 945 KB single-file `sula.py`
+  - 12 parallel `.sula/` state directories
+  - 30+ subcommands
+- Tags `0.12.0` – `v0.18.15` are preserved in `irihiyahnj/sula-vector`.
+- **2026-05-23, diagnosis.** Wrong-layer accumulation, not wrong-feature accumulation. Two rewrites were rejected on the spot:
+  1. `events.jsonl` plus adapters: a vocabulary swap that still invented a substrate.
+  2. Anchoring on `git` + Markdown: rejected after asking, "what about company governance, client work, or non-code domains?"
+
+  The diagnosis is preserved verbatim in `fragments/2026-05-23T05-42-48Z--chronicle-sula-vector-v1-0-design-genealogy.md`.
+
+## Sula Vector — v1.0 – v1.7.0 (May 23 – November 7, 2026)
+
+- The third attempt reduced the 945 KB monolith to one pure function, `project_view = render(fragments, conventions)`. Its storage is an append-only folder of typed plain-text fragments with explicit `supersedes` chains. It used the Python stdlib only, with no daemon and no database.
+- 67 public commits; tags through `v1.7.0`.
+- It was tested across six months of daily use and a blind closed-book evaluation on a project with 444 active judgments. The evaluation used two independent exams, and two blind graders agreed on 248/250 grades. Results:
+  - rule adherence `5/14` → `14/14`
+  - task scenarios `3–4/16` → `16/16`
+  - boot context `130.7 KB` → `48 KB` (−63%)
+- Succeeded in November 2026, when extending fragments to machines, volumes, devices, and the 24-year, 62,173-turn corpus exposed the limits of scripts. See *Pre-Standard Internal Prototype Epoch* above.

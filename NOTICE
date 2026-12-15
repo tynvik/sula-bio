@@ -3,6 +3,47 @@ Copyright 2026 Tynvik Works
 
 This product includes software and specifications developed by Tynvik Works.
 
+LINEAGE & PREDECESSOR ATTRIBUTION
+---------------------------------
+
+Sula Bio (sula-bio/standard@1, SPEC-1.0) continues a single line of work
+originally named Sula. Its predecessors are recorded here so that its
+provenance can be checked without trusting this repository.
+
+  Sula            v0.11.0 - v0.18.15            April - May 2026
+                  "AI-native project operating system". Grew to a
+                  945 KB single-file sula.py with 12 parallel .sula/
+                  state directories and 30+ subcommands. Retired after
+                  the design diagnosis of May 23, 2026. Tags 0.12.0
+                  through v0.18.15 are preserved in the Sula Vector
+                  repository listed below.
+
+  Sula Vector     v1.0 - v1.7.0                 May 23 - November 7, 2026
+                  project_view = render(fragments, conventions).
+                  Append-only typed plain-text fragments; Python
+                  stdlib only; no daemon, no database. 67 public
+                  commits; tags through v1.7.0.
+                  https://github.com/irihiyahnj/sula-vector
+
+  Sula Bio        v0.1.0 - v1.2.1               November - December 8, 2026
+  (pre-standard)  Internal Go prototype. Its history is not part of
+                  this repository, and its version numbers are not
+                  part of the public release sequence.
+
+  Sula Bio        v1.0.0 onward                 December 10, 2026
+  Standard 1.0    Clean-room, single-root public genesis of this
+                  repository; sula-bio/standard@1 frozen.
+
+The design genealogy recorded on May 23, 2026, which separates Sula from
+Sula Vector, is preserved in plain text in the Sula Vector repository:
+
+fragments/2026-05-23T05-42-48Z--chronicle-sula-vector-v1-0-design-genealogy.md
+
+Predecessor repositories carry their own history and license terms.
+This block is informational. It does not change the terms under which
+Sula Bio is distributed: Apache-2.0 for code, CC-BY-4.0 for the
+specification.
+
 DUAL LICENSING
 --------------
 - Software source code (`cmd/`, `internal/`, `adapters/`, `scripts/`,

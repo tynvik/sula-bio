@@ -100,7 +100,6 @@ func TestArchitecture(t *testing.T) {
 	bannedCaseInsensitive := []string{
 		"men" + "ext",
 		"me" + "-next",
-		"sula" + "-vector",
 		"sula" + "_vector",
 		"isOr" + "caDispatch",
 		"/var/lib/" + "sula-bio",
@@ -113,8 +112,19 @@ func TestArchitecture(t *testing.T) {
 		"ali" + "-ts",
 		"vps" + "-sea",
 		"gz" + "-ts",
-		"irihi" + "yahnj",
+		"irihi" + "yahnj/sula" + "-bio",
 	}
+	// Predecessor archive attribution is permitted strictly in these four
+	// top-level lineage documents; banned everywhere else.
+	lineagePredecessorDocs := map[string]bool{
+		"README.md":       true,
+		"README.zh-CN.md": true,
+		"NOTICE":          true,
+		"CHANGELOG.md":    true,
+	}
+	predecessorRepo := "sula" + "-vector"
+	predecessorOwner := "irihi" + "yahnj"
+	predecessorFull := predecessorOwner + "/" + predecessorRepo
 	bannedWordRegexes := []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b` + "or" + "ca" + `\b`),
 	}
@@ -133,6 +143,18 @@ func TestArchitecture(t *testing.T) {
 		for _, term := range bannedCaseInsensitive {
 			if strings.Contains(low, strings.ToLower(term)) {
 				t.Errorf("%s: contains banned legacy/private token %q", relSlash, term)
+			}
+		}
+		if lineagePredecessorDocs[relSlash] {
+			scrubbed := strings.ReplaceAll(low, predecessorFull, "")
+			if strings.Contains(scrubbed, predecessorOwner) {
+				t.Errorf("%s: contains disallowed bare/non-predecessor token %q", relSlash, predecessorOwner)
+			}
+		} else {
+			for _, term := range []string{predecessorRepo, predecessorOwner} {
+				if strings.Contains(low, term) {
+					t.Errorf("%s: contains banned legacy/private token %q", relSlash, term)
+				}
 			}
 		}
 		for _, re := range bannedWordRegexes {

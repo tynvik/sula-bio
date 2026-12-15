@@ -1,12 +1,64 @@
 # Sula Bio
 
-[中文文档](README.zh-CN.md) · [Standard 1.0 Specification](spec/SPEC-1.0.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md)
+[简体中文](README.zh-CN.md) · [Why it exists](#why-sula-bio-exists) · [Proof](#lineage-four-ascents--24-year-production-proof) · [Standard 1.0 Specification](spec/SPEC-1.0.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md) · [Predecessor](https://github.com/irihiyahnj/sula-vector)
 
-**Sula Bio** (`sula-bio`, `sula-bio/standard@1`) is a portable, plain-text, cryptographically verifiable, local-first memory ledger and Model Context Protocol (MCP) server for software repositories, machines, volumes, and long-lived projects.
+Sula Bio is an open specification, `sula-bio/standard@1` (SPEC-1.0), and a zero-dependency single binary that keeps the memory of a long-lived subject (a repository, a machine, a volume, a device, a person) as a hash-chained plain-text ledger that the subject owns. Models visit, read what still holds, and leave; the ledger stays, readable with `cat` and checkable by an independent 647-line Python verifier.
 
-**Ontology**: *Validity over similarity; subject-owned continuity; stateless models as visiting clerks.*
+**Validity over similarity. Subject-owned continuity; stateless models as visiting clerks.**
 
-It ships as a single static binary (`CGO_ENABLED=0`, zero external Go dependencies, zero background daemon, zero cloud lock-in).
+> **Lineage** · `Sula` (v0.11.0–v0.18.15) → `Sula Vector` (v1.0–v1.7.0) → `Sula Bio` (`standard@1`). On May 23, 2026, the 945 KB single-file predecessor was diagnosed with *wrong-layer accumulation, not wrong-feature accumulation* and burned down; everything in this repository descends from that decision. Tags and design genealogy: [`irihiyahnj/sula-vector`](https://github.com/irihiyahnj/sula-vector).
+
+---
+
+## Why Sula Bio Exists
+
+The oldest record in the ledger behind this project is dated August 2002. The newest is from December 2026.
+
+None of it was made to live in one place. There are 1,633 writings, notes, and early archives from 2002–2015. There are 60,540 records from 2024–2026: voice transcripts recorded on the road, exports from different machines, Markdown vaults, Git histories, and tens of thousands of dialogue turns with Claude, Codex, Gemini, Antigravity, and Hermes. In all, 17 of those years are active, across 135 distinct months.
+
+Carrying that material forward failed in two ways. First, platforms die every few years and models turn over every six months, and each switch meant explaining yourself again from the beginning. Second, when the archive was poured into a vector database, an idea abandoned in 2007, or a server configuration superseded last month, came back because it resembled today's question. Then it quietly decided the answer.
+
+So the ontology had to be inverted. What still holds must outrank what sounds alike. Memory must belong to its subject (the project, the machine, the volume, the person), not to the model that happens to be visiting and not to a database rented from someone else. Models are clerks who visit: capable, stateless, and replaced every six months.
+
+The first attempt was called simply `Sula`, an "AI-native project operating system." By v0.18.x it had grown into a 945 KB single file, `sula.py`. That file wrote to 12 parallel `.sula/` state directories through more than 30 subcommands. On May 23, 2026, we stopped adding features and diagnosed what had gone wrong. The diagnosis was *wrong-layer accumulation, not wrong-feature accumulation*: the problem was not which features had been built but the layer they had been built on.
+
+We rejected two rewrites the same day:
+
+- **`events.jsonl` plus adapters.** This only renamed the problem; it was still a substrate of our own invention.
+- **Anchoring everything on Git and Markdown.** This failed on one question: what about company governance, client work, or domains with no code at all?
+
+The third attempt reduced 945 KB to one pure function, `project_view = render(fragments, conventions)`. Its storage is an append-only folder of typed plain-text fragments linked by explicit `supersedes` chains. It used the Python stdlib only, with no daemon and no database. That was `Sula Vector`.
+
+By November, memory had to reach past repositories to machines, volumes, devices, and the full 24-year, 62,173-turn corpus, and scripts reached their limit. Sula Bio is what came out: one Go binary, one frozen specification, one plain-text format. It is grown as a single crystal rather than assembled from layers, so there are no seams for a failure to travel along.
+
+---
+
+## What Makes It Different
+
+Each property below exists because something specific broke on real data. The break is stated first, in italics.
+
+1. **What still holds outranks what was imported last.** *When 1,633 records from 2002–2015 were imported in bulk, the import made them look newer than a rule written the day before.* Sula Bio keeps two temporal laws, Bone (`state`) and Heart (`grain`). Portrait v2 ranks along both timelines with bulk-import recency stripped, so a decade-old record cannot borrow freshness from the day it arrived. A portrait is at most 750 tokens and takes about 3 ms on a warm hit.
+
+2. **Contradiction stays visible.** *Two decades of claims evolve, reverse, and contradict each other. If memory silently picks a winner, or agrees with whichever version a question assumes, a stale record becomes a confident answer.*
+   - Explicit supersession (`[⊃n]`) is never confused with an inferred shadow fold (`[⊃~n]`).
+   - Unresolved conflict is raised to a top-level `⚠ Contested`.
+   - When a question rests on a stale premise, an anti-sycophancy mirror returns the current record instead of agreeing.
+
+3. **Arithmetic, not inference.** *Models turn over every six months. A memory that needs a model to interpret it turns over with them.* Sula Bio's algebra uses no LLM: `L1 × L2 × L3`, Quantize on Write, Arithmetic on Read.
+   - Slot Gravity (`KeyDSU`) merges keys that name the same slot.
+   - `Shape@1` packs 36 structural primitives into a `uint64`. Resonance across domains is then found by structure, even when two records share no words at all.
+   - On Sula-Bench-HD (500 slots, dual-track), the results are: 100% current-truth hit, 0% stale leak, 100% R@5 resonance at Jaccard = 0, and 100% anti-sycophancy. Sula-Bench-HD is the project's own benchmark, not a comparison with other systems; `sula-bio bench --score` reruns it.
+   - The default MCP surface is six tools, and `tools/list` fits in 4.2 KiB.
+
+4. **Nothing runs while nothing happens.** *Recall across 62,173 turns once stalled for 11 seconds. Capture depended on client logs that kept drifting and on polling that ran whether or not anything happened.*
+   - **Recall** is a zero-dependency, pure-Go `SBTI02` Block-Max WAND index with exact `pread`. On the 24-year ledger, warm recall takes under 100 ms. At 1,000,000 turns, a single-term query takes 84 µs and a multi-term WAND query takes 2.06 ms.
+   - **Capture** is a four-tier host spool, a real-time witness of MCP process birth and death, and lifecycle hooks. Cost is O(events), with zero idle polling, on 10 OS/arch targets.
+
+5. **The subject holds every key, including the one for forgetting.** *Twenty-four years of personal records include what must stay private, what must be erasable on demand, and text that must never be read as an instruction.*
+   - Records are bound by 128-bit CSPRNG salted commitments, so `sula-bio purge` erases content provably, by cryptography rather than by assurance.
+   - Each recalled field is spotlighted against prompt injection.
+   - Channel provenance caps limit what any one channel may assert.
+   - `sula-bio hide` and `unhide` leave visibility to the subject.
 
 ---
 
@@ -176,6 +228,73 @@ make vet
 make fuzz-smoke FUZZTIME=10s
 make repro-check
 ```
+
+---
+
+## Lineage, Four Ascents & 24-Year Production Proof
+
+The Git history of this repository begins in December 2026. That is a decision, not an omission. Tynvik Works froze `sula-bio/standard@1` (SPEC-1.0) from a clean-room, single-root public genesis that carries none of the internal infrastructure paths built up in the years before it. The code is licensed Apache-2.0 and the specification CC-BY-4.0. The predecessor's public record and the ledgers themselves prove the history that this repository does not carry. Nothing below has to be taken on trust.
+
+| Epoch | Name | Window | Versions | What it left behind |
+|---|---|---|---|---|
+| 0 | `Sula` | Apr – May 2026 | `v0.11.0` – `v0.18.15` | A 945 KB single file, 12 state directories, 30+ subcommands, and the May 23 diagnosis. Tags `0.12.0`–`v0.18.15` preserved. |
+| 1 | `Sula Vector` | May 23 – Nov 7, 2026 | `v1.0` – `v1.7.0` | `project_view = render(fragments, conventions)`; Python stdlib, no daemon, no database; 67 public commits. |
+| 2 | Sula Bio, pre-standard (Go) | Nov – Dec 8, 2026 | `v0.1.0` – `v1.2.1` | The mechanisms described above, forced by machines (`@host`), volumes, devices, and the 24-year corpus. Internal. |
+| 3 | Sula Bio Standard Edition 1.0 | Dec 10, 2026 – present | `v1.0.0` – `v1.1.4` (`release_seq` 1–9) | `sula-bio/standard@1` frozen; clean-room public genesis; 70+ ledgers migrated losslessly. |
+
+The internal prototype's version numbers overlap the public ones and are not comparable with them. Public numbering restarts at `v1.0.0`, `release_seq=1`.
+
+Sula Vector was tested before Sula Bio existed. The test covered six months of daily use and a blind closed-book evaluation on a project with 444 active judgments. The evaluation used two independent exams, and two blind graders agreed on 248 of 250 grades. Results:
+
+- Rule adherence rose from 5/14 to **14/14**.
+- Task scenarios rose from 3–4/16 to **16/16**.
+- Boot context shrank **63%**, from 130.7 KB to 48 KB.
+
+**Production footprint, December 2026**
+
+- 8 macOS and Linux workstations and servers in daily use.
+- 70+ active entity ledgers, holding:
+  - 16,000+ immutable `entry@4` records
+  - ~100 `law-event@4` standing-law events
+  - 60,000+ spooled and attributed turns
+- A single 24-year personal and engineering ledger, August 2002 – December 2026:
+  - 62,173 hash-chained turns across 6,468 sessions
+  - 1,378 distilled entries
+  - 1,633 records from 2002–2015 and 60,540 from 2024–2026
+  - 17 active years, 135 distinct months
+- All 70+ ledgers migrated losslessly into `FORMAT read=1 write=1`. They pass `sula-bio doctor` and the independent 647-line, stdlib-only verifier `verifiers/python/sbverify.py` (351/351 golden vectors). This repository's own `.sula-bio/bio.json` carries its `migrated_from` genesis marker.
+
+**Three 60-second checks**
+
+1. The predecessor is real, and its decisive day is on record in plain text:
+
+   ```sh
+   git ls-remote --tags https://github.com/irihiyahnj/sula-vector
+   git clone https://github.com/irihiyahnj/sula-vector
+   cat sula-vector/fragments/2026-05-23T05-42-48Z--chronicle-sula-vector-v1-0-design-genealogy.md
+   ```
+
+   Tags run from `0.12.0` to `v1.7.0`.
+
+2. The ledger verifies without the binary that wrote it:
+
+   ```sh
+   git clone https://github.com/tynvik/sula-bio && cd sula-bio
+   python3 verifiers/python/sbverify.py --ledger .sula-bio
+   ```
+
+3. The numbers reproduce:
+
+   ```sh
+   sula-bio bench --score
+   go test -v ./internal/bio -run TestV111
+   ```
+
+---
+
+## Horizon
+
+A barcode identifies a kind of product, not the particular one on your shelf. An IP address or a domain identifies a place on a network, not the thing that sits there. A cloud account belongs to the vendor that issued it. Computing still has no root protocol that gives a concrete, long-lived subject a self-certifying identity (`eid2`) and a memory of its own. That subject might be a repository, a machine, a volume, a device, a studio, or a body of work that spans decades. Its memory should be plain text you can read with `cat` and verify by cryptography decades from now. Sula Bio is an attempt at that layer. The negative stays; every generation of models is a better darkroom.
 
 ---
 

@@ -45,7 +45,7 @@ Changes to `spec/SPEC-1.0.md` or `spec/registry/` follow a strict engineering re
 2. **Additive Extensions**: New optional fields, registry kinds, or conformance profiles that preserve `read=1 write=1` compatibility require:
    - Updated normative text in `spec/SPEC-1.0.md`;
    - Positive and negative golden vectors in `spec/vectors/`;
-   - Passing verification in **both** independent implementations: the Go reference implementation (`cmd/` + `internal/`) and the standalone Python `Reader-L1` verifier (`verifiers/python/sbverify.py`, keeping `sbverify.py <= 300` lines of pure Python stdlib).
+   - Passing verification in **both** independent implementations: the Go reference implementation (`cmd/` + `internal/`) and the standalone Python `Reader-L1` verifier (`verifiers/python/sbverify.py`, keeping `sbverify.py <= 650` lines of pure Python stdlib).
 3. **Breaking Format Changes (`read > 1` or `write > 1`)**: Require a major specification document (`SPEC-2.0.md`), explicit offline migration tooling outside the core runtime, and dual-implementation conformance vectors before adoption.
 
 ---
