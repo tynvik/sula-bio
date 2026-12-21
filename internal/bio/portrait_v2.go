@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	PortraitCacheVersion  = "sula-bio/portrait-v2@3"
+	PortraitCacheVersion  = "sula-bio/portrait-v2@4"
 	PortraitCacheFileName = "portrait.cache"
 	maxPortraitCacheBytes = 1 << 20
 
@@ -85,8 +85,8 @@ func ComputePortraitFingerprint(h *store.Home, cfg ConfigV3, hostNote string, no
 	}
 	caps := h.Caps()
 	hasher := sha256.New()
-	_, _ = fmt.Fprintf(hasher, "%s|%s|%s|%s|%t|%t|%s\n",
-		PortraitCacheVersion, cfg.EntityID, cfg.DisplayName, cfg.EntityKind, cfg.Hidden, len(cfg.ActiveControllers()) > 0, digest([]byte(hostNote)))
+	_, _ = fmt.Fprintf(hasher, "%s|%s|%s|%s|%t|%t|%s|%s\n",
+		PortraitCacheVersion, cfg.EntityID, cfg.DisplayName, cfg.EntityKind, cfg.Hidden, len(cfg.ActiveControllers()) > 0, now.UTC().Format("2006-01-02"), digest([]byte(hostNote)))
 
 	racy := false
 	checkTime := func(mt time.Time) {
@@ -698,6 +698,57 @@ func AssemblePortraitV2(
 		})
 	}
 	appendLines(submodularSelect(lawCands, min(170, budgetLeft()), 5))
+
+	// 2b. ! Due (<=7d upcoming/overdue review_at items, <= 65 tokens, top 1..3)
+	dueReviews := CollectDueReviewsWithOptions(fold.Canonical, fold.SupersededSet, slots.ShadowFolded, now, DueReviewOptions{}, policy)
+	if len(dueReviews) > 0 && budgetLeft() >= 16 {
+		dBudget := min(65, budgetLeft())
+		dUsed := 0
+		shown := 0
+		for i, dr := range dueReviews {
+			if shown >= 3 {
+				break
+			}
+			state := fmt.Sprintf("in %dd", dr.DaysUntil)
+			if dr.Overdue {
+				state = fmt.Sprintf("OVERDUE %dd", -dr.DaysUntil)
+			}
+			label := truncateTokensConservative(red(dr.Title), 14)
+			if dr.SubjectKey != "" {
+				label = fmt.Sprintf("[%s] %s", truncateTokensConservative(red(dr.SubjectKey), 8), label)
+			}
+			txt := fmt.Sprintf(" %s (%s, %s)", label, state, dr.ReviewAt)
+			rem := len(dueReviews) - (i + 1)
+			if shown == 2 && rem > 0 {
+				txt += fmt.Sprintf(" (+%d more)", rem)
+			}
+			cost := EstimateConservativeTokens(txt) + 1
+			if dUsed+cost > dBudget && shown > 0 {
+				if rem+1 > 0 && len(lines) > 0 {
+					lines[len(lines)-1].Text += fmt.Sprintf(" (+%d more)", len(dueReviews)-shown)
+				}
+				break
+			}
+			ent := entryByID[dr.ID]
+			prov := ent.Provenance
+			if prov == "" {
+				prov = ent.SourceType
+			}
+			if prov == "" {
+				prov = "told:agent"
+			}
+			lines = append(lines, PortraitLine{
+				Section:    "! Due",
+				Text:       txt,
+				Provenance: prov,
+				SourceType: ent.SourceType,
+				Trusted:    humanTrustTier(ent, hasCtrl) >= 1,
+			})
+			dUsed += cost
+			used += cost
+			shown++
+		}
+	}
 
 	// 3. = State (budget <= 125 tokens when grain Pulse exists, else <= 140; <= 6..8 hot folded slots)
 	var slotCands []portraitCandidate

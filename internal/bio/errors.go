@@ -54,6 +54,7 @@ const (
 	ErrSessionCorrupt         = "E_SESSION_CORRUPT"
 	ErrProposalAlreadyDecided = "E_PROPOSAL_ALREADY_DECIDED"
 	ErrInvalidTime            = "E_INVALID_TIME"
+	ErrInvalidInput           = "E_INVALID_INPUT"
 	ErrInvalidRequest         = "E_INVALID_REQUEST"
 	ErrInvalidURI             = "E_INVALID_URI"
 	ErrBudget                 = "E_BUDGET"

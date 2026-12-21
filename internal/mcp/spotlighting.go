@@ -617,9 +617,13 @@ func spotlightSessionSearch(nonce, defaultEntityID, roleKind string, page *bio.S
 }
 
 func buildEntryProvMap(entries []bio.EntryV3, roleKind string) (untrusted map[string]string) {
+	return buildEntryProvMapWithGovernance(entries, roleKind, false)
+}
+
+func buildEntryProvMapWithGovernance(entries []bio.EntryV3, roleKind string, hasCtrl bool) (untrusted map[string]string) {
 	untrusted = make(map[string]string, len(entries))
 	for _, e := range entries {
-		if IsUntrustedProvenance(e.Provenance, e.SourceType, roleKind) {
+		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
 			untrusted[e.ID] = effectiveEntryProvenance(e, roleKind)
 		}
 	}
@@ -865,12 +869,13 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 	if snap == nil {
 		return
 	}
+	hasCtrl := len(cfg.ActiveControllers()) > 0
 	sessProv := sessionProvenance(roleKind)
-	untrustedByID := buildEntryProvMap(entries, roleKind)
+	untrustedByID := buildEntryProvMapWithGovernance(entries, roleKind, hasCtrl)
 	// Also inspect claims already on snap in case entries wasn't supplied.
 	for _, ts := range snap.Topics {
 		for _, c := range ts.Claims {
-			if _, ok := untrustedByID[c.ID]; !ok && IsUntrustedProvenance(c.Provenance, c.SourceType, roleKind) {
+			if _, ok := untrustedByID[c.ID]; !ok && IsUntrustedProvenanceWithGovernance(c.Provenance, c.SourceType, roleKind, hasCtrl) {
 				prov := c.Provenance
 				if prov == "" {
 					prov = c.SourceType
@@ -886,7 +891,7 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 		}
 	}
 	for _, c := range snap.Grain {
-		if _, ok := untrustedByID[c.ID]; !ok && IsUntrustedProvenance(c.Provenance, c.SourceType, roleKind) {
+		if _, ok := untrustedByID[c.ID]; !ok && IsUntrustedProvenanceWithGovernance(c.Provenance, c.SourceType, roleKind, hasCtrl) {
 			prov := c.Provenance
 			if prov == "" {
 				prov = c.SourceType
@@ -947,7 +952,7 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 		if prov == "" {
 			prov = c.SourceType
 		}
-		if IsUntrustedProvenance(prov, c.SourceType, roleKind) {
+		if IsUntrustedProvenanceWithGovernance(prov, c.SourceType, roleKind, hasCtrl) {
 			if prov == "" {
 				prov = "told:agent"
 			}
@@ -1011,8 +1016,13 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 		snap.LawsByScope[sc] = cloned
 	}
 	for i := range snap.DueReviews {
-		if prov, bad := entryProvIfUntrusted(snap.DueReviews[i].ID); bad && snap.DueReviews[i].Title != "" {
-			snap.DueReviews[i].Title = WrapSpotlighting(nonce, prov, entityID, snap.DueReviews[i].Title)
+		if prov, bad := entryProvIfUntrusted(snap.DueReviews[i].ID); bad {
+			if snap.DueReviews[i].Title != "" {
+				snap.DueReviews[i].Title = WrapSpotlighting(nonce, prov, entityID, snap.DueReviews[i].Title)
+			}
+			if snap.DueReviews[i].SubjectKey != "" {
+				snap.DueReviews[i].SubjectKey = WrapSpotlighting(nonce, prov, entityID, snap.DueReviews[i].SubjectKey)
+			}
 		}
 	}
 	for i := range snap.Focus.RecentSessions {
@@ -1108,8 +1118,12 @@ func renderSpotlightedWorldText(nonce, entityID, sessProv string, w *bio.WorldSn
 		if dr.Overdue {
 			state = fmt.Sprintf("OVERDUE %dd", -dr.DaysUntil)
 		}
-		dueLines = append(dueLines, fmt.Sprintf("- %s [%s/%s %s] %s (review_at: %s)\n",
-			dr.ID[:min(len(dr.ID), 14)], dr.Kind, dr.Topic, state, dr.Title, dr.ReviewAt))
+		subjTag := ""
+		if dr.SubjectKey != "" {
+			subjTag = " [" + dr.SubjectKey + "]"
+		}
+		dueLines = append(dueLines, fmt.Sprintf("- %s [%s/%s %s]%s %s (review_at: %s)\n",
+			dr.ID[:min(len(dr.ID), 14)], dr.Kind, dr.Topic, state, subjTag, dr.Title, dr.ReviewAt))
 	}
 
 	var focusLines []string

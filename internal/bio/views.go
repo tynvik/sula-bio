@@ -47,8 +47,10 @@ type RecallHit struct {
 	TimeBasis    TimeSource `json:"time_basis,omitempty"`
 	Superseded   bool       `json:"superseded,omitempty"`
 	Contested    bool       `json:"contested,omitempty"`
-	ExactTier    int        `json:"-"`
-	CurrentTier  int        `json:"-"`
+	ExactTier      int        `json:"-"`
+	CurrentTier    int        `json:"-"`
+	EntityRoleKind string     `json:"-"`
+	EntityHasCtrl  bool       `json:"-"`
 }
 
 type RecallPage struct {
@@ -128,49 +130,137 @@ func SupersededEntries(entries []EntryV3) map[string]bool {
 }
 
 // DueReview represents an entry with a review_at date that is overdue or due
-// within the upcoming 7-day calibration window.
+// within the requested calibration window (default 7 days).
 type DueReview struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"`
-	Topic     string `json:"topic"`
-	Title     string `json:"title"`
-	ReviewAt  string `json:"review_at"`
-	Overdue   bool   `json:"overdue,omitempty"`
-	DaysUntil int    `json:"days_until"`
-	Scope     string `json:"scope,omitempty"`
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Topic      string `json:"topic"`
+	SubjectKey string `json:"subject_key,omitempty"`
+	Title      string `json:"title"`
+	ReviewAt   string `json:"review_at"`
+	Overdue    bool   `json:"overdue,omitempty"`
+	DaysUntil  int    `json:"days_until"`
+	Scope      string `json:"scope,omitempty"`
+}
+
+// DueReviewOptions configures review_at windowing and attribute filtering.
+type DueReviewOptions struct {
+	Scope         string
+	Topic         string
+	Layer         string
+	Model         string
+	Role          string
+	Subject       string
+	SubjectPrefix string
+	DueWithin     *int
+	DueBefore     string
+}
+
+// ValidateDueWindow validates due_within and due_before inputs, rejecting
+// negative windows or malformed dates with E_INVALID_INPUT.
+func ValidateDueWindow(dueWithin *int, dueBefore string) error {
+	if dueWithin != nil && *dueWithin < 0 {
+		return fail(ErrInvalidInput, "due_within must be >= 0")
+	}
+	if b := strings.TrimSpace(dueBefore); b != "" {
+		if _, err := ParseReviewAt(b); err != nil {
+			return fail(ErrInvalidInput, "due_before must be YYYY-MM-DD or RFC 3339 with zone")
+		}
+	}
+	return nil
+}
+
+// matchesEntrySubjectPrefix performs a strict prefix match on non-empty
+// subject_key (or its canonicalization source key_given when Slot Gravity A1
+// canonicalized the leading segment, e.g. state.* -> status.*).
+func matchesEntrySubjectPrefix(e EntryV4, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	if e.SubjectKey != "" && strings.HasPrefix(e.SubjectKey, prefix) {
+		return true
+	}
+	return e.KeyGiven != "" && strings.HasPrefix(e.KeyGiven, prefix)
 }
 
 // CollectDueReviews returns active entries whose review_at date is overdue or
-// within 7 days of now, excluding entries tagged "reviewed" or annotated as reviewed.
+// within 7 days of now, excluding erased entries and entries tagged "reviewed"
+// or annotated as reviewed.
 func CollectDueReviews(entries []EntryV3, superseded map[string]bool, now time.Time, scopeFilter, topicFilter, layerFilter string, policy redact.Policy) []DueReview {
+	return CollectDueReviewsWithOptions(entries, superseded, nil, now, DueReviewOptions{
+		Scope: scopeFilter,
+		Topic: topicFilter,
+		Layer: layerFilter,
+	}, policy)
+}
+
+// CollectDueReviewsWithOptions returns active entries whose review_at matches
+// the requested calibration window, skipping erased entries, explicitly superseded
+// entries, implicitly shadow-folded state entries ([⊃~n] in shadowFolded), and
+// reviewed entries. Unfolded contested/split entries are absent from shadowFolded
+// and therefore preserved.
+func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool, shadowFolded map[string]string, now time.Time, opts DueReviewOptions, policy redact.Policy) []DueReview {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	reviewed := map[string]bool{}
 	for _, e := range entries {
-		if superseded[e.ID] {
+		if e.Erased || superseded[e.ID] {
 			continue
 		}
 		if e.Kind == "annotation" && e.Annotates != "" && slices.Contains(e.Tags, "reviewed") {
 			reviewed[e.Annotates] = true
 		}
 	}
+
+	beforeStr := strings.TrimSpace(opts.DueBefore)
+	var beforeTime time.Time
+	beforeIsDateOnly := false
+	hasBefore := false
+	if beforeStr != "" {
+		if bt, err := ParseReviewAt(beforeStr); err == nil {
+			beforeTime = bt.UTC()
+			beforeIsDateOnly = dateOnlyPattern.MatchString(beforeStr)
+			if beforeIsDateOnly {
+				beforeTime = beforeTime.Add(24*time.Hour - time.Nanosecond)
+			}
+			hasBefore = true
+		}
+	}
+	hasWithin := opts.DueWithin != nil
+	withinDays := 7
+	if hasWithin {
+		withinDays = *opts.DueWithin
+	}
+
 	today := now.UTC().Truncate(24 * time.Hour)
 	var due []DueReview
 	for _, e := range entries {
-		if e.ReviewAt == "" || e.Kind == "observation" || superseded[e.ID] {
+		if e.Erased || e.ReviewAt == "" || e.Kind == "observation" || e.Kind == "amend" || superseded[e.ID] {
+			continue
+		}
+		if shadowFolded != nil && shadowFolded[e.ID] != "" {
 			continue
 		}
 		if slices.Contains(e.Tags, "reviewed") || reviewed[e.ID] {
 			continue
 		}
-		if scopeFilter != "" && !matchesScopeFilter(e.Scope, scopeFilter) {
+		if opts.Scope != "" && !matchesScopeFilter(e.Scope, opts.Scope) {
 			continue
 		}
-		if topicFilter != "" && e.Topic != topicFilter {
+		if opts.Topic != "" && e.Topic != opts.Topic {
 			continue
 		}
-		if !matchesLayerFilter(e.EffectiveTemporalLaw(), layerFilter) {
+		if !matchesLayerFilter(e.EffectiveTemporalLaw(), opts.Layer) {
+			continue
+		}
+		if !matchesModelFilter(e.Model, opts.Model) || !matchesRoleFilter(e.ActorRole, opts.Role) {
+			continue
+		}
+		if opts.SubjectPrefix != "" && !matchesEntrySubjectPrefix(e, opts.SubjectPrefix) {
+			continue
+		}
+		if opts.Subject != "" && !matchesSubjectFilter(e.SubjectKey, e, opts.Subject) {
 			continue
 		}
 		rt, err := ParseReviewAt(e.ReviewAt)
@@ -179,22 +269,46 @@ func CollectDueReviews(entries []EntryV3, superseded map[string]bool, now time.T
 		}
 		dueDay := rt.UTC().Truncate(24 * time.Hour)
 		daysUntil := int(dueDay.Sub(today).Hours() / 24)
-		if daysUntil <= 7 {
-			title := e.Title
-			if policy.ID() != "" {
-				title = policy.Redact(title).Text
+		// Window evaluation:
+		//   - Neither due_within nor due_before -> default 7-day ceiling (daysUntil <= 7)
+		//   - Only due_within -> daysUntil <= *DueWithin (0 => overdue or due today)
+		//   - Only due_before -> !rt.After(beforeTime) (overrides default 7-day ceiling)
+		//   - Both -> intersection (both must hold)
+		if !hasBefore {
+			if daysUntil > withinDays {
+				continue
 			}
-			due = append(due, DueReview{
-				ID:        e.ID,
-				Kind:      e.Kind,
-				Topic:     e.Topic,
-				Title:     title,
-				ReviewAt:  e.ReviewAt,
-				Overdue:   daysUntil < 0,
-				DaysUntil: daysUntil,
-				Scope:     e.Scope,
-			})
+		} else {
+			if rt.UTC().After(beforeTime) {
+				continue
+			}
+			if hasWithin && daysUntil > withinDays {
+				continue
+			}
 		}
+		title := e.Title
+		subj := e.SubjectKey
+		if policy.ID() != "" {
+			title = policy.Redact(title).Text
+			if subj != "" {
+				subj = policy.Redact(subj).Text
+			}
+		}
+		title, _ = NormalizeInvisibleUnicode(title)
+		if subj != "" {
+			subj, _ = NormalizeInvisibleUnicode(subj)
+		}
+		due = append(due, DueReview{
+			ID:         e.ID,
+			Kind:       e.Kind,
+			Topic:      e.Topic,
+			SubjectKey: subj,
+			Title:      title,
+			ReviewAt:   e.ReviewAt,
+			Overdue:    daysUntil < 0,
+			DaysUntil:  daysUntil,
+			Scope:      e.Scope,
+		})
 	}
 	slices.SortFunc(due, func(a, b DueReview) int {
 		if a.DaysUntil != b.DaysUntil {

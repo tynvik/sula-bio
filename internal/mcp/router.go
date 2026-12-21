@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -533,6 +534,15 @@ func (e *Engine) witnessClientRoots(roots []mcpRoot) {
 func (e *Engine) recordMCPWitness(bound route.BoundEntity) {
 	if bound.CrossEntity || bound.RoleKind == "peer" || !bound.Writable || bound.EntityID == "" {
 		return
+	}
+	if bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host") {
+		if sess := e.session(); sess != nil {
+			uh := sess.Options().UserHome
+			ws := sess.Options().WorkspaceCWD
+			if uh == "" || ws == "" || !store.SamePath(ws, uh) {
+				return
+			}
+		}
 	}
 	dataDir, userHome, ok := e.witnessDataPaths()
 	if !ok {
@@ -1086,8 +1096,8 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		common.Entity = "@host"
 	}
 	// SPEC-1.0 §9.2: Per-call multi-root @here disambiguation (Fixes Anomaly A).
-	if ambiguousHere && (common.Entity == "" || common.Entity == "@here") {
-		if write || spec.Write {
+	if ambiguousHere && (common.Entity == "" || common.Entity == "@here" || common.Entity == "@peers") {
+		if write || spec.Write || common.Entity == "@peers" {
 			return nil, &bio.Error{
 				Code:    bio.ErrHereAmbiguous,
 				Message: "multiple workspace roots contain ledgers; pass cwd, workspace, or an explicit @root:<n> / @id:<eid> handle",
@@ -1101,14 +1111,17 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 			"candidates": candidates,
 		}, nil
 	}
-	if common.Entity == "*" {
-		if spec.Name == "bio_recall" {
-			return e.recallAll(sess, callerTenant, raw)
+	if common.Entity == "*" || common.Entity == "@peers" {
+		switch spec.Name {
+		case "bio_world":
+			return e.worldAll(sess, common.Entity, callerTenant, raw)
+		case "bio_recall":
+			return e.recallAll(sess, common.Entity, callerTenant, raw)
+		case "bio_session_search":
+			return e.sessionSearchAll(sess, common.Entity, callerTenant, raw)
+		default:
+			return nil, domainError("E_ENTITY_NOT_FOUND", "\"*\" and \"@peers\" are only valid for bio_world, bio_recall, and bio_session_search")
 		}
-		if spec.Name == "bio_session_search" {
-			return e.sessionSearchAll(sess, callerTenant, raw)
-		}
-		return nil, domainError("E_ENTITY_NOT_FOUND", "\"*\" is only valid for bio_recall and bio_session_search")
 	}
 	if e.WorkspaceLocked && route.IsPathSelector(common.Entity) {
 		lockedDir := store.CanonicalPath(sess.Options().WorkspaceCWD)
@@ -1876,7 +1889,7 @@ func applyPostSpotlightingRecallBudget(page *bio.RecallPage, refresh, entityID s
 	}
 }
 
-func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte) (any, error) {
+func (e *Engine) recallAll(sess *route.Session, selector, callerTenant string, raw []byte) (any, error) {
 	var filter bio.RecallOptions
 	if err := json.Unmarshal(raw, &filter); err != nil {
 		return nil, err
@@ -1901,17 +1914,26 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 	fetchFilter := filter
 	fetchFilter.Budget = 0
 	includeSeal := filter.ID != ""
-	// SPEC-1.0 §9.2: Tenant Firewall — wildcard recall NEVER crosses distinct non-empty tenant boundaries.
-	entities := sess.ListEntities()
-	if callerTenant == "" {
-		seenTenants := map[string]bool{}
-		for _, b := range entities {
-			if b.Online && strings.TrimSpace(b.Tenant) != "" {
-				seenTenants[strings.TrimSpace(b.Tenant)] = true
-			}
+	// SPEC-1.0 §9.2: Tenant Firewall — wildcard/@peers recall NEVER crosses distinct non-empty tenant boundaries.
+	var entities []route.BoundEntity
+	if selector == "@peers" {
+		var pErr error
+		entities, pErr = sess.ResolvePeersGroup()
+		if pErr != nil {
+			return nil, pErr
 		}
-		if len(seenTenants) >= 2 {
-			return nil, domainError(bio.ErrTenantIsolation, "wildcard recall across multiple distinct non-empty tenants is forbidden; pass cwd, workspace, or an explicit entity handle")
+	} else {
+		entities = sess.ListEntities()
+		if callerTenant == "" {
+			seenTenants := map[string]bool{}
+			for _, b := range entities {
+				if b.Online && strings.TrimSpace(b.Tenant) != "" {
+					seenTenants[strings.TrimSpace(b.Tenant)] = true
+				}
+			}
+			if len(seenTenants) >= 2 {
+				return nil, domainError(bio.ErrTenantIsolation, "wildcard recall across multiple distinct non-empty tenants is forbidden; pass cwd, workspace, or an explicit entity handle")
+			}
 		}
 	}
 	nonce, err := GenerateSpotlightingNonce()
@@ -1945,14 +1967,21 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 		if err != nil {
 			return out, err
 		}
+		effRole := bound.RoleKind
+		if bound.CrossEntity {
+			effRole = "peer"
+		}
+		entHasCtrl := len(cfg.ActiveControllers()) > 0
 		for i := range page.Entries {
 			compactRecallHitForWire(&page.Entries[i], includeSeal)
 		}
 		if e.Profile() != route.Core {
-			spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
+			spotlightRecallPage(nonce, cfg.EntityID, effRole, &page)
 		}
 		for _, hit := range page.Entries {
 			hit.EntityHandle = bound.Handle
+			hit.EntityRoleKind = effRole
+			hit.EntityHasCtrl = entHasCtrl
 			if hit.EntityID == "" {
 				hit.EntityID = cfg.EntityID
 			}
@@ -1996,7 +2025,462 @@ func (e *Engine) recallAll(sess *route.Session, callerTenant string, raw []byte)
 	return out, nil
 }
 
-func (e *Engine) sessionSearchAll(sess *route.Session, callerTenant string, raw []byte) (bio.SessionSearchPage, error) {
+type multiWorldCursor struct {
+	Selector string `json:"sel"`
+	Offset   int    `json:"off"`
+	AfterID  string `json:"aid,omitempty"`
+}
+
+func encodeMultiWorldCursor(selector string, offset int, afterID string) string {
+	raw, _ := json.Marshal(multiWorldCursor{Selector: selector, Offset: offset, AfterID: afterID})
+	return "wmc1:" + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func decodeMultiWorldCursor(tok string) (multiWorldCursor, bool) {
+	b64, ok := strings.CutPrefix(strings.TrimSpace(tok), "wmc1:")
+	if !ok || b64 == "" {
+		return multiWorldCursor{}, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(b64)
+	if err != nil {
+		return multiWorldCursor{}, false
+	}
+	var c multiWorldCursor
+	if err := json.Unmarshal(raw, &c); err != nil || c.Selector == "" || c.Offset < 0 {
+		return multiWorldCursor{}, false
+	}
+	return c, true
+}
+
+func renderMultiWorldText(out bio.WorldMultiSnapshot, entityTexts []string) string {
+	var b strings.Builder
+	if out.Incomplete || out.Truncated || len(out.Errors) > 0 {
+		fmt.Fprintf(&b, "⚠ INCOMPLETE: errors=%d truncated=%t", len(out.Errors), out.Truncated)
+		if out.NextCursor != "" {
+			fmt.Fprintf(&b, " next_cursor=%s", out.NextCursor)
+		}
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "# World (%s): scanned=%d matched=%d returned=%d due=%d contested=%d\n",
+		out.Selector, out.ScannedEntities, out.MatchedEntities, out.ReturnedEntities, out.DueTotal, out.ContestedTotal)
+	if len(out.Errors) > 0 {
+		fmt.Fprintf(&b, "\n## Errors (%d)\n", len(out.Errors))
+		for _, er := range out.Errors {
+			if er.EntityID != "" {
+				fmt.Fprintf(&b, "- %s (%s) [%s]: %s\n", er.Handle, er.EntityID, er.Code, er.Message)
+			} else {
+				fmt.Fprintf(&b, "- %s [%s]: %s\n", er.Handle, er.Code, er.Message)
+			}
+		}
+	}
+	for i, ent := range out.Entities {
+		fmt.Fprintf(&b, "\n## %s [%s]\n", ent.Handle, ent.EntityID)
+		if i < len(entityTexts) && entityTexts[i] != "" {
+			b.WriteString(entityTexts[i])
+			if !strings.HasSuffix(entityTexts[i], "\n") {
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return b.String()
+}
+
+const (
+	defaultMultiWorldMCPBudget = 16 * 1024
+	worldAllMaxWorkers         = 8
+)
+
+// worldAll performs bounded-concurrency independent per-entity world folding across
+// @peers or * with explicit error reporting, deterministic pagination, and per-entity
+// Spotlighting sharing one 64-bit CSPRNG response nonce.
+func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, raw []byte) (any, error) {
+	var args struct {
+		bio.WorldOptions
+		Format string `json:"format"`
+		Limit  int    `json:"limit"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return nil, err
+	}
+	format := strings.TrimSpace(args.Format)
+	if format == "" {
+		format = "text"
+	}
+	if format != "text" && format != "json" {
+		return nil, domainError(bio.ErrInvalidRequest, "bio_world format must be \"text\" or \"json\"")
+	}
+	if format == "json" {
+		if args.Limit < 0 {
+			return nil, domainError(bio.ErrInvalidRequest, "bio_world limit must be >= 0")
+		}
+		if args.Limit > 200 {
+			return nil, domainError(bio.ErrBudget, "bio_world format=json enforces limit <= 200 claims per call")
+		}
+	}
+	if err := bio.ValidateWorldOptions(args.WorldOptions); err != nil {
+		return nil, err
+	}
+	var cur multiWorldCursor
+	hasCur := false
+	if strings.TrimSpace(args.Cursor) != "" {
+		var ok bool
+		cur, ok = decodeMultiWorldCursor(args.Cursor)
+		if !ok || cur.Selector != selector {
+			return nil, domainError("E_CURSOR_MISMATCH", "invalid or mismatched multi-entity world cursor")
+		}
+		hasCur = true
+	}
+
+	budget := args.BudgetBytes
+	if budget == 0 {
+		budget = defaultMultiWorldMCPBudget
+	}
+
+	var targets []route.BoundEntity
+	var errs []bio.WorldEntityError
+	if selector == "@peers" {
+		var pErr error
+		targets, pErr = sess.ResolvePeersGroup()
+		if pErr != nil {
+			return nil, pErr
+		}
+	} else {
+		all := sess.ListEntities()
+		if callerTenant == "" {
+			seenTenants := map[string]bool{}
+			for _, b := range all {
+				if b.Online && strings.TrimSpace(b.Tenant) != "" {
+					seenTenants[strings.TrimSpace(b.Tenant)] = true
+				}
+			}
+			if len(seenTenants) >= 2 {
+				return nil, domainError(bio.ErrTenantIsolation, "wildcard world across multiple distinct non-empty tenants is forbidden; pass cwd, workspace, or an explicit entity handle")
+			}
+		}
+		seenEID := make(map[string]bool, len(all))
+		for _, b := range all {
+			if !b.Online {
+				continue
+			}
+			if callerTenant != "" && b.Tenant != "" && b.Tenant != callerTenant {
+				continue
+			}
+			if b.EntityID != "" {
+				if seenEID[b.EntityID] {
+					continue
+				}
+				seenEID[b.EntityID] = true
+			}
+			targets = append(targets, b)
+		}
+		for _, re := range sess.ExtraRootErrors() {
+			errs = append(errs, bio.WorldEntityError{
+				Handle:  re.Handle,
+				Code:    re.Code,
+				Message: re.Message,
+			})
+		}
+	}
+
+	nonce, err := GenerateSpotlightingNonce()
+	if err != nil {
+		return nil, err
+	}
+
+	perEntityOpts := args.WorldOptions
+	perEntityOpts.Cursor = ""
+	perEntityOpts.BudgetBytes = min(4096, max(512, budget))
+
+	type workerResult struct {
+		hasEntry bool
+		entry    bio.WorldEntityEntry
+		text     string
+		isHere   bool
+		hasErr   bool
+		entErr   bio.WorldEntityError
+		fatalErr error
+	}
+
+	results := make([]workerResult, len(targets))
+	workerCount := min(worldAllMaxWorkers, max(1, len(targets)))
+	jobs := make(chan int, len(targets))
+	for i := range targets {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workerCount; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				bound := targets[idx]
+				h, liveBound, bErr := sess.BindRead(bound.Handle)
+				if bErr != nil {
+					ep := bio.ErrorPayload(bErr)
+					if ep.Code == bio.ErrPeerUnauthorized || ep.Code == bio.ErrEntityNotFound {
+						// For @peers newly linked after OpenSession, ResolvePeersGroup already verified
+						// bilateral authorization and permissions; fall back to opening RootPath read-only.
+						if selector == "@peers" && ep.Code == bio.ErrEntityNotFound && bound.RoleKind == "peer" && bound.RootPath != "" {
+							var oErr error
+							h, oErr = store.OpenHome(bound.RootPath, false, sess.Options().UserHome)
+							if oErr != nil {
+								continue
+							}
+							liveBound = bound
+						} else {
+							// Revoked peer or hidden vault: drop silently with zero existence leak.
+							continue
+						}
+					} else {
+						results[idx] = workerResult{
+							hasErr: true,
+							entErr: bio.WorldEntityError{
+								Handle:   bound.Handle,
+								EntityID: bound.EntityID,
+								Code:     ep.Code,
+								Message:  ep.Message,
+							},
+						}
+						continue
+					}
+				}
+				cfg, cErr := bio.OpenConfig(h)
+				if cErr != nil {
+					h.Close()
+					ep := bio.ErrorPayload(cErr)
+					results[idx] = workerResult{
+						hasErr: true,
+						entErr: bio.WorldEntityError{
+							Handle:   bound.Handle,
+							EntityID: bound.EntityID,
+							Code:     ep.Code,
+							Message:  ep.Message,
+						},
+					}
+					continue
+				}
+				bio.HydrateConfig(h, &cfg)
+				if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+					h.Close()
+					if selector == "@peers" {
+						results[idx] = workerResult{
+							fatalErr: &bio.Error{
+								Code:    bio.ErrTenantIsolation,
+								Message: fmt.Sprintf("cross-tenant @peers access from %q to %q is forbidden", callerTenant, cfg.Tenant),
+								Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+							},
+						}
+					}
+					continue
+				}
+
+				isHere := bound.Handle == "@here" || slices.Contains(bound.Aliases, "@here")
+				effRole := liveBound.RoleKind
+				if effRole == "" {
+					effRole = bound.RoleKind
+				}
+				if liveBound.RoleKind == "peer" || bound.RoleKind == "peer" || liveBound.CrossEntity || bound.CrossEntity || !isHere {
+					effRole = "peer"
+				}
+				allowCache := effRole != "peer" && e.allowCacheWrite(liveBound)
+
+				snap, wErr := e.Bio.World(h, cfg, perEntityOpts, allowCache)
+				if wErr != nil {
+					h.Close()
+					ep := bio.ErrorPayload(wErr)
+					results[idx] = workerResult{
+						hasErr: true,
+						entErr: bio.WorldEntityError{
+							Handle:   bound.Handle,
+							EntityID: cfg.EntityID,
+							Code:     ep.Code,
+							Message:  ep.Message,
+						},
+					}
+					continue
+				}
+				entries, _ := bio.LoadEntriesCataloged(h, cfg, allowCache)
+				laws, _ := bio.ReadLawsTolerant(h, cfg)
+				h.Close()
+
+				if format == "json" {
+					lim := args.Limit
+					if lim == 0 {
+						lim = 200
+					}
+					capWorldClaims(&snap, lim)
+				}
+				spotlightWorldSnapshot(nonce, cfg.EntityID, effRole, cfg, entries, laws, perEntityOpts.BudgetBytes, &snap)
+				entText := snap.Text
+				snap.Text = ""
+
+				results[idx] = workerResult{
+					hasEntry: true,
+					entry: bio.WorldEntityEntry{
+						Handle:   bound.Handle,
+						EntityID: cfg.EntityID,
+						RoleKind: effRole,
+						Snapshot: snap,
+					},
+					text:   entText,
+					isHere: isHere,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	type healthyItem struct {
+		entry  bio.WorldEntityEntry
+		text   string
+		isHere bool
+	}
+	var healthy []healthyItem
+	for _, r := range results {
+		if r.fatalErr != nil {
+			return nil, r.fatalErr
+		}
+		if r.hasErr {
+			errs = append(errs, r.entErr)
+			continue
+		}
+		if r.hasEntry {
+			healthy = append(healthy, healthyItem{entry: r.entry, text: r.text, isHere: r.isHere})
+		}
+	}
+
+	slices.SortFunc(healthy, func(a, b healthyItem) int {
+		if a.isHere != b.isHere {
+			if a.isHere {
+				return -1
+			}
+			return 1
+		}
+		if n := strings.Compare(a.entry.Handle, b.entry.Handle); n != 0 {
+			return n
+		}
+		return strings.Compare(a.entry.EntityID, b.entry.EntityID)
+	})
+	slices.SortFunc(errs, func(a, b bio.WorldEntityError) int {
+		if n := strings.Compare(a.Handle, b.Handle); n != 0 {
+			return n
+		}
+		if n := strings.Compare(a.EntityID, b.EntityID); n != 0 {
+			return n
+		}
+		return strings.Compare(a.Code, b.Code)
+	})
+
+	hasFilter := args.Topic != "" || args.Subject != "" || args.SubjectPrefix != "" ||
+		args.Layer != "" || args.Scope != "" || args.Model != "" || args.Role != "" || args.DueOnly
+
+	var matched []healthyItem
+	dueTotal := 0
+	contestedTotal := 0
+	for _, it := range healthy {
+		sn := it.entry.Snapshot
+		keep := true
+		if args.DueOnly {
+			keep = len(sn.DueReviews) > 0 || len(sn.Contested) > 0 || len(sn.ContestedLaws) > 0
+		} else if hasFilter {
+			keep = len(sn.Topics) > 0 || len(sn.Grain) > 0 || len(sn.DueReviews) > 0 || len(sn.Contested) > 0 || len(sn.ContestedLaws) > 0
+		}
+		if !keep {
+			continue
+		}
+		matched = append(matched, it)
+		dueTotal += len(sn.DueReviews)
+		contestedTotal += len(sn.Contested) + len(sn.ContestedLaws)
+	}
+
+	startIdx := 0
+	if hasCur {
+		foundAfter := false
+		if cur.AfterID != "" {
+			for i, it := range matched {
+				if it.entry.EntityID == cur.AfterID {
+					startIdx = i + 1
+					foundAfter = true
+					break
+				}
+			}
+		}
+		if !foundAfter {
+			startIdx = min(cur.Offset, len(matched))
+		}
+	}
+
+	out := bio.WorldMultiSnapshot{
+		Selector:        selector,
+		ScannedEntities: len(healthy) + len(errs),
+		MatchedEntities: len(matched),
+		DueTotal:        dueTotal,
+		ContestedTotal:  contestedTotal,
+		Entities:        []bio.WorldEntityEntry{},
+		Errors:          errs,
+		Incomplete:      len(errs) > 0,
+	}
+
+	// Pack matched[startIdx:] within budget in O(N) using precomputed item sizes,
+	// guaranteeing at least 1 entity per non-empty page so cursor pagination always progresses.
+	var returnedTexts []string
+	if startIdx < len(matched) {
+		rem := matched[startIdx:]
+		baseSnap := out
+		baseSnap.Incomplete = true
+		baseSnap.Truncated = true
+		baseSnap.NextCursor = encodeMultiWorldCursor(selector, len(matched), rem[len(rem)-1].entry.EntityID)
+		var baseOverhead int
+		if format == "json" {
+			baseOverhead = len(encode(baseSnap))
+		} else {
+			baseOverhead = len(renderMultiWorldText(baseSnap, nil))
+		}
+
+		usedBytes := baseOverhead
+		count := 0
+		for i, it := range rem {
+			var itemCost int
+			if format == "json" {
+				itemCost = len(encode(it.entry)) + 1
+			} else {
+				itemCost = len("\n## ") + len(it.entry.Handle) + len(" [") + len(it.entry.EntityID) + len("]\n") + len(it.text) + 1
+			}
+			if i > 0 && usedBytes+itemCost > budget {
+				break
+			}
+			usedBytes += itemCost
+			count = i + 1
+		}
+		if count == 0 {
+			count = 1
+		}
+		out.Entities = make([]bio.WorldEntityEntry, count)
+		returnedTexts = make([]string, count)
+		for i := 0; i < count; i++ {
+			out.Entities[i] = rem[i].entry
+			returnedTexts[i] = rem[i].text
+		}
+		out.ReturnedEntities = count
+		if startIdx+count < len(matched) {
+			out.Truncated = true
+			out.Incomplete = true
+			out.NextCursor = encodeMultiWorldCursor(selector, startIdx+count, rem[count-1].entry.EntityID)
+		}
+	}
+
+	out.Text = renderMultiWorldText(out, returnedTexts)
+	e.emitTrace("bio_world", selector, "ok", fmt.Sprintf("format=%s scanned=%d matched=%d returned=%d errors=%d truncated=%t",
+		format, out.ScannedEntities, out.MatchedEntities, out.ReturnedEntities, len(out.Errors), out.Truncated))
+	if format == "json" {
+		return out, nil
+	}
+	return out.Text, nil
+}
+
+func (e *Engine) sessionSearchAll(sess *route.Session, selector, callerTenant string, raw []byte) (bio.SessionSearchPage, error) {
 	var opts bio.SessionSearchOptions
 	if err := json.Unmarshal(raw, &opts); err != nil {
 		return bio.SessionSearchPage{}, err
@@ -2011,16 +2495,25 @@ func (e *Engine) sessionSearchAll(sess *route.Session, callerTenant string, raw 
 	if limit > 50 {
 		limit = 50
 	}
-	entities := sess.ListEntities()
-	if callerTenant == "" {
-		seenTenants := map[string]bool{}
-		for _, b := range entities {
-			if b.Online && strings.TrimSpace(b.Tenant) != "" {
-				seenTenants[strings.TrimSpace(b.Tenant)] = true
-			}
+	var entities []route.BoundEntity
+	if selector == "@peers" {
+		var pErr error
+		entities, pErr = sess.ResolvePeersGroup()
+		if pErr != nil {
+			return bio.SessionSearchPage{}, pErr
 		}
-		if len(seenTenants) >= 2 {
-			return bio.SessionSearchPage{}, domainError(bio.ErrTenantIsolation, "wildcard session search across multiple distinct non-empty tenants is forbidden")
+	} else {
+		entities = sess.ListEntities()
+		if callerTenant == "" {
+			seenTenants := map[string]bool{}
+			for _, b := range entities {
+				if b.Online && strings.TrimSpace(b.Tenant) != "" {
+					seenTenants[strings.TrimSpace(b.Tenant)] = true
+				}
+			}
+			if len(seenTenants) >= 2 {
+				return bio.SessionSearchPage{}, domainError(bio.ErrTenantIsolation, "wildcard session search across multiple distinct non-empty tenants is forbidden")
+			}
 		}
 	}
 	nonce, err := GenerateSpotlightingNonce()

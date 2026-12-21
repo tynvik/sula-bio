@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/route"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
@@ -391,9 +392,26 @@ func EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome strin
 	// Trigger 4 (v1.1.2): MCP Live Witness Reconciliation — detect silent capture outages
 	// when active MCP clients call tools on a writable entity outside the 2h grace window
 	// while 0 matching turns arrive in sessions/.
+	// When evaluating @host while $HOME has default presumed->null (no link targeting @host),
+	// skip Trigger 4 for @host itself to avoid false positives from cross-context host lookups.
+	skipHostWitness := false
+	if opts.IsHost && entityID != "" {
+		if links, _, lErr := route.ReadHostLinks(hostConfigDir, userHome); lErr == nil {
+			hasHostTarget := false
+			for _, lnk := range links.Links {
+				if lnk.To != nil && (*lnk.To == "@host" || *lnk.To == entityID) {
+					hasHostTarget = true
+					break
+				}
+			}
+			if !hasHostTarget {
+				skipHostWitness = true
+			}
+		}
+	}
 	hasWitnessTrigger := false
 	witnessRecs := ReadMCPWitnessRecords(sp)
-	if len(witnessRecs) > 0 {
+	if len(witnessRecs) > 0 && !skipHostWitness {
 		graceCutoff := now.Add(-WitnessGraceWindow)
 		retentionCutoff := now.Add(-WitnessRetentionDays * 24 * time.Hour)
 		type witnessGroupKey struct {

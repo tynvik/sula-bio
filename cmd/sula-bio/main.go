@@ -97,6 +97,8 @@ func defaultTimeoutForCommand(sub string) time.Duration {
 	switch sub {
 	case "onboard", "harvest", "ingest", "reattribute", "index", "doctor", "purge", "bundle", "upgrade", "recover", "archaeology", "views", "migrate", "link", "spool":
 		return defaultBatchTimeout
+	case "world":
+		return 30 * time.Second
 	default:
 		return defaultInteractiveTimeout
 	}
@@ -303,7 +305,7 @@ func (h humanText) MarshalJSON() ([]byte, error) { return json.Marshal(h.data) }
 
 func exitCode(code string) int {
 	switch code {
-	case "E_ENTITY_REQUIRED", "E_INVALID_REQUEST", "E_INVALID_URI", "E_PROVENANCE", "E_INVALID_TIME", "E_BUDGET",
+	case "E_ENTITY_REQUIRED", "E_INVALID_REQUEST", "E_INVALID_INPUT", "E_INVALID_URI", "E_PROVENANCE", "E_INVALID_TIME", "E_BUDGET",
 		"E_GUARD_SCHEMA", "E_GUARD_CHOICE", "E_ENTITY_NOT_FOUND", "E_ENTITY_AMBIGUOUS", "E_HERE_AMBIGUOUS", "E_TENANT_ISOLATION",
 		"E_PROFILE_FORBIDDEN", "E_GUARD_FORBIDDEN",
 		"E_PEER_UNAUTHORIZED", "E_PEER_READONLY", "E_READONLY_CROSS_ENTITY",

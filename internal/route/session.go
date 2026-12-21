@@ -80,11 +80,22 @@ type deniedPeer struct {
 	Error    string
 }
 
+// SessionRootError records a readable/corrupt non-hidden --root ledger that
+// failed to open during OpenSession so multi-entity world can surface it
+// explicitly instead of swallowing the failure or aborting the whole scan.
+type SessionRootError struct {
+	Handle   string `json:"handle"`
+	RootPath string `json:"root_path,omitempty"`
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+}
+
 type Session struct {
 	opts                  SessionOptions
 	entries               []binding
 	handles               map[string]int
 	deniedPeers           []deniedPeer
+	extraRootErrors       []SessionRootError
 	workspaceLinkPath     string
 	workspaceLinkErr      error
 	defaultRead, explicit string
@@ -326,14 +337,6 @@ func OpenSession(opts SessionOptions) (*Session, error) {
 			session.entries = append(session.entries, binding{BoundEntity: BoundEntity{Handle: alias, RootPath: record.Path, EntityID: record.EntityID, Online: false}})
 		}
 	}
-	for _, root := range opts.ExtraRoots {
-		if _, err := session.captureExternal(root, "", ""); err != nil {
-			if bio.ErrorPayload(err).Code == bio.ErrEntityNotFound {
-				continue
-			}
-			return nil, err
-		}
-	}
 	if opts.EnvHome != "" {
 		if index, err := session.captureExternal(opts.EnvHome, "", ""); err == nil {
 			session.defaultRead = session.entries[index].Handle
@@ -377,10 +380,9 @@ func OpenSession(opts SessionOptions) (*Session, error) {
 			}
 		}
 	}
-	if session.defaultRead == "" && len(session.entries) == 1 {
-		session.defaultRead = session.entries[0].Handle
-	}
-	// Target-verified peer mounting for the active primary ledger (@here / --home / defaultRead).
+	// Target-verified peer mounting for the active primary ledger (@here / --home / defaultRead)
+	// runs BEFORE opts.ExtraRoots so verified peers (including hidden: true peers) keep their
+	// peer role and alias, and repeated --root <dir> deduplicates cleanly by EntityID.
 	var peerCallers []int
 	addCaller := func(handle string) {
 		if handle == "" {
@@ -397,6 +399,18 @@ func OpenSession(opts SessionOptions) (*Session, error) {
 	}
 	for _, idx := range peerCallers {
 		session.mountPeersFor(idx)
+	}
+	// Mount arbitrary repeated --root <dir> targets (no 64-peer cap):
+	//   - Non-ledger / missing directories: silently skipped (zero oracle leak).
+	//   - Unauthorized hidden: true ledgers: silently skipped (zero existence leak).
+	//   - Already-bound EntityIDs (@here, verified peers, earlier roots): deduplicated with
+	//     higher-priority binding winning (sibling git worktrees preserve ReplicaKind).
+	//   - Corrupt non-hidden ledgers: recorded in extraRootErrors for explicit reporting.
+	for _, root := range opts.ExtraRoots {
+		session.captureExtraRoot(root)
+	}
+	if session.defaultRead == "" && len(session.entries) == 1 {
+		session.defaultRead = session.entries[0].Handle
 	}
 	for i := range session.entries {
 		entry := &session.entries[i]
@@ -427,6 +441,208 @@ func (s *Session) captureExternal(path, handle, expected string) (int, error) {
 
 func (s *Session) captureFlagHome(path, expected string) (int, error) {
 	return s.captureWithVisibility(path, "", expected, false, true)
+}
+
+func (s *Session) captureExtraRoot(raw string) {
+	ledgerPath, err := ResolvePathLedger(raw, s.opts.WorkspaceCWD, s.opts.UserHome)
+	if err != nil {
+		// Non-ledger directory or missing path: silently skip.
+		return
+	}
+	absolute, err := filepath.Abs(ledgerPath)
+	if err != nil {
+		return
+	}
+	displayDir := filepath.Clean(absolute)
+	if filepath.Base(displayDir) == ".sula-bio" {
+		displayDir = filepath.Dir(displayDir)
+	}
+	h, err := store.OpenHome(absolute, false, s.opts.UserHome)
+	if err != nil {
+		ep := bio.ErrorPayload(err)
+		if ep.Code != bio.ErrEntityNotFound {
+			s.extraRootErrors = append(s.extraRootErrors, SessionRootError{
+				Handle:   "path:" + displayDir,
+				RootPath: absolute,
+				Code:     ep.Code,
+				Message:  ep.Message,
+			})
+		}
+		return
+	}
+	defer h.Close()
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		// Never leak existence of hidden ledgers even on config errors.
+		if bio.IsHidden(h) {
+			return
+		}
+		ep := bio.ErrorPayload(err)
+		s.extraRootErrors = append(s.extraRootErrors, SessionRootError{
+			Handle:   "path:" + displayDir,
+			RootPath: absolute,
+			Code:     ep.Code,
+			Message:  ep.Message,
+		})
+		return
+	}
+	bio.HydrateConfig(h, &cfg)
+	caps := h.Caps()
+	isSelf := s.isWorkspaceInsideLedger(absolute, cfg)
+	// Deduplicate strictly by EntityID so higher-priority bindings (@here, verified peers,
+	// registered aliases, earlier roots) always win and no EntityID appears twice.
+	for i := range s.entries {
+		e := &s.entries[i]
+		if e.EntityID != cfg.EntityID {
+			continue
+		}
+		sameInode := e.stableInode && caps.StableInode && e.dev != 0 && caps.Dev != 0 && e.ino != 0 && caps.RootIno != 0 && e.dev == caps.Dev && e.ino == caps.RootIno
+		if sameInode || store.SamePath(e.RootPath, absolute) || e.isPeer {
+			return
+		}
+		if store.SameGitCommonDir(e.RootPath, absolute) {
+			e.ReplicaKind = "sibling-worktree"
+			return
+		}
+		// Distinct non-sibling copy with same EntityID: do not duplicate if hidden;
+		// otherwise keep existing conflict detection semantics by falling through.
+		if cfg.Hidden && !isSelf {
+			return
+		}
+		return
+	}
+	if cfg.Hidden && !isSelf {
+		// Unauthorized hidden entity: silently omit (zero existence oracle).
+		return
+	}
+	handle := "@id:" + cfg.EntityID
+	writable := s.opts.Profile != Readonly && cfg.FormatAccess.CanWrite() && cfg.SchemaVersion == bio.CurrentSchema && cfg.RoleKind != "backup_readonly" && h.PotentiallyWritable()
+	index := len(s.entries)
+	s.entries = append(s.entries, binding{
+		BoundEntity: BoundEntity{
+			Handle:     handle,
+			RootPath:   absolute,
+			EntityID:   cfg.EntityID,
+			EntityKind: cfg.EntityKind,
+			Name:       cfg.DisplayName,
+			Tenant:     cfg.Tenant,
+			RoleKind:   cfg.RoleKind,
+			SchemaVer:  cfg.SchemaVersion,
+			FSType:     caps.FSType,
+			LockMode:   caps.LockMode(),
+			Online:     true,
+			Writable:   writable,
+			Hidden:     cfg.Hidden && isSelf,
+		},
+		dev:         caps.Dev,
+		ino:         caps.RootIno,
+		stableInode: caps.StableInode,
+	})
+	s.handles[handle] = index
+}
+
+// ExtraRootErrors returns any non-hidden --root ledgers that failed to open.
+func (s *Session) ExtraRootErrors() []SessionRootError {
+	return slices.Clone(s.extraRootErrors)
+}
+
+// ResolvePeersGroup resolves the "@peers" group selector strictly to @here plus
+// @here's one-hop bilaterally verified peers from peers.json (excluding @host,
+// global registry entries, and non-peer --root directories). Performs live
+// trust.json, InspectPeer, and tenant-firewall verification before loading any entries.
+func (s *Session) ResolvePeersGroup() ([]BoundEntity, error) {
+	hereIdx, ok := s.handles["@here"]
+	if !ok || !s.entries[hereIdx].Online {
+		return nil, routeError(bio.ErrEntityNotFound, "@here is required to resolve @peers")
+	}
+	here := s.entries[hereIdx]
+	h, err := store.OpenHome(here.RootPath, false, s.opts.UserHome)
+	if err != nil {
+		return nil, routeError(bio.ErrEntityOffline, "authorized @here entity is offline")
+	}
+	hereCfg, err := bio.OpenConfig(h)
+	if err != nil {
+		h.Close()
+		return nil, err
+	}
+	bio.HydrateConfig(h, &hereCfg)
+	h.Close()
+
+	hereTenant := strings.TrimSpace(hereCfg.Tenant)
+	out := []BoundEntity{here.BoundEntity}
+	seenEID := map[string]bool{hereCfg.EntityID: true}
+	seenTenants := map[string]bool{}
+	if hereTenant != "" {
+		seenTenants[hereTenant] = true
+	}
+
+	for _, p := range hereCfg.Peers {
+		if p.OutboundAccess == bio.PeerAccessNone || seenEID[p.EntityID] {
+			continue
+		}
+		insp := bio.InspectPeer(hereCfg, p, s.opts.UserHome)
+		if insp.EffectiveAccess == bio.PeerAccessNone {
+			// Revoked, unauthorized, or unreachable: block silently with zero existence leak.
+			continue
+		}
+		absPath, err := filepath.Abs(p.Path)
+		if err != nil {
+			continue
+		}
+		ph, err := store.OpenHome(absPath, false, s.opts.UserHome)
+		if err != nil {
+			continue
+		}
+		pcfg, cfgErr := bio.OpenConfig(ph)
+		if cfgErr == nil {
+			bio.HydrateConfig(ph, &pcfg)
+		}
+		caps := ph.Caps()
+		ph.Close()
+		if cfgErr != nil || pcfg.EntityID != p.EntityID {
+			continue
+		}
+		targetTenant := strings.TrimSpace(pcfg.Tenant)
+		if hereTenant != "" && targetTenant != "" && targetTenant != hereTenant {
+			return nil, &bio.Error{
+				Code:    bio.ErrTenantIsolation,
+				Message: fmt.Sprintf("cross-tenant @peers access from %q to %q is forbidden", hereTenant, targetTenant),
+				Detail:  map[string]any{"caller_tenant": hereTenant, "target_tenant": targetTenant},
+			}
+		}
+		if targetTenant != "" {
+			seenTenants[targetTenant] = true
+			if hereTenant == "" && len(seenTenants) >= 2 {
+				return nil, routeError(bio.ErrTenantIsolation, "cross-tenant @peers access across multiple distinct non-empty tenants is forbidden")
+			}
+		}
+		handle := p.Alias
+		if handle == "" {
+			handle = "@id:" + pcfg.EntityID
+		}
+		for _, ent := range s.entries {
+			if ent.Online && ent.EntityID == pcfg.EntityID {
+				handle = ent.Handle
+				break
+			}
+		}
+		seenEID[pcfg.EntityID] = true
+		out = append(out, BoundEntity{
+			Handle:     handle,
+			RootPath:   absPath,
+			EntityID:   pcfg.EntityID,
+			EntityKind: pcfg.EntityKind,
+			Name:       pcfg.DisplayName,
+			Tenant:     pcfg.Tenant,
+			RoleKind:   "peer",
+			SchemaVer:  pcfg.SchemaVersion,
+			FSType:     caps.FSType,
+			LockMode:   caps.LockMode(),
+			Online:     true,
+			Writable:   false,
+		})
+	}
+	return out, nil
 }
 
 func (s *Session) isWorkspaceInsideLedger(ledgerPath string, cfg bio.ConfigV3) bool {

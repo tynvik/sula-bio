@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -209,21 +210,34 @@ func (c *cli) cmdWorld(args []string) (any, error) {
 	fs := c.flags("world")
 	topic := fs.String("topic", "", "filter active claims and laws by topic")
 	subject := fs.String("subject", "", "filter active claims by subject_key or anchor")
+	subjectPrefix := fs.String("subject-prefix", "", "strict subject_key prefix filter (applies to state, contested, and due_reviews)")
 	layer := fs.String("layer", "", "all|state|grain")
 	scope := fs.String("scope", "", "scope filter (self|ops|project:<slug>)")
 	model := fs.String("model", "", "model substring filter")
 	role := fs.String("role", "", "actor role filter")
-	budget := fs.Int("budget", 0, "byte budget for rendered output (default 4096)")
+	dueWithin := fs.Int("due-within", 7, "include due reviews within N days (0 = overdue or due today)")
+	dueBefore := fs.String("due-before", "", "include due reviews on or before YYYY-MM-DD or RFC 3339")
+	dueOnly := fs.Bool("due-only", false, "focus output on due reviews and contested items only")
+	budget := fs.Int("budget", 0, "byte budget for rendered output (default 4096 single / 524288 multi)")
 	cursor := fs.String("cursor", "", "opaque pagination cursor from truncated world output")
 	if err := c.parse(fs, args); err != nil {
 		return nil, err
 	}
+	dueWithinSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "due-within" {
+			dueWithinSet = true
+		}
+	})
 	a := map[string]any{}
 	if *topic != "" {
 		a["topic"] = *topic
 	}
 	if *subject != "" {
 		a["subject"] = *subject
+	}
+	if *subjectPrefix != "" {
+		a["subject_prefix"] = *subjectPrefix
 	}
 	if *layer != "" {
 		a["layer"] = *layer
@@ -237,8 +251,21 @@ func (c *cli) cmdWorld(args []string) (any, error) {
 	if *role != "" {
 		a["role"] = *role
 	}
+	if dueWithinSet {
+		a["due_within"] = *dueWithin
+	}
+	if *dueBefore != "" {
+		a["due_before"] = *dueBefore
+	}
+	if *dueOnly {
+		a["due_only"] = true
+	}
 	if *budget > 0 {
 		a["budget_bytes"] = *budget
+	} else if c.g.entity == "*" || c.g.entity == "@peers" {
+		// Generous CLI default budget for multi-entity world aggregation so large
+		// multi-root scans fit in one call unless --budget explicitly bounds them.
+		a["budget_bytes"] = 512 * 1024
 	}
 	if *cursor != "" {
 		a["cursor"] = *cursor
@@ -248,8 +275,14 @@ func (c *cli) cmdWorld(args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	snap := out.(bio.WorldSnapshot)
-	return humanText{snap.Text, snap}, nil
+	switch snap := out.(type) {
+	case bio.WorldSnapshot:
+		return humanText{snap.Text, snap}, nil
+	case bio.WorldMultiSnapshot:
+		return humanText{snap.Text, snap}, nil
+	default:
+		return out, nil
+	}
 }
 
 func (c *cli) cmdAssociate(args []string) (any, error) {

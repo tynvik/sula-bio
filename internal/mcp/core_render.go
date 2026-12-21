@@ -222,10 +222,13 @@ func renderCoreRecall(nonce, defaultEntityID, roleKind string, hasCtrl bool, pag
 				eid = defaultEntityID
 			}
 			effRole := roleKind
-			if e.EntityHandle != "" && strings.HasPrefix(e.EntityHandle, "path:") {
+			if e.EntityRoleKind != "" {
+				effRole = e.EntityRoleKind
+			} else if e.EntityHandle != "" && strings.HasPrefix(e.EntityHandle, "path:") {
 				effRole = "peer"
 			}
-			untrusted := IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, effRole, hasCtrl)
+			entHasCtrl := hasCtrl || e.EntityHasCtrl
+			untrusted := IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, effRole, entHasCtrl)
 			prov := effectiveEntryProvenance(e.EntryV3, effRole)
 			var block strings.Builder
 			when := e.EventTime.Time

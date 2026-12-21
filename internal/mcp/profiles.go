@@ -23,7 +23,7 @@ var coreTools = []toolSpec{
 	{"bio_associate", false, nil, []string{"entity", "cwd", "cues", "shape", "layer", "scope", "limit", "include_low_trust"}, "Associate cues or Shape@1 slugs."},
 	{"bio_recall", false, nil, []string{"entity", "cwd", "id", "query", "ore", "topic", "layer", "scope", "include_superseded", "include_sessions", "limit", "cursor", "budget_bytes"}, "Search entries/sessions or ore distill packet; entity=\"*\" merges tenant."},
 	{"bio_trace", false, []string{"target"}, []string{"entity", "cwd", "target", "context_turns"}, "Trace entry:<id>, law:<id>, or session:<id>#turn:<n>."},
-	{"bio_record", true, []string{"entity", "idempotency_key"}, []string{"entity", "cwd", "kind", "source_type", "topic", "title", "body", "subject_key", "supersedes", "evidence_refs", "temporal_law", "tags", "scope", "shape", "valid_from", "quote", "amend", "idempotency_key"}, "Record entry or amend target."},
+	{"bio_record", true, []string{"entity", "idempotency_key"}, []string{"entity", "cwd", "kind", "source_type", "topic", "title", "body", "subject_key", "supersedes", "evidence_refs", "temporal_law", "review_at", "tags", "scope", "shape", "valid_from", "quote", "amend", "idempotency_key"}, "Record entry or amend target."},
 	{"bio_laws", false, nil, []string{"entity", "cwd", "scopes"}, "Standing laws and laws_head."},
 }
 
@@ -33,7 +33,7 @@ var fullTools = []toolSpec{
 	{"bio_describe", false, nil, []string{"entity", "cwd", "workspace", "mode", "budget_bytes"}, "Compact entity portrait (identity, live state, recent events, core laws)."},
 	{"bio_live", false, nil, []string{"entity", "cwd", "workspace"}, "Live observer sample including transient fields; never writes."},
 	{"bio_laws", false, nil, []string{"entity", "cwd", "workspace", "scopes", "budget_bytes"}, "Standing laws (core always included) and the exact laws_head."},
-	{"bio_world", false, nil, []string{"entity", "cwd", "workspace", "format", "limit", "topic", "subject", "layer", "scope", "model", "role", "budget_bytes", "cursor"}, "Folded current world state of an entity (default format=text; format=json enforces limit<=200)."},
+	{"bio_world", false, nil, []string{"entity", "cwd", "workspace", "format", "limit", "topic", "subject", "subject_prefix", "layer", "scope", "model", "role", "due_within", "due_before", "due_only", "budget_bytes", "cursor"}, "Folded current world state of an entity or group (@peers or *; default format=text; format=json enforces limit<=200)."},
 	{"bio_associate", false, nil, []string{"entity", "cwd", "workspace", "cues", "expand", "shape", "layer", "scope", "model", "role", "limit", "budget_bytes", "include_low_trust"}, "Anchor-triggered precision association for file paths, symbols, error codes, topics, or Shape@1 slugs (quiet when no strong signal)."},
 	{"bio_recall", false, nil, []string{"entity", "cwd", "workspace", "id", "query", "ore", "topic", "kinds", "source_types", "layer", "scope", "model", "role", "since", "until", "axis", "via_laws", "include_superseded", "include_observations", "include_sessions", "session_limit", "limit", "cursor", "budget_bytes"}, "Search the ledger with snapshot cursors, session hints, or ore distillation packets; entity \"*\" merges same-tenant entities."},
 	{"bio_session_show", false, nil, []string{"entity", "cwd", "workspace", "session_id", "from_turn", "to_turn", "limit"}, "List sessions or read turns from a session log."},
@@ -114,7 +114,7 @@ var (
 
 const (
 	descEntity         = "@here, @host, @root:<n>, @id:<eid>, alias, or dir path"
-	descEntityWildcard = "@here, @host, @root:<n>, @id:<eid>, alias, dir path, or *"
+	descEntityWildcard = "@here, @host, @peers, @root:<n>, @id:<eid>, alias, dir path, or *"
 	descShapeCompact   = "Shape@1 (!x=avoid): single-point,shared-mutable,hidden-coupling,boundary-erosion,indirection-tax,copy-divergence,ordering-race,feedback-lag,slow-accumulation,staleness,irreversible-step,scale-threshold,hidden-assumption,silent-default,proxy-metric,unobserved-state,name-reality-gap,false-confirmation,ownership-gap,misaligned-incentive,asymmetric-goodwill,premise-manipulation,sunk-cost-lock,overcommitment,partial-migration,version-skew,fix-displaces,environment-drift,workaround-ossified,deferred-cost,cascade,oscillation,lock-in,runaway-loop,slack-removal,echo-amplification"
 	descEntityCore     = "@here,@host,or dir(ro)"
 	descEntityCoreWild = "@here,@host,dir,or *"
@@ -132,7 +132,7 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 	for _, field := range spec.Fields {
 		kind := "string"
 		switch field {
-		case "budget_bytes", "limit", "max", "from_turn", "to_turn", "context_turns", "session_limit", "t", "k", "span", "rel":
+		case "budget_bytes", "limit", "max", "from_turn", "to_turn", "context_turns", "session_limit", "due_within", "t", "k", "span", "rel":
 			kind = "integer"
 		case "scope":
 			if spec.Name == "guard_answer" {
@@ -140,7 +140,7 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 			}
 		case "tags", "concepts", "expand", "parents", "evidence_refs", "scopes", "kinds", "source_types", "signals", "additional_parents", "conflicts_with", "resolves", "source_refs", "cues", "shape":
 			kind = "array"
-		case "via_laws", "include_superseded", "include_observations", "include_sessions", "include_low_trust", "suggest_sessions", "apply", "flush_volatile", "claims_human_origin":
+		case "via_laws", "include_superseded", "include_observations", "include_sessions", "include_low_trust", "suggest_sessions", "due_only", "apply", "flush_volatile", "claims_human_origin":
 			kind = "boolean"
 		}
 		shape := map[string]any{"type": kind}
@@ -186,7 +186,7 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 func applyBioFieldSchema(toolName, field string, profile route.Profile, shape map[string]any) {
 	switch field {
 	case "entity":
-		if toolName == "bio_recall" || toolName == "bio_session_search" {
+		if toolName == "bio_recall" || toolName == "bio_session_search" || toolName == "bio_world" {
 			shape["description"] = descEntityWildcard
 		} else {
 			shape["description"] = descEntity
@@ -221,6 +221,14 @@ func applyBioFieldSchema(toolName, field string, profile route.Profile, shape ma
 		shape["description"] = descRFC3339
 	case "review_at":
 		shape["description"] = "YYYY-MM-DD or RFC 3339"
+	case "subject_prefix":
+		shape["description"] = "Strict subject_key prefix filter (applies to state, contested, and due_reviews)"
+	case "due_within":
+		shape["description"] = "Include due reviews within N days (0 = overdue or due today; default 7)"
+	case "due_before":
+		shape["description"] = "Include due reviews on or before YYYY-MM-DD or RFC 3339"
+	case "due_only":
+		shape["description"] = "Focus output on due reviews and contested items only"
 	case "idempotency_key":
 		if toolName == "bio_session_append" || toolName == "bio_checkpoint" {
 			shape["description"] = descSessionKey

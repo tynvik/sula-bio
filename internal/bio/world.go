@@ -12,14 +12,51 @@ import (
 
 // WorldOptions filters, paginates, and budgets the folded entity world-state view.
 type WorldOptions struct {
-	Topic       string `json:"topic,omitempty"`
-	Subject     string `json:"subject,omitempty"`
-	Layer       string `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
-	Scope       string `json:"scope,omitempty"`
-	Model       string `json:"model,omitempty"`
-	Role        string `json:"role,omitempty"`
-	Cursor      string `json:"cursor,omitempty"`
-	BudgetBytes int    `json:"budget_bytes,omitempty"`
+	Topic         string `json:"topic,omitempty"`
+	Subject       string `json:"subject,omitempty"`
+	SubjectPrefix string `json:"subject_prefix,omitempty"`
+	Layer         string `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
+	Scope         string `json:"scope,omitempty"`
+	Model         string `json:"model,omitempty"`
+	Role          string `json:"role,omitempty"`
+	DueWithin     *int   `json:"due_within,omitempty"`
+	DueBefore     string `json:"due_before,omitempty"`
+	DueOnly       bool   `json:"due_only,omitempty"`
+	Cursor        string `json:"cursor,omitempty"`
+	BudgetBytes   int    `json:"budget_bytes,omitempty"`
+}
+
+// WorldEntityError surfaces an explicit per-entity read/fold failure in multi-entity
+// world aggregation (never silently dropped).
+type WorldEntityError struct {
+	Handle   string `json:"handle"`
+	EntityID string `json:"entity_id,omitempty"`
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+}
+
+// WorldEntityEntry pairs one entity's routing metadata with its independently folded snapshot.
+type WorldEntityEntry struct {
+	Handle   string        `json:"handle"`
+	EntityID string        `json:"entity_id"`
+	RoleKind string        `json:"role_kind"`
+	Snapshot WorldSnapshot `json:"snapshot"`
+}
+
+// WorldMultiSnapshot aggregates independently folded world snapshots across @peers or *.
+type WorldMultiSnapshot struct {
+	Selector         string             `json:"selector"`
+	ScannedEntities  int                `json:"scanned_entities"`
+	MatchedEntities  int                `json:"matched_entities"`
+	ReturnedEntities int                `json:"returned_entities"`
+	DueTotal         int                `json:"due_total"`
+	ContestedTotal   int                `json:"contested_total"`
+	Entities         []WorldEntityEntry `json:"entities"`
+	Errors           []WorldEntityError `json:"errors,omitempty"`
+	Incomplete       bool               `json:"incomplete"`
+	Truncated        bool               `json:"truncated"`
+	NextCursor       string             `json:"next_cursor,omitempty"`
+	Text             string             `json:"text,omitempty"`
 }
 
 // WorldClaim represents one currently active (non-superseded) folded claim.
@@ -220,24 +257,33 @@ func firstSummaryLine(body string) string {
 	return LimitUTF8(collapseWhitespace(body), 180)
 }
 
+// ValidateWorldOptions validates filtering, due-window, and budget parameters
+// for both single-entity and multi-entity world queries.
+func ValidateWorldOptions(opts WorldOptions) error {
+	if opts.Topic != "" && !IsTopic(opts.Topic) {
+		return fail(ErrInvalidRequest, "invalid topic filter")
+	}
+	if opts.BudgetBytes < 0 || opts.BudgetBytes > 1<<20 {
+		return fail(ErrBudget, "invalid world budget_bytes")
+	}
+	if err := validateLayerOption(opts.Layer); err != nil {
+		return err
+	}
+	if err := validateScopeOption(opts.Scope); err != nil {
+		return err
+	}
+	if err := validateRoleOption(opts.Role); err != nil {
+		return err
+	}
+	return ValidateDueWindow(opts.DueWithin, opts.DueBefore)
+}
+
 // World folds all entries (via SBEC01 incremental catalog), standing laws DAG,
 // and recent sessions into the entity's current state with strict priority-waterfall
 // budgeting (Contested -> Standing Laws -> Due Reviews -> Active Focus -> Active State -> Grain).
 // When allowWriteCache is false, it performs zero disk writes.
 func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWriteCache bool) (WorldSnapshot, error) {
-	if opts.Topic != "" && !IsTopic(opts.Topic) {
-		return WorldSnapshot{}, fail(ErrInvalidRequest, "invalid topic filter")
-	}
-	if opts.BudgetBytes < 0 || opts.BudgetBytes > 1<<20 {
-		return WorldSnapshot{}, fail(ErrBudget, "invalid world budget_bytes")
-	}
-	if err := validateLayerOption(opts.Layer); err != nil {
-		return WorldSnapshot{}, err
-	}
-	if err := validateScopeOption(opts.Scope); err != nil {
-		return WorldSnapshot{}, err
-	}
-	if err := validateRoleOption(opts.Role); err != nil {
+	if err := ValidateWorldOptions(opts); err != nil {
 		return WorldSnapshot{}, err
 	}
 	policy, err := s.PolicyFor(h)
@@ -289,21 +335,23 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		lawsByScope[sc] = append(lawsByScope[sc], red)
 	}
 	var contestedLaws []ContestedLawAlert
-	for _, lid := range sortedMapKeys(laws.Laws) {
-		el := laws.Laws[lid]
-		if el.Status != "contested" {
-			continue
+	if opts.SubjectPrefix == "" && opts.Subject == "" {
+		for _, lid := range sortedMapKeys(laws.Laws) {
+			el := laws.Laws[lid]
+			if el.Status != "contested" {
+				continue
+			}
+			redTexts := make([]string, len(el.Texts))
+			for i, t := range el.Texts {
+				redTexts[i], _ = NormalizeInvisibleUnicode(policy.Redact(t).Text)
+			}
+			contestedLaws = append(contestedLaws, ContestedLawAlert{
+				LawID:     lid,
+				Variants:  len(el.Texts),
+				ExpectRev: el.ExpectRev,
+				Texts:     redTexts,
+			})
 		}
-		redTexts := make([]string, len(el.Texts))
-		for i, t := range el.Texts {
-			redTexts[i], _ = NormalizeInvisibleUnicode(policy.Redact(t).Text)
-		}
-		contestedLaws = append(contestedLaws, ContestedLawAlert{
-			LawID:     lid,
-			Variants:  len(el.Texts),
-			ExpectRev: el.ExpectRev,
-			Texts:     redTexts,
-		})
 	}
 
 	// Build active conflict groups from all 4 automatic FoldEntriesV4 conditions.
@@ -330,6 +378,18 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		subj := ea.SubjectKey
 		if subj == "" {
 			subj = eb.SubjectKey
+		}
+		if opts.SubjectPrefix != "" {
+			matchedPrefix := false
+			for _, id := range activeIDs {
+				if matchesEntrySubjectPrefix(byID[id], opts.SubjectPrefix) {
+					matchedPrefix = true
+					break
+				}
+			}
+			if !matchedPrefix {
+				continue
+			}
 		}
 		if opts.Subject != "" && !matchesSubjectFilter(subj, ea, opts.Subject) && !matchesSubjectFilter(subj, eb, opts.Subject) {
 			continue
@@ -369,7 +429,7 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 	byTopic := map[string][]WorldClaim{}
 	var grainRaw []EntryV4
 	anchorCounts := map[string]int{}
-	hasFilter := opts.Topic != "" || opts.Subject != "" || opts.Layer != "" || opts.Scope != "" || opts.Model != "" || opts.Role != ""
+	hasFilter := opts.Topic != "" || opts.Subject != "" || opts.SubjectPrefix != "" || opts.Layer != "" || opts.Scope != "" || opts.Model != "" || opts.Role != "" || opts.DueOnly
 	totalActive := 0
 	totalFolded := len(fold.Superseded)
 
@@ -385,6 +445,9 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 			continue
 		}
 		if !matchesScopeFilter(e.Scope, opts.Scope) || !matchesModelFilter(e.Model, opts.Model) || !matchesRoleFilter(e.ActorRole, opts.Role) {
+			continue
+		}
+		if opts.SubjectPrefix != "" && !matchesEntrySubjectPrefix(e, opts.SubjectPrefix) {
 			continue
 		}
 		if opts.Subject != "" && !matchesSubjectFilter(e.SubjectKey, e, opts.Subject) {
@@ -510,7 +573,33 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		})
 	}
 
-	dueReviews := CollectDueReviews(fold.Canonical, fold.SupersededSet, s.now(), opts.Scope, opts.Topic, opts.Layer, policy)
+	// Resolve due reviews with ShadowFolded dismissal of implicitly folded [⊃~n] state entries
+	// (only computing SlotIndex when at least one live review_at exists so 7,000+ grain ledgers stay fast).
+	var dueReviews []DueReview
+	hasLiveReviewAt := false
+	for _, e := range fold.Canonical {
+		if !e.Erased && e.ReviewAt != "" && !fold.SupersededSet[e.ID] && e.Kind != "observation" && e.Kind != "amend" {
+			hasLiveReviewAt = true
+			break
+		}
+	}
+	if hasLiveReviewAt {
+		hasCtrl := len(cfg.ActiveControllers()) > 0
+		aliases := ExtractTrustedConceptAliases(fold)
+		amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
+		slotIdx := BuildSlotIndexWithGovernance(fold.Canonical, amend, aliases, hasCtrl)
+		dueReviews = CollectDueReviewsWithOptions(fold.Canonical, fold.SupersededSet, slotIdx.ShadowFolded, s.now(), DueReviewOptions{
+			Scope:         opts.Scope,
+			Topic:         opts.Topic,
+			Layer:         opts.Layer,
+			Model:         opts.Model,
+			Role:          opts.Role,
+			Subject:       opts.Subject,
+			SubjectPrefix: opts.SubjectPrefix,
+			DueWithin:     opts.DueWithin,
+			DueBefore:     opts.DueBefore,
+		}, policy)
+	}
 
 	uniqueSubjectCount := map[string]int{}
 	for _, e := range fold.ActiveEntries {
@@ -589,6 +678,14 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 	idBanner := ""
 	if cfg.IdentityCopied {
 		idBanner = "⚠ E_IDENTITY_COPIED: " + cfg.IdentityCopiedWarning
+	}
+
+	if opts.DueOnly {
+		lawsByScope = map[string][]StandingLaw{}
+		topics = []WorldTopicState{}
+		grainClaims = nil
+		hot = nil
+		recentSessions = nil
 	}
 
 	snap := WorldSnapshot{
@@ -732,8 +829,12 @@ func renderWorldWaterfall(w WorldSnapshot, budget int, cursorTok string) (string
 		if dr.Overdue {
 			state = fmt.Sprintf("OVERDUE %dd", -dr.DaysUntil)
 		}
-		dueLines = append(dueLines, fmt.Sprintf("- %s [%s/%s %s] %s (review_at: %s)\n",
-			dr.ID[:min(len(dr.ID), 14)], dr.Kind, dr.Topic, state, dr.Title, dr.ReviewAt))
+		subjTag := ""
+		if dr.SubjectKey != "" {
+			subjTag = " [" + dr.SubjectKey + "]"
+		}
+		dueLines = append(dueLines, fmt.Sprintf("- %s [%s/%s %s]%s %s (review_at: %s)\n",
+			dr.ID[:min(len(dr.ID), 14)], dr.Kind, dr.Topic, state, subjTag, dr.Title, dr.ReviewAt))
 	}
 
 	// 4. Active Focus.
