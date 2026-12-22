@@ -581,3 +581,168 @@ func TestMCPDueBeforeInvalidZeroCatalogLoads(t *testing.T) {
 		t.Fatalf("N1 FAILED: invalid args on non-deferred MCP session triggered %d catalog loads (want 0)", delta)
 	}
 }
+
+func TestWorldAllWildcardRejectsTwoTenants(t *testing.T) {
+	// R3-1: Untenanted @here with two targets in distinct non-empty tenants (tenant-a,
+	// tenant-b) MUST return ErrTenantIsolation for bio_world "*" in BOTH deferred
+	// (DeferHydrate: true) and non-deferred (DeferHydrate: false) sessions.
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	userCfg := filepath.Join(base, "config")
+	_ = os.MkdirAll(userHome, 0o700)
+	_ = os.MkdirAll(userCfg, 0o700)
+
+	hereDir := filepath.Join(base, "here-untenanted")
+	dirA := filepath.Join(base, "proj-a")
+	dirB := filepath.Join(base, "proj-b")
+	for _, d := range []string{hereDir, dirA, dirB} {
+		_ = os.MkdirAll(d, 0o700)
+	}
+
+	svc := &bio.Service{BlocklistPath: filepath.Join(base, "absent")}
+	if _, err := svc.InitializeV3WithOptions(context.Background(), filepath.Join(hereDir, ".sula-bio"), bio.Config{
+		EntityKind: "project", DisplayName: "here-plain",
+	}, bio.InitV3Options{NoGit: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	initTenanted := func(dir, name, tenant string) {
+		ledger := filepath.Join(dir, ".sula-bio")
+		cfg, err := svc.InitializeV3WithOptions(context.Background(), ledger, bio.Config{
+			EntityKind: "project", DisplayName: name,
+		}, bio.InitV3Options{NoGit: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, raw, err := bio.BuildEntryV4(bio.BuildEntryV4Input{
+			EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "tenant-" + tenant,
+			Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
+			Title: tenant, Body: "tenant: " + tenant,
+			EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+			SourceType: "told", Provenance: "told:human", Confidence: "reported",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		full := filepath.Join(ledger, filepath.FromSlash(rec.RelPath))
+		_ = os.MkdirAll(filepath.Dir(full), 0o700)
+		if err := os.WriteFile(full, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initTenanted(dirA, "proj-a", "tenant-a")
+	initTenanted(dirB, "proj-b", "tenant-b")
+
+	for _, deferHydrate := range []bool{true, false} {
+		bio.ResetRuntimeCaches()
+		sess, err := route.OpenSession(route.SessionOptions{
+			Profile:      route.Full,
+			WorkspaceCWD: hereDir,
+			UserHome:     userHome,
+			UserConfig:   userCfg,
+			SystemRoot:   filepath.Join(base, "no-sys"),
+			ExtraRoots:   []string{dirA, dirB},
+			DeferHydrate: deferHydrate,
+		})
+		if err != nil {
+			t.Fatalf("defer=%v OpenSession: %v", deferHydrate, err)
+		}
+		eng := &Engine{Session: sess, Bio: svc, Version: "test"}
+		_, err = eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"*","format":"json"}`))
+		if err == nil || bio.ErrorPayload(err).Code != bio.ErrTenantIsolation {
+			t.Fatalf("R3-1 FAILED (defer=%v): bio_world('*') across tenant-a and tenant-b must return ErrTenantIsolation, got %v", deferHydrate, err)
+		}
+	}
+}
+
+func TestWorldAllPeersNonDeferredSingleLoadPerEntity(t *testing.T) {
+	// Proves that in a standard non-deferred MCP session, bio_world("@peers") loads
+	// @here and each peer at most ONCE (no per-peer @here re-hydration in livePeerCheck
+	// or BindVerifiedLedger). Reads global bio.EntryCatalogLoads — MUST NOT use t.Parallel().
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	userCfg := filepath.Join(base, "config")
+	_ = os.MkdirAll(userHome, 0o700)
+	_ = os.MkdirAll(userCfg, 0o700)
+
+	hereDir := filepath.Join(base, "here")
+	p1Dir := filepath.Join(base, "peer1")
+	p2Dir := filepath.Join(base, "peer2")
+	for _, d := range []string{hereDir, p1Dir, p2Dir} {
+		_ = os.MkdirAll(d, 0o700)
+	}
+
+	svc := &bio.Service{BlocklistPath: filepath.Join(base, "absent")}
+	hereCfg, err := svc.InitializeV3WithOptions(context.Background(), filepath.Join(hereDir, ".sula-bio"), bio.Config{
+		EntityKind: "project", DisplayName: "here-1load",
+	}, bio.InitV3Options{NoGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := store.OpenHome(filepath.Join(hereDir, ".sula-bio"), true, userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+
+	var outPeers []bio.Peer
+	for _, p := range []struct{ dir, alias string }{{p1Dir, "peer1"}, {p2Dir, "peer2"}} {
+		pLedger := filepath.Join(p.dir, ".sula-bio")
+		pCfg, err := svc.InitializeV3WithOptions(context.Background(), pLedger, bio.Config{
+			EntityKind: "project", DisplayName: p.alias,
+		}, bio.InitV3Options{NoGit: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ph, err := store.OpenHome(pLedger, true, userHome)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pIn := bio.Peer{EntityID: hereCfg.EntityID, Alias: "here", Path: filepath.Join(hereDir, ".sula-bio"), InboundGrant: bio.PeerAccessReadOnly}
+		inBytes, _ := json.MarshalIndent(map[string]any{"format": "sula-bio/peers@1", "peers": []bio.Peer{pIn}}, "", "  ")
+		_ = os.WriteFile(filepath.Join(ph.PrivatePath(), "peers.json"), inBytes, 0o600)
+		if _, err := bio.ApprovePeerTrust(ph, pIn, "test", now); err != nil {
+			t.Fatal(err)
+		}
+		ph.Close()
+		outPeers = append(outPeers, bio.Peer{EntityID: pCfg.EntityID, Alias: p.alias, Path: pLedger, OutboundAccess: bio.PeerAccessReadOnly})
+	}
+	outBytes, _ := json.MarshalIndent(map[string]any{"format": "sula-bio/peers@1", "peers": outPeers}, "", "  ")
+	_ = os.WriteFile(filepath.Join(ch.PrivatePath(), "peers.json"), outBytes, 0o600)
+	for _, op := range outPeers {
+		if _, err := bio.ApprovePeerTrust(ch, op, "test", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ch.Close()
+
+	// Standard NON-DEFERRED MCP session (DeferHydrate: false).
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile:      route.Full,
+		WorkspaceCWD: hereDir,
+		UserHome:     userHome,
+		UserConfig:   userCfg,
+		SystemRoot:   filepath.Join(base, "no-sys"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Session: sess, Bio: svc, Version: "test"}
+	bio.ResetRuntimeCaches()
+	// Remove any catalogs so any extra HydrateConfig call would visibly increment EntryCatalogLoads.
+	for _, d := range []string{hereDir, p1Dir, p2Dir} {
+		_ = os.Remove(filepath.Join(d, ".sula-bio", "local", bio.EntryCatalogFileName))
+	}
+	before := bio.EntryCatalogLoads.Load()
+	res, err := eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"@peers","format":"json","due_only":true}`))
+	if err != nil {
+		t.Fatalf("bio_world(@peers): %v", err)
+	}
+	multi, ok := res.(bio.WorldMultiSnapshot)
+	if !ok || multi.ScannedEntities != 3 {
+		t.Fatalf("expected 3 scanned entities (@here + 2 peers), got %+v", res)
+	}
+	if delta := bio.EntryCatalogLoads.Load() - before; delta != 3 {
+		t.Fatalf("non-deferred @peers triggered %d EntryCatalogLoads for 3 entities (want 3: 1 per entity, zero @here re-hydration in livePeerCheck)", delta)
+	}
+}

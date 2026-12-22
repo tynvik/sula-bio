@@ -3082,10 +3082,10 @@ func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, 
 			continue
 		}
 		if r.hasEntry {
-			if selector == "@peers" && callerTenant == "" && r.tenant != "" {
+			if callerTenant == "" && r.tenant != "" {
 				seenPeerTenants[r.tenant] = true
 				if len(seenPeerTenants) >= 2 {
-					return nil, domainError(bio.ErrTenantIsolation, "cross-tenant @peers access across multiple distinct non-empty tenants is forbidden")
+					return nil, domainError(bio.ErrTenantIsolation, fmt.Sprintf("cross-tenant %s access across multiple distinct non-empty tenants is forbidden", selector))
 				}
 			}
 			healthy = append(healthy, healthyItem{entry: r.entry, text: r.text, isHere: r.isHere})

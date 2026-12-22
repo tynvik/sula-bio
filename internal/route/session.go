@@ -1578,9 +1578,6 @@ func (s *Session) livePeerCheck(callerPath, callerID string, targetHome *store.H
 		return bio.PeerAccessNone, nil, routeError(bio.ErrPeerUnauthorized, "peer caller ledger offline")
 	}
 	callerCfg, err := bio.OpenConfig(ch)
-	if err == nil && !s.opts.DeferHydrate {
-		bio.HydrateConfig(ch, &callerCfg)
-	}
 	ch.Close()
 	if err != nil {
 		return bio.PeerAccessNone, nil, routeError(bio.ErrPeerUnauthorized, "peer caller config unreadable")
