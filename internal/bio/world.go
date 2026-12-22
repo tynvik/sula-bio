@@ -1,6 +1,7 @@
 package bio
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -131,31 +132,32 @@ type WorldFocus struct {
 
 // WorldSnapshot is the folded "current world" of one entity.
 type WorldSnapshot struct {
-	EntityID       string                   `json:"entity_id"`
-	DisplayName    string                   `json:"display_name"`
-	EntityKind     string                   `json:"entity_kind"`
-	IndexVersion   string                   `json:"index_version"`
-	IndexRebuilt   bool                     `json:"index_rebuilt,omitempty"`
-	CatalogHit     bool                     `json:"catalog_hit,omitempty"`
-	LedgerHead     string                   `json:"ledger_head"`
-	LawsHead       string                   `json:"laws_head"`
-	LawsByScope    map[string][]StandingLaw `json:"laws_by_scope"`
-	ContestedLaws  []ContestedLawAlert      `json:"contested_laws,omitempty"`
-	Topics         []WorldTopicState        `json:"topics"`
-	Grain          []WorldClaim             `json:"grain,omitempty"`
-	DueReviews     []DueReview              `json:"due_reviews,omitempty"`
-	Contested      []WorldConflict          `json:"contested"`
-	Focus          WorldFocus               `json:"focus"`
-	Cursors        map[string]string        `json:"cursors,omitempty"`
-	Truncated      map[string]int           `json:"truncated,omitempty"`
-	Warnings       []string                 `json:"warnings,omitempty"`
-	TotalActive    int                      `json:"total_active"`
-	TotalFolded    int                      `json:"total_folded"`
-	GitBanner      string                   `json:"git_banner,omitempty"`
-	IdentityBanner string                   `json:"identity_banner,omitempty"`
-	Text           string                   `json:"text,omitempty"`
-	GrainOffset    int                      `json:"-"`
-	TotalGrain     int                      `json:"-"`
+	EntityID          string                   `json:"entity_id"`
+	DisplayName       string                   `json:"display_name"`
+	EntityKind        string                   `json:"entity_kind"`
+	IndexVersion      string                   `json:"index_version"`
+	IndexRebuilt      bool                     `json:"index_rebuilt,omitempty"`
+	CatalogHit        bool                     `json:"catalog_hit,omitempty"`
+	LedgerHead        string                   `json:"ledger_head"`
+	LawsHead          string                   `json:"laws_head"`
+	LawsByScope       map[string][]StandingLaw `json:"laws_by_scope"`
+	ContestedLaws     []ContestedLawAlert      `json:"contested_laws,omitempty"`
+	Topics            []WorldTopicState        `json:"topics"`
+	Grain             []WorldClaim             `json:"grain,omitempty"`
+	DueReviews        []DueReview              `json:"due_reviews,omitempty"`
+	Contested         []WorldConflict          `json:"contested"`
+	Focus             WorldFocus               `json:"focus"`
+	Cursors           map[string]string        `json:"cursors,omitempty"`
+	Truncated         map[string]int           `json:"truncated,omitempty"`
+	Warnings          []string                 `json:"warnings,omitempty"`
+	TotalActive       int                      `json:"total_active"`
+	TotalFolded       int                      `json:"total_folded"`
+	OmittedPartitions []string                 `json:"omitted_partitions,omitempty"`
+	GitBanner         string                   `json:"git_banner,omitempty"`
+	IdentityBanner    string                   `json:"identity_banner,omitempty"`
+	Text              string                   `json:"text,omitempty"`
+	GrainOffset       int                      `json:"-"`
+	TotalGrain        int                      `json:"-"`
 }
 
 // WorldSectionCursor represents a single-entity wc1: pagination cursor.
@@ -185,6 +187,22 @@ func EncodeWorldCursor(section string, offset int, head string) string {
 	return "wc1:" + base64.RawURLEncoding.EncodeToString(raw)
 }
 
+func isWorldCursorHexHead(h string) bool {
+	if len(h) < 12 {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		if hexNibble(h[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isDueOnlyCursorSection(section string) bool {
+	return section == "due_reviews" || section == "contested"
+}
+
 // DecodeWorldCursor parses and validates a wc1: single-entity section cursor.
 func DecodeWorldCursor(tok string) (WorldSectionCursor, bool) {
 	b64, ok := strings.CutPrefix(strings.TrimSpace(tok), "wc1:")
@@ -197,6 +215,9 @@ func DecodeWorldCursor(tok string) (WorldSectionCursor, bool) {
 	}
 	var c WorldSectionCursor
 	if err := json.Unmarshal(raw, &c); err != nil || !ValidWorldSection(c.Section) || c.Offset < 0 {
+		return WorldSectionCursor{}, false
+	}
+	if c.Head != "" && !isWorldCursorHexHead(c.Head) {
 		return WorldSectionCursor{}, false
 	}
 	return c, true
@@ -303,8 +324,12 @@ func ValidateWorldOptions(opts WorldOptions) error {
 	}
 	if tok := strings.TrimSpace(opts.Cursor); tok != "" {
 		if strings.HasPrefix(tok, "wc1:") {
-			if _, ok := DecodeWorldCursor(tok); !ok {
+			cur, ok := DecodeWorldCursor(tok)
+			if !ok {
 				return fail(ErrCursorMismatch, "invalid single-entity world cursor")
+			}
+			if opts.DueOnly && !isDueOnlyCursorSection(cur.Section) {
+				return fail(ErrCursorMismatch, fmt.Sprintf("world cursor section %q is not available in due_only mode", cur.Section))
 			}
 		} else if !strings.HasPrefix(tok, "wmc1:") {
 			return fail(ErrCursorMismatch, "invalid world cursor")
@@ -318,8 +343,45 @@ func ValidateWorldOptions(opts WorldOptions) error {
 // budgeting (Contested -> Standing Laws -> Due Reviews -> Active Focus -> Active State -> Grain).
 // When allowWriteCache is false, it performs zero disk writes.
 func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWriteCache bool) (WorldSnapshot, error) {
+	snap, _, _, err := s.WorldWithEntries(h, cfg, opts, allowWriteCache)
+	return snap, err
+}
+
+// WorldWithEntries loads the ledger once via LoadLedger, optionally persists the
+// SBEC01 catalog when allowWriteCache is true, and returns the folded WorldSnapshot
+// alongside the loaded entries and law ledger for downstream Spotlighting.
+func (s *Service) WorldWithEntries(h *store.Home, cfg Config, opts WorldOptions, allowWriteCache bool) (WorldSnapshot, []EntryV4, LawLedger, error) {
 	if err := ValidateWorldOptions(opts); err != nil {
-		return WorldSnapshot{}, err
+		return WorldSnapshot{}, nil, LawLedger{}, err
+	}
+	led, err := LoadLedger(context.Background(), h, cfg)
+	if err != nil {
+		return WorldSnapshot{}, nil, LawLedger{}, err
+	}
+	if allowWriteCache {
+		_ = led.PersistCatalog(h)
+	}
+	return s.WorldFromLedger(context.Background(), h, cfg, led, opts)
+}
+
+// WorldFromLedger folds the entity's current world view from an already-loaded
+// read-only LoadedLedger snapshot without re-reading the SBEC01 entry catalog.
+func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config, led *LoadedLedger, opts WorldOptions) (WorldSnapshot, []EntryV4, LawLedger, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return WorldSnapshot{}, nil, LawLedger{}, err
+	}
+	if err := ValidateWorldOptions(opts); err != nil {
+		return WorldSnapshot{}, nil, LawLedger{}, err
+	}
+	if led == nil {
+		return WorldSnapshot{}, nil, LawLedger{}, fail(ErrInvalidRequest, "loaded ledger is required")
+	}
+	// INV-1.1d: reject any LoadedLedger/Config entity mismatch.
+	if led.EntityID() != cfg.EntityID {
+		return WorldSnapshot{}, nil, LawLedger{}, fail(ErrEntityChanged, "loaded ledger entity_id does not match config")
 	}
 	var parsedCur WorldSectionCursor
 	hasCur := false
@@ -327,27 +389,28 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		var ok bool
 		parsedCur, ok = DecodeWorldCursor(tok)
 		if !ok {
-			return WorldSnapshot{}, fail(ErrCursorMismatch, "invalid single-entity world cursor")
+			return WorldSnapshot{}, nil, LawLedger{}, fail(ErrCursorMismatch, "invalid single-entity world cursor")
+		}
+		if opts.DueOnly && !isDueOnlyCursorSection(parsedCur.Section) {
+			return WorldSnapshot{}, nil, LawLedger{}, fail(ErrCursorMismatch, fmt.Sprintf("world cursor section %q is not available in due_only mode", parsedCur.Section))
 		}
 		hasCur = true
 	}
 	policy, err := s.PolicyFor(h)
 	if err != nil {
-		return WorldSnapshot{}, err
+		return WorldSnapshot{}, nil, LawLedger{}, err
 	}
-	entries, catHit, err := loadEntriesCatalogedWithInfo(h, cfg, allowWriteCache)
-	if err != nil {
-		return WorldSnapshot{}, err
-	}
+	entries := led.Entries()
+	catHit := led.CatalogHit()
 	laws, err := ReadLawsTolerant(h, cfg)
 	if err != nil && laws.Head == "" {
-		return WorldSnapshot{}, err
+		return WorldSnapshot{}, nil, LawLedger{}, err
 	}
 
-	fold := FoldEntriesV4(entries)
+	fold := led.Fold()
 	ledgerHead := LedgerHead(entries)
 	if hasCur && parsedCur.Head != "" && !strings.HasPrefix(ledgerHead, parsedCur.Head) {
-		return WorldSnapshot{}, fail(ErrCursorMismatch, "ledger changed since world cursor was issued")
+		return WorldSnapshot{}, nil, LawLedger{}, fail(ErrCursorMismatch, "ledger changed since world cursor was issued")
 	}
 	hasCtrl := len(cfg.ActiveControllers()) > 0
 	amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
@@ -369,23 +432,25 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 	}
 	warnings = unique(warnings)
 
-	// Fold standing laws by scope and collect contested law alerts (respecting topic & PeerScope).
+	// Fold standing laws by scope (skipped in DueOnly) and collect contested law alerts.
 	lawsByScope := map[string][]StandingLaw{}
-	for _, r := range laws.Rules {
-		sc := r.Scope
-		if sc == "" {
-			sc = "core"
+	if !opts.DueOnly {
+		for _, r := range laws.Rules {
+			sc := r.Scope
+			if sc == "" {
+				sc = "core"
+			}
+			if opts.PeerScope != nil && !opts.PeerScope.AllowsLawScope(sc) {
+				continue
+			}
+			if opts.Topic != "" && sc != "core" && sc != opts.Topic {
+				continue
+			}
+			red := r
+			red.Scope = sc
+			red.Text, _ = NormalizeInvisibleUnicode(policy.Redact(r.Text).Text)
+			lawsByScope[sc] = append(lawsByScope[sc], red)
 		}
-		if opts.PeerScope != nil && !opts.PeerScope.AllowsLawScope(sc) {
-			continue
-		}
-		if opts.Topic != "" && sc != "core" && sc != opts.Topic {
-			continue
-		}
-		red := r
-		red.Scope = sc
-		red.Text, _ = NormalizeInvisibleUnicode(policy.Redact(r.Text).Text)
-		lawsByScope[sc] = append(lawsByScope[sc], red)
 	}
 	var contestedLaws []ContestedLawAlert
 	if opts.SubjectPrefix == "" && opts.Subject == "" && opts.Layer != "grain" && opts.Model == "" && opts.Role == "" &&
@@ -507,14 +572,29 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		return strings.Compare(a.Reason, b.Reason)
 	})
 
-	// Fold active non-observation state & grain entries + count hot anchors directly in O(N).
-	byTopic := map[string][]WorldClaim{}
-	var grainRaw []EntryV4
-	anchorCounts := map[string]int{}
-	hasFilter := opts.Topic != "" || opts.Subject != "" || opts.SubjectPrefix != "" || opts.Layer != "" || opts.Scope != "" || opts.Model != "" || opts.Role != "" || opts.DueOnly || (opts.PeerScope != nil && opts.PeerScope.IsRestricted())
+	// Resolve due reviews via the unified strict shadow-folding collector (shared by both paths).
+	dueReviews := CollectEntityDueReviews(fold.Canonical, fold, cfg, s.now(), DueReviewOptions{
+		Scope:          opts.Scope,
+		Topic:          opts.Topic,
+		Layer:          opts.Layer,
+		Model:          opts.Model,
+		Role:           opts.Role,
+		Subject:        opts.Subject,
+		SubjectPrefix:  opts.SubjectPrefix,
+		DueWithin:      opts.DueWithin,
+		DueBefore:      opts.DueBefore,
+		Amend:          amend,
+		ContestedSet:   fold.ContestedSet,
+		HasControllers: hasCtrl,
+		PeerScope:      opts.PeerScope,
+	}, policy)
+
+	// Content-filter predicate (excludes opts.DueOnly so TotalFolded/TotalActive match
+	// full-world projections identically under K5).
+	hasContentFilter := opts.Topic != "" || opts.Subject != "" || opts.SubjectPrefix != "" || opts.Layer != "" || opts.Scope != "" || opts.Model != "" || opts.Role != "" || (opts.PeerScope != nil && opts.PeerScope.IsRestricted())
 	totalActive := 0
 	totalFolded := 0
-	if !hasFilter {
+	if !hasContentFilter {
 		totalFolded = len(fold.Superseded)
 	} else {
 		for _, id := range fold.Superseded {
@@ -523,6 +603,50 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 			}
 		}
 	}
+
+	idBanner := ""
+	if cfg.IdentityCopied {
+		idBanner = "⚠ E_IDENTITY_COPIED: " + cfg.IdentityCopiedWarning
+	}
+
+	// DueOnly fast path: skip Topics/Grain/HotAnchors/RecentSessions construction completely.
+	if opts.DueOnly {
+		for _, e := range fold.ActiveEntries {
+			if entryMatchesFilters(e) {
+				totalActive++
+			}
+		}
+		snap := WorldSnapshot{
+			EntityID:          cfg.EntityID,
+			DisplayName:       policy.Redact(cfg.DisplayName).Text,
+			EntityKind:        cfg.EntityKind,
+			IndexVersion:      "SBEC01",
+			IndexRebuilt:      !catHit,
+			CatalogHit:        catHit,
+			LedgerHead:        ledgerHead,
+			LawsHead:          laws.Head,
+			LawsByScope:       lawsByScope,
+			ContestedLaws:     contestedLaws,
+			Topics:            []WorldTopicState{},
+			DueReviews:        dueReviews,
+			Contested:         contested,
+			Focus:             WorldFocus{},
+			Warnings:          warnings,
+			TotalActive:       totalActive,
+			TotalFolded:       totalFolded,
+			OmittedPartitions: []string{"laws", "topics", "grain", "focus"},
+			GitBanner:         h.GitState().Banner(),
+			IdentityBanner:    idBanner,
+		}
+		snap.Text, snap.Cursors, snap.Truncated = renderWorldWaterfall(snap, opts.BudgetBytes, opts.Cursor)
+		return snap, entries, laws, nil
+	}
+
+	// Fold active non-observation state & grain entries + count hot anchors directly in O(N).
+	byTopic := map[string][]WorldClaim{}
+	var grainRaw []EntryV4
+	anchorCounts := map[string]int{}
+	hasFilter := hasContentFilter
 
 	for _, e := range fold.ActiveEntries {
 		if !entryMatchesFilters(e) {
@@ -645,23 +769,6 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		})
 	}
 
-	// Resolve due reviews via the unified strict shadow-folding collector.
-	dueReviews := CollectEntityDueReviews(fold.Canonical, fold, cfg, s.now(), DueReviewOptions{
-		Scope:          opts.Scope,
-		Topic:          opts.Topic,
-		Layer:          opts.Layer,
-		Model:          opts.Model,
-		Role:           opts.Role,
-		Subject:        opts.Subject,
-		SubjectPrefix:  opts.SubjectPrefix,
-		DueWithin:      opts.DueWithin,
-		DueBefore:      opts.DueBefore,
-		Amend:          amend,
-		ContestedSet:   fold.ContestedSet,
-		HasControllers: hasCtrl,
-		PeerScope:      opts.PeerScope,
-	}, policy)
-
 	uniqueSubjectCount := map[string]int{}
 	for _, e := range fold.ActiveEntries {
 		if e.EffectiveTemporalLaw() == "state" && e.SubjectKey != "" && !fold.ContestedSet[e.ID] {
@@ -700,9 +807,11 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 	})
 
 	// Recent sessions via disposable session catalog (suppressed when PeerScope forbids sessions).
+	// WorldFromLedger is strictly read-only on disk caches (allowWriteCache=false here; callers
+	// persist SBEC01 catalog via led.PersistCatalog when appropriate).
 	var recentSessions []SessionSummary
 	if opts.PeerScope == nil || opts.PeerScope.SessionsAllowed() {
-		if sessOverview, allSessions := ListSessionsCached(h, cfg, fold.Canonical, policy, 5, allowWriteCache); len(allSessions) > 0 {
+		if sessOverview, allSessions := ListSessionsCached(h, cfg, fold.Canonical, policy, 5, false); len(allSessions) > 0 {
 			if !hasFilter {
 				recentSessions = sessOverview.Recent
 			} else {
@@ -738,35 +847,21 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		hot = hot[:10]
 	}
 
-	idBanner := ""
-	if cfg.IdentityCopied {
-		idBanner = "⚠ E_IDENTITY_COPIED: " + cfg.IdentityCopiedWarning
-	}
-
-	if opts.DueOnly {
-		lawsByScope = map[string][]StandingLaw{}
-		topics = []WorldTopicState{}
-		grainClaims = nil
-		grainRaw = nil
-		hot = nil
-		recentSessions = nil
-	}
-
 	snap := WorldSnapshot{
-		EntityID:       cfg.EntityID,
-		DisplayName:    policy.Redact(cfg.DisplayName).Text,
-		EntityKind:     cfg.EntityKind,
-		IndexVersion:   "SBEC01",
-		IndexRebuilt:   !catHit,
-		CatalogHit:     catHit,
-		LedgerHead:     ledgerHead,
-		LawsHead:       laws.Head,
-		LawsByScope:    lawsByScope,
-		ContestedLaws:  contestedLaws,
-		Topics:         topics,
-		Grain:          grainClaims,
-		DueReviews:     dueReviews,
-		Contested:      contested,
+		EntityID:      cfg.EntityID,
+		DisplayName:   policy.Redact(cfg.DisplayName).Text,
+		EntityKind:    cfg.EntityKind,
+		IndexVersion:  "SBEC01",
+		IndexRebuilt:  !catHit,
+		CatalogHit:    catHit,
+		LedgerHead:    ledgerHead,
+		LawsHead:      laws.Head,
+		LawsByScope:   lawsByScope,
+		ContestedLaws: contestedLaws,
+		Topics:        topics,
+		Grain:         grainClaims,
+		DueReviews:    dueReviews,
+		Contested:     contested,
 		Focus: WorldFocus{
 			HotAnchors:     hot,
 			RecentSessions: recentSessions,
@@ -780,7 +875,7 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		TotalGrain:     len(grainRaw),
 	}
 	snap.Text, snap.Cursors, snap.Truncated = renderWorldWaterfall(snap, opts.BudgetBytes, opts.Cursor)
-	return snap, nil
+	return snap, entries, laws, nil
 }
 
 func matchesSubjectFilter(subjectKey string, e EntryV4, filter string) bool {

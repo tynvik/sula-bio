@@ -31,18 +31,18 @@ import (
 // concurrently when the client supplies workspace roots (unless WorkspaceLocked
 // is set via --workspace).
 type Engine struct {
-	Session         *route.Session
-	Bio             *bio.Service
-	Guard           *guard.Engine
-	NoRefresh       bool
-	Version         string
+	Session            *route.Session
+	Bio                *bio.Service
+	Guard              *guard.Engine
+	NoRefresh          bool
+	Version            string
 	WorkspaceLocked    bool
 	RootsTimeout       time.Duration
 	WorldEntityTimeout time.Duration
 	HostConfigDir      string
-	HostDataDir     string
-	TraceWriter     *capture.TraceWriter
-	WitnessEnabled  bool
+	HostDataDir        string
+	TraceWriter        *capture.TraceWriter
+	WitnessEnabled     bool
 
 	sessionMu          sync.RWMutex
 	multiRootAmbiguous bool
@@ -1262,6 +1262,86 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 			return nil, domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
 		}
 	}
+	if spec.Name == "bio_world" {
+		// Single-entity bio_world fast path: validate options BEFORE any ledger load
+		// (so malformed due_before/due_within/cursor causes 0 EntryCatalogLoads), then
+		// bind once via BindReadLedger -> PersistCatalog (non-peer only) -> WorldFromLedger.
+		var args struct {
+			bio.WorldOptions
+			Format string `json:"format"`
+			Limit  int    `json:"limit"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		format := strings.TrimSpace(args.Format)
+		if format == "" {
+			format = "text"
+		}
+		if format != "text" && format != "json" {
+			return nil, domainError(bio.ErrInvalidRequest, "bio_world format must be \"text\" or \"json\"")
+		}
+		if format == "text" && args.Limit != 0 {
+			return nil, domainError(bio.ErrInvalidRequest, "bio_world limit is only supported with format=\"json\"")
+		}
+		if format == "json" {
+			if args.Limit < 0 {
+				return nil, domainError(bio.ErrInvalidRequest, "bio_world limit must be >= 0")
+			}
+			if args.Limit > 200 {
+				return nil, domainError(bio.ErrBudget, "bio_world format=json enforces limit <= 200 claims per call")
+			}
+		}
+		if err := bio.ValidateWorldOptions(args.WorldOptions); err != nil {
+			return nil, err
+		}
+		h, bound, led, err := sess.BindReadLedger(ctx, common.Entity)
+		if err != nil {
+			return nil, err
+		}
+		defer h.Close()
+		cfg := led.Config()
+		// SPEC-1.0 §9.2: Tenant Firewall — block explicit cross-tenant access.
+		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			return nil, &bio.Error{
+				Code:    bio.ErrTenantIsolation,
+				Message: fmt.Sprintf("cross-tenant %s from %q to %q is forbidden", spec.Name, callerTenant, cfg.Tenant),
+				Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+			}
+		}
+		defer func() {
+			if retErr == nil {
+				e.recordMCPWitness(bound)
+			}
+		}()
+		// INV-1.1b: PersistCatalog ONLY when effRole != "peer" && allowCacheWrite.
+		allowCache := bound.RoleKind != "peer" && e.allowCacheWrite(bound)
+		if allowCache {
+			_ = led.PersistCatalog(h)
+		}
+		args.WorldOptions.PeerScope = bound.PeerScope
+		snap, entries, laws, err := e.Bio.WorldFromLedger(ctx, h, cfg, led, args.WorldOptions)
+		if err != nil {
+			return nil, err
+		}
+		nonce, err := GenerateSpotlightingNonce()
+		if err != nil {
+			return nil, err
+		}
+		if format == "json" {
+			limit := args.Limit
+			if limit == 0 {
+				limit = 200
+			}
+			capWorldClaimsWithCursor(&snap, limit, args.Cursor)
+			spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, args.Cursor, &snap)
+			e.emitTrace("bio_world", bound.EntityID, "ok", "json")
+			return snap, nil
+		}
+		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, args.Cursor, &snap)
+		e.emitTrace("bio_world", bound.EntityID, "ok", "text")
+		return snap.Text, nil
+	}
 	bind := sess.BindRead
 	if write {
 		bind = sess.BindWrite
@@ -1365,60 +1445,6 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 			out["fallback"] = fallback
 		}
 		return out, nil
-	case "bio_world":
-		var args struct {
-			bio.WorldOptions
-			Format string `json:"format"`
-			Limit  int    `json:"limit"`
-		}
-		if err := json.Unmarshal(raw, &args); err != nil {
-			return nil, err
-		}
-		format := strings.TrimSpace(args.Format)
-		if format == "" {
-			format = "text"
-		}
-		if format != "text" && format != "json" {
-			return nil, domainError(bio.ErrInvalidRequest, "bio_world format must be \"text\" or \"json\"")
-		}
-		if format == "text" && args.Limit != 0 {
-			return nil, domainError(bio.ErrInvalidRequest, "bio_world limit is only supported with format=\"json\"")
-		}
-		if format == "json" {
-			if args.Limit < 0 {
-				return nil, domainError(bio.ErrInvalidRequest, "bio_world limit must be >= 0")
-			}
-			if args.Limit > 200 {
-				return nil, domainError(bio.ErrBudget, "bio_world format=json enforces limit <= 200 claims per call")
-			}
-		}
-		args.WorldOptions.PeerScope = bound.PeerScope
-		snap, err := e.Bio.World(h, cfg, args.WorldOptions, e.allowCacheWrite(bound))
-		if err != nil {
-			return nil, err
-		}
-		entries, err := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
-		if err != nil {
-			return nil, err
-		}
-		laws, _ := bio.ReadLawsTolerant(h, cfg)
-		nonce, err := GenerateSpotlightingNonce()
-		if err != nil {
-			return nil, err
-		}
-		if format == "json" {
-			limit := args.Limit
-			if limit == 0 {
-				limit = 200
-			}
-			capWorldClaimsWithCursor(&snap, limit, args.Cursor)
-			spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, args.Cursor, &snap)
-			e.emitTrace("bio_world", bound.EntityID, "ok", "json")
-			return snap, nil
-		}
-		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, args.Cursor, &snap)
-		e.emitTrace("bio_world", bound.EntityID, "ok", "text")
-		return snap.Text, nil
 	case "bio_associate":
 		var opts bio.AssociateOptions
 		if err := json.Unmarshal(raw, &opts); err != nil {
@@ -2606,13 +2632,14 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 		entry    bio.WorldEntityEntry
 		text     string
 		isHere   bool
+		tenant   string
 		hasErr   bool
 		entErr   bio.WorldEntityError
 		fatalErr error
 	}
 
 	foldOne := func(bound route.BoundEntity) workerResult {
-		h, liveBound, bErr := sess.BindVerified(bound)
+		h, liveBound, led, bErr := sess.BindVerifiedLedger(ctx, bound)
 		if bErr != nil {
 			ep := bio.ErrorPayload(bErr)
 			if ep.Code == bio.ErrPeerUnauthorized || ep.Code == bio.ErrEntityNotFound {
@@ -2635,21 +2662,7 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 				},
 			}
 		}
-		cfg, cErr := bio.OpenConfig(h)
-		if cErr != nil {
-			h.Close()
-			ep := bio.ErrorPayload(cErr)
-			return workerResult{
-				hasErr: true,
-				entErr: bio.WorldEntityError{
-					Handle:   bound.Handle,
-					EntityID: bound.EntityID,
-					Code:     ep.Code,
-					Message:  ep.Message,
-				},
-			}
-		}
-		bio.HydrateConfig(h, &cfg)
+		cfg := led.Config()
 		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
 			h.Close()
 			if selector == "@peers" {
@@ -2666,13 +2679,17 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 
 		isHere := isHereBound(liveBound)
 		effRole := effectiveReadRole(liveBound, isHere)
+		// INV-1.1b / R11: PersistCatalog ONLY after final effRole is known and strictly never for peers.
 		allowCache := effRole != "peer" && e.allowCacheWrite(liveBound)
+		if allowCache {
+			_ = led.PersistCatalog(h)
+		}
 
 		entOpts := perEntityOpts
 		entOpts.PeerScope = liveBound.PeerScope
-		snap, wErr := e.Bio.World(h, cfg, entOpts, allowCache)
+		snap, entries, laws, wErr := e.Bio.WorldFromLedger(ctx, h, cfg, led, entOpts)
+		h.Close()
 		if wErr != nil {
-			h.Close()
 			ep := bio.ErrorPayload(wErr)
 			return workerResult{
 				hasErr: true,
@@ -2684,22 +2701,6 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 				},
 			}
 		}
-		entries, eErr := bio.LoadEntriesCataloged(h, cfg, allowCache)
-		if eErr != nil {
-			h.Close()
-			ep := bio.ErrorPayload(eErr)
-			return workerResult{
-				hasErr: true,
-				entErr: bio.WorldEntityError{
-					Handle:   bound.Handle,
-					EntityID: cfg.EntityID,
-					Code:     ep.Code,
-					Message:  ep.Message,
-				},
-			}
-		}
-		laws, _ := bio.ReadLawsTolerant(h, cfg)
-		h.Close()
 
 		if format == "json" {
 			capWorldClaimsWithCursor(&snap, effectiveLimit, "")
@@ -2720,60 +2721,89 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 			},
 			text:   entText,
 			isHere: isHere,
+			tenant: strings.TrimSpace(cfg.Tenant),
 		}
 	}
 
 	results := make([]workerResult, len(targets))
-	workerCount := min(worldAllMaxWorkers, max(1, len(targets)))
-	jobs := make(chan int, len(targets))
+	hereTargetIdx := -1
+	for i, b := range targets {
+		if isHereBound(b) {
+			hereTargetIdx = i
+			break
+		}
+	}
+	// Bind & fold @here first on the main goroutine so deferred sessions hydrate
+	// callerTenant exactly once before peers evaluate tenant isolation in parallel.
+	if hereTargetIdx >= 0 {
+		results[hereTargetIdx] = foldOne(targets[hereTargetIdx])
+		if results[hereTargetIdx].fatalErr != nil {
+			return nil, results[hereTargetIdx].fatalErr
+		}
+		if callerTenant == "" && results[hereTargetIdx].tenant != "" {
+			callerTenant = results[hereTargetIdx].tenant
+		}
+	}
+
+	remaining := make([]int, 0, len(targets))
 	for i := range targets {
-		jobs <- i
+		if i == hereTargetIdx {
+			continue
+		}
+		remaining = append(remaining, i)
+	}
+	workerCount := min(worldAllMaxWorkers, max(1, len(remaining)))
+	jobs := make(chan int, len(remaining))
+	for _, idx := range remaining {
+		jobs <- idx
 	}
 	close(jobs)
 
 	var wg sync.WaitGroup
-	for w := 0; w < workerCount; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				bound := targets[idx]
-				entCtx, cancel := context.WithTimeout(ctx, perEntityTimeout)
-				done := make(chan workerResult, 1)
-				go func(b route.BoundEntity) {
-					defer func() {
-						if r := recover(); r != nil {
-							done <- workerResult{
-								hasErr: true,
-								entErr: bio.WorldEntityError{
-									Handle:   b.Handle,
-									EntityID: b.EntityID,
-									Code:     bio.ErrInternal,
-									Message:  fmt.Sprintf("internal worker panic: %v", r),
-								},
+	if len(remaining) > 0 {
+		for w := 0; w < workerCount; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					bound := targets[idx]
+					entCtx, cancel := context.WithTimeout(ctx, perEntityTimeout)
+					done := make(chan workerResult, 1)
+					go func(b route.BoundEntity) {
+						defer func() {
+							if r := recover(); r != nil {
+								done <- workerResult{
+									hasErr: true,
+									entErr: bio.WorldEntityError{
+										Handle:   b.Handle,
+										EntityID: b.EntityID,
+										Code:     bio.ErrInternal,
+										Message:  fmt.Sprintf("internal worker panic: %v", r),
+									},
+								}
 							}
+						}()
+						done <- foldOne(b)
+					}(bound)
+					select {
+					case results[idx] = <-done:
+					case <-entCtx.Done():
+						results[idx] = workerResult{
+							hasErr: true,
+							entErr: bio.WorldEntityError{
+								Handle:   bound.Handle,
+								EntityID: bound.EntityID,
+								Code:     bio.ErrEntityOffline,
+								Message:  "entity world fold timed out: " + entCtx.Err().Error(),
+							},
 						}
-					}()
-					done <- foldOne(b)
-				}(bound)
-				select {
-				case results[idx] = <-done:
-				case <-entCtx.Done():
-					results[idx] = workerResult{
-						hasErr: true,
-						entErr: bio.WorldEntityError{
-							Handle:   bound.Handle,
-							EntityID: bound.EntityID,
-							Code:     bio.ErrEntityOffline,
-							Message:  "entity world fold timed out: " + entCtx.Err().Error(),
-						},
 					}
+					cancel()
 				}
-				cancel()
-			}
-		}()
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	type healthyItem struct {
 		entry  bio.WorldEntityEntry
@@ -2781,6 +2811,7 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 		isHere bool
 	}
 	var healthy []healthyItem
+	seenPeerTenants := map[string]bool{}
 	for _, r := range results {
 		if r.fatalErr != nil {
 			return nil, r.fatalErr
@@ -2790,6 +2821,12 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 			continue
 		}
 		if r.hasEntry {
+			if selector == "@peers" && callerTenant == "" && r.tenant != "" {
+				seenPeerTenants[r.tenant] = true
+				if len(seenPeerTenants) >= 2 {
+					return nil, domainError(bio.ErrTenantIsolation, "cross-tenant @peers access across multiple distinct non-empty tenants is forbidden")
+				}
+			}
 			healthy = append(healthy, healthyItem{entry: r.entry, text: r.text, isHere: r.isHere})
 		}
 	}
@@ -3177,15 +3214,10 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		text, _ := bio.RenderLawsV3(spotLaws, scopes, 0)
 		return p.Redact(text).Text, md, nil
 	case "world":
-		snap, err := e.Bio.World(h, cfg, bio.WorldOptions{BudgetBytes: 4096, PeerScope: bound.PeerScope}, e.allowCacheWrite(bound))
+		snap, entries, laws, err := e.Bio.WorldWithEntries(h, cfg, bio.WorldOptions{BudgetBytes: 4096, PeerScope: bound.PeerScope}, e.allowCacheWrite(bound))
 		if err != nil {
 			return "", "", err
 		}
-		entries, err := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
-		if err != nil {
-			return "", "", err
-		}
-		laws, _ := bio.ReadLawsTolerant(h, cfg)
 		nonce, err := GenerateSpotlightingNonce()
 		if err != nil {
 			return "", "", err

@@ -14,23 +14,23 @@ import (
 )
 
 type RecallOptions struct {
-	ID                  string   `json:"id,omitempty"`
-	Query               string   `json:"query,omitempty"`
-	Topic               string   `json:"topic,omitempty"`
-	Kinds               []string `json:"kinds,omitempty"`
-	SourceTypes         []string `json:"source_types,omitempty"`
-	Layer               string   `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
-	Scope               string   `json:"scope,omitempty"`
-	Model               string   `json:"model,omitempty"`
-	Role                string   `json:"role,omitempty"` // actor_role filter
-	Since               string   `json:"since,omitempty"`
-	Until               string   `json:"until,omitempty"`
-	Axis                string   `json:"axis,omitempty"`
-	ViaLaws             *bool    `json:"via_laws,omitempty"`
-	IncludeSuperseded   bool     `json:"include_superseded,omitempty"`
-	IncludeObservations bool     `json:"include_observations,omitempty"`
-	IncludeSessions     bool     `json:"include_sessions,omitempty"`
-	SessionLimit        int      `json:"session_limit,omitempty"`
+	ID                  string     `json:"id,omitempty"`
+	Query               string     `json:"query,omitempty"`
+	Topic               string     `json:"topic,omitempty"`
+	Kinds               []string   `json:"kinds,omitempty"`
+	SourceTypes         []string   `json:"source_types,omitempty"`
+	Layer               string     `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
+	Scope               string     `json:"scope,omitempty"`
+	Model               string     `json:"model,omitempty"`
+	Role                string     `json:"role,omitempty"` // actor_role filter
+	Since               string     `json:"since,omitempty"`
+	Until               string     `json:"until,omitempty"`
+	Axis                string     `json:"axis,omitempty"`
+	ViaLaws             *bool      `json:"via_laws,omitempty"`
+	IncludeSuperseded   bool       `json:"include_superseded,omitempty"`
+	IncludeObservations bool       `json:"include_observations,omitempty"`
+	IncludeSessions     bool       `json:"include_sessions,omitempty"`
+	SessionLimit        int        `json:"session_limit,omitempty"`
 	Limit               int        `json:"limit,omitempty"`
 	Cursor              string     `json:"cursor,omitempty"`
 	Budget              int        `json:"budget_bytes,omitempty"`
@@ -40,14 +40,14 @@ type RecallOptions struct {
 
 type RecallHit struct {
 	EntryV3
-	Body         string     `json:"body,omitempty"`
-	MatchedVia   string     `json:"matched_via,omitempty"`
-	EntityHandle string     `json:"entity_handle,omitempty"`
-	Score        float64    `json:"score,omitempty"`
-	MatchedTerms []string   `json:"matched_terms,omitempty"`
-	TimeBasis    TimeSource `json:"time_basis,omitempty"`
-	Superseded   bool       `json:"superseded,omitempty"`
-	Contested    bool       `json:"contested,omitempty"`
+	Body           string     `json:"body,omitempty"`
+	MatchedVia     string     `json:"matched_via,omitempty"`
+	EntityHandle   string     `json:"entity_handle,omitempty"`
+	Score          float64    `json:"score,omitempty"`
+	MatchedTerms   []string   `json:"matched_terms,omitempty"`
+	TimeBasis      TimeSource `json:"time_basis,omitempty"`
+	Superseded     bool       `json:"superseded,omitempty"`
+	Contested      bool       `json:"contested,omitempty"`
 	ExactTier      int        `json:"-"`
 	CurrentTier    int        `json:"-"`
 	EntityRoleKind string     `json:"-"`
@@ -181,6 +181,91 @@ func ValidateDueWindow(dueWithin *int, dueBefore string) error {
 	return nil
 }
 
+// ValidateDueReviewOptions validates due review window parameters prior to ledger load.
+func ValidateDueReviewOptions(dueWithin *int, dueBefore string) error {
+	return ValidateDueWindow(dueWithin, dueBefore)
+}
+
+type dueReviewWindow struct {
+	todayLocal       time.Time
+	hasWithin        bool
+	withinDays       int
+	hasBefore        bool
+	beforeIsDateOnly bool
+	beforeDay        time.Time
+	beforeTime       time.Time
+}
+
+func newDueReviewWindow(dueWithin *int, dueBefore string, now time.Time) (dueReviewWindow, error) {
+	if err := ValidateDueWindow(dueWithin, dueBefore); err != nil {
+		return dueReviewWindow{}, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ny, nm, nd := now.In(time.Local).Date()
+	w := dueReviewWindow{
+		todayLocal: time.Date(ny, nm, nd, 0, 0, 0, 0, time.UTC),
+		hasWithin:  dueWithin != nil,
+		withinDays: 7,
+	}
+	if w.hasWithin {
+		w.withinDays = *dueWithin
+	}
+	beforeStr := strings.TrimSpace(dueBefore)
+	if beforeStr != "" {
+		bt, err := ParseReviewAt(beforeStr)
+		if err != nil {
+			return dueReviewWindow{}, fail(ErrInvalidInput, "due_before must be YYYY-MM-DD or RFC 3339 with zone")
+		}
+		w.hasBefore = true
+		w.beforeIsDateOnly = dateOnlyPattern.MatchString(beforeStr)
+		if w.beforeIsDateOnly {
+			by, bm, bd := bt.UTC().Date()
+			w.beforeDay = time.Date(by, bm, bd, 0, 0, 0, 0, time.UTC)
+		} else {
+			w.beforeTime = bt.UTC()
+		}
+	}
+	return w, nil
+}
+
+func (w dueReviewWindow) match(reviewAt string) (int, bool) {
+	rt, err := ParseReviewAt(reviewAt)
+	if err != nil {
+		return 0, false
+	}
+	isDateOnly := dateOnlyPattern.MatchString(strings.TrimSpace(reviewAt))
+	var dueDay time.Time
+	if isDateOnly {
+		ry, rm, rd := rt.UTC().Date()
+		dueDay = time.Date(ry, rm, rd, 0, 0, 0, 0, time.UTC)
+	} else {
+		ry, rm, rd := rt.In(time.Local).Date()
+		dueDay = time.Date(ry, rm, rd, 0, 0, 0, 0, time.UTC)
+	}
+	// Pure Unix day arithmetic avoids time.Duration 292-year saturation and DST skew.
+	daysUntil := int((dueDay.Unix() - w.todayLocal.Unix()) / 86400)
+	if !w.hasBefore {
+		if daysUntil > w.withinDays {
+			return 0, false
+		}
+		return daysUntil, true
+	}
+	if w.beforeIsDateOnly {
+		// Pure calendar-day comparison eliminates midnight DST transition ambiguity (e.g. Africa/Cairo).
+		if dueDay.After(w.beforeDay) {
+			return 0, false
+		}
+	} else if rt.UTC().After(w.beforeTime) {
+		return 0, false
+	}
+	if w.hasWithin && daysUntil > w.withinDays {
+		return 0, false
+	}
+	return daysUntil, true
+}
+
 // matchesEntrySubjectPrefix performs a segment-boundary-safe prefix match on
 // non-empty subject_key (incorporating amend key remaps and key_given).
 func matchesEntrySubjectPrefix(e EntryV4, prefix string) bool {
@@ -213,14 +298,8 @@ func CollectDueReviews(entries []EntryV3, superseded map[string]bool, now time.T
 // World, PortraitV2, DescribeWithNow, DescribeFull, and RenderBrief so all views
 // apply identical strict shadow-folding, amend-key resolution, and PeerScope rules.
 func CollectEntityDueReviews(entries []EntryV3, fold FoldResult, cfg ConfigV3, now time.Time, opts DueReviewOptions, policy redact.Policy) []DueReview {
-	hasLive := false
-	for _, e := range fold.Canonical {
-		if !e.Erased && e.ReviewAt != "" && !fold.SupersededSet[e.ID] && e.Kind != "observation" && e.Kind != "amend" {
-			hasLive = true
-			break
-		}
-	}
-	if !hasLive {
+	win, err := newDueReviewWindow(opts.DueWithin, opts.DueBefore, now)
+	if err != nil {
 		return nil
 	}
 	hasCtrl := opts.HasControllers || len(cfg.ActiveControllers()) > 0
@@ -231,9 +310,59 @@ func CollectEntityDueReviews(entries []EntryV3, fold FoldResult, cfg ConfigV3, n
 	if opts.Amend.KeyByTarget == nil && opts.Amend.AliasGroups == nil && opts.Amend.FoldByTarget == nil {
 		opts.Amend = ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
 	}
+	// Pre-screen strictly by necessary conditions before building any SlotIndex.
+	hasCandidate := false
+	hasStateCandidate := false
+	for _, e := range fold.Canonical {
+		if e.Erased || e.ReviewAt == "" || fold.SupersededSet[e.ID] || e.Kind == "observation" || e.Kind == "amend" {
+			continue
+		}
+		if slices.Contains(e.Tags, "reviewed") {
+			continue
+		}
+		effKey := EffectiveSubjectKey(e, opts.Amend)
+		if opts.PeerScope != nil && !opts.PeerScope.AllowsEntry(e, effKey) {
+			continue
+		}
+		if opts.Scope != "" && !matchesScopeFilter(e.Scope, opts.Scope) {
+			continue
+		}
+		if opts.Topic != "" && e.Topic != opts.Topic {
+			continue
+		}
+		law := e.EffectiveTemporalLaw()
+		if !matchesLayerFilter(law, opts.Layer) {
+			continue
+		}
+		if !matchesModelFilter(e.Model, opts.Model) || !matchesRoleFilter(e.ActorRole, opts.Role) {
+			continue
+		}
+		if opts.SubjectPrefix != "" && !matchesEntrySubjectPrefixWithAmend(e, opts.Amend, opts.SubjectPrefix) {
+			continue
+		}
+		if opts.Subject != "" && !matchesSubjectFilter(effKey, e, opts.Subject) {
+			continue
+		}
+		if _, ok := win.match(e.ReviewAt); !ok {
+			continue
+		}
+		hasCandidate = true
+		if law == "state" {
+			hasStateCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return nil
+	}
 	if opts.SlotIndex == nil {
-		aliases := ExtractTrustedConceptAliases(fold)
-		opts.SlotIndex = BuildSlotIndexWithGovernance(fold.Canonical, opts.Amend, aliases, hasCtrl)
+		if !hasStateCandidate {
+			// Grain candidates can never appear in ShadowFolded or splitSlotEntry.
+			opts.SlotIndex = &SlotIndex{}
+		} else {
+			aliases := ExtractTrustedConceptAliases(fold)
+			opts.SlotIndex = buildSlotIndexForDueReviews(fold, opts.Amend, aliases, hasCtrl)
+		}
 	}
 	return CollectDueReviewsWithOptions(fold.Canonical, fold.SupersededSet, opts.SlotIndex.ShadowFolded, now, opts, policy)
 }
@@ -316,32 +445,10 @@ func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool,
 		}
 	}
 
-	beforeStr := strings.TrimSpace(opts.DueBefore)
-	var beforeTime time.Time
-	var beforeDay time.Time
-	beforeIsDateOnly := false
-	hasBefore := false
-	if beforeStr != "" {
-		if bt, err := ParseReviewAt(beforeStr); err == nil {
-			beforeIsDateOnly = dateOnlyPattern.MatchString(beforeStr)
-			if beforeIsDateOnly {
-				by, bm, bd := bt.UTC().Date()
-				beforeDay = time.Date(by, bm, bd, 0, 0, 0, 0, time.UTC)
-				beforeTime = time.Date(by, bm, bd, 23, 59, 59, 999999999, time.Local)
-			} else {
-				beforeTime = bt.UTC()
-			}
-			hasBefore = true
-		}
+	win, err := newDueReviewWindow(opts.DueWithin, opts.DueBefore, now)
+	if err != nil {
+		return nil
 	}
-	hasWithin := opts.DueWithin != nil
-	withinDays := 7
-	if hasWithin {
-		withinDays = *opts.DueWithin
-	}
-
-	ny, nm, nd := now.In(time.Local).Date()
-	todayLocal := time.Date(ny, nm, nd, 0, 0, 0, 0, time.UTC)
 	var due []DueReview
 	for _, e := range entries {
 		if e.Erased || e.ReviewAt == "" || e.Kind == "observation" || e.Kind == "amend" || superseded[e.ID] {
@@ -394,40 +501,9 @@ func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool,
 		if opts.Subject != "" && !matchesSubjectFilter(effKey, e, opts.Subject) {
 			continue
 		}
-		rt, err := ParseReviewAt(e.ReviewAt)
-		if err != nil {
+		daysUntil, ok := win.match(e.ReviewAt)
+		if !ok {
 			continue
-		}
-		isDateOnly := dateOnlyPattern.MatchString(strings.TrimSpace(e.ReviewAt))
-		var dueDay time.Time
-		if isDateOnly {
-			ry, rm, rd := rt.UTC().Date()
-			dueDay = time.Date(ry, rm, rd, 0, 0, 0, 0, time.UTC)
-		} else {
-			ry, rm, rd := rt.In(time.Local).Date()
-			dueDay = time.Date(ry, rm, rd, 0, 0, 0, 0, time.UTC)
-		}
-		daysUntil := int(dueDay.Sub(todayLocal).Hours() / 24)
-		// Window evaluation:
-		//   - Neither due_within nor due_before -> default 7-day ceiling (daysUntil <= 7)
-		//   - Only due_within -> daysUntil <= *DueWithin (0 => overdue or due today)
-		//   - Only due_before -> due <= before (overrides default 7-day ceiling)
-		//   - Both -> intersection (both must hold)
-		if !hasBefore {
-			if daysUntil > withinDays {
-				continue
-			}
-		} else {
-			if beforeIsDateOnly && isDateOnly {
-				if dueDay.After(beforeDay) {
-					continue
-				}
-			} else if rt.UTC().After(beforeTime.UTC()) {
-				continue
-			}
-			if hasWithin && daysUntil > withinDays {
-				continue
-			}
 		}
 		title := e.Title
 		subj := effKey

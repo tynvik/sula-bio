@@ -88,6 +88,10 @@ func hydrateSlotIndexMaps(si *SlotIndex) {
 }
 
 func putQuantizeMem(key string, amend AmendOverlay, slots *SlotIndex, shapes *ShapeIndex) {
+	// Never cache partial SlotIndex (e.g. built with skipCoreAnchors=true for DueOnly).
+	if slots != nil && slots.partial {
+		return
+	}
 	quantizeMemMu.Lock()
 	defer quantizeMemMu.Unlock()
 	if len(quantizeMem) >= maxQuantizeMemEntries {
@@ -170,7 +174,7 @@ func LoadOrBuildQuantizeCaches(
 	shapes := BuildShapeIndex(cfg.EntityID, canonical, amend.ShapeByTarget)
 	putQuantizeMem(memKey, amend, slots, shapes)
 
-	if allowWriteCache && h != nil && h.CachePath() != "" && len(canonical) >= 32 {
+	if allowWriteCache && (slots == nil || !slots.partial) && h != nil && h.CachePath() != "" && len(canonical) >= 32 {
 		// Respect the 3-second racy-clean rule on entries/ before self-healing disk cache.
 		racy := false
 		if h.Root() != nil {
@@ -262,10 +266,12 @@ var (
 
 	hydrateMemMu sync.RWMutex
 	hydrateMem   = map[string]struct {
-		entriesMtime int64
+		fingerDigest [32]byte
 		catFF        fileFinger
+		govDigest    string
 		name         string
 		lifecycle    string
+		succeededBy  string
 		tenant       string
 		anchors      AnchorsV1
 		topics       []string

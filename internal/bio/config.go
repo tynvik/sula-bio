@@ -2,6 +2,8 @@ package bio
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -68,36 +70,36 @@ func DefaultPolicy() Policy {
 // active state-law entry@4 records with reserved entity.* subject_keys, peers
 // live in PrivateRoot(eid)/peers.json, and topics derive dynamically from entries.
 type Config struct {
-	Format                string         `json:"format"`
-	SchemaVersion         string         `json:"schema_version"`
-	FormatAccess          FormatAccess   `json:"format_access"`
-	Entity                EntityV1       `json:"entity"`
-	EntityID              string         `json:"entity_id"`
-	EntityKind            string         `json:"entity_kind"`
-	DisplayName           string         `json:"display_name"`
-	Lifecycle             string         `json:"lifecycle"` // "active" | "retired"
-	SucceededBy           string         `json:"succeeded_by,omitempty"`
-	Tenant                string         `json:"tenant,omitempty"`
-	Anchors               AnchorsV1      `json:"anchors,omitempty"`
-	RoleKind              string         `json:"role_kind"` // "primary" | "local_proxy" | "backup_readonly"
-	Mode                  string         `json:"mode"`
-	Group                 string         `json:"group,omitempty"`
-	CreatedAt             string         `json:"created_at"`
-	LocalAttachment       bool           `json:"local_attachment"`
-	AttachedTo            Attachment     `json:"attached_to"`
-	Policy                Policy         `json:"policy"`
-	Topics                []string       `json:"topics,omitempty"`
-	Attributes            map[string]string `json:"attributes,omitempty"`
-	ForkedFrom            *ForkedFromV1  `json:"forked_from,omitempty"`
-	Peers                    []Peer           `json:"peers,omitempty"`
-	UnapprovedPeers          []Peer           `json:"-"`
-	IdentityCopied           bool             `json:"identity_copied,omitempty"`
-	IdentityCopiedWarning    string           `json:"identity_copied_warning,omitempty"`
-	Hidden                   bool             `json:"hidden,omitempty"`
-	Governance               *ControllerState `json:"-"`
-	GovernanceErr            error            `json:"-"`
-	GovernanceUnapprovedBoot bool             `json:"-"`
-	TrustDiagnostics         []string         `json:"-"`
+	Format                   string            `json:"format"`
+	SchemaVersion            string            `json:"schema_version"`
+	FormatAccess             FormatAccess      `json:"format_access"`
+	Entity                   EntityV1          `json:"entity"`
+	EntityID                 string            `json:"entity_id"`
+	EntityKind               string            `json:"entity_kind"`
+	DisplayName              string            `json:"display_name"`
+	Lifecycle                string            `json:"lifecycle"` // "active" | "retired"
+	SucceededBy              string            `json:"succeeded_by,omitempty"`
+	Tenant                   string            `json:"tenant,omitempty"`
+	Anchors                  AnchorsV1         `json:"anchors,omitempty"`
+	RoleKind                 string            `json:"role_kind"` // "primary" | "local_proxy" | "backup_readonly"
+	Mode                     string            `json:"mode"`
+	Group                    string            `json:"group,omitempty"`
+	CreatedAt                string            `json:"created_at"`
+	LocalAttachment          bool              `json:"local_attachment"`
+	AttachedTo               Attachment        `json:"attached_to"`
+	Policy                   Policy            `json:"policy"`
+	Topics                   []string          `json:"topics,omitempty"`
+	Attributes               map[string]string `json:"attributes,omitempty"`
+	ForkedFrom               *ForkedFromV1     `json:"forked_from,omitempty"`
+	Peers                    []Peer            `json:"peers,omitempty"`
+	UnapprovedPeers          []Peer            `json:"-"`
+	IdentityCopied           bool              `json:"identity_copied,omitempty"`
+	IdentityCopiedWarning    string            `json:"identity_copied_warning,omitempty"`
+	Hidden                   bool              `json:"hidden,omitempty"`
+	Governance               *ControllerState  `json:"-"`
+	GovernanceErr            error             `json:"-"`
+	GovernanceUnapprovedBoot bool              `json:"-"`
+	TrustDiagnostics         []string          `json:"-"`
 }
 
 // ConfigV3 is kept as a type alias to Config during cross-package cutover so
@@ -488,84 +490,219 @@ func OpenConfig(h *store.Home) (Config, error) {
 	return cfg, nil
 }
 
-// HydrateConfig loads entries read-only via the SBEC01 incremental catalog
-// (zero disk writes) and folds entity.* state attributes (name, tenant,
-// lifecycle, anchors) into cfg.
-func HydrateConfig(h *store.Home, cfg *Config) {
+type entriesFinger struct {
+	digest [32]byte // SHA-256(top mtime + sorted (hex2, mtimeNano))
+	newest int64
+	ok     bool // always false on LocalTimeMtime or PermAuthoritativeNonPOSIX
+}
+
+func entriesTreeFinger(h *store.Home) entriesFinger {
+	if h == nil || h.Root() == nil {
+		return entriesFinger{}
+	}
+	caps := h.Caps()
+	if caps.LocalTimeMtime || caps.PermClass == store.PermAuthoritativeNonPOSIX {
+		return entriesFinger{}
+	}
+	root := h.Root()
+	topSt, err := root.Lstat("entries")
+	if err != nil || !topSt.IsDir() {
+		return entriesFinger{}
+	}
+	dir, err := root.Open("entries")
+	if err != nil {
+		return entriesFinger{}
+	}
+	items, err := dir.ReadDir(-1)
+	_ = dir.Close()
+	if err != nil {
+		return entriesFinger{}
+	}
+	type shardPair struct {
+		name  string
+		mtime int64
+	}
+	topMtime := topSt.ModTime().UnixNano()
+	newest := topMtime
+	shards := make([]shardPair, 0, len(items))
+	for _, it := range items {
+		name := it.Name()
+		if store.ClassifyEntryName(name) != store.EntryNormal {
+			continue
+		}
+		if !shardName.MatchString(name) || !it.IsDir() {
+			// Stray .md or unexpected file: disable memory hit so full validation runs.
+			if strings.HasSuffix(name, ".md") {
+				return entriesFinger{}
+			}
+			continue
+		}
+		info, iErr := it.Info()
+		if iErr != nil {
+			return entriesFinger{}
+		}
+		mt := info.ModTime().UnixNano()
+		if mt > newest {
+			newest = mt
+		}
+		shards = append(shards, shardPair{name: name, mtime: mt})
+	}
+	slices.SortFunc(shards, func(a, b shardPair) int {
+		return strings.Compare(a.name, b.name)
+	})
+	hasher := sha256.New()
+	hasher.Write([]byte("sula-bio/entries-tree-finger/v1\x00"))
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(topMtime))
+	hasher.Write(buf[:])
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(shards)))
+	hasher.Write(buf[:])
+	for _, sp := range shards {
+		hasher.Write([]byte(sp.name))
+		binary.LittleEndian.PutUint64(buf[:], uint64(sp.mtime))
+		hasher.Write(buf[:])
+	}
+	var sum [32]byte
+	hasher.Sum(sum[:0])
+	return entriesFinger{
+		digest: sum,
+		newest: newest,
+		ok:     true,
+	}
+}
+
+// ResetRuntimeCaches clears process-local read caches (entry catalog, hydration,
+// quantize caches) for deterministic cold-start testing.
+func ResetRuntimeCaches() {
+	entryCatMemMu.Lock()
+	clear(entryCatMem)
+	entryCatMemMu.Unlock()
+
+	hydrateMemMu.Lock()
+	clear(hydrateMem)
+	hydrateMemMu.Unlock()
+
+	quantizeMemMu.Lock()
+	clear(quantizeMem)
+	quantizeMemMu.Unlock()
+}
+
+// HydrateConfigLoaded loads the ledger read-only once (never writing to disk),
+// folds entity.* state attributes into cfg from led.Fold(), and returns led for
+// downstream reuse (e.g. WorldFromLedger).
+func HydrateConfigLoaded(ctx context.Context, h *store.Home, cfg *Config) (*LoadedLedger, error) {
 	if h == nil || cfg == nil {
-		return
+		return nil, nil
+	}
+	led, err := LoadLedger(ctx, h, *cfg)
+	if err != nil {
+		return nil, err
+	}
+	if len(led.Entries()) > 0 {
+		hydrateConfigFromFold(cfg, led.Fold())
+		catPath := entryCatalogPath(h)
+		if catPath != "" {
+			finger := entriesTreeFinger(h)
+			if finger.ok && time.Since(time.Unix(0, finger.newest)) >= 3*time.Second {
+				if ff, ok := statFileFinger(catPath); ok {
+					hydrateMemMu.Lock()
+					if len(hydrateMem) >= 8 {
+						clear(hydrateMem)
+					}
+					hydrateMem[catPath] = struct {
+						fingerDigest [32]byte
+						catFF        fileFinger
+						govDigest    string
+						name         string
+						lifecycle    string
+						succeededBy  string
+						tenant       string
+						anchors      AnchorsV1
+						topics       []string
+					}{
+						fingerDigest: finger.digest,
+						catFF:        ff,
+						govDigest:    led.GovDigest(),
+						name:         cfg.DisplayName,
+						lifecycle:    cfg.Lifecycle,
+						succeededBy:  cfg.SucceededBy,
+						tenant:       cfg.Tenant,
+						anchors:      cfg.Anchors,
+						topics:       slices.Clone(cfg.Topics),
+					}
+					hydrateMemMu.Unlock()
+				}
+			}
+		}
+	}
+	led.setConfig(*cfg)
+	return led, nil
+}
+
+// HydrateConfigChecked hydrates entity.* state attributes into cfg using the
+// verified sub-shard + governance-digest memory cache when safe, returning any
+// ledger load error instead of silently swallowing it.
+func HydrateConfigChecked(h *store.Home, cfg *Config) error {
+	if h == nil || cfg == nil {
+		return nil
+	}
+	govDigest, err := EntryGovDigest(h, *cfg)
+	if err != nil {
+		return err
 	}
 	catPath := entryCatalogPath(h)
-	var entMtime int64
-	if h.Root() != nil {
-		if st, err := h.Root().Lstat("entries"); err == nil {
-			entMtime = st.ModTime().UnixNano()
-		}
-	}
-	if catPath != "" && entMtime != 0 {
+	finger := entriesTreeFinger(h)
+	if catPath != "" && finger.ok && time.Since(time.Unix(0, finger.newest)) >= 3*time.Second {
 		if ff, ok := statFileFinger(catPath); ok {
-			// Verify entries/ dir wasn't modified in the last 3 seconds (racy window).
-			if time.Since(time.Unix(0, entMtime)) >= 3*time.Second {
-				hydrateMemMu.RLock()
-				if hit, exists := hydrateMem[catPath]; exists && hit.catFF == ff && hit.entriesMtime == entMtime {
-					if hit.name != "" {
-						cfg.DisplayName = hit.name
-					}
-					if hit.lifecycle != "" {
-						cfg.Lifecycle = hit.lifecycle
-					}
-					if hit.tenant != "" {
-						cfg.Tenant = hit.tenant
-					}
-					if !hit.anchors.Empty() {
-						cfg.Anchors = hit.anchors
-					}
-					if len(hit.topics) > 0 {
-						cfg.Topics = slices.Clone(hit.topics)
-					}
-					hydrateMemMu.RUnlock()
-					return
+			hydrateMemMu.RLock()
+			if hit, exists := hydrateMem[catPath]; exists &&
+				hit.fingerDigest == finger.digest &&
+				hit.catFF == ff &&
+				hit.govDigest == govDigest {
+				if hit.name != "" {
+					cfg.DisplayName = hit.name
+				}
+				if hit.lifecycle != "" {
+					cfg.Lifecycle = hit.lifecycle
+				}
+				if hit.succeededBy != "" {
+					cfg.SucceededBy = hit.succeededBy
+				}
+				if hit.tenant != "" {
+					cfg.Tenant = hit.tenant
+				}
+				if !hit.anchors.Empty() {
+					cfg.Anchors = hit.anchors
+				}
+				if len(hit.topics) > 0 {
+					cfg.Topics = slices.Clone(hit.topics)
 				}
 				hydrateMemMu.RUnlock()
+				return nil
 			}
+			hydrateMemMu.RUnlock()
 		}
 	}
-	if entries, err := LoadEntriesCataloged(h, *cfg, false); err == nil && len(entries) > 0 {
-		HydrateConfigFromEntries(cfg, entries)
-		if catPath != "" && entMtime != 0 {
-			if ff, ok := statFileFinger(catPath); ok && time.Since(time.Unix(0, entMtime)) >= 3*time.Second {
-				hydrateMemMu.Lock()
-				if len(hydrateMem) >= 8 {
-					clear(hydrateMem)
-				}
-				hydrateMem[catPath] = struct {
-					entriesMtime int64
-					catFF        fileFinger
-					name         string
-					lifecycle    string
-					tenant       string
-					anchors      AnchorsV1
-					topics       []string
-				}{
-					entriesMtime: entMtime,
-					catFF:        ff,
-					name:         cfg.DisplayName,
-					lifecycle:    cfg.Lifecycle,
-					tenant:       cfg.Tenant,
-					anchors:      cfg.Anchors,
-					topics:       slices.Clone(cfg.Topics),
-				}
-				hydrateMemMu.Unlock()
-			}
-		}
-	}
+	_, err = HydrateConfigLoaded(context.Background(), h, cfg)
+	return err
+}
+
+// HydrateConfig loads entries read-only via the SBEC01 incremental catalog
+// (zero disk writes) and folds entity.* state attributes (name, tenant,
+// lifecycle, anchors) into cfg. Retained as error-ignoring compatibility wrapper;
+// security boundaries MUST use HydrateConfigChecked or HydrateConfigLoaded.
+func HydrateConfig(h *store.Home, cfg *Config) {
+	_ = HydrateConfigChecked(h, cfg)
 }
 
 // HydrateConfigFromEntries folds active state-law entry@4 records with reserved
 // subject_keys (entity.name, entity.lifecycle, entity.tenant, entity.anchors)
 // and computes dynamic topic names from active entries.
 func HydrateConfigFromEntries(cfg *Config, entries []EntryV4) {
-	fold := FoldEntriesV4(entries)
+	hydrateConfigFromFold(cfg, FoldEntriesV4(entries))
+}
+
+func hydrateConfigFromFold(cfg *Config, fold FoldResult) {
 	topicSet := make(map[string]bool, len(cfg.Topics)+4)
 	for _, t := range cfg.Topics {
 		topicSet[t] = true
@@ -584,6 +721,11 @@ func HydrateConfigFromEntries(cfg *Config, entries []EntryV4) {
 			topicSet[e.Topic] = true
 		}
 		if e.EffectiveTemporalLaw() != "state" {
+			continue
+		}
+		if isReservedEntitySubjectKey(e.SubjectKey) && e.KeyBy == "canon" {
+			// Defense-in-depth (R6): reserved entity.* attributes must never be hydrated
+			// from canonicalized/aliased ordinary writes.
 			continue
 		}
 		switch e.SubjectKey {

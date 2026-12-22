@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -664,7 +665,7 @@ func QualifiersCompatible(a, b []string) bool {
 // KeyCompletionResult captures the outcome of write-time slot key completion (A3).
 type KeyCompletionResult struct {
 	Key         string
-	KeyBy       string   // "given" | "canon" | "infer@1"
+	KeyBy       string // "given" | "canon" | "infer@1"
 	KeyGiven    string
 	Confidence  float64
 	AltKeys     []string
@@ -693,7 +694,8 @@ func CompleteSlotKeyOnWrite(req RecordInput, existing []EntryV4, amend AmendOver
 			return KeyCompletionResult{Key: given, KeyBy: "given"}
 		}
 		canon := dsu.Canonical(given)
-		if canon != "" && canon != given && subjectPattern.MatchString(canon) {
+		if canon != "" && canon != given && subjectPattern.MatchString(canon) &&
+			!isReservedEntitySubjectKey(canon) && !strings.HasPrefix(canon, "concept.alias.") {
 			prevID, prevTitle := latestActiveEntryForKey(existing, amend, dsu, canon)
 			return KeyCompletionResult{
 				Key:         canon,
@@ -931,12 +933,13 @@ type SlotIndex struct {
 	ShadowFolded map[string]string `json:"-"` // oldEntryID -> headEntryID
 	EntrySlotKey map[string]string `json:"-"` // entryID -> slot.Key
 	DSU          *KeyDSU           `json:"-"`
+	partial      bool              `json:"-"` // true when built with skipCoreAnchors (must never be cached)
 
-	bm25Once     sync.Once                     `json:"-"`
-	bm25Postings map[string][]slotBM25Posting  `json:"-"`
-	bm25DF       map[string]int                `json:"-"`
-	bm25DL       []float64                     `json:"-"`
-	bm25AvgDL    float64                       `json:"-"`
+	bm25Once     sync.Once                    `json:"-"`
+	bm25Postings map[string][]slotBM25Posting `json:"-"`
+	bm25DF       map[string]int               `json:"-"`
+	bm25DL       []float64                    `json:"-"`
+	bm25AvgDL    float64                      `json:"-"`
 }
 
 func (si *SlotIndex) ensureBM25() {
@@ -977,44 +980,218 @@ func BuildSlotIndex(entries []EntryV4, amend AmendOverlay, conceptAliases map[st
 	return BuildSlotIndexWithGovernance(entries, amend, conceptAliases, false)
 }
 
+type anchorOracle struct {
+	docs      []EntryV4
+	lastIdx   map[string]int // skips erased/amend/observation; duplicate ID last-wins (matches old entryAnchors)
+	memo      map[string][]string
+	df        map[string]int // nil until ensureDF() runs
+	totalDocs int            // max(1, len(canonical))
+	eligible  int            // count of non-erased, non-amend, non-observation entries in canonical
+	extracts  int            // instrumentation for pair-local extraction tests
+}
+
+func newAnchorOracle(canonical []EntryV4) *anchorOracle {
+	o := &anchorOracle{
+		docs:      canonical,
+		lastIdx:   make(map[string]int, len(canonical)),
+		memo:      make(map[string][]string),
+		totalDocs: max(1, len(canonical)),
+	}
+	for i, e := range canonical {
+		if e.Erased || e.Kind == "amend" || e.Kind == "observation" {
+			continue
+		}
+		o.lastIdx[e.ID] = i
+		o.eligible++
+	}
+	return o
+}
+
+func (o *anchorOracle) anchorsOf(id string) []string {
+	if anch, ok := o.memo[id]; ok {
+		return anch
+	}
+	idx, ok := o.lastIdx[id]
+	if !ok {
+		return nil
+	}
+	anch := ExtractEntryAnchors(o.docs[idx])
+	o.memo[id] = anch
+	o.extracts++
+	return anch
+}
+
+func commonRankableAnchors(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	setA := make(map[string]struct{}, len(a))
+	for _, x := range a {
+		if !strings.HasPrefix(x, "topic:") && !strings.HasPrefix(x, "tag:") {
+			setA[x] = struct{}{}
+		}
+	}
+	if len(setA) == 0 {
+		return nil
+	}
+	var common []string
+	for _, x := range b {
+		if _, ok := setA[x]; ok {
+			common = append(common, x)
+		}
+	}
+	return common
+}
+
+func (o *anchorOracle) ensureDF() {
+	if o.df != nil {
+		return
+	}
+	df := make(map[string]int)
+	var work []int
+	for i, e := range o.docs {
+		if e.Erased || e.Kind == "amend" || e.Kind == "observation" {
+			continue
+		}
+		if i == o.lastIdx[e.ID] {
+			if anch, ok := o.memo[e.ID]; ok {
+				for _, a := range anch {
+					if !strings.HasPrefix(a, "topic:") && !strings.HasPrefix(a, "tag:") {
+						df[a]++
+					}
+				}
+				continue
+			}
+		}
+		work = append(work, i)
+	}
+	if len(work) > 0 {
+		workers := min(8, max(1, runtime.GOMAXPROCS(0)))
+		if len(work) < 64 || workers == 1 {
+			for _, idx := range work {
+				anch := ExtractEntryAnchors(o.docs[idx])
+				o.extracts++
+				e := o.docs[idx]
+				if idx == o.lastIdx[e.ID] {
+					o.memo[e.ID] = anch
+				}
+				for _, a := range anch {
+					if !strings.HasPrefix(a, "topic:") && !strings.HasPrefix(a, "tag:") {
+						df[a]++
+					}
+				}
+			}
+		} else {
+			if workers > len(work) {
+				workers = len(work)
+			}
+			localDFs := make([]map[string]int, workers)
+			extracted := make([][]string, len(work))
+			chunk := (len(work) + workers - 1) / workers
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				start := w * chunk
+				if start >= len(work) {
+					break
+				}
+				end := min(len(work), start+chunk)
+				wg.Add(1)
+				go func(wi, s, e int) {
+					defer wg.Done()
+					ldf := make(map[string]int)
+					for p := s; p < e; p++ {
+						idx := work[p]
+						anch := ExtractEntryAnchors(o.docs[idx])
+						extracted[p] = anch
+						for _, a := range anch {
+							if !strings.HasPrefix(a, "topic:") && !strings.HasPrefix(a, "tag:") {
+								ldf[a]++
+							}
+						}
+					}
+					localDFs[wi] = ldf
+				}(w, start, end)
+			}
+			wg.Wait()
+			o.extracts += len(work)
+			for _, ldf := range localDFs {
+				for a, c := range ldf {
+					df[a] += c
+				}
+			}
+			for p, idx := range work {
+				e := o.docs[idx]
+				if idx == o.lastIdx[e.ID] {
+					o.memo[e.ID] = extracted[p]
+				}
+			}
+		}
+	}
+	o.df = df
+}
+
+func (o *anchorOracle) sharesHighIDF(idA, idB string) bool {
+	common := commonRankableAnchors(o.anchorsOf(idA), o.anchorsOf(idB))
+	if len(common) == 0 {
+		return false
+	}
+	limit := max(5.0, float64(o.totalDocs)*0.35)
+	// Exact short-circuit (verified K4: ExtractEntryAnchors deduplicates per entry,
+	// so every anchor present in idA has 1 <= df[a] <= o.eligible <= limit).
+	if float64(o.eligible) <= limit {
+		return true
+	}
+	o.ensureDF()
+	for _, a := range common {
+		if df := o.df[a]; df > 0 && float64(df) <= limit {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *anchorOracle) isHighIDF(a string) bool {
+	if strings.HasPrefix(a, "topic:") || strings.HasPrefix(a, "tag:") {
+		return false
+	}
+	limit := max(5.0, float64(o.totalDocs)*0.35)
+	o.ensureDF()
+	df := o.df[a]
+	return df > 0 && float64(df) <= limit
+}
+
 // BuildSlotIndexWithGovernance folds all canonical state entries into explicit & implicit slots
 // while applying controller-aware human provenance tie-breaking (told:human✓ > told:human > told:agent).
 func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, conceptAliases map[string]string, hasActiveControllers bool) *SlotIndex {
+	fold := FoldEntriesV4(entries)
+	si, _ := buildSlotIndexInternal(fold, amend, conceptAliases, hasActiveControllers, false)
+	return si
+}
+
+func buildSlotIndexForDueReviews(fold FoldResult, amend AmendOverlay, conceptAliases map[string]string, hasActiveControllers bool) *SlotIndex {
+	si, _ := buildSlotIndexInternal(fold, amend, conceptAliases, hasActiveControllers, true)
+	return si
+}
+
+func buildSlotIndexInternal(fold FoldResult, amend AmendOverlay, conceptAliases map[string]string, hasActiveControllers bool, skipCoreAnchors bool) (*SlotIndex, *anchorOracle) {
 	si := &SlotIndex{
 		ByKey:        make(map[string]int),
 		ShadowFolded: make(map[string]string),
 		EntrySlotKey: make(map[string]string),
+		partial:      skipCoreAnchors,
 	}
-	fold := FoldEntriesV4(entries)
 	dsu := BuildKeyDSU(fold.Canonical, amend, conceptAliases)
 	si.DSU = dsu
 
-	// Build anchor DF across canonical entries to identify high-IDF anchors.
-	anchorDF := make(map[string]int)
-	entryAnchors := make(map[string][]string, len(fold.Canonical))
+	oracle := newAnchorOracle(fold.Canonical)
 	var stateEntries []EntryV4
 	for _, e := range fold.Canonical {
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" {
 			continue
 		}
-		anch := ExtractEntryAnchors(e)
-		entryAnchors[e.ID] = anch
-		for _, a := range anch {
-			if !strings.HasPrefix(a, "topic:") && !strings.HasPrefix(a, "tag:") {
-				anchorDF[a]++
-			}
-		}
 		if e.EffectiveTemporalLaw() == "state" {
 			stateEntries = append(stateEntries, e)
 		}
-	}
-	totalDocs := max(1, len(fold.Canonical))
-	isHighIDF := func(a string) bool {
-		if strings.HasPrefix(a, "topic:") || strings.HasPrefix(a, "tag:") {
-			return false
-		}
-		df := anchorDF[a]
-		return df > 0 && float64(df) <= max(5.0, float64(totalDocs)*0.35)
 	}
 
 	// Respect explicit amend.fold "no:<id>" constraints.
@@ -1125,15 +1302,16 @@ func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, concept
 				continue
 			}
 			sc := stringSetJaccard(m.tpl.Tokens, rep.tpl.Tokens)
-			if m.tpl.OldVal != "" {
+			if m.tpl.OldVal != "" && len(m.tpl.Values) > 0 && len(rep.tpl.Values) > 0 && sc < 0.92 && bestScore < 0.92 {
 				for _, gm := range grp {
-					if gm.tpl.PrimaryVal != "" && strings.EqualFold(m.tpl.OldVal, gm.tpl.PrimaryVal) && sharesAnyAnchor(entryAnchors[m.entry.ID], entryAnchors[gm.entry.ID], isHighIDF) {
-						sc = max(sc, 0.92)
+					if gm.tpl.PrimaryVal != "" && strings.EqualFold(m.tpl.OldVal, gm.tpl.PrimaryVal) && oracle.sharesHighIDF(m.entry.ID, gm.entry.ID) {
+						sc = 0.92
+						break
 					}
 				}
 			}
 			if sc >= 0.80 && len(m.tpl.Values) > 0 && len(rep.tpl.Values) > 0 && sc > bestScore {
-				if sharesAnyAnchor(entryAnchors[m.entry.ID], entryAnchors[rep.entry.ID], isHighIDF) || len(m.tpl.Tokens) >= 2 {
+				if len(m.tpl.Tokens) >= 2 || oracle.sharesHighIDF(m.entry.ID, rep.entry.ID) {
 					bestScore = sc
 					bestKey = ck
 				}
@@ -1253,8 +1431,11 @@ func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, concept
 					}
 				}
 			}
-			sharedAnchor := sharesAnyAnchor(entryAnchors[m.entry.ID], entryAnchors[rep.entry.ID], isHighIDF)
-			if (jac >= 0.80 && sameValCount && (sharedAnchor || len(m.tpl.Tokens) >= 2)) || (transMatch && (sharedAnchor || jac >= 0.5)) {
+			matched := (jac >= 0.80 && sameValCount && len(m.tpl.Tokens) >= 2) || (transMatch && jac >= 0.5)
+			if !matched && ((jac >= 0.80 && sameValCount) || transMatch) {
+				matched = oracle.sharesHighIDF(m.entry.ID, rep.entry.ID)
+			}
+			if matched {
 				clusters[ci].members = append(clusters[ci].members, m)
 				if float32(jac) < clusters[ci].conf && !transMatch {
 					clusters[ci].conf = float32(jac)
@@ -1361,10 +1542,13 @@ func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, concept
 		}
 
 		// Collect core anchors & shadow-folded chain.
-		anchSet := map[string]bool{}
-		for _, a := range entryAnchors[head.entry.ID] {
-			if isHighIDF(a) {
-				anchSet[a] = true
+		var anchSet map[string]bool
+		if !skipCoreAnchors {
+			anchSet = map[string]bool{}
+			for _, a := range oracle.anchorsOf(head.entry.ID) {
+				if oracle.isHighIDF(a) {
+					anchSet[a] = true
+				}
 			}
 		}
 		for _, m := range members[1:] {
@@ -1377,13 +1561,17 @@ func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, concept
 			if !slices.Contains(sl.SplitHeads, m.entry.ID) {
 				si.ShadowFolded[m.entry.ID] = head.entry.ID
 			}
-			for _, a := range entryAnchors[m.entry.ID] {
-				if isHighIDF(a) {
-					anchSet[a] = true
+			if !skipCoreAnchors {
+				for _, a := range oracle.anchorsOf(m.entry.ID) {
+					if oracle.isHighIDF(a) {
+						anchSet[a] = true
+					}
 				}
 			}
 		}
-		sl.CoreAnchors = sortedSetKeys(anchSet)
+		if !skipCoreAnchors {
+			sl.CoreAnchors = sortedSetKeys(anchSet)
+		}
 		for _, m := range members {
 			si.EntrySlotKey[m.entry.ID] = key
 		}
@@ -1444,7 +1632,7 @@ func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, concept
 	for i, sl := range si.Slots {
 		si.ByKey[sl.Key] = i
 	}
-	return si
+	return si, oracle
 }
 
 func sharesAnyAnchor(a, b []string, isHighIDF func(string) bool) bool {

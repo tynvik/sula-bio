@@ -1,6 +1,7 @@
 package route
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/tynvik/sula-bio/internal/bio"
 	"github.com/tynvik/sula-bio/internal/store"
@@ -65,6 +67,7 @@ type SessionOptions struct {
 	UserHome            string
 	UserConfig          string
 	SystemRoot          string
+	DeferHydrate        bool
 }
 
 type binding struct {
@@ -105,6 +108,8 @@ type Session struct {
 	workspaceLinkPath     string
 	workspaceLinkErr      error
 	defaultRead, explicit string
+	hereHydrateMu         sync.Mutex
+	hereHydrated          bool
 }
 
 var aliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
@@ -249,7 +254,7 @@ func OpenSession(opts SessionOptions) (*Session, error) {
 	if opts.EnvHome == "" {
 		opts.EnvHome = os.Getenv("SULA_BIO_HOME")
 	}
-	session := &Session{opts: opts, handles: map[string]int{}}
+	session := &Session{opts: opts, handles: map[string]int{}, hereHydrated: !opts.DeferHydrate}
 	var hostCandidates []string
 	if opts.SystemRoot != "" {
 		hostCandidates = append(hostCandidates, opts.SystemRoot)
@@ -492,7 +497,9 @@ func (s *Session) captureExtraRoot(raw string) {
 		})
 		return
 	}
-	bio.HydrateConfig(h, &cfg)
+	if !s.opts.DeferHydrate {
+		bio.HydrateConfig(h, &cfg)
+	}
 	caps := h.Caps()
 	isSelf := s.isWorkspaceInsideLedger(absolute, cfg)
 	// Deduplicate strictly by EntityID among online bindings so higher-priority
@@ -582,7 +589,9 @@ func (s *Session) ResolvePeersGroup() ([]BoundEntity, []SessionRootError, error)
 		h.Close()
 		return nil, nil, err
 	}
-	bio.HydrateConfig(h, &hereCfg)
+	if !s.opts.DeferHydrate {
+		bio.HydrateConfig(h, &hereCfg)
+	}
 	h.Close()
 
 	hereTenant := strings.TrimSpace(hereCfg.Tenant)
@@ -645,7 +654,7 @@ func (s *Session) ResolvePeersGroup() ([]BoundEntity, []SessionRootError, error)
 			continue
 		}
 		pcfg, cfgErr := bio.OpenConfig(ph)
-		if cfgErr == nil {
+		if cfgErr == nil && !s.opts.DeferHydrate {
 			bio.HydrateConfig(ph, &pcfg)
 		}
 		caps := ph.Caps()
@@ -758,11 +767,51 @@ func (s *Session) callerEntityIDs() []string {
 	return ids
 }
 
-func (s *Session) hereTenant() string {
-	if hereIdx, ok := s.handles["@here"]; ok && s.entries[hereIdx].Online {
-		return strings.TrimSpace(s.entries[hereIdx].Tenant)
+func (s *Session) hereTenantChecked() (string, error) {
+	hereIdx, ok := s.handles["@here"]
+	if !ok || !s.entries[hereIdx].Online {
+		return "", nil
 	}
-	return ""
+	s.hereHydrateMu.Lock()
+	defer s.hereHydrateMu.Unlock()
+	if !s.hereHydrated {
+		h, err := store.OpenHome(s.entries[hereIdx].RootPath, false, s.opts.UserHome)
+		if err != nil {
+			return "", err
+		}
+		cfg, err := bio.OpenConfig(h)
+		if err == nil {
+			err = bio.HydrateConfigChecked(h, &cfg)
+		}
+		h.Close()
+		if err != nil {
+			return "", err
+		}
+		s.entries[hereIdx].Tenant = cfg.Tenant
+		s.entries[hereIdx].Name = cfg.DisplayName
+		s.hereHydrated = true
+	}
+	return strings.TrimSpace(s.entries[hereIdx].Tenant), nil
+}
+
+func (s *Session) hereTenant() string {
+	t, _ := s.hereTenantChecked()
+	return t
+}
+
+// RecordHereHydrated records a freshly hydrated @here tenant/name on the session
+// (e.g. after BindVerifiedLedger already loaded @here) so subsequent peer checks
+// do not trigger a redundant @here catalog load.
+func (s *Session) RecordHereHydrated(cfg bio.ConfigV3) {
+	hereIdx, ok := s.handles["@here"]
+	if !ok || !s.entries[hereIdx].Online || s.entries[hereIdx].EntityID != cfg.EntityID {
+		return
+	}
+	s.hereHydrateMu.Lock()
+	defer s.hereHydrateMu.Unlock()
+	s.entries[hereIdx].Tenant = cfg.Tenant
+	s.entries[hereIdx].Name = cfg.DisplayName
+	s.hereHydrated = true
 }
 
 func (s *Session) targetGrantsPeer(targetHome *store.Home, targetCfg bio.ConfigV3) (grant, callerID string) {
@@ -812,7 +861,9 @@ func (s *Session) captureWithVisibility(path, handle, expected string, allowSelf
 	if err != nil {
 		return 0, err
 	}
-	bio.HydrateConfig(h, &cfg)
+	if !s.opts.DeferHydrate {
+		bio.HydrateConfig(h, &cfg)
+	}
 	if expected != "" && cfg.EntityID != expected {
 		return 0, routeError("E_ENTITY_CHANGED", "registered entity identity changed")
 	}
@@ -929,7 +980,9 @@ func (s *Session) capturePeer(p bio.Peer, callerEntityID, callerPath, effective 
 	if err != nil {
 		return err
 	}
-	bio.HydrateConfig(h, &cfg)
+	if !s.opts.DeferHydrate {
+		bio.HydrateConfig(h, &cfg)
+	}
 	if cfg.EntityID != p.EntityID {
 		return routeError("E_ENTITY_CHANGED", "peer entity_id changed")
 	}
@@ -1172,6 +1225,19 @@ func (s *Session) BindRead(handle string) (*store.Home, BoundEntity, error) {
 	return s.bind(handle, false)
 }
 
+// BindReadLedger binds handle for reading and returns the single LoadedLedger
+// snapshot produced during config hydration (never writing to disk).
+// INV-1.1a: any error path returns a nil *bio.LoadedLedger.
+func (s *Session) BindReadLedger(ctx context.Context, handle string) (*store.Home, BoundEntity, *bio.LoadedLedger, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if IsPathSelector(handle) {
+		return s.bindPathLedger(ctx, handle)
+	}
+	return s.bindLedger(ctx, handle)
+}
+
 func (s *Session) BindWrite(handle string) (*store.Home, BoundEntity, error) {
 	if s.opts.Profile == Readonly {
 		return nil, BoundEntity{}, routeError("E_PROFILE_FORBIDDEN", "profile is read-only")
@@ -1189,44 +1255,91 @@ func (s *Session) BindWrite(handle string) (*store.Home, BoundEntity, error) {
 }
 
 func (s *Session) bindPath(raw string, write bool) (*store.Home, BoundEntity, error) {
+	h, b, _, err := s.bindPathCore(context.Background(), raw, write, false)
+	return h, b, err
+}
+
+func (s *Session) bindPathLedger(ctx context.Context, raw string) (*store.Home, BoundEntity, *bio.LoadedLedger, error) {
+	return s.bindPathCore(ctx, raw, false, true)
+}
+
+func (s *Session) bindPathCore(ctx context.Context, raw string, write, needLedger bool) (*store.Home, BoundEntity, *bio.LoadedLedger, error) {
 	ledgerPath, err := ResolvePathLedger(raw, s.opts.WorkspaceCWD, s.opts.UserHome)
 	if err != nil {
-		return nil, BoundEntity{}, err
+		return nil, BoundEntity{}, nil, err
 	}
 	h, err := store.OpenHome(ledgerPath, false, s.opts.UserHome)
 	if err != nil {
-		return nil, BoundEntity{}, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
+		return nil, BoundEntity{}, nil, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
 	}
 	cfg, err := bio.OpenConfig(h)
 	if err != nil {
 		h.Close()
 		if strings.HasPrefix(bio.ErrorPayload(err).Code, "E_FORMAT_") {
-			return nil, BoundEntity{}, err
+			return nil, BoundEntity{}, nil, err
 		}
-		return nil, BoundEntity{}, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
+		return nil, BoundEntity{}, nil, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
 	}
-	bio.HydrateConfig(h, &cfg)
+	isSelf := s.isWorkspaceInsideLedger(ledgerPath, cfg)
+	var led *bio.LoadedLedger
+	if needLedger {
+		var hErr error
+		led, hErr = bio.HydrateConfigLoaded(ctx, h, &cfg)
+		if hErr != nil {
+			h.Close()
+			return nil, BoundEntity{}, nil, hErr
+		}
+	} else if hErr := bio.HydrateConfigChecked(h, &cfg); hErr != nil && !isSelf && s.hereTenant() != "" {
+		h.Close()
+		return nil, BoundEntity{}, nil, routeError(bio.ErrEntityChanged, "entity configuration could not be verified")
+	}
 
 	// If the path resolves to our own @here (including sibling git worktree) or
 	// @host when cwd is UserHome, delegate to the self binding with full access.
-	if s.isWorkspaceInsideLedger(ledgerPath, cfg) {
+	if isSelf {
 		if hereIdx, ok := s.handles["@here"]; ok && s.entries[hereIdx].EntityID == cfg.EntityID {
+			if needLedger {
+				s.RecordHereHydrated(cfg)
+				b := s.entries[hereIdx].BoundEntity
+				b.Tenant = cfg.Tenant
+				b.Name = cfg.DisplayName
+				b.FSType = h.Caps().FSType
+				b.LockMode = h.Caps().LockMode()
+				return h, b, led, nil
+			}
 			h.Close()
-			return s.bind("@here", write)
+			bh, bb, bErr := s.bind("@here", write)
+			return bh, bb, nil, bErr
 		}
 		if hostIdx, ok := s.handles["@host"]; ok && s.entries[hostIdx].EntityID == cfg.EntityID {
+			if needLedger {
+				b := s.entries[hostIdx].BoundEntity
+				b.Tenant = cfg.Tenant
+				b.Name = cfg.DisplayName
+				b.FSType = h.Caps().FSType
+				b.LockMode = h.Caps().LockMode()
+				return h, b, led, nil
+			}
 			h.Close()
-			return s.bind("@host", write)
+			bh, bb, bErr := s.bind("@host", write)
+			return bh, bb, nil, bErr
 		}
 	}
 
 	// Enforce tenant isolation across directories when both sides declare unequal non-empty tenants.
-	if callerTenant := s.hereTenant(); callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
-		h.Close()
-		return nil, BoundEntity{}, &bio.Error{
-			Code:    bio.ErrTenantIsolation,
-			Message: fmt.Sprintf("cross-tenant access from %q to %q is forbidden", callerTenant, cfg.Tenant),
-			Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+	if !isSelf {
+		callerTenant, tErr := s.hereTenantChecked()
+		if tErr != nil {
+			h.Close()
+			return nil, BoundEntity{}, nil, routeError(bio.ErrEntityChanged, "caller entity configuration could not be verified")
+		}
+		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			h.Close()
+			return nil, BoundEntity{}, nil, &bio.Error{
+				Code:    bio.ErrTenantIsolation,
+				Message: fmt.Sprintf("cross-tenant access from %q to %q is forbidden", callerTenant, cfg.Tenant),
+				Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+			}
 		}
 	}
 
@@ -1256,7 +1369,7 @@ func (s *Session) bindPath(raw string, write bool) (*store.Home, BoundEntity, er
 			grant, callerID := s.targetGrantsPeer(h, cfg)
 			if grant == bio.PeerAccessNone {
 				h.Close()
-				return nil, BoundEntity{}, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
+				return nil, BoundEntity{}, nil, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
 			}
 			if tp, ok := bio.FindPeerEntry(cfg, callerID); ok {
 				sc := tp.NormalizedScope()
@@ -1281,9 +1394,10 @@ func (s *Session) bindPath(raw string, write bool) (*store.Home, BoundEntity, er
 	if write {
 		h.Close()
 		if matchedPeer != nil && livePeerEff == bio.PeerAccessReadWrite {
-			return s.bind(matchedPeer.Handle, true)
+			bh, bb, bErr := s.bind(matchedPeer.Handle, true)
+			return bh, bb, nil, bErr
 		}
-		return nil, BoundEntity{}, routeError(bio.ErrReadOnlyCrossEntity, "cross-directory path access is read-only; switch into the target directory or configure an explicit readwrite peer link to write")
+		return nil, BoundEntity{}, nil, routeError(bio.ErrReadOnlyCrossEntity, "cross-directory path access is read-only; switch into the target directory or configure an explicit readwrite peer link to write")
 	}
 
 	caps := h.Caps()
@@ -1306,7 +1420,7 @@ func (s *Session) bindPath(raw string, write bool) (*store.Home, BoundEntity, er
 		Writable:    false,
 		PeerScope:   liveScope,
 		CrossEntity: true,
-	}, nil
+	}, led, nil
 }
 
 // callerEntries returns candidate caller ledgers (explicit/@here, falling back to @host)
@@ -1360,7 +1474,7 @@ func (s *Session) livePeerCheck(callerPath, callerID string, targetHome *store.H
 		return bio.PeerAccessNone, nil, routeError(bio.ErrPeerUnauthorized, "peer caller ledger offline")
 	}
 	callerCfg, err := bio.OpenConfig(ch)
-	if err == nil {
+	if err == nil && !s.opts.DeferHydrate {
 		bio.HydrateConfig(ch, &callerCfg)
 	}
 	ch.Close()
@@ -1421,53 +1535,92 @@ func (s *Session) isSelfBinding(bound BoundEntity, cfg bio.ConfigV3) bool {
 // live bilateral InspectPeer (both outbound and inbound) and live fail-closed
 // bio.IsHidden checks, and populates live effective PeerScope.
 func (s *Session) BindVerified(bound BoundEntity) (*store.Home, BoundEntity, error) {
+	h, out, _, err := s.bindVerified(context.Background(), bound, false)
+	return h, out, err
+}
+
+// BindVerifiedLedger performs the exact same live verification chokepoint as
+// BindVerified while returning the single LoadedLedger snapshot built during
+// config hydration (never writing to disk). INV-1.1a: any rejection returns nil ledger.
+func (s *Session) BindVerifiedLedger(ctx context.Context, bound BoundEntity) (*store.Home, BoundEntity, *bio.LoadedLedger, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.bindVerified(ctx, bound, true)
+}
+
+func (s *Session) bindVerified(ctx context.Context, bound BoundEntity, needLedger bool) (*store.Home, BoundEntity, *bio.LoadedLedger, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, bound, nil, err
+	}
 	if strings.TrimSpace(bound.RootPath) == "" || !bound.Online {
-		return nil, bound, routeError(bio.ErrEntityOffline, "authorized entity is offline")
+		return nil, bound, nil, routeError(bio.ErrEntityOffline, "authorized entity is offline")
 	}
 	h, err := store.OpenHome(bound.RootPath, false, s.opts.UserHome)
 	if err != nil {
-		return nil, bound, routeError(bio.ErrEntityOffline, "authorized entity is offline")
+		return nil, bound, nil, routeError(bio.ErrEntityOffline, "authorized entity is offline")
 	}
 	cfg, err := bio.OpenConfig(h)
 	if err != nil {
 		h.Close()
 		if strings.HasPrefix(bio.ErrorPayload(err).Code, "E_FORMAT_") {
-			return nil, bound, err
+			return nil, bound, nil, err
 		}
-		return nil, bound, routeError(bio.ErrEntityChanged, "entity directory or identity changed")
+		return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity directory or identity changed")
 	}
-	bio.HydrateConfig(h, &cfg)
+	isSelf := s.isSelfBinding(bound, cfg)
+	var led *bio.LoadedLedger
+	var hErr error
+	if needLedger {
+		led, hErr = bio.HydrateConfigLoaded(ctx, h, &cfg)
+		if hErr != nil {
+			h.Close()
+			return nil, bound, nil, hErr
+		}
+	} else if hErr = bio.HydrateConfigChecked(h, &cfg); hErr != nil && !isSelf && s.hereTenant() != "" {
+		h.Close()
+		return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity configuration could not be verified")
+	}
 	if bound.EntityID != "" && cfg.EntityID != bound.EntityID {
 		h.Close()
-		return nil, bound, routeError(bio.ErrEntityChanged, "entity directory or identity changed")
+		return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity directory or identity changed")
 	}
-	if callerTenant := s.hereTenant(); callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
-		h.Close()
-		return nil, bound, &bio.Error{
-			Code:    bio.ErrTenantIsolation,
-			Message: fmt.Sprintf("cross-tenant access from %q to %q is forbidden", callerTenant, cfg.Tenant),
-			Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+	if isSelf {
+		s.RecordHereHydrated(cfg)
+	} else {
+		callerTenant, tErr := s.hereTenantChecked()
+		if tErr != nil {
+			h.Close()
+			return nil, bound, nil, routeError(bio.ErrEntityChanged, "caller entity configuration could not be verified")
+		}
+		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			h.Close()
+			return nil, bound, nil, &bio.Error{
+				Code:    bio.ErrTenantIsolation,
+				Message: fmt.Sprintf("cross-tenant access from %q to %q is forbidden", callerTenant, cfg.Tenant),
+				Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+			}
 		}
 	}
 
 	out := bound
 	out.EntityID = cfg.EntityID
+	out.Name = cfg.DisplayName
 	out.Tenant = cfg.Tenant
 	out.FSType = h.Caps().FSType
 	out.LockMode = h.Caps().LockMode()
 
-	isSelf := s.isSelfBinding(out, cfg)
 	if out.IsPeer {
 		liveEff, liveScope, pErr := s.livePeerCheck(out.CallerPath, out.CallerID, h, cfg)
 		if pErr != nil || liveEff == bio.PeerAccessNone {
 			h.Close()
-			return nil, out, routeError(bio.ErrPeerUnauthorized, "peer access is no longer authorized")
+			return nil, out, nil, routeError(bio.ErrPeerUnauthorized, "peer access is no longer authorized")
 		}
 		out.PeerScope = liveScope
 		out.RoleKind = "peer"
 		out.CrossEntity = true
 		out.Writable = false
-		return h, out, nil
+		return h, out, led, nil
 	}
 
 	if !isSelf {
@@ -1476,12 +1629,98 @@ func (s *Session) BindVerified(bound BoundEntity) (*store.Home, BoundEntity, err
 			out.PeerScope = liveScope
 		} else if bio.IsHidden(h) {
 			h.Close()
-			return nil, out, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
+			return nil, out, nil, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
 		}
 		out.CrossEntity = true
 		out.Writable = false
 	}
-	return h, out, nil
+	return h, out, led, nil
+}
+
+func (s *Session) bindLedger(ctx context.Context, handle string) (*store.Home, BoundEntity, *bio.LoadedLedger, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, BoundEntity{}, nil, err
+	}
+	index, err := s.resolve(handle)
+	if err != nil {
+		return nil, BoundEntity{}, nil, err
+	}
+	bound := s.entries[index]
+	h, err := store.OpenHome(bound.RootPath, false, s.opts.UserHome)
+	if err != nil || !bound.Online {
+		if h != nil {
+			h.Close()
+		}
+		return nil, bound.BoundEntity, nil, routeError("E_ENTITY_OFFLINE", "authorized entity is offline")
+	}
+	cfg, err := bio.OpenConfig(h)
+	caps := h.Caps()
+	if err != nil {
+		h.Close()
+		if strings.HasPrefix(bio.ErrorPayload(err).Code, "E_FORMAT_") {
+			return nil, bound.BoundEntity, nil, err
+		}
+		return nil, bound.BoundEntity, nil, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
+	}
+	if cfg.EntityID != bound.EntityID {
+		h.Close()
+		return nil, bound.BoundEntity, nil, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
+	}
+	if bound.stableInode && caps.StableInode && caps.Dev == bound.dev && caps.RootIno != bound.ino {
+		h.Close()
+		return nil, bound.BoundEntity, nil, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
+	}
+	led, hErr := bio.HydrateConfigLoaded(ctx, h, &cfg)
+	if hErr != nil {
+		h.Close()
+		return nil, bound.BoundEntity, nil, hErr
+	}
+	isSelf := s.isSelfBinding(bound.BoundEntity, cfg)
+	if isSelf {
+		s.RecordHereHydrated(cfg)
+	} else {
+		callerTenant, tErr := s.hereTenantChecked()
+		if tErr != nil {
+			h.Close()
+			return nil, bound.BoundEntity, nil, routeError(bio.ErrEntityChanged, "caller entity configuration could not be verified")
+		}
+		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			h.Close()
+			return nil, bound.BoundEntity, nil, &bio.Error{
+				Code:    bio.ErrTenantIsolation,
+				Message: fmt.Sprintf("cross-tenant access from %q to %q is forbidden", callerTenant, cfg.Tenant),
+				Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+			}
+		}
+	}
+	if bound.isPeer {
+		liveEff, liveScope, pErr := s.livePeerCheck(bound.peerCallerPath, bound.peerCallerID, h, cfg)
+		if pErr != nil || liveEff == bio.PeerAccessNone {
+			h.Close()
+			return nil, bound.BoundEntity, nil, routeError(bio.ErrPeerUnauthorized, "peer access is not authorized")
+		}
+		bound.PeerScope = liveScope
+	} else if !isSelf {
+		liveEff, liveScope, hasBilateral := s.liveBilateralPeerForTarget(h, cfg)
+		if hasBilateral && liveEff != bio.PeerAccessNone {
+			bound.PeerScope = liveScope
+		} else if bio.IsHidden(h) {
+			if grant, callerID := s.targetGrantsPeer(h, cfg); grant != bio.PeerAccessNone {
+				if tp, ok := bio.FindPeerEntry(cfg, callerID); ok {
+					sc := tp.NormalizedScope()
+					bound.PeerScope = &sc
+				}
+			} else {
+				h.Close()
+				return nil, bound.BoundEntity, nil, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
+			}
+		}
+	}
+	bound.Name = cfg.DisplayName
+	bound.Tenant = cfg.Tenant
+	bound.FSType = caps.FSType
+	bound.LockMode = caps.LockMode()
+	return h, bound.BoundEntity, led, nil
 }
 
 func (s *Session) bind(handle string, write bool) (*store.Home, BoundEntity, error) {
@@ -1506,7 +1745,9 @@ func (s *Session) bind(handle string, write bool) (*store.Home, BoundEntity, err
 			}
 			return cfg, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
 		}
-		bio.HydrateConfig(home, &cfg)
+		if hErr := bio.HydrateConfigChecked(home, &cfg); hErr != nil && !s.isSelfBinding(bound.BoundEntity, cfg) && s.hereTenant() != "" {
+			return cfg, routeError("E_ENTITY_CHANGED", "entity configuration could not be verified")
+		}
 		if cfg.EntityID != bound.EntityID {
 			return cfg, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
 		}

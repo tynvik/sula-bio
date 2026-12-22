@@ -2,6 +2,7 @@ package bio
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -14,10 +15,192 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/store"
 )
+
+// EntryCatalogLoads counts SBEC01 catalog load/scan executions (loadEntriesCatalogedCore).
+var EntryCatalogLoads atomic.Int64
+
+// LoadedLedger is a request-scoped read-only snapshot of one entity's verified
+// entry@4 ledger. Callers MUST NOT mutate slices returned by Entries() or Fold().
+type LoadedLedger struct {
+	entityID   string
+	govDigest  string
+	cfg        Config
+	entries    []EntryV4
+	catalogHit bool
+	dirty      *entryCatalog // non-nil when SBEC01 catalog needs writing
+	foldOnce   sync.Once
+	fold       FoldResult
+	persistMu  sync.Mutex
+	persisted  bool
+}
+
+// EntityID returns the entity_id this ledger snapshot was loaded for.
+func (l *LoadedLedger) EntityID() string {
+	if l == nil {
+		return ""
+	}
+	return l.entityID
+}
+
+// GovDigest returns the governance + erasure digest computed during load.
+func (l *LoadedLedger) GovDigest() string {
+	if l == nil {
+		return ""
+	}
+	return l.govDigest
+}
+
+// Entries returns the read-only entry slice loaded for this request.
+func (l *LoadedLedger) Entries() []EntryV4 {
+	if l == nil {
+		return nil
+	}
+	return l.entries
+}
+
+// CatalogHit reports whether SBEC01 was served completely cleanly without rescan.
+func (l *LoadedLedger) CatalogHit() bool {
+	if l == nil {
+		return false
+	}
+	return l.catalogHit
+}
+
+// Config returns the (optionally hydrated) Config associated with this load.
+func (l *LoadedLedger) Config() Config {
+	if l == nil {
+		return Config{}
+	}
+	return l.cfg
+}
+
+func (l *LoadedLedger) setConfig(cfg Config) {
+	if l != nil {
+		l.cfg = cfg
+	}
+}
+
+// Fold computes and caches FoldEntriesV4(l.entries) at most once per snapshot.
+func (l *LoadedLedger) Fold() FoldResult {
+	if l == nil {
+		return FoldResult{}
+	}
+	l.foldOnce.Do(func() {
+		l.fold = FoldEntriesV4(l.entries)
+	})
+	return l.fold
+}
+
+// PersistCatalog writes the dirty SBEC01 catalog (preserving scan-start BuiltAtNano)
+// to h's cache directory at most once. Callers MUST only invoke PersistCatalog
+// after verifying final effRole != "peer" && allowCacheWrite (INV-1.1b).
+func (l *LoadedLedger) PersistCatalog(h *store.Home) error {
+	if l == nil || h == nil {
+		return nil
+	}
+	l.persistMu.Lock()
+	defer l.persistMu.Unlock()
+	if l.persisted || l.dirty == nil {
+		return nil
+	}
+	catPath := entryCatalogPath(h)
+	if catPath == "" {
+		l.persisted = true
+		return nil
+	}
+	totalRecs := 0
+	for i := 0; i < 256; i++ {
+		totalRecs += len(l.dirty.Shards[i].Records)
+	}
+	if totalRecs < 32 {
+		l.persisted = true
+		return nil
+	}
+	raw, ok := encodeEntryCatalogBinary(l.dirty)
+	if !ok {
+		return nil
+	}
+	trySelfHealDerivedCache(h, l.cfg, true, func(w func(string, []byte) error) error {
+		return w(EntryCatalogFileName, raw)
+	})
+	l.persisted = true
+	return nil
+}
+
+// LoadLedger loads a read-only LoadedLedger snapshot without ever writing to disk.
+func LoadLedger(ctx context.Context, h *store.Home, cfg Config) (*LoadedLedger, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	entries, cat, govDigest, dirty, hit, err := loadEntriesCatalogedCore(ctx, h, cfg)
+	if err != nil {
+		return nil, err
+	}
+	var dirtyCat *entryCatalog
+	if dirty && cat != nil {
+		dirtyCat = cat
+	}
+	return &LoadedLedger{
+		entityID:   cfg.EntityID,
+		govDigest:  govDigest,
+		cfg:        cfg,
+		entries:    entries,
+		catalogHit: hit,
+		dirty:      dirtyCat,
+	}, nil
+}
+
+// EntryGovDigest computes the combined controller governance + erasure digest
+// covering both Root and PrivateRoot for cache invalidation.
+func EntryGovDigest(h *store.Home, cfg Config) (string, error) {
+	dig, _, err := entryGovDigest(h, cfg)
+	return dig, err
+}
+
+func entryGovDigest(h *store.Home, cfg Config) (string, []ErasureV1, error) {
+	if cfg.GovernanceErr != nil && !cfg.GovernanceUnapprovedBoot {
+		return "", nil, cfg.GovernanceErr
+	}
+	if h == nil || h.Root() == nil {
+		return cfg.ControllerFrontierDigest() + "|", nil, nil
+	}
+	root := h.Root()
+	pubkeys := mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(root))
+	ctrls := cfg.ActiveControllers()
+
+	var tombstones []ErasureV1
+	erasureDigest := ""
+	hasErasuresDir := false
+	if _, sErr := root.Lstat("erasures"); sErr == nil {
+		hasErasuresDir = true
+	}
+	if !hasErasuresDir && h.PrivateRoot() != nil {
+		if _, pErr := h.PrivateRoot().Lstat("erasures"); pErr == nil {
+			hasErasuresDir = true
+		}
+	}
+	if hasErasuresDir {
+		var err error
+		tombstones, err = LoadErasuresForEntity(root, h.PrivateRoot(), cfg.EntityID, ctrls, pubkeys)
+		if err != nil {
+			return "", nil, err
+		}
+		if len(tombstones) > 0 {
+			seals := make([]string, len(tombstones))
+			for i, ts := range tombstones {
+				seals[i] = ts.Seal
+			}
+			slices.Sort(seals)
+			erasureDigest = DomainSHA256Hex(DomainErasure, []byte(strings.Join(seals, "\n")))
+		}
+	}
+	return cfg.ControllerFrontierDigest() + "|" + erasureDigest, tombstones, nil
+}
 
 const (
 	// EntryCatalogFileName is the disposable SBEC01 incremental catalog under PrivateRoot/local/.
@@ -75,57 +258,79 @@ func loadEntriesCatalogedWithInfo(h *store.Home, cfg Config, allowWriteCache boo
 }
 
 func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache bool, writeFn func(string, []byte) error) ([]EntryV4, bool, error) {
+	entries, cat, _, dirty, hit, err := loadEntriesCatalogedCore(context.Background(), h, cfg)
+	if err != nil {
+		return nil, false, err
+	}
+	catPath := entryCatalogPath(h)
+	if dirty && allowWriteCache && catPath != "" && cat != nil {
+		totalRecs := 0
+		for i := 0; i < 256; i++ {
+			totalRecs += len(cat.Shards[i].Records)
+		}
+		if writeFn != nil || totalRecs >= 32 {
+			if raw, ok := encodeEntryCatalogBinary(cat); ok {
+				if writeFn != nil {
+					if wErr := writeFn(EntryCatalogFileName, raw); wErr != nil {
+						return nil, false, wErr
+					}
+				} else {
+					trySelfHealDerivedCache(h, cfg, allowWriteCache, func(w func(string, []byte) error) error {
+						return w(EntryCatalogFileName, raw)
+					})
+				}
+			}
+		}
+	}
+	return entries, hit, nil
+}
+
+func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([]EntryV4, *entryCatalog, string, bool, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, "", false, false, err
+	}
 	if h == nil || h.Root() == nil {
-		return []EntryV4{}, false, nil
+		return []EntryV4{}, nil, cfg.ControllerFrontierDigest() + "|", false, false, nil
 	}
 	if cfg.GovernanceErr != nil && !cfg.GovernanceUnapprovedBoot {
-		return nil, false, cfg.GovernanceErr
+		return nil, nil, "", false, false, cfg.GovernanceErr
 	}
 	root := h.Root()
 	before, err := root.Lstat("entries")
 	if errors.Is(err, os.ErrNotExist) {
-		return []EntryV4{}, false, nil
+		govDigest, _, gErr := entryGovDigest(h, cfg)
+		if gErr != nil {
+			return nil, nil, "", false, false, gErr
+		}
+		return []EntryV4{}, nil, govDigest, false, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, nil, "", false, false, err
 	}
 	if !before.IsDir() {
-		return nil, false, fail(ErrCorruptEntry, "entries is not a directory")
+		return nil, nil, "", false, false, fail(ErrCorruptEntry, "entries is not a directory")
 	}
+
+	EntryCatalogLoads.Add(1)
+	// INV-1.1c: BuiltAtNano MUST record scan-start time, never write-to-disk time,
+	// so concurrent edits during scan are never misclassified as racy-clean.
+	scanStartNano := time.Now().UTC().UnixNano()
 
 	pubkeys := mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(root))
 	ctrls := cfg.ActiveControllers()
 	revoked := cfg.ControllerRevoked()
 	endorsements := cfg.ControllerEndorsements()
 
-	// Load erasure tombstones only when erasures/ exists (zero overhead on clean ledgers)
-	// and incorporate both governance state and erasure digest into the SBEC01 cache header.
-	var tombstones []ErasureV1
-	erasureDigest := ""
-	hasErasuresDir := false
-	if _, sErr := root.Lstat("erasures"); sErr == nil {
-		hasErasuresDir = true
+	govDigest, tombstones, err := entryGovDigest(h, cfg)
+	if err != nil {
+		return nil, nil, "", false, false, err
 	}
-	if !hasErasuresDir && h.PrivateRoot() != nil {
-		if _, pErr := h.PrivateRoot().Lstat("erasures"); pErr == nil {
-			hasErasuresDir = true
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, "", false, false, err
 	}
-	if hasErasuresDir {
-		tombstones, err = LoadErasuresForEntity(root, h.PrivateRoot(), cfg.EntityID, ctrls, pubkeys)
-		if err != nil {
-			return nil, false, err
-		}
-		if len(tombstones) > 0 {
-			seals := make([]string, len(tombstones))
-			for i, ts := range tombstones {
-				seals[i] = ts.Seal
-			}
-			slices.Sort(seals)
-			erasureDigest = DomainSHA256Hex(DomainErasure, []byte(strings.Join(seals, "\n")))
-		}
-	}
-	govDigest := cfg.ControllerFrontierDigest() + "|" + erasureDigest
 
 	catPath := entryCatalogPath(h)
 	cat, loaded := loadEntryCatalogBinary(catPath, cfg.EntityID, govDigest)
@@ -136,12 +341,12 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 	// Single ReadDir on entries/ to discover existing shards and catch stray unsharded .md files.
 	dir, err := root.Open("entries")
 	if err != nil {
-		return nil, false, err
+		return nil, nil, "", false, false, err
 	}
 	topItems, err := dir.ReadDir(-1)
 	_ = dir.Close()
 	if err != nil {
-		return nil, false, err
+		return nil, nil, "", false, false, err
 	}
 
 	var diskShards [256]bool
@@ -153,7 +358,7 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 		}
 		if !shardName.MatchString(name) || !item.IsDir() {
 			if strings.HasSuffix(name, ".md") {
-				return nil, false, fail(ErrCorruptEntry, fmt.Sprintf("unsharded entry file %q forbidden in Standard 1.0", name))
+				return nil, nil, "", false, false, fail(ErrCorruptEntry, fmt.Sprintf("unsharded entry file %q forbidden in Standard 1.0", name))
 			}
 			continue
 		}
@@ -163,7 +368,7 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 		}
 		info, err := item.Info()
 		if err != nil {
-			return nil, false, err
+			return nil, nil, "", false, false, err
 		}
 		diskShards[idx] = true
 		diskMtime[idx] = info.ModTime().UnixNano()
@@ -195,6 +400,9 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 	if len(cleanCandidates) > 0 {
 		shardDirty := make([]bool, len(cleanCandidates))
 		checkShardFiles := func(pos int) {
+			if ctx.Err() != nil {
+				return
+			}
 			idx := cleanCandidates[pos]
 			hexName := fmt.Sprintf("%02x", idx)
 			shardRel := path.Join("entries", hexName)
@@ -255,6 +463,9 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 			}
 			wg.Wait()
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, "", false, false, err
+		}
 		for pos, isDirty := range shardDirty {
 			if isDirty {
 				toScan = append(toScan, cleanCandidates[pos])
@@ -272,6 +483,10 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 		results := make([]shardResult, len(toScan))
 		scanOneShard := func(pos int) {
 			idx := toScan[pos]
+			if err := ctx.Err(); err != nil {
+				results[pos] = shardResult{idx: idx, err: err}
+				return
+			}
 			hexName := fmt.Sprintf("%02x", idx)
 			shardRel := path.Join("entries", hexName)
 			files, err := readShard(root, shardRel)
@@ -288,7 +503,13 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 
 			var recs []catalogEntryRecord
 			changed := !loaded || !cat.Shards[idx].Present || cat.Shards[idx].MtimeNano != diskMtime[idx]
-			for _, f := range files {
+			for fi, f := range files {
+				if fi&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						results[pos] = shardResult{idx: idx, err: err}
+						return
+					}
+				}
 				if store.ClassifyEntryName(f.Name()) != store.EntryNormal || !strings.HasSuffix(f.Name(), ".md") {
 					continue
 				}
@@ -383,7 +604,7 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 		}
 		for _, r := range results {
 			if r.err != nil {
-				return nil, false, r.err
+				return nil, nil, "", false, false, r.err
 			}
 			cat.Shards[r.idx] = r.shard
 			if r.changed {
@@ -392,27 +613,10 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 		}
 	}
 
-	if dirty && allowWriteCache && catPath != "" {
-		totalRecs := 0
-		for i := 0; i < 256; i++ {
-			totalRecs += len(cat.Shards[i].Records)
-		}
-		if writeFn != nil || totalRecs >= 32 {
-			cat.BuiltAtNano = time.Now().UTC().UnixNano()
-			cat.EntityID = cfg.EntityID
-			cat.GovDigest = govDigest
-			if raw, ok := encodeEntryCatalogBinary(&cat); ok {
-				if writeFn != nil {
-					if wErr := writeFn(EntryCatalogFileName, raw); wErr != nil {
-						return nil, false, wErr
-					}
-				} else {
-					trySelfHealDerivedCache(h, cfg, allowWriteCache, func(w func(string, []byte) error) error {
-						return w(EntryCatalogFileName, raw)
-					})
-				}
-			}
-		}
+	if dirty {
+		cat.BuiltAtNano = scanStartNano
+		cat.EntityID = cfg.EntityID
+		cat.GovDigest = govDigest
 	}
 
 	total := 0
@@ -425,7 +629,7 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 			out = append(out, r.Entry)
 		}
 	}
-	return out, loaded && !dirty, nil
+	return out, &cat, govDigest, dirty, loaded && !dirty, nil
 }
 
 func parseHexByte(s string) (int, bool) {

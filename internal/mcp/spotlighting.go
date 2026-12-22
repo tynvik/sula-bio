@@ -920,69 +920,131 @@ func spotlightAssociateResult(nonce, entityID, roleKind string, hasCtrl bool, re
 	res.Text = b.String()
 }
 
+type provVerdict uint8
+
+const (
+	provUnknown provVerdict = iota // zero value MUST remain unknown (fail closed)
+	provTrusted
+	provUntrusted
+)
+
+// worldSpotlightIDs collects every entry ID referenced anywhere in snap so
+// provenance lookup never misses 3rd+ conflict members, FoldedInto targets,
+// or Topics/Grain claims.
+func worldSpotlightIDs(snap bio.WorldSnapshot) map[string]struct{} {
+	need := make(map[string]struct{}, len(snap.Contested)*3+len(snap.DueReviews)*2+len(snap.Grain))
+	add := func(id string) {
+		if id != "" {
+			need[id] = struct{}{}
+		}
+	}
+	for _, cf := range snap.Contested {
+		add(cf.EntryA)
+		add(cf.EntryB)
+		for _, eid := range cf.Entries {
+			add(eid)
+		}
+	}
+	for _, dr := range snap.DueReviews {
+		add(dr.ID)
+		add(dr.FoldedInto)
+	}
+	for _, ts := range snap.Topics {
+		for _, c := range ts.Claims {
+			add(c.ID)
+		}
+	}
+	for _, c := range snap.Grain {
+		add(c.ID)
+	}
+	return need
+}
+
+func needsSpotlight(v map[string]provVerdict, id string) bool {
+	return v[id] != provTrusted
+}
+
+func buildWorldProvVerdicts(entries []bio.EntryV3, snap bio.WorldSnapshot, roleKind string, hasCtrl bool) (map[string]provVerdict, map[string]string) {
+	need := worldSpotlightIDs(snap)
+	verdicts := make(map[string]provVerdict, len(need))
+	untrustedProv := make(map[string]string)
+
+	recordVerdict := func(id, prov, src string) {
+		if id == "" {
+			return
+		}
+		if _, wanted := need[id]; !wanted {
+			return
+		}
+		if IsUntrustedProvenanceWithGovernance(prov, src, roleKind, hasCtrl) {
+			// provUntrusted always takes precedence over provTrusted on duplicate IDs.
+			verdicts[id] = provUntrusted
+			p := prov
+			if p == "" {
+				p = src
+			}
+			if p == "" {
+				p = "told:agent"
+			}
+			if roleKind == "peer" && !strings.HasPrefix(p, "peer:") {
+				p = "peer:" + p
+			}
+			if _, exists := untrustedProv[id]; !exists {
+				untrustedProv[id] = p
+			}
+		} else if verdicts[id] == provUnknown {
+			verdicts[id] = provTrusted
+		}
+	}
+
+	for _, e := range entries {
+		if _, wanted := need[e.ID]; !wanted {
+			continue
+		}
+		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+			verdicts[e.ID] = provUntrusted
+			if _, exists := untrustedProv[e.ID]; !exists {
+				untrustedProv[e.ID] = effectiveEntryProvenance(e, roleKind)
+			}
+		} else if verdicts[e.ID] == provUnknown {
+			verdicts[e.ID] = provTrusted
+		}
+	}
+	// Also inspect claims already materialized on snap in case entries wasn't supplied.
+	for _, ts := range snap.Topics {
+		for _, c := range ts.Claims {
+			recordVerdict(c.ID, c.Provenance, c.SourceType)
+		}
+	}
+	for _, c := range snap.Grain {
+		recordVerdict(c.ID, c.Provenance, c.SourceType)
+	}
+	return verdicts, untrustedProv
+}
+
 func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, entries []bio.EntryV3, laws bio.LawLedger, budget int, cursorTok string, snap *bio.WorldSnapshot) {
 	if snap == nil {
 		return
 	}
 	hasCtrl := len(cfg.ActiveControllers()) > 0
 	sessProv := sessionProvenance(roleKind)
-	untrustedByID := buildEntryProvMapWithGovernance(entries, roleKind, hasCtrl)
-	// Also inspect claims already on snap in case entries wasn't supplied.
-	for _, ts := range snap.Topics {
-		for _, c := range ts.Claims {
-			if _, ok := untrustedByID[c.ID]; !ok && IsUntrustedProvenanceWithGovernance(c.Provenance, c.SourceType, roleKind, hasCtrl) {
-				prov := c.Provenance
-				if prov == "" {
-					prov = c.SourceType
-				}
-				if prov == "" {
-					prov = "told:agent"
-				}
-				if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
-					prov = "peer:" + prov
-				}
-				untrustedByID[c.ID] = prov
-			}
-		}
-	}
-	for _, c := range snap.Grain {
-		if _, ok := untrustedByID[c.ID]; !ok && IsUntrustedProvenanceWithGovernance(c.Provenance, c.SourceType, roleKind, hasCtrl) {
-			prov := c.Provenance
-			if prov == "" {
-				prov = c.SourceType
-			}
-			if prov == "" {
-				prov = "told:agent"
-			}
-			if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
-				prov = "peer:" + prov
-			}
-			untrustedByID[c.ID] = prov
-		}
-	}
-
-	knownIDs := make(map[string]bool, len(entries))
-	for _, e := range entries {
-		knownIDs[e.ID] = true
-	}
-	for _, ts := range snap.Topics {
-		for _, c := range ts.Claims {
-			knownIDs[c.ID] = true
-		}
-	}
-	for _, c := range snap.Grain {
-		knownIDs[c.ID] = true
-	}
+	verdicts, untrustedProv := buildWorldProvVerdicts(entries, *snap, roleKind, hasCtrl)
 
 	entryProvIfUntrusted := func(id string) (string, bool) {
-		if prov, ok := untrustedByID[id]; ok {
-			return prov, true
+		if id == "" {
+			return "", false
 		}
 		if roleKind == "peer" {
+			if prov, ok := untrustedProv[id]; ok {
+				return prov, true
+			}
 			return "peer:told:agent", true
 		}
-		// Fail closed if provenance of referenced entry ID is unknown.
-		if id != "" && !knownIDs[id] {
+		// Fail closed: provUnknown and provUntrusted both require Spotlighting.
+		if needsSpotlight(verdicts, id) {
+			if prov, ok := untrustedProv[id]; ok {
+				return prov, true
+			}
 			return "told:agent", true
 		}
 		return "", false
@@ -1003,17 +1065,23 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 	}
 
 	wrapClaim := func(c *bio.WorldClaim) {
-		prov := c.Provenance
-		if prov == "" {
-			prov = c.SourceType
+		prov, bad := entryProvIfUntrusted(c.ID)
+		if !bad {
+			p := c.Provenance
+			if p == "" {
+				p = c.SourceType
+			}
+			if IsUntrustedProvenanceWithGovernance(p, c.SourceType, roleKind, hasCtrl) {
+				if p == "" {
+					p = "told:agent"
+				}
+				if roleKind == "peer" && !strings.HasPrefix(p, "peer:") {
+					p = "peer:" + p
+				}
+				prov, bad = p, true
+			}
 		}
-		if IsUntrustedProvenanceWithGovernance(prov, c.SourceType, roleKind, hasCtrl) {
-			if prov == "" {
-				prov = "told:agent"
-			}
-			if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
-				prov = "peer:" + prov
-			}
+		if bad {
 			if c.Title != "" {
 				c.Title = WrapSpotlighting(nonce, prov, entityID, c.Title)
 			}
@@ -1045,11 +1113,28 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 				cf.TitleB = WrapSpotlighting(nonce, prov, entityID, cf.TitleB)
 			}
 		}
-		if cf.Subject != "" {
-			if provA, badA := entryProvIfUntrusted(cf.EntryA); badA {
-				cf.Subject = WrapSpotlighting(nonce, provA, entityID, cf.Subject)
-			} else if provB, badB := entryProvIfUntrusted(cf.EntryB); badB {
-				cf.Subject = WrapSpotlighting(nonce, provB, entityID, cf.Subject)
+		// Check ALL conflict group members (EntryA, EntryB, and 3rd+ Entries[*])
+		// so a 3-way+ conflict with an untrusted third member never leaks unwrapped subject/key.
+		var conflictBadProv string
+		conflictBad := false
+		if prov, bad := entryProvIfUntrusted(cf.EntryA); bad {
+			conflictBadProv, conflictBad = prov, true
+		} else if prov, bad := entryProvIfUntrusted(cf.EntryB); bad {
+			conflictBadProv, conflictBad = prov, true
+		} else {
+			for _, eid := range cf.Entries {
+				if prov, bad := entryProvIfUntrusted(eid); bad {
+					conflictBadProv, conflictBad = prov, true
+					break
+				}
+			}
+		}
+		if conflictBad {
+			if cf.Subject != "" {
+				cf.Subject = WrapSpotlighting(nonce, conflictBadProv, entityID, cf.Subject)
+			}
+			if cf.Key != "" && cf.Reason == string(bio.ConflictSubjectKey) {
+				cf.Key = WrapSpotlighting(nonce, conflictBadProv, entityID, cf.Key)
 			}
 		}
 	}

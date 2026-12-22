@@ -278,7 +278,7 @@ func (c *cli) cmdWorld(args []string) (any, error) {
 		a["cursor"] = *cursor
 	}
 	a["format"] = "json"
-	out, err := c.call(route.Full, "bio_world", a)
+	out, err := c.callDeferred(route.Full, "bio_world", a)
 	if err != nil {
 		return nil, err
 	}
