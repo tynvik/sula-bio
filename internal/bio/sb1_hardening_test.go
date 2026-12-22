@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -345,13 +346,15 @@ func TestDueWindowTimezoneMatrix(t *testing.T) {
 	t.Cleanup(func() { time.Local = origLocal })
 
 	zones := []string{"UTC", "Asia/Shanghai", "America/Los_Angeles", "Africa/Cairo", "Asia/Kathmandu"}
-	// Test BOTH April spring-forward (2026-04-24) AND Cairo's October fall-back (2026-10-29,
-	// where 23:59:59 occurs TWICE across +03:00 -> +02:00 midnight transition!).
+	// Test Cairo's actual April spring-forward skipped midnight (2026-04-23 23:59:59+02:00
+	// jumps directly to 2026-04-24 01:00:00+03:00), April 24, AND October fall-back
+	// (2026-10-29 where 23:59:59 occurs TWICE across +03:00 -> +02:00!).
 	testDates := []struct {
 		y int
 		m time.Month
 		d int
 	}{
+		{2026, time.April, 23},
 		{2026, time.April, 24},
 		{2026, time.October, 29},
 	}
@@ -380,6 +383,16 @@ func TestDueWindowTimezoneMatrix(t *testing.T) {
 			}
 			if _, ok := win.match(firstSecNext); ok {
 				t.Fatalf("%s %s firstSecNext %s must NOT match due_before=%s", z, dayStr, firstSecNext, dayStr)
+			}
+			// On Cairo April spring-forward (2026-04-23 -> 2026-04-24 skipped 00:00), verify
+			// exact boundary between 2026-04-23T23:59:59+02:00 and 2026-04-24T01:00:00+03:00!
+			if z == "Africa/Cairo" && td.m == time.April && td.d == 23 {
+				if d, ok := win.match("2026-04-23T23:59:59+02:00"); !ok || d != 0 {
+					t.Fatalf("Cairo spring-forward 2026-04-23T23:59:59+02:00 must match day 0 under due_before=2026-04-23: ok=%v d=%d", ok, d)
+				}
+				if _, ok := win.match("2026-04-24T01:00:00+03:00"); ok {
+					t.Fatalf("Cairo spring-forward 2026-04-24T01:00:00+03:00 (first valid instant of Apr 24) must NOT match due_before=2026-04-23")
+				}
 			}
 			// On Cairo October fall-back (2026-10-29), test BOTH 23:59:59+03:00 (first) AND 23:59:59+02:00 (second)!
 			if z == "Africa/Cairo" && td.m == time.October {
@@ -512,7 +525,7 @@ func TestDueOnlyEquivalentToFullProjection(t *testing.T) {
 		rng := rand.New(rand.NewSource(100 + seed))
 		h, cfg, svc, _ := sb1NewLedger(t, fmt.Sprintf("due-equiv-%d", seed), now)
 
-		// Standing law + contested law (two concurrent edits from same parent).
+		// Standing law + genuine contested law (two concurrent edits from the same root frontier).
 		lawRes, err := svc.ApplyLaw(context.Background(), h, cfg.EntityID, LawOp{
 			Action: "add", Scope: "core", Text: fmt.Sprintf("Law base seed %d", seed), Why: "spec",
 		})
@@ -523,13 +536,30 @@ func TestDueOnlyEquivalentToFullProjection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lawRev := lawLedger.Laws[lawRes.ID].ExpectRev
-		_, _ = svc.ApplyLaw(context.Background(), h, cfg.EntityID, LawOp{
-			Action: "edit", LawID: lawRes.ID, ExpectRev: lawRev, Text: "Contested variant A", Why: "a",
+		rootLaw := lawLedger.Laws[lawRes.ID].Frontier[0]
+		writeConcurrentLawEvent(t, h, cfg.EntityID, map[string]any{
+			"at": "2026-03-01T12:00:00Z", "by": "actor:a", "crit": []any{}, "entity_id": cfg.EntityID,
+			"format": LawEventV4Format, "law_id": lawRes.ID, "op": "edit", "parents": []any{rootLaw},
+			"recorded_at": "2026-03-01T12:00:00Z", "scope": "core", "text": "Contested variant A", "why": "a",
 		})
-		_, _ = svc.ApplyLaw(context.Background(), h, cfg.EntityID, LawOp{
-			Action: "edit", LawID: lawRes.ID, ExpectRev: lawRev, Text: "Contested variant B", Why: "b",
+		writeConcurrentLawEvent(t, h, cfg.EntityID, map[string]any{
+			"at": "2026-03-01T12:01:00Z", "by": "actor:b", "crit": []any{}, "entity_id": cfg.EntityID,
+			"format": LawEventV4Format, "law_id": lawRes.ID, "op": "edit", "parents": []any{rootLaw},
+			"recorded_at": "2026-03-01T12:01:00Z", "scope": "core", "text": "Contested variant B", "why": "b",
 		})
+		// Add a real purged/erased entry so erasure filtering is genuinely exercised too.
+		toErase := sb1WriteEntry(t, h, BuildEntryV4Input{
+			EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("erased-%d", seed),
+			Kind: "decision", TemporalLaw: "state", Topic: "operations", SubjectKey: "ops.erased",
+			Title: "To be purged", Body: "Ephemeral.",
+			EventTime: EventTime{Time: "2026-01-03T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-03T00:00:00Z",
+			ReviewAt: "2026-03-11", SourceType: "told", Provenance: "told:human", Confidence: "reported",
+		})
+		if _, err := svc.Purge(context.Background(), h, cfg.EntityID, PurgeInput{
+			EntryIDs: []string{toErase.ID}, ReasonClass: "user_request", By: "human",
+		}); err != nil {
+			t.Fatal(err)
+		}
 
 		// Observations, state, grain, superseded, contested, and amend entries.
 		sb1WriteEntry(t, h, BuildEntryV4Input{
@@ -596,6 +626,9 @@ func TestDueOnlyEquivalentToFullProjection(t *testing.T) {
 			fullSnap, err := svc.World(h, cfg, baseOpt, false)
 			if err != nil {
 				t.Fatalf("seed %d opt %d full: %v", seed, oi, err)
+			}
+			if oi == 0 && len(fullSnap.ContestedLaws) == 0 {
+				t.Fatalf("seed %d: expected genuine contested law in fullSnap.ContestedLaws", seed)
 			}
 			dueOpt := baseOpt
 			dueOpt.DueOnly = true
@@ -1103,7 +1136,7 @@ func TestAnchorOracleEquivalence(t *testing.T) {
 			t.Fatalf("seed %d: EntrySlotKey diverged:\nref=%v\nfull=%v\ndue=%v", seed, ref.EntrySlotKey, fullSI.EntrySlotKey, dueSI.EntrySlotKey)
 		}
 	}
-	if parallelHits == 0 {
+	if runtime.GOMAXPROCS(0) > 1 && parallelHits == 0 {
 		t.Fatal("P1-8 FAILED: parallel ensureDF (>=64 work items) never executed during 500-seed differential test")
 	}
 }
@@ -1155,7 +1188,7 @@ func TestAnchorOraclePairLocal(t *testing.T) {
 	entries[1].Anchors = []string{"symbol:AlphaOnlyAnchor"}
 	foldReal := FoldEntriesV4(entries)
 	_, oracleReal := buildSlotIndexInternal(foldReal, AmendOverlay{}, nil, false, true)
-	if oracleReal.df == nil || !oracleReal.parallelDF || oracleReal.extracts < 7000 {
+	if oracleReal.df == nil || (runtime.GOMAXPROCS(0) > 1 && !oracleReal.parallelDF) || oracleReal.extracts < 7000 {
 		t.Fatalf("expected real-DF fixture to run parallel ensureDF across 7k entries: df!=nil=%v parallel=%v extracts=%d",
 			oracleReal.df != nil, oracleReal.parallelDF, oracleReal.extracts)
 	}

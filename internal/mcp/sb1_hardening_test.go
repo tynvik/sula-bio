@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -325,21 +326,60 @@ func TestPeerBindNeverPersistsCatalog(t *testing.T) {
 }
 
 func TestWorldAllHereTimeoutAndPanicRecovery(t *testing.T) {
-	// P1-5: @here in worldAll executes inside the unified timeout + recover wrapper.
+	// N1 / P1-5: Standard NON-DEFERRED MCP session with @here + real peer covering:
+	// 1. Blocked/hung @here during worldAll (* and @peers) -> bounded timeout, fail-closed peer skip, ZERO leaked goroutines!
+	// 2. Injected panic inside @here fold -> caught by recover(), returns ErrInternal in multi.Errors, never crashes!
+	// 3. Engine layer fail-closed when @here is corrupted before OR after session open!
 	base := t.TempDir()
 	userHome := filepath.Join(base, "home")
 	userCfg := filepath.Join(base, "config")
 	_ = os.MkdirAll(userHome, 0o700)
 	_ = os.MkdirAll(userCfg, 0o700)
 	projDir := filepath.Join(base, "proj")
+	peerDir := filepath.Join(base, "peer")
 	_ = os.MkdirAll(projDir, 0o700)
+	_ = os.MkdirAll(peerDir, 0o700)
 
 	svc := &bio.Service{BlocklistPath: filepath.Join(base, "absent")}
-	if _, err := svc.InitializeV3WithOptions(context.Background(), filepath.Join(projDir, ".sula-bio"), bio.Config{
-		EntityKind: "project", DisplayName: "here-timeout",
-	}, bio.InitV3Options{NoGit: true}); err != nil {
+	hereCfg, err := svc.InitializeV3WithOptions(context.Background(), filepath.Join(projDir, ".sula-bio"), bio.Config{
+		EntityKind: "project", DisplayName: "here-n1",
+	}, bio.InitV3Options{NoGit: true})
+	if err != nil {
 		t.Fatal(err)
 	}
+	peerCfg, err := svc.InitializeV3WithOptions(context.Background(), filepath.Join(peerDir, ".sula-bio"), bio.Config{
+		EntityKind: "project", DisplayName: "peer-n1",
+	}, bio.InitV3Options{NoGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wire bilateral read-only peer link between @here and peer-n1.
+	ch, err := store.OpenHome(filepath.Join(projDir, ".sula-bio"), true, userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ph, err := store.OpenHome(filepath.Join(peerDir, ".sula-bio"), true, userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	pOut := bio.Peer{EntityID: peerCfg.EntityID, Alias: "peer-n1", Path: filepath.Join(peerDir, ".sula-bio"), OutboundAccess: bio.PeerAccessReadOnly}
+	pIn := bio.Peer{EntityID: hereCfg.EntityID, Alias: "here", Path: filepath.Join(projDir, ".sula-bio"), InboundGrant: bio.PeerAccessReadOnly}
+	outBytes, _ := json.MarshalIndent(map[string]any{"format": "sula-bio/peers@1", "peers": []bio.Peer{pOut}}, "", "  ")
+	inBytes, _ := json.MarshalIndent(map[string]any{"format": "sula-bio/peers@1", "peers": []bio.Peer{pIn}}, "", "  ")
+	_ = os.WriteFile(filepath.Join(ch.PrivatePath(), "peers.json"), outBytes, 0o600)
+	_ = os.WriteFile(filepath.Join(ph.PrivatePath(), "peers.json"), inBytes, 0o600)
+	if _, err := bio.ApprovePeerTrust(ch, pOut, "test", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bio.ApprovePeerTrust(ph, pIn, "test", now); err != nil {
+		t.Fatal(err)
+	}
+	ch.Close()
+	ph.Close()
+
+	// Standard NON-DEFERRED MCP session (DeferHydrate: false)!
 	sess, err := route.OpenSession(route.SessionOptions{
 		Profile:      route.Full,
 		WorkspaceCWD: projDir,
@@ -350,22 +390,127 @@ func TestWorldAllHereTimeoutAndPanicRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Force immediate per-entity timeout (1ns) -> @here must surface as a clean WorldEntityError, never hang/panic.
-	eng := &Engine{Session: sess, Bio: svc, Version: "test", WorldEntityTimeout: time.Nanosecond}
-	res, err := eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"*","format":"json"}`))
-	if err != nil {
-		t.Fatalf("worldAll with timed-out @here should return incomplete snapshot, got fatal err: %v", err)
-	}
-	multi, ok := res.(bio.WorldMultiSnapshot)
-	if !ok {
-		t.Fatalf("expected WorldMultiSnapshot, got %T", res)
-	}
-	if !multi.Incomplete || len(multi.Errors) == 0 {
-		t.Fatalf("P1-5 FAILED: expected timed-out @here to be reported in multi.Errors, got %+v", multi)
-	}
+
+	t.Run("blocked_here_bounded_timeout_no_goroutine_leak", func(t *testing.T) {
+		for _, selector := range []string{"*", "@peers"} {
+			hookExited := make(chan struct{}, 1)
+			peerFolded := false
+			beforeG := runtime.NumGoroutine()
+			eng := &Engine{
+				Session:            sess,
+				Bio:                svc,
+				Version:            "test",
+				WorldEntityTimeout: 80 * time.Millisecond,
+				testWorldFoldHook: func(ctx context.Context, bound route.BoundEntity) {
+					if isHereBound(bound) {
+						defer func() { hookExited <- struct{}{} }()
+						<-ctx.Done() // simulates blocked @here honoring entCtx cancellation
+						return
+					}
+					peerFolded = true
+				},
+			}
+			start := time.Now()
+			res, err := eng.Call(context.Background(), "bio_world", json.RawMessage(fmt.Sprintf(`{"entity":%q,"format":"json"}`, selector)))
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("selector=%s: expected incomplete snapshot on timed-out @here, got fatal err: %v", selector, err)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("selector=%s: worldAll hung for %v (want bounded ~80ms timeout)", selector, elapsed)
+			}
+			multi, ok := res.(bio.WorldMultiSnapshot)
+			if !ok {
+				t.Fatalf("selector=%s: expected WorldMultiSnapshot, got %T", selector, res)
+			}
+			if !multi.Incomplete || len(multi.Errors) == 0 {
+				t.Fatalf("selector=%s: expected Incomplete=true and @here timeout error, got %+v", selector, multi)
+			}
+			if peerFolded {
+				t.Fatalf("selector=%s: fail-closed violation: peer was folded despite @here timing out!", selector)
+			}
+			// Verify the cancelled @here goroutine exited promptly (zero goroutine leak!).
+			select {
+			case <-hookExited:
+			case <-time.After(time.Second):
+				t.Fatalf("selector=%s: blocked @here goroutine leaked after timeout!", selector)
+			}
+			// Give scheduler a brief moment to reap the exited goroutine and verify count stays bounded.
+			deadline := time.Now().Add(500 * time.Millisecond)
+			for runtime.NumGoroutine() > beforeG+1 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if afterG := runtime.NumGoroutine(); afterG > beforeG+2 {
+				t.Fatalf("selector=%s: goroutine count grew from %d to %d", selector, beforeG, afterG)
+			}
+		}
+	})
+
+	t.Run("panicking_here_recovered", func(t *testing.T) {
+		for _, selector := range []string{"*", "@peers"} {
+			eng := &Engine{
+				Session:            sess,
+				Bio:                svc,
+				Version:            "test",
+				WorldEntityTimeout: 2 * time.Second,
+				testWorldFoldHook: func(ctx context.Context, bound route.BoundEntity) {
+					if isHereBound(bound) {
+						panic("injected @here fold panic")
+					}
+				},
+			}
+			res, err := eng.Call(context.Background(), "bio_world", json.RawMessage(fmt.Sprintf(`{"entity":%q,"format":"json"}`, selector)))
+			if err != nil {
+				t.Fatalf("selector=%s: panicked @here should be recovered into WorldMultiSnapshot error, got err: %v", selector, err)
+			}
+			multi, ok := res.(bio.WorldMultiSnapshot)
+			if !ok {
+				t.Fatalf("selector=%s: expected WorldMultiSnapshot, got %T", selector, res)
+			}
+			if !multi.Incomplete || len(multi.Errors) == 0 || multi.Errors[0].Code != bio.ErrInternal {
+				t.Fatalf("selector=%s: expected recovered ErrInternal in multi.Errors, got %+v", selector, multi)
+			}
+		}
+	})
+
+	t.Run("engine_fail_closed_on_corrupt_here", func(t *testing.T) {
+		// Corrupt @here entries/ so hydration fails; test BOTH pre-existing session AND freshly opened session!
+		corruptPath := filepath.Join(projDir, ".sula-bio", "entries", "00", "corrupt_engine.md")
+		_ = os.MkdirAll(filepath.Dir(corruptPath), 0o700)
+		if err := os.WriteFile(corruptPath, []byte("not valid yaml frontmatter\x00"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(corruptPath) })
+		bio.ResetRuntimeCaches()
+
+		freshSess, err := route.OpenSession(route.SessionOptions{
+			Profile:      route.Full,
+			WorkspaceCWD: projDir,
+			UserHome:     userHome,
+			UserConfig:   userCfg,
+			SystemRoot:   filepath.Join(base, "no-sys"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []*route.Session{sess, freshSess} {
+			eng := &Engine{Session: s, Bio: svc, Version: "test"}
+			if _, err := eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"peer-n1","format":"json"}`)); err == nil {
+				t.Fatal("engine MUST fail closed on single-entity bio_world(peer) when @here is corrupt")
+			}
+			if _, err := eng.Call(context.Background(), "bio_recall", json.RawMessage(`{"entity":"@peers","query":"test"}`)); err == nil {
+				t.Fatal("engine MUST fail closed on bio_recall(@peers) when @here is corrupt")
+			}
+			if _, _, err := eng.Resource(context.Background(), "sula-bio://entity/peer-n1/world"); err == nil {
+				t.Fatal("engine MUST fail closed on Resource(peer/world) when @here is corrupt")
+			}
+		}
+	})
 }
 
 func TestMCPDueBeforeInvalidZeroCatalogLoads(t *testing.T) {
+	// N1: Standard NON-DEFERRED MCP session (NO DeferHydrate!) MUST perform 0 catalog
+	// loads on invalid due_before, invalid due_within, or invalid wmc1: cursor!
 	// Reads global bio.EntryCatalogLoads — MUST NOT use t.Parallel().
 	base := t.TempDir()
 	userHome := filepath.Join(base, "home")
@@ -395,13 +540,13 @@ func TestMCPDueBeforeInvalidZeroCatalogLoads(t *testing.T) {
 	}
 	h.Close()
 
+	// Standard NON-DEFERRED MCP session (DeferHydrate: false, exact MCP default!).
 	sess, err := route.OpenSession(route.SessionOptions{
 		Profile:      route.Full,
 		WorkspaceCWD: projDir,
 		UserHome:     userHome,
 		UserConfig:   userCfg,
 		SystemRoot:   filepath.Join(base, "no-sys"),
-		DeferHydrate: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -410,16 +555,29 @@ func TestMCPDueBeforeInvalidZeroCatalogLoads(t *testing.T) {
 	bio.ResetRuntimeCaches()
 	before := bio.EntryCatalogLoads.Load()
 
+	// 1. Invalid due_before on single-entity @here
 	_, err = eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"@here","due_only":true,"due_before":"2026-13-01"}`))
 	if err == nil || bio.ErrorPayload(err).Code != bio.ErrInvalidInput {
 		t.Fatalf("expected ErrInvalidInput for invalid due_before via MCP, got %v", err)
 	}
-	// P2: wmc1: multi-entity cursor on single-entity bio_world must ALSO reject with 0 catalog loads!
+	// 2. Invalid due_within (< 0) on single-entity @here
+	_, err = eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"@here","due_only":true,"due_within":-5}`))
+	if err == nil || bio.ErrorPayload(err).Code != bio.ErrInvalidInput {
+		t.Fatalf("expected ErrInvalidInput for invalid due_within via MCP, got %v", err)
+	}
+	// 3. Multi-entity wmc1: cursor on single-entity bio_world
 	_, err = eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"@here","cursor":"wmc1:eyJzIjoiKiJ9"}`))
 	if err == nil || bio.ErrorPayload(err).Code != bio.ErrCursorMismatch {
-		t.Fatalf("P2 FAILED: expected ErrCursorMismatch for wmc1: on single-entity bio_world, got %v", err)
+		t.Fatalf("expected ErrCursorMismatch for wmc1: on single-entity bio_world, got %v", err)
+	}
+	// 4. Invalid due_before on @peers and * group selectors
+	for _, sel := range []string{"@peers", "*"} {
+		_, err = eng.Call(context.Background(), "bio_world", json.RawMessage(fmt.Sprintf(`{"entity":%q,"due_only":true,"due_before":"2026-02-30"}`, sel)))
+		if err == nil || bio.ErrorPayload(err).Code != bio.ErrInvalidInput {
+			t.Fatalf("selector=%s: expected ErrInvalidInput for invalid due_before, got %v", sel, err)
+		}
 	}
 	if delta := bio.EntryCatalogLoads.Load() - before; delta != 0 {
-		t.Fatalf("invalid due_before / wmc1: cursor via MCP triggered %d catalog loads (want 0)", delta)
+		t.Fatalf("N1 FAILED: invalid args on non-deferred MCP session triggered %d catalog loads (want 0)", delta)
 	}
 }

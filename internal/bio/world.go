@@ -13,17 +13,17 @@ import (
 
 // WorldOptions filters, paginates, and budgets the folded entity world-state view.
 type WorldOptions struct {
-	Topic         string     `json:"topic,omitempty"`
-	Subject       string     `json:"subject,omitempty"`
-	SubjectPrefix string     `json:"subject_prefix,omitempty"`
-	Layer         string     `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
-	Scope         string     `json:"scope,omitempty"`
-	Model         string     `json:"model,omitempty"`
-	Role          string     `json:"role,omitempty"`
-	DueWithin     *int       `json:"due_within,omitempty"`
-	DueBefore     string     `json:"due_before,omitempty"`
-	DueOnly       bool       `json:"due_only,omitempty"`
-	Cursor        string     `json:"cursor,omitempty"`
+	Topic                  string     `json:"topic,omitempty"`
+	Subject                string     `json:"subject,omitempty"`
+	SubjectPrefix          string     `json:"subject_prefix,omitempty"`
+	Layer                  string     `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
+	Scope                  string     `json:"scope,omitempty"`
+	Model                  string     `json:"model,omitempty"`
+	Role                   string     `json:"role,omitempty"`
+	DueWithin              *int       `json:"due_within,omitempty"`
+	DueBefore              string     `json:"due_before,omitempty"`
+	DueOnly                bool       `json:"due_only,omitempty"`
+	Cursor                 string     `json:"cursor,omitempty"`
 	BudgetBytes            int        `json:"budget_bytes,omitempty"`
 	PeerScope              *PeerScope `json:"-"`
 	AllowSessionCacheWrite bool       `json:"-"` // opt-in for non-peer full-world session catalog warming; strictly false for peers
@@ -849,20 +849,20 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 	}
 
 	snap := WorldSnapshot{
-		EntityID:       cfg.EntityID,
-		DisplayName:    policy.Redact(cfg.DisplayName).Text,
-		EntityKind:     cfg.EntityKind,
-		IndexVersion:   "SBEC01",
-		IndexRebuilt:   !catHit,
-		CatalogHit:     catHit,
-		LedgerHead:     ledgerHead,
-		LawsHead:       laws.Head,
-		LawsByScope:    lawsByScope,
-		ContestedLaws:  contestedLaws,
-		Topics:         topics,
-		Grain:          grainClaims,
-		DueReviews:     dueReviews,
-		Contested:      contested,
+		EntityID:      cfg.EntityID,
+		DisplayName:   policy.Redact(cfg.DisplayName).Text,
+		EntityKind:    cfg.EntityKind,
+		IndexVersion:  "SBEC01",
+		IndexRebuilt:  !catHit,
+		CatalogHit:    catHit,
+		LedgerHead:    ledgerHead,
+		LawsHead:      laws.Head,
+		LawsByScope:   lawsByScope,
+		ContestedLaws: contestedLaws,
+		Topics:        topics,
+		Grain:         grainClaims,
+		DueReviews:    dueReviews,
+		Contested:     contested,
 		Focus: WorldFocus{
 			HotAnchors:     hot,
 			RecentSessions: recentSessions,

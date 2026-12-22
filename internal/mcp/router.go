@@ -31,18 +31,18 @@ import (
 // concurrently when the client supplies workspace roots (unless WorkspaceLocked
 // is set via --workspace).
 type Engine struct {
-	Session         *route.Session
-	Bio             *bio.Service
-	Guard           *guard.Engine
-	NoRefresh       bool
-	Version         string
+	Session            *route.Session
+	Bio                *bio.Service
+	Guard              *guard.Engine
+	NoRefresh          bool
+	Version            string
 	WorkspaceLocked    bool
 	RootsTimeout       time.Duration
 	WorldEntityTimeout time.Duration
 	HostConfigDir      string
-	HostDataDir     string
-	TraceWriter     *capture.TraceWriter
-	WitnessEnabled  bool
+	HostDataDir        string
+	TraceWriter        *capture.TraceWriter
+	WitnessEnabled     bool
 
 	sessionMu          sync.RWMutex
 	multiRootAmbiguous bool
@@ -65,6 +65,7 @@ type Engine struct {
 	witnessProcStart   int64
 	witnessBirths      map[string]witnessBirthEntry // key: p|g|ib
 	witnessedRootDirs  map[string]bool
+	testWorldFoldHook  func(ctx context.Context, bound route.BoundEntity) // test-only hook (nil in production)
 }
 
 type witnessBirthEntry struct {
@@ -214,7 +215,19 @@ func (e *Engine) applyClientRoots(roots []mcpRoot, initialWorkspace string) erro
 	return nil
 }
 
-func (e *Engine) resolveCallSession(cwdArg, workspaceArg string) (*route.Session, bool, []RootCandidate, string, error) {
+type callSession struct {
+	sess          *route.Session
+	baseSess      *route.Session
+	ambiguousHere bool
+	baseAmbiguous bool
+	candidates    []RootCandidate
+	wsSwitched    bool
+}
+
+// resolveCallSession selects the route.Session for one tool call without
+// touching @here's ledger entries on disk (N1: argument validation runs BEFORE
+// any bounded caller-tenant lookup or ledger load).
+func (e *Engine) resolveCallSession(cwdArg, workspaceArg string) (callSession, error) {
 	sess, amb, cands := e.rootsState()
 	wsArg := strings.TrimSpace(cwdArg)
 	if wsArg == "" {
@@ -223,60 +236,120 @@ func (e *Engine) resolveCallSession(cwdArg, workspaceArg string) (*route.Session
 	if wsArg != "" {
 		dir, err := parseWorkspaceParam(wsArg)
 		if err != nil {
-			return nil, false, cands, "", err
+			return callSession{candidates: cands}, err
 		}
 		// Enforce --workspace lock: never allow per-call cwd/workspace to escape locked workspace.
 		if e.WorkspaceLocked {
 			lockedDir := store.CanonicalPath(sess.Options().WorkspaceCWD)
 			reqDir := store.CanonicalPath(dir)
 			if lockedDir != "" && !store.IsSameOrDescendant(lockedDir, reqDir) {
-				return nil, false, cands, "", domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); per-call cwd/workspace outside locked workspace is forbidden")
+				return callSession{candidates: cands}, domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); per-call cwd/workspace outside locked workspace is forbidden")
 			}
 		}
 		// Prevent bypassing a hidden entity's visibility boundary via per-call cwd/workspace switch.
 		if err := sess.CheckHiddenWorkspaceSwitch(dir); err != nil {
-			return nil, false, cands, "", err
+			return callSession{candidates: cands}, err
 		}
 		opts := sess.Options()
 		opts.WorkspaceCWD = dir
 		opts.DisableImplicitHere = false
 		perCall, err := route.OpenSession(opts)
 		if err != nil {
-			return nil, false, cands, "", err
+			return callSession{candidates: cands}, err
 		}
-		callerTenant := sessionHereTenant(perCall)
-		if !amb {
-			if pinnedTenant := sessionHereTenant(sess); pinnedTenant != "" && callerTenant != "" && callerTenant != pinnedTenant {
-				return nil, false, cands, "", domainError(bio.ErrTenantIsolation, fmt.Sprintf("cross-tenant cwd/workspace switch from %q to %q is forbidden", pinnedTenant, callerTenant))
-			}
-		}
-		return perCall, false, cands, callerTenant, nil
+		return callSession{
+			sess:          perCall,
+			baseSess:      sess,
+			ambiguousHere: false,
+			baseAmbiguous: amb,
+			candidates:    cands,
+			wsSwitched:    true,
+		}, nil
 	}
-	callerTenant := ""
-	if !amb {
-		callerTenant = sessionHereTenant(sess)
-	}
-	return sess, amb, cands, callerTenant, nil
+	return callSession{
+		sess:          sess,
+		baseSess:      sess,
+		ambiguousHere: amb,
+		baseAmbiguous: amb,
+		candidates:    cands,
+		wsSwitched:    false,
+	}, nil
 }
 
-func sessionHereTenant(sess *route.Session) string {
+// resolveCallerTenantBounded resolves @here's live tenant once inside a
+// per-entity timeout + panic-recovery wrapper and fails closed on any error,
+// timeout, or panic (N1 + P0-1 engine fail-closed).
+func (e *Engine) resolveCallerTenantBounded(ctx context.Context, sess *route.Session) (string, error) {
 	if sess == nil {
-		return ""
+		return "", nil
 	}
-	// Deferred CLI sessions evaluate live @here tenant inside Bind*Ledger / worldAll
-	// so cold single-entity CLI avoids redundant pre-bind catalog loads.
-	if sess.Options().DeferHydrate {
-		return ""
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if t, err := sess.HereTenantChecked(); err == nil {
-		return t
+	timeout := e.WorldEntityTimeout
+	if timeout <= 0 {
+		timeout = defaultWorldAllEntityTimeout
 	}
-	for _, b := range sess.ListEntities() {
-		if b.Handle == "@here" || slices.Contains(b.Aliases, "@here") {
-			return strings.TrimSpace(b.Tenant)
+	entCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	type res struct {
+		tenant string
+		err    error
+	}
+	done := make(chan res, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- res{err: domainError(bio.ErrInternal, fmt.Sprintf("caller entity tenant verification panicked: %v", r))}
+			}
+		}()
+		t, err := sess.HereTenantChecked(entCtx)
+		done <- res{tenant: t, err: err}
+	}()
+	select {
+	case out := <-done:
+		if out.err != nil {
+			if errors.Is(out.err, context.Canceled) || errors.Is(out.err, context.DeadlineExceeded) {
+				return "", domainError(bio.ErrEntityOffline, "caller entity tenant verification timed out: "+out.err.Error())
+			}
+			return "", routeErrorOrDomain(out.err, bio.ErrEntityChanged, "caller entity configuration could not be verified")
+		}
+		return out.tenant, nil
+	case <-entCtx.Done():
+		return "", domainError(bio.ErrEntityOffline, "caller entity tenant verification timed out: "+entCtx.Err().Error())
+	}
+}
+
+func routeErrorOrDomain(err error, fallbackCode, fallbackMsg string) error {
+	if err == nil {
+		return nil
+	}
+	ep := bio.ErrorPayload(err)
+	if ep.Code != "" && ep.Code != bio.ErrInternal {
+		return err
+	}
+	return domainError(fallbackCode, fallbackMsg)
+}
+
+func (e *Engine) resolveCallTenantBounded(ctx context.Context, cs callSession) (string, error) {
+	if cs.ambiguousHere {
+		return "", nil
+	}
+	callerTenant, err := e.resolveCallerTenantBounded(ctx, cs.sess)
+	if err != nil {
+		return "", err
+	}
+	if cs.wsSwitched && !cs.baseAmbiguous {
+		pinnedTenant, pErr := e.resolveCallerTenantBounded(ctx, cs.baseSess)
+		if pErr != nil {
+			return "", pErr
+		}
+		if pinnedTenant != "" && callerTenant != "" && callerTenant != pinnedTenant {
+			return "", domainError(bio.ErrTenantIsolation, fmt.Sprintf("cross-tenant cwd/workspace switch from %q to %q is forbidden", pinnedTenant, callerTenant))
 		}
 	}
-	return ""
+	return callerTenant, nil
 }
 
 func domainError(code, message string) *bio.Error { return &bio.Error{Code: code, Message: message} }
@@ -1189,11 +1262,19 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 	if !checkFields(raw, spec.Fields) {
 		return nil, domainError("E_INVALID_REQUEST", "invalid tool arguments")
 	}
-	sess, ambiguousHere, candidates, callerTenant, err := e.resolveCallSession(common.CWD, common.Workspace)
+	cs, err := e.resolveCallSession(common.CWD, common.Workspace)
 	if err != nil {
 		return nil, err
 	}
+	sess := cs.sess
+	ambiguousHere := cs.ambiguousHere
+	candidates := cs.candidates
 	if spec.Name == "bio_context" {
+		if cs.wsSwitched && !cs.baseAmbiguous {
+			if _, tErr := e.resolveCallTenantBounded(ctx, cs); tErr != nil {
+				return nil, tErr
+			}
+		}
 		entities := sess.ListEntities()
 		health := e.evaluateCaptureHealth()
 		defRead := sess.DefaultRead()
@@ -1256,11 +1337,11 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 		switch spec.Name {
 		case "bio_world":
-			return witnessGroup(e.worldAll(ctx, sess, common.Entity, callerTenant, raw))
+			return witnessGroup(e.worldAll(ctx, cs, common.Entity, raw))
 		case "bio_recall":
-			return witnessGroup(e.recallAll(ctx, sess, common.Entity, callerTenant, raw))
+			return witnessGroup(e.recallAll(ctx, cs, common.Entity, raw))
 		case "bio_session_search":
-			return witnessGroup(e.sessionSearchAll(ctx, sess, common.Entity, callerTenant, raw))
+			return witnessGroup(e.sessionSearchAll(ctx, cs, common.Entity, raw))
 		default:
 			return nil, domainError("E_ENTITY_NOT_FOUND", "\"*\" and \"@peers\" are only valid for bio_world, bio_recall, and bio_session_search")
 		}
@@ -1280,9 +1361,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 	}
 	if spec.Name == "bio_world" {
-		// Single-entity bio_world fast path: validate options BEFORE any ledger load
-		// (so malformed due_before/due_within/cursor causes 0 EntryCatalogLoads), then
-		// bind once via BindReadLedger -> PersistCatalog (non-peer only) -> WorldFromLedger.
+		// Single-entity bio_world fast path (N1): validate ALL options BEFORE any
+		// caller-tenant lookup or ledger load (0 EntryCatalogLoads on invalid input
+		// even in non-deferred MCP sessions), then bind once via BindReadLedger.
 		var args struct {
 			bio.WorldOptions
 			Format string `json:"format"`
@@ -1315,12 +1396,35 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if err := bio.ValidateWorldOptions(args.WorldOptions); err != nil {
 			return nil, err
 		}
-		h, bound, led, err := sess.BindReadLedger(ctx, common.Entity)
+		var callerTenant string
+		var baseTenant string
+		bindCtx := ctx
+		isHereSelector := common.Entity == "" || common.Entity == "@here"
+		if isHereSelector {
+			if cs.wsSwitched && !cs.baseAmbiguous {
+				var bErr error
+				baseTenant, bErr = e.resolveCallerTenantBounded(ctx, cs.baseSess)
+				if bErr != nil {
+					return nil, bErr
+				}
+			}
+		} else {
+			var tErr error
+			callerTenant, tErr = e.resolveCallTenantBounded(ctx, cs)
+			if tErr != nil {
+				return nil, tErr
+			}
+			bindCtx = route.WithVerifiedCallerTenant(ctx, sess, callerTenant)
+		}
+		h, bound, led, err := sess.BindReadLedger(bindCtx, common.Entity)
 		if err != nil {
 			return nil, err
 		}
 		defer h.Close()
 		cfg := led.Config()
+		if isHereSelector && cs.wsSwitched && !cs.baseAmbiguous && baseTenant != "" && cfg.Tenant != "" && cfg.Tenant != baseTenant {
+			return nil, domainError(bio.ErrTenantIsolation, fmt.Sprintf("cross-tenant cwd/workspace switch from %q to %q is forbidden", baseTenant, cfg.Tenant))
+		}
 		// SPEC-1.0 §9.2: Tenant Firewall — block explicit cross-tenant access.
 		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
 			return nil, &bio.Error{
@@ -1364,11 +1468,22 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		e.emitTrace("bio_world", bound.EntityID, "ok", "text")
 		return snap.Text, nil
 	}
-	bind := sess.BindRead
-	if write {
-		bind = sess.BindWrite
+	var callerTenant string
+	bindCtx := ctx
+	isDirectHere := !cs.wsSwitched && (common.Entity == "" || common.Entity == "@here")
+	if !isDirectHere {
+		var tErr error
+		callerTenant, tErr = e.resolveCallTenantBounded(ctx, cs)
+		if tErr != nil {
+			return nil, tErr
+		}
+		bindCtx = route.WithVerifiedCallerTenant(ctx, sess, callerTenant)
 	}
-	h, bound, err := bind(common.Entity)
+	bind := sess.BindReadCtx
+	if write {
+		bind = sess.BindWriteCtx
+	}
+	h, bound, err := bind(bindCtx, common.Entity)
 	if err != nil {
 		return nil, err
 	}
@@ -1854,10 +1969,6 @@ func (e *Engine) callGuard(ctx context.Context, spec toolSpec, raw json.RawMessa
 		e.Guard = &guard.Engine{Bio: e.Bio}
 	}
 	sess, ambiguousHere, candidates := e.rootsState()
-	callerTenant := ""
-	if !ambiguousHere {
-		callerTenant = sessionHereTenant(sess)
-	}
 	guardCandidates := make([]RootCandidate, len(candidates))
 	for i, c := range candidates {
 		// Guard profile never leaks host filesystem paths or URIs.
@@ -1880,12 +1991,24 @@ func (e *Engine) callGuard(ctx context.Context, spec toolSpec, raw json.RawMessa
 		}
 		return nil
 	}
-	checkGuardTenant := func(h *store.Home) (bio.ConfigV3, error) {
+	resolveGuardTenant := func(entity string) (string, context.Context, error) {
+		if ambiguousHere || entity == "@here" {
+			return "", ctx, nil
+		}
+		t, err := e.resolveCallerTenantBounded(ctx, sess)
+		if err != nil {
+			return "", ctx, err
+		}
+		return t, route.WithVerifiedCallerTenant(ctx, sess, t), nil
+	}
+	checkGuardTenant := func(h *store.Home, callerTenant string) (bio.ConfigV3, error) {
 		cfg, err := bio.OpenConfig(h)
 		if err != nil {
 			return bio.ConfigV3{}, err
 		}
-		bio.HydrateConfig(h, &cfg)
+		if err := bio.HydrateConfigCheckedCtx(ctx, h, &cfg); err != nil && callerTenant != "" {
+			return bio.ConfigV3{}, domainError(bio.ErrEntityChanged, "entity configuration could not be verified")
+		}
 		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
 			return bio.ConfigV3{}, &bio.Error{
 				Code:    bio.ErrTenantIsolation,
@@ -1909,12 +2032,16 @@ func (e *Engine) callGuard(ctx context.Context, spec toolSpec, raw json.RawMessa
 		if err := checkGuardEntity(args.Entity); err != nil {
 			return nil, err
 		}
-		h, _, err := sess.BindRead(args.Entity)
+		callerTenant, callCtx, err := resolveGuardTenant(args.Entity)
+		if err != nil {
+			return nil, err
+		}
+		h, _, err := sess.BindReadCtx(callCtx, args.Entity)
 		if err != nil {
 			return nil, err
 		}
 		defer h.Close()
-		if _, err := checkGuardTenant(h); err != nil {
+		if _, err := checkGuardTenant(h, callerTenant); err != nil {
 			return nil, err
 		}
 		switch spec.Name {
@@ -1933,12 +2060,16 @@ func (e *Engine) callGuard(ctx context.Context, spec toolSpec, raw json.RawMessa
 		if err := checkGuardEntity(a.Entity); err != nil {
 			return nil, err
 		}
-		h, bound, err := sess.BindWrite(a.Entity)
+		callerTenant, callCtx, err := resolveGuardTenant(a.Entity)
+		if err != nil {
+			return nil, err
+		}
+		h, bound, err := sess.BindWriteCtx(callCtx, a.Entity)
 		if err != nil {
 			return nil, err
 		}
 		defer h.Close()
-		if _, err := checkGuardTenant(h); err != nil {
+		if _, err := checkGuardTenant(h, callerTenant); err != nil {
 			return nil, err
 		}
 		return e.Guard.Answer(ctx, h, bound.EntityID, a)
@@ -1950,12 +2081,16 @@ func (e *Engine) callGuard(ctx context.Context, spec toolSpec, raw json.RawMessa
 		if err := checkGuardEntity(t.Entity); err != nil {
 			return nil, err
 		}
-		h, bound, err := sess.BindWrite(t.Entity)
+		callerTenant, callCtx, err := resolveGuardTenant(t.Entity)
+		if err != nil {
+			return nil, err
+		}
+		h, bound, err := sess.BindWriteCtx(callCtx, t.Entity)
 		if err != nil {
 			return nil, err
 		}
 		defer h.Close()
-		if _, err := checkGuardTenant(h); err != nil {
+		if _, err := checkGuardTenant(h, callerTenant); err != nil {
 			return nil, err
 		}
 		return e.Guard.Tell(ctx, h, bound.EntityID, t)
@@ -2189,14 +2324,17 @@ func effectiveReadRole(bound route.BoundEntity, isHere bool) string {
 	return bound.RoleKind
 }
 
-// resolveGroupTargets resolves "@peers" or "*" with unified tenant-firewall
+// resolveGroupTargetsCtx resolves "@peers" or "*" with unified tenant-firewall
 // enforcement, high-trust EntityID deduplication, and explicit error surfacing
 // for declared unreachable/corrupt peers, offline registry entries, and --root errors.
-func resolveGroupTargets(sess *route.Session, selector, callerTenant string) ([]route.BoundEntity, []bio.WorldEntityError, error) {
+// When deferTenantFilter is true (used by worldAll so @here is folded inside runOne
+// before tenant filtering), entry hydration and caller-tenant filtering are deferred
+// to worldAll's bounded @here step.
+func resolveGroupTargetsCtx(ctx context.Context, sess *route.Session, selector, callerTenant string, deferTenantFilter bool) ([]route.BoundEntity, []bio.WorldEntityError, error) {
 	var targets []route.BoundEntity
 	var errs []bio.WorldEntityError
 	if selector == "@peers" {
-		peers, peerErrs, pErr := sess.ResolvePeersGroup()
+		peers, peerErrs, pErr := sess.ResolvePeersGroupCtx(ctx, deferTenantFilter || sess.Options().DeferHydrate)
 		if pErr != nil {
 			return nil, nil, pErr
 		}
@@ -2213,7 +2351,7 @@ func resolveGroupTargets(sess *route.Session, selector, callerTenant string) ([]
 	}
 
 	all := sess.ListEntities()
-	if callerTenant == "" {
+	if !deferTenantFilter && callerTenant == "" {
 		seenTenants := map[string]bool{}
 		for _, b := range all {
 			if b.Online && strings.TrimSpace(b.Tenant) != "" {
@@ -2246,7 +2384,7 @@ func resolveGroupTargets(sess *route.Session, selector, callerTenant string) ([]
 			})
 			continue
 		}
-		if callerTenant != "" && b.Tenant != "" && b.Tenant != callerTenant {
+		if !deferTenantFilter && callerTenant != "" && b.Tenant != "" && b.Tenant != callerTenant {
 			continue
 		}
 		if b.EntityID != "" {
@@ -2286,7 +2424,8 @@ func spotlightEntityErrors(nonce string, errs []bio.WorldEntityError) []bio.Worl
 	return out
 }
 
-func (e *Engine) recallAll(ctx context.Context, sess *route.Session, selector, callerTenant string, raw []byte) (any, error) {
+func (e *Engine) recallAll(ctx context.Context, cs callSession, selector string, raw []byte) (any, error) {
+	sess := cs.sess
 	var filter bio.RecallOptions
 	if err := json.Unmarshal(raw, &filter); err != nil {
 		return nil, err
@@ -2309,7 +2448,12 @@ func (e *Engine) recallAll(ctx context.Context, sess *route.Session, selector, c
 		}
 	}
 	includeSeal := filter.ID != ""
-	targets, errs, err := resolveGroupTargets(sess, selector, callerTenant)
+	callerTenant, err := e.resolveCallTenantBounded(ctx, cs)
+	if err != nil {
+		return nil, err
+	}
+	callCtx := route.WithVerifiedCallerTenant(ctx, sess, callerTenant)
+	targets, errs, err := resolveGroupTargetsCtx(callCtx, sess, selector, callerTenant, false)
 	if err != nil {
 		return nil, err
 	}
@@ -2328,7 +2472,7 @@ func (e *Engine) recallAll(ctx context.Context, sess *route.Session, selector, c
 			})
 			continue
 		}
-		h, liveBound, bErr := sess.BindVerified(bound)
+		h, liveBound, bErr := sess.BindVerifiedCtx(callCtx, bound)
 		if bErr != nil {
 			ep := bio.ErrorPayload(bErr)
 			if ep.Code == bio.ErrPeerUnauthorized || ep.Code == bio.ErrEntityNotFound {
@@ -2575,7 +2719,8 @@ const (
 // @peers or * with live BindVerified auth, per-entity timeout & panic isolation,
 // explicit Spotlighted error reporting, sort-key cursor pagination, and per-entity
 // Spotlighting sharing one 64-bit CSPRNG response nonce.
-func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, callerTenant string, raw []byte) (any, error) {
+func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, raw []byte) (any, error) {
+	sess := cs.sess
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2630,9 +2775,61 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 		budget = defaultMultiWorldMCPBudget
 	}
 
-	targets, errs, err := resolveGroupTargets(sess, selector, callerTenant)
-	if err != nil {
-		return nil, err
+	perEntityTimeout := e.WorldEntityTimeout
+	if perEntityTimeout <= 0 {
+		perEntityTimeout = defaultWorldAllEntityTimeout
+	}
+
+	// If per-call cwd/workspace switched sessions, verify base session tenant
+	// boundedly first (fail-closed) before exposing any target entity.
+	var baseTenant string
+	if cs.wsSwitched && !cs.baseAmbiguous {
+		var bErr error
+		baseTenant, bErr = e.resolveCallerTenantBounded(ctx, cs.baseSess)
+		if bErr != nil {
+			return nil, bErr
+		}
+	}
+
+	// Resolve targets with entry-level hydration deferred to runOne so @here is
+	// folded ONCE inside the timeout + recover wrapper (N1).
+	var targets []route.BoundEntity
+	var errs []bio.WorldEntityError
+	if selector == "@peers" {
+		resCtx, cancel := context.WithTimeout(ctx, perEntityTimeout)
+		type resOut struct {
+			targets []route.BoundEntity
+			errs    []bio.WorldEntityError
+			err     error
+		}
+		done := make(chan resOut, 1)
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					done <- resOut{err: domainError(bio.ErrInternal, fmt.Sprintf("peer group resolution panicked: %v", r))}
+				}
+			}()
+			ts, es, rErr := resolveGroupTargetsCtx(resCtx, sess, selector, "", true)
+			done <- resOut{targets: ts, errs: es, err: rErr}
+		}()
+		var out resOut
+		select {
+		case out = <-done:
+			cancel()
+		case <-resCtx.Done():
+			cancel()
+			out.err = domainError(bio.ErrEntityOffline, "@peers resolution timed out: "+resCtx.Err().Error())
+		}
+		if out.err != nil {
+			return nil, out.err
+		}
+		targets, errs = out.targets, out.errs
+	} else {
+		var rErr error
+		targets, errs, rErr = resolveGroupTargetsCtx(ctx, sess, selector, "", true)
+		if rErr != nil {
+			return nil, rErr
+		}
 	}
 
 	nonce, err := GenerateSpotlightingNonce()
@@ -2643,11 +2840,6 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 	perEntityOpts := args.WorldOptions
 	perEntityOpts.Cursor = ""
 	perEntityOpts.BudgetBytes = min(4096, max(512, budget))
-
-	perEntityTimeout := e.WorldEntityTimeout
-	if perEntityTimeout <= 0 {
-		perEntityTimeout = defaultWorldAllEntityTimeout
-	}
 
 	type workerResult struct {
 		hasEntry bool
@@ -2660,7 +2852,22 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 		fatalErr error
 	}
 
-	foldOne := func(entCtx context.Context, bound route.BoundEntity) workerResult {
+	callerTenant := ""
+	foldOne := func(entCtx context.Context, bound route.BoundEntity, verifiedTenant string) workerResult {
+		if e.testWorldFoldHook != nil {
+			e.testWorldFoldHook(entCtx, bound)
+			if err := entCtx.Err(); err != nil {
+				return workerResult{
+					hasErr: true,
+					entErr: bio.WorldEntityError{
+						Handle:   bound.Handle,
+						EntityID: bound.EntityID,
+						Code:     bio.ErrEntityOffline,
+						Message:  "entity world fold timed out: " + err.Error(),
+					},
+				}
+			}
+		}
 		h, liveBound, led, bErr := sess.BindVerifiedLedger(entCtx, bound)
 		if bErr != nil {
 			ep := bio.ErrorPayload(bErr)
@@ -2685,14 +2892,14 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 			}
 		}
 		cfg := led.Config()
-		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+		if verifiedTenant != "" && cfg.Tenant != "" && cfg.Tenant != verifiedTenant {
 			h.Close()
 			if selector == "@peers" {
 				return workerResult{
 					fatalErr: &bio.Error{
 						Code:    bio.ErrTenantIsolation,
-						Message: fmt.Sprintf("cross-tenant @peers access from %q to %q is forbidden", callerTenant, cfg.Tenant),
-						Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+						Message: fmt.Sprintf("cross-tenant @peers access from %q to %q is forbidden", verifiedTenant, cfg.Tenant),
+						Detail:  map[string]any{"caller_tenant": verifiedTenant, "target_tenant": cfg.Tenant},
 					},
 				}
 			}
@@ -2748,10 +2955,10 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 		}
 	}
 
-	// P1-5 & P2: unified timeout + recover + entCtx cancellation wrapper used for BOTH
+	// P1-5 / N1: unified timeout + recover + entCtx cancellation wrapper used for BOTH
 	// @here and every peer target so a hung or panicking @here cannot stall or crash worldAll.
-	runOne := func(bound route.BoundEntity) workerResult {
-		entCtx, cancel := context.WithTimeout(ctx, perEntityTimeout)
+	runOne := func(parentCtx context.Context, bound route.BoundEntity, verifiedTenant string) workerResult {
+		entCtx, cancel := context.WithTimeout(parentCtx, perEntityTimeout)
 		defer cancel()
 		done := make(chan workerResult, 1)
 		go func(b route.BoundEntity) {
@@ -2768,7 +2975,7 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 					}
 				}
 			}()
-			done <- foldOne(entCtx, b)
+			done <- foldOne(entCtx, b, verifiedTenant)
 		}(bound)
 		select {
 		case res := <-done:
@@ -2794,25 +3001,50 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 			break
 		}
 	}
-	// Fold @here first through runOne (with timeout & panic recovery) so deferred
-	// sessions resolve callerTenant before peers run in parallel.
+	hereFailed := false
+	// Fold @here FIRST inside runOne (with timeout & panic recovery) so callerTenant
+	// is resolved ONCE per call and reused for all peers without re-hydrating @here (N1).
 	if hereTargetIdx >= 0 {
-		results[hereTargetIdx] = runOne(targets[hereTargetIdx])
+		results[hereTargetIdx] = runOne(ctx, targets[hereTargetIdx], "")
 		if results[hereTargetIdx].fatalErr != nil {
 			return nil, results[hereTargetIdx].fatalErr
 		}
-		if callerTenant == "" && results[hereTargetIdx].tenant != "" {
+		if results[hereTargetIdx].hasErr {
+			// Fail closed: do NOT fold peers when @here's tenant could not be verified
+			// (prevents cross-tenant leaks AND prevents peer workers from hanging/leaking on @here).
+			hereFailed = true
+		} else {
 			callerTenant = results[hereTargetIdx].tenant
+			if cs.wsSwitched && !cs.baseAmbiguous && baseTenant != "" && callerTenant != "" && callerTenant != baseTenant {
+				return nil, domainError(bio.ErrTenantIsolation, fmt.Sprintf("cross-tenant cwd/workspace switch from %q to %q is forbidden", baseTenant, callerTenant))
+			}
 		}
 	}
 
 	remaining := make([]int, 0, len(targets))
-	for i := range targets {
-		if i == hereTargetIdx {
-			continue
+	if !hereFailed {
+		if selector == "*" && callerTenant == "" {
+			seenTenants := map[string]bool{}
+			for _, b := range targets {
+				if t := strings.TrimSpace(b.Tenant); t != "" {
+					seenTenants[t] = true
+				}
+			}
+			if len(seenTenants) >= 2 {
+				return nil, domainError(bio.ErrTenantIsolation, "wildcard query across multiple distinct non-empty tenants is forbidden; pass cwd, workspace, or an explicit entity handle")
+			}
 		}
-		remaining = append(remaining, i)
+		for i := range targets {
+			if i == hereTargetIdx {
+				continue
+			}
+			if selector == "*" && callerTenant != "" && targets[i].Tenant != "" && targets[i].Tenant != callerTenant {
+				continue
+			}
+			remaining = append(remaining, i)
+		}
 	}
+	peerCtx := route.WithVerifiedCallerTenant(ctx, sess, callerTenant)
 	workerCount := min(worldAllMaxWorkers, max(1, len(remaining)))
 	jobs := make(chan int, len(remaining))
 	for _, idx := range remaining {
@@ -2827,7 +3059,7 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 			go func() {
 				defer wg.Done()
 				for idx := range jobs {
-					results[idx] = runOne(targets[idx])
+					results[idx] = runOne(peerCtx, targets[idx], callerTenant)
 				}
 			}()
 		}
@@ -3009,7 +3241,8 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 	return out.Text, nil
 }
 
-func (e *Engine) sessionSearchAll(ctx context.Context, sess *route.Session, selector, callerTenant string, raw []byte) (bio.SessionSearchPage, error) {
+func (e *Engine) sessionSearchAll(ctx context.Context, cs callSession, selector string, raw []byte) (bio.SessionSearchPage, error) {
+	sess := cs.sess
 	var opts bio.SessionSearchOptions
 	if err := json.Unmarshal(raw, &opts); err != nil {
 		return bio.SessionSearchPage{}, err
@@ -3024,7 +3257,12 @@ func (e *Engine) sessionSearchAll(ctx context.Context, sess *route.Session, sele
 	if limit > 50 {
 		limit = 50
 	}
-	targets, errs, err := resolveGroupTargets(sess, selector, callerTenant)
+	callerTenant, err := e.resolveCallTenantBounded(ctx, cs)
+	if err != nil {
+		return bio.SessionSearchPage{}, err
+	}
+	callCtx := route.WithVerifiedCallerTenant(ctx, sess, callerTenant)
+	targets, errs, err := resolveGroupTargetsCtx(callCtx, sess, selector, callerTenant, false)
 	if err != nil {
 		return bio.SessionSearchPage{}, err
 	}
@@ -3043,7 +3281,7 @@ func (e *Engine) sessionSearchAll(ctx context.Context, sess *route.Session, sele
 			})
 			continue
 		}
-		h, liveBound, bErr := sess.BindVerified(bound)
+		h, liveBound, bErr := sess.BindVerifiedCtx(callCtx, bound)
 		if bErr != nil {
 			ep := bio.ErrorPayload(bErr)
 			if ep.Code == bio.ErrPeerUnauthorized || ep.Code == bio.ErrEntityNotFound {
@@ -3157,7 +3395,17 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		})
 		return string(raw), js, nil
 	}
-	h, bound, err := sess.BindRead(handle)
+	var callerTenant string
+	bindCtx := ctx
+	if !ambiguousHere && handle != "" && handle != "@here" {
+		var tErr error
+		callerTenant, tErr = e.resolveCallerTenantBounded(ctx, sess)
+		if tErr != nil {
+			return "", "", tErr
+		}
+		bindCtx = route.WithVerifiedCallerTenant(ctx, sess, callerTenant)
+	}
+	h, bound, err := sess.BindReadCtx(bindCtx, handle)
 	if err != nil {
 		return "", "", err
 	}
@@ -3166,14 +3414,14 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 	if err != nil {
 		return "", "", err
 	}
-	bio.HydrateConfig(h, &cfg)
-	if !ambiguousHere {
-		if callerTenant := sessionHereTenant(sess); callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
-			return "", "", &bio.Error{
-				Code:    bio.ErrTenantIsolation,
-				Message: fmt.Sprintf("cross-tenant resource read from %q to %q is forbidden", callerTenant, cfg.Tenant),
-				Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
-			}
+	if err := bio.HydrateConfigCheckedCtx(ctx, h, &cfg); err != nil && callerTenant != "" {
+		return "", "", domainError(bio.ErrEntityChanged, "entity configuration could not be verified")
+	}
+	if !ambiguousHere && callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+		return "", "", &bio.Error{
+			Code:    bio.ErrTenantIsolation,
+			Message: fmt.Sprintf("cross-tenant resource read from %q to %q is forbidden", callerTenant, cfg.Tenant),
+			Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
 		}
 	}
 	p, err := e.Bio.PolicyFor(h)

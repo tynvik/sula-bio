@@ -665,7 +665,7 @@ func QualifiersCompatible(a, b []string) bool {
 // KeyCompletionResult captures the outcome of write-time slot key completion (A3).
 type KeyCompletionResult struct {
 	Key         string
-	KeyBy       string   // "given" | "canon" | "infer@1"
+	KeyBy       string // "given" | "canon" | "infer@1"
 	KeyGiven    string
 	Confidence  float64
 	AltKeys     []string
@@ -938,11 +938,11 @@ type SlotIndex struct {
 	DSU          *KeyDSU           `json:"-"`
 	partial      bool              `json:"-"` // true when built with skipCoreAnchors (must never be cached)
 
-	bm25Once     sync.Once                     `json:"-"`
-	bm25Postings map[string][]slotBM25Posting  `json:"-"`
-	bm25DF       map[string]int                `json:"-"`
-	bm25DL       []float64                     `json:"-"`
-	bm25AvgDL    float64                       `json:"-"`
+	bm25Once     sync.Once                    `json:"-"`
+	bm25Postings map[string][]slotBM25Posting `json:"-"`
+	bm25DF       map[string]int               `json:"-"`
+	bm25DL       []float64                    `json:"-"`
+	bm25AvgDL    float64                      `json:"-"`
 }
 
 func (si *SlotIndex) ensureBM25() {
