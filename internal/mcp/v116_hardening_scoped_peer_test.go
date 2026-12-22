@@ -374,7 +374,8 @@ func TestV116ScopedPeerBilateralIntersectionAndKernelEnforcement(t *testing.T) {
 	if _, err := eng.Call(ctx, "bio_session_show", json.RawMessage(`{"entity":"scopedb"}`)); bio.ErrorPayload(err).Code != bio.ErrPeerScopeDenied {
 		t.Fatalf("expected E_PEER_SCOPE_DENIED on bio_session_show(scopedb), got %v", err)
 	}
-	if _, err := eng.Call(ctx, "bio_session_search", json.RawMessage(`{"entity":"path:`+dirB+`","query":"FORBIDDEN"}`)); bio.ErrorPayload(err).Code != bio.ErrPeerScopeDenied {
+	pathBypassReq, _ := json.Marshal(map[string]any{"entity": "path:" + dirB, "query": "FORBIDDEN"})
+	if _, err := eng.Call(ctx, "bio_session_search", json.RawMessage(pathBypassReq)); bio.ErrorPayload(err).Code != bio.ErrPeerScopeDenied {
 		t.Fatalf("expected E_PEER_SCOPE_DENIED on path:<dirB> bypass attempt, got %v", err)
 	}
 	// 2. Group @peers / * session search MUST silently skip scoped peer with zero transcript leak.
