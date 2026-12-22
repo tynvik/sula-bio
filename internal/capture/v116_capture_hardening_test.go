@@ -39,7 +39,9 @@ func TestV116DarwinTCCAndVolumesLexicalGuard(t *testing.T) {
 	}
 
 	// Verify explicit links.json entry under a guarded path still resolves purely lexically in memory.
-	base := t.TempDir()
+	// Canonicalize temp root (outside guarded subtree) so Windows 8.3 short paths (RUNNER~1)
+	// and macOS /var -> /private/var symlinks match consistently while docsSub stays uncreated.
+	base := store.CanonicalPath(t.TempDir())
 	fakeHome := filepath.Join(base, "home")
 	docsSub := filepath.Join(fakeHome, "Documents", "linked-work")
 	projDir := filepath.Join(base, "target-proj")
