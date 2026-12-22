@@ -118,12 +118,34 @@ func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio
 		}
 	}
 	w := newSpotlightMarkdownWriter(nonce)
-	for _, card := range res.SlotCards {
-		w.writeTrusted(card)
+	emitCard := func(text, cardProv string) {
+		prov := cardProv
+		if prov == "" {
+			prov = "told:agent"
+		}
+		if roleKind == "peer" || IsUntrustedProvenanceWithGovernance(prov, prov, roleKind, hasCtrl) {
+			if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+				prov = "peer:" + prov
+			}
+			w.writeUntrusted(prov, entityID, text)
+		} else {
+			w.writeTrusted(text)
+		}
+	}
+	for i, card := range res.SlotCards {
+		prov := ""
+		if i < len(res.SlotCardProvenances) {
+			prov = res.SlotCardProvenances[i]
+		}
+		emitCard(card, prov)
 	}
 	if len(res.SlotCards) == 0 {
-		for _, pm := range res.PremiseMirrors {
-			w.writeTrusted(pm)
+		for i, pm := range res.PremiseMirrors {
+			prov := ""
+			if i < len(res.PremiseMirrorProvenances) {
+				prov = res.PremiseMirrorProvenances[i]
+			}
+			emitCard(pm, prov)
 		}
 	}
 	if len(res.Items) > 0 {
@@ -173,7 +195,7 @@ func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio
 		}
 	}
 	if res.MirrorLine != "" {
-		w.writeTrusted(res.MirrorLine)
+		emitCard(res.MirrorLine, res.MirrorLineProvenance)
 	}
 	if hitchhike != "" {
 		w.writeTrusted(hitchhike)
@@ -192,12 +214,34 @@ func renderCoreRecall(nonce, defaultEntityID, roleKind string, hasCtrl bool, pag
 	}
 	renderSlice := func(entries []bio.RecallHit, hints []bio.SessionHint, hits []bio.SessionSearchHit, cursor string) string {
 		w := newSpotlightMarkdownWriter(nonce)
-		for _, card := range page.SlotCards {
-			w.writeTrusted(card)
+		emitCard := func(text, cardProv string) {
+			prov := cardProv
+			if prov == "" {
+				prov = "told:agent"
+			}
+			if roleKind == "peer" || IsUntrustedProvenanceWithGovernance(prov, prov, roleKind, hasCtrl) {
+				if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+					prov = "peer:" + prov
+				}
+				w.writeUntrusted(prov, defaultEntityID, text)
+			} else {
+				w.writeTrusted(text)
+			}
+		}
+		for i, card := range page.SlotCards {
+			prov := ""
+			if i < len(page.SlotCardProvenances) {
+				prov = page.SlotCardProvenances[i]
+			}
+			emitCard(card, prov)
 		}
 		if len(page.SlotCards) == 0 {
-			for _, pm := range page.PremiseMirrors {
-				w.writeTrusted(pm)
+			for i, pm := range page.PremiseMirrors {
+				prov := ""
+				if i < len(page.PremiseMirrorProvenances) {
+					prov = page.PremiseMirrorProvenances[i]
+				}
+				emitCard(pm, prov)
 			}
 		}
 		var hdr strings.Builder
@@ -285,7 +329,6 @@ func renderCoreRecall(nonce, defaultEntityID, roleKind string, hasCtrl bool, pag
 			}
 		}
 
-		sessProv := sessionProvenance(roleKind)
 		if len(hits) > 0 {
 			w.writeTrusted(fmt.Sprintf("## Sessions (%d)", len(hits)))
 			for _, sh := range hits {
@@ -293,13 +336,17 @@ func renderCoreRecall(nonce, defaultEntityID, roleKind string, hasCtrl bool, pag
 				if eid == "" {
 					eid = sh.EntityHandle
 				}
+				hitRole := roleKind
+				if sh.EntityRoleKind != "" {
+					hitRole = sh.EntityRoleKind
+				}
 				var line strings.Builder
 				ref := sh.Ref
 				if sh.EntityHandle != "" && sh.EntityHandle != "@here" {
 					ref = sh.EntityHandle + " " + ref
 				}
 				fmt.Fprintf(&line, "- %s [%s %s] %s", ref, sh.Timestamp[:min(len(sh.Timestamp), 10)], sh.Role, strings.ReplaceAll(sh.Snippet, "\n", " "))
-				w.writeUntrusted(sessProv, eid, line.String())
+				w.writeUntrusted(sessionProvenance(hitRole), eid, line.String())
 			}
 		} else if len(hints) > 0 {
 			w.writeTrusted(fmt.Sprintf("## Session hints (%d total)", page.SessionHitsCount))
@@ -308,11 +355,15 @@ func renderCoreRecall(nonce, defaultEntityID, roleKind string, hasCtrl bool, pag
 				if eid == "" {
 					eid = sh.EntityHandle
 				}
+				hitRole := roleKind
+				if sh.EntityRoleKind != "" {
+					hitRole = sh.EntityRoleKind
+				}
 				ref := sh.Ref
 				if sh.EntityHandle != "" && sh.EntityHandle != "@here" {
 					ref = sh.EntityHandle + " " + ref
 				}
-				w.writeUntrusted(sessProv, eid, fmt.Sprintf("- %s %s", ref, strings.ReplaceAll(sh.Snippet, "\n", " ")))
+				w.writeUntrusted(sessionProvenance(hitRole), eid, fmt.Sprintf("- %s %s", ref, strings.ReplaceAll(sh.Snippet, "\n", " ")))
 			}
 		}
 		if hitchhike != "" {

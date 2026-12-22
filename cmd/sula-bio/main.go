@@ -548,7 +548,31 @@ func (c *cli) cmdInit(args []string) (any, error) {
 		target = filepath.Join(home, ".sula-bio")
 	}
 	if cfg.EntityKind == "" {
-		cfg.EntityKind = "machine"
+		isHostTarget := *system || (c.g.home == "" && !c.g.here)
+		if !isHostTarget && target != "" {
+			if home != "" && store.SamePath(target, filepath.Join(home, ".sula-bio")) {
+				isHostTarget = true
+			}
+			if envHost := strings.TrimSpace(os.Getenv("SULA_BIO_HOST_HOME")); envHost != "" && store.SamePath(target, envHost) {
+				isHostTarget = true
+			}
+			if sysRoot := store.DefaultSystemRoot(); sysRoot != "" && store.SamePath(target, sysRoot) {
+				isHostTarget = true
+			}
+		}
+		if isHostTarget {
+			cfg.EntityKind = "machine"
+		} else {
+			parentDir := filepath.Dir(target)
+			if !*noGit {
+				if _, err := os.Lstat(filepath.Join(parentDir, ".git")); err == nil {
+					cfg.EntityKind = "project"
+				}
+			}
+			if cfg.EntityKind == "" {
+				cfg.EntityKind = "directory"
+			}
+		}
 	}
 	if cfg.DisplayName == "" && cfg.EntityKind != "machine" && cfg.EntityKind != "server" {
 		base := *subject
@@ -835,7 +859,9 @@ func (c *cli) call(profile route.Profile, tool string, args map[string]any) (any
 		args["entity"] = c.g.entity
 	}
 	raw, _ := json.Marshal(args)
-	return c.engine(s).Call(c.ctx, tool, raw)
+	ctx, cancel := c.timeoutCtx()
+	defer cancel()
+	return c.engine(s).Call(ctx, tool, raw)
 }
 
 func (c *cli) cmdDescribe(args []string) (any, error) {
@@ -2391,7 +2417,7 @@ Core commands
   init        initialize an entity ledger (--kind, --name, --subject, --trusted-git, --bootstrap)
   setup       detect and attach local agent harnesses (--dry-run, --only, --init-host)
   describe    compact entity portrait with due reviews & grain (--mode compact|full, --budget)
-  world       folded world state + coexisting grain (--topic, --subject, --layer, --scope, --model, --role)
+  world       folded world state + grain (--entity @peers|*, --topic, --subject-prefix, --due-within, --due-before, --due-only, --cursor)
   associate   dual-frequency precision association (<cue...>, --layer, --scope, --model, --role, --limit)
   recall      search entries and sessions (--query, --id, --verbose, --topic, --layer, --scope, --model, --role)
   trace       bidirectional provenance trace (entry ID <-> session:<id>#turn:<seq> <-> laws)
@@ -2413,7 +2439,7 @@ Entities and routing
   onboard         one-click bootstrap: init/reuse ledger, harness setup, bounded milestones, scoped transcript harvest & Portrait v2 (--name, --kind, --no-setup, --max-commits, --harvest-timeout)
   init            create a ledger (--kind, --name, --role-kind, --subject, --trusted-git, --no-git, --own-git, --bootstrap, --fork-from H --why W)
   context         list authorized entities and handles (@host, @here, verified peers, aliases, @id:<hex>)
-  peer            target-verified peer authorization (link --from A --as B --to P [--back-as A] [--access readonly|readwrite], list, revoke --target T)
+  peer            target-verified peer authorization (link --from A --as B --to P [--back-as A] [--access readonly|readwrite] [--scope full|state-only] [--allow-topic T] [--allow-subject-prefix P] [--allow-sessions], list, revoke --target T)
   link | unlink   bind or remove workspace/host links (link <path> <entity|@host|none> [--host] [--exact] [--yes]; unlink <path> [--host])
   link-workspace  manage 0600 .sula-bio-link pointer (--workspace DIR --home LEDGER | --unlink)
   register        register --alias A --home P;  unregister --alias A
@@ -2422,9 +2448,9 @@ Entities and routing
 
 Read & retrieval
   describe    entity portrait (--mode compact|full, --budget);  live (probe)  live observer sample
-  world       folded world state & grain (--topic, --subject, --layer all|state|grain, --scope, --model, --role, --budget)
+  world       folded world state & grain (--entity @peers|*, --topic, --subject, --subject-prefix, --due-within, --due-before, --due-only, --layer all|state|grain, --scope, --model, --role, --budget, --cursor)
   associate   dual-frequency precision association (<cue...> | --cue, --layer, --scope, --model, --role, --limit, --budget)
-  recall      search entries (--id, --verbose, --query, --topic, --layer, --scope, --model, --role, --include-sessions, --axis, --cursor; --entity '*')
+  recall      search entries (--id, --verbose, --query, --topic, --layer, --scope, --model, --role, --include-sessions, --axis, --cursor; --entity @peers|*)
   session     session log cabin (list, show, search, append)
   trace       bidirectional provenance trace (entry ID <-> session:<id>#turn:<seq> <-> laws)
   laws show   standing laws;  laws log
@@ -2436,14 +2462,13 @@ Write & capture (always names its target when several entities are in context)
   harvest [--due] [--backfill] [--discover|--adopt] [--dry-run] [--source all|<adapter>] [--stdin]  four-tier capture, structural auto-discovery, spool & attrib@1 projection
   ingest [--hook auto|<adapter>] [--file P] [--dry-run] [--quiet]  Tier B hook (vendor-agnostic auto or named) or direct turn@1 / OTLP-JSON ingestion
   spool status|triage|assign|dismiss                               inspect, triage, assign, or dismiss host spool backlog
-  reattribute [--dry-run]                                          re-score turns with attrib@1 & purge obsolete projections
+  reattribute [--dry-run] [--reset-manual]                         re-score turns with attrib@1 & idempotently purge obsolete projections
   run [--entity H] -- <cmd> [args...]                    zero-MITM process wrapper injecting SULA_BIO_ENTITY & OTEL attrs
   index rebuild                                          rebuild derived world index in local/
   session append                                         append redacted, hash-chained turn to sessions/
   signal ingest                                          typed external signals (JSON lines)
   observe [--apply|--precheck]   archaeology [--apply]   carrier changes and history traces
   laws add|edit|remove|verify --expect-head H --op-id O --why W;  laws render --force
-  topics add <topic...>                                  add kebab-case topics to bio.json
   proposals list|show|accept|reject                      review guard proposals
   guard brief|next|answer|tell                           small-model surface (proposals only)
 

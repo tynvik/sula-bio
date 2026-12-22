@@ -224,11 +224,18 @@ func (c *cli) cmdWorld(args []string) (any, error) {
 		return nil, err
 	}
 	dueWithinSet := false
+	budgetSet := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "due-within" {
 			dueWithinSet = true
 		}
+		if f.Name == "budget" {
+			budgetSet = true
+		}
 	})
+	if budgetSet && *budget <= 0 {
+		return nil, usage("--budget must be > 0")
+	}
 	a := map[string]any{}
 	if *topic != "" {
 		a["topic"] = *topic

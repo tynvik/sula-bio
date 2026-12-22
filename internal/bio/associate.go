@@ -31,29 +31,33 @@ type AssociateOptions struct {
 	Scope             string   `json:"scope,omitempty"`
 	Model             string   `json:"model,omitempty"`
 	Role              string   `json:"role,omitempty"`
-	Limit             int      `json:"limit,omitempty"`
-	BudgetBytes       int      `json:"budget_bytes,omitempty"`
-	IncludeLowTrust   bool     `json:"include_low_trust,omitempty"`
-	ExcludeLowTrust   bool     `json:"-"`
-	maxUniqueSIDOpens int       // package-internal test override; <= 0 defaults to 512
-	testLoopEvents    *[]string // package-internal test hook; nil in production
+	Limit             int        `json:"limit,omitempty"`
+	BudgetBytes       int        `json:"budget_bytes,omitempty"`
+	IncludeLowTrust   bool       `json:"include_low_trust,omitempty"`
+	ExcludeLowTrust   bool       `json:"-"`
+	PeerScope         *PeerScope `json:"-"`
+	maxUniqueSIDOpens int        // package-internal test override; <= 0 defaults to 512
+	testLoopEvents    *[]string  // package-internal test hook; nil in production
 }
 
 // AssociateResult returns high-signal associations or explicit quiet silence.
 type AssociateResult struct {
-	EntityID       string                 `json:"entity_id"`
-	Cues           []string               `json:"cues"`
-	IndexVersion   string                 `json:"index_version"`
-	Quiet          bool                   `json:"quiet"`
-	VocabHint      []string               `json:"vocab_hint,omitempty"`
-	Threshold      float64                `json:"threshold"`
-	TotalMatched   int                    `json:"total_matched"`
-	Items          []AssociationCandidate `json:"items"`
-	SlotCards      []string               `json:"slot_cards,omitempty"`
-	PremiseMirrors []string               `json:"premise_mirrors,omitempty"`
-	MirrorLine     string                 `json:"mirror_line,omitempty"`
-	Hitchhike      string                 `json:"hitchhike,omitempty"`
-	Text           string                 `json:"text,omitempty"`
+	EntityID                 string                 `json:"entity_id"`
+	Cues                     []string               `json:"cues"`
+	IndexVersion             string                 `json:"index_version"`
+	Quiet                    bool                   `json:"quiet"`
+	VocabHint                []string               `json:"vocab_hint,omitempty"`
+	Threshold                float64                `json:"threshold"`
+	TotalMatched             int                    `json:"total_matched"`
+	Items                    []AssociationCandidate `json:"items"`
+	SlotCards                []string               `json:"slot_cards,omitempty"`
+	PremiseMirrors           []string               `json:"premise_mirrors,omitempty"`
+	MirrorLine               string                 `json:"mirror_line,omitempty"`
+	Hitchhike                string                 `json:"hitchhike,omitempty"`
+	Text                     string                 `json:"text,omitempty"`
+	SlotCardProvenances      []string               `json:"-"`
+	PremiseMirrorProvenances []string               `json:"-"`
+	MirrorLineProvenance     string                 `json:"-"`
 }
 
 var assocStopwords = map[string]bool{
@@ -410,15 +414,28 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 		return false
 	}
+	hasCtrl := len(cfg.ActiveControllers()) > 0
+	amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
+	entryByID := make(map[string]EntryV3, len(fold.Canonical))
+	for _, e := range fold.Canonical {
+		if !e.Erased {
+			if _, ok := entryByID[e.ID]; !ok {
+				entryByID[e.ID] = e
+			}
+		}
+	}
 	excludeLowTrust := opts.ExcludeLowTrust && !opts.IncludeLowTrust
-	skipUnverifiedSessionOpens := false
-	if excludeLowTrust && cat != nil && len(cat.Sessions) > 16 {
+	skipUnverifiedSessionOpens := opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed()
+	if !skipUnverifiedSessionOpens && excludeLowTrust && cat != nil && len(cat.Sessions) > 16 {
 		pubkeys := mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(h.Root()))
 		if len(pubkeys) == 0 {
 			skipUnverifiedSessionOpens = true
 		}
 	}
 	entryFilteredOut := func(e EntryV3) bool {
+		if opts.PeerScope != nil && !opts.PeerScope.AllowsEntry(e, EffectiveSubjectKey(e, amend)) {
+			return true
+		}
 		law := e.EffectiveTemporalLaw()
 		if !matchesLayerFilter(law, opts.Layer) {
 			return true
@@ -1203,20 +1220,33 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	// Step 2.5 (v1.1 Modules A & B): Slot Gravity current-state resolution + Shape@1 structural channel.
 	var resolvedSlots []SlotMatch
 	var slotCards []string
+	var slotCardProvs []string
 	var premiseMirrors []string
+	var premiseMirrorProvs []string
 	if len(cleanCues) > 0 && slotIdx != nil && len(slotIdx.Slots) > 0 {
 		rawQuery := strings.Join(cleanCues, " ")
 		resolvedSlots = slotIdx.ResolveSlotsForQuery(rawQuery, 3)
 		for i := range resolvedSlots {
 			sm := &resolvedSlots[i]
-			if sm.PremiseConflict != "" {
-				premiseMirrors = append(premiseMirrors, sm.PremiseConflict)
+			if opts.PeerScope != nil {
+				headEntry, hasHead := entryByID[sm.Slot.Head]
+				if !hasHead || !opts.PeerScope.AllowsEntry(headEntry, EffectiveSubjectKey(headEntry, amend)) {
+					continue
+				}
 			}
-			if combinedPlan.Intent == IntentCurrent {
+			if combinedPlan.Intent == IntentCurrent && (opts.PeerScope == nil || opts.PeerScope.SessionsAllowed()) {
 				if ch := s.FindFreshTailChallenger(h, cfg, cat, sm.Slot); ch != nil {
 					sm.Slot.Challenger = ch
 				}
+			}
+			cardProv := slotProvenanceForCard(sm.Slot, entryByID, hasCtrl)
+			if sm.PremiseConflict != "" {
+				premiseMirrors = append(premiseMirrors, sm.PremiseConflict)
+				premiseMirrorProvs = append(premiseMirrorProvs, cardProv)
+			}
+			if combinedPlan.Intent == IntentCurrent {
 				slotCards = append(slotCards, FormatSlotAnswerCard(sm.Slot, sm.PremiseConflict))
+				slotCardProvs = append(slotCardProvs, cardProv)
 				// Boost resolved slot Head so current value wins cleanly over stale mentions.
 				if sm.Slot.Head != "" {
 					if nid, ok := graph.lookupNodeID("entry:" + sm.Slot.Head); ok {
@@ -1444,6 +1474,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				continue
 			}
 			r := lawByID[fe.id]
+			if opts.PeerScope != nil && !opts.PeerScope.AllowsLawScope(r.Scope) {
+				continue
+			}
 			cand.Scope = r.Scope
 			cand.Title = policy.Redact(r.Text).Text
 			cand.Snippet = cand.Title
@@ -1535,7 +1568,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				}
 			}
 		case "session":
-			if opts.Layer == "grain" {
+			if opts.Layer == "grain" || (opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed()) {
 				continue
 			}
 			if excludeLowTrust {
@@ -1681,7 +1714,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	selected, text := selectAssociationBudgeted(filtered, limit, budget)
 	res.Items = selected
 	res.SlotCards = slotCards
+	res.SlotCardProvenances = slotCardProvs
 	res.PremiseMirrors = premiseMirrors
+	res.PremiseMirrorProvenances = premiseMirrorProvs
 
 	// Module B mirror channel (max 1 line): cross-domain (Jaccard < 0.1) & cross-time (> 90d) match.
 	if len(shapeMatches) > 0 && len(selected) > 0 {
@@ -1702,7 +1737,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					continue
 				}
 				me, ok := entryByNodeRef[sm.EntryID]
-				if !ok {
+				if !ok || entryFilteredOut(me) {
 					continue
 				}
 				mTS := entryEffectiveTime(me)
@@ -1710,6 +1745,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					spanDays := int(math.Abs(refTS.Sub(mTS).Hours()) / 24.0)
 					if spanDays > 90 && anchorJaccard(refAnchors, ExtractEntryAnchors(me)) < 0.1 {
 						res.MirrorLine = fmt.Sprintf("↻ iso %s(%s): %s (0-overlap)", me.ID[:min(len(me.ID), 12)], mTS.Format("2006-01"), strings.Join(sm.SharedSlugs, "·"))
+						if humanTrustTier(me, hasCtrl) < 1 {
+							res.MirrorLineProvenance = firstNonEmptyString(me.Provenance, me.SourceType, "told:agent")
+						} else {
+							res.MirrorLineProvenance = firstNonEmptyString(me.Provenance, "told:human")
+						}
 						break
 					}
 				}

@@ -31,10 +31,11 @@ type RecallOptions struct {
 	IncludeObservations bool     `json:"include_observations,omitempty"`
 	IncludeSessions     bool     `json:"include_sessions,omitempty"`
 	SessionLimit        int      `json:"session_limit,omitempty"`
-	Limit               int      `json:"limit,omitempty"`
-	Cursor              string   `json:"cursor,omitempty"`
-	Budget              int      `json:"budget_bytes,omitempty"`
-	Ore                 string   `json:"ore,omitempty"` // v1.1 "top" | "<ore-id>" distillation packet
+	Limit               int        `json:"limit,omitempty"`
+	Cursor              string     `json:"cursor,omitempty"`
+	Budget              int        `json:"budget_bytes,omitempty"`
+	Ore                 string     `json:"ore,omitempty"` // v1.1 "top" | "<ore-id>" distillation packet
+	PeerScope           *PeerScope `json:"-"`
 }
 
 type RecallHit struct {
@@ -54,19 +55,23 @@ type RecallHit struct {
 }
 
 type RecallPage struct {
-	Entries          []RecallHit        `json:"entries"`
-	Cursor           string             `json:"cursor,omitempty"`
-	LedgerHead       string             `json:"ledger_head"`
-	LawsHead         string             `json:"laws_head"`
-	SessionHitsCount int                `json:"session_hits_count,omitempty"`
-	SessionHints     []SessionHint      `json:"session_hints,omitempty"`
-	SessionHits      []SessionSearchHit `json:"session_hits,omitempty"`
-	Distill          *DistillPacket     `json:"distill,omitempty"`
-	SlotCards        []string           `json:"slot_cards,omitempty"`
-	PremiseMirrors   []string           `json:"premise_mirrors,omitempty"`
-	Hitchhike        string             `json:"hitchhike,omitempty"`
-	AsOf             string             `json:"-"`
-	WallNow          string             `json:"-"`
+	Entries                  []RecallHit        `json:"entries"`
+	Cursor                   string             `json:"cursor,omitempty"`
+	LedgerHead               string             `json:"ledger_head"`
+	LawsHead                 string             `json:"laws_head"`
+	SessionHitsCount         int                `json:"session_hits_count,omitempty"`
+	SessionHints             []SessionHint      `json:"session_hints,omitempty"`
+	SessionHits              []SessionSearchHit `json:"session_hits,omitempty"`
+	Distill                  *DistillPacket     `json:"distill,omitempty"`
+	SlotCards                []string           `json:"slot_cards,omitempty"`
+	PremiseMirrors           []string           `json:"premise_mirrors,omitempty"`
+	Hitchhike                string             `json:"hitchhike,omitempty"`
+	Errors                   []WorldEntityError `json:"errors,omitempty"`
+	Incomplete               bool               `json:"incomplete,omitempty"`
+	AsOf                     string             `json:"-"`
+	WallNow                  string             `json:"-"`
+	SlotCardProvenances      []string           `json:"-"`
+	PremiseMirrorProvenances []string           `json:"-"`
 }
 
 type pageCursor struct {
@@ -141,19 +146,25 @@ type DueReview struct {
 	Overdue    bool   `json:"overdue,omitempty"`
 	DaysUntil  int    `json:"days_until"`
 	Scope      string `json:"scope,omitempty"`
+	FoldedInto string `json:"folded_into,omitempty"`
 }
 
 // DueReviewOptions configures review_at windowing and attribute filtering.
 type DueReviewOptions struct {
-	Scope         string
-	Topic         string
-	Layer         string
-	Model         string
-	Role          string
-	Subject       string
-	SubjectPrefix string
-	DueWithin     *int
-	DueBefore     string
+	Scope          string
+	Topic          string
+	Layer          string
+	Model          string
+	Role           string
+	Subject        string
+	SubjectPrefix  string
+	DueWithin      *int
+	DueBefore      string
+	Amend          AmendOverlay
+	SlotIndex      *SlotIndex
+	ContestedSet   map[string]bool
+	HasControllers bool
+	PeerScope      *PeerScope
 }
 
 // ValidateDueWindow validates due_within and due_before inputs, rejecting
@@ -170,38 +181,125 @@ func ValidateDueWindow(dueWithin *int, dueBefore string) error {
 	return nil
 }
 
-// matchesEntrySubjectPrefix performs a strict prefix match on non-empty
-// subject_key (or its canonicalization source key_given when Slot Gravity A1
-// canonicalized the leading segment, e.g. state.* -> status.*).
+// matchesEntrySubjectPrefix performs a segment-boundary-safe prefix match on
+// non-empty subject_key (incorporating amend key remaps and key_given).
 func matchesEntrySubjectPrefix(e EntryV4, prefix string) bool {
+	return matchesEntrySubjectPrefixWithAmend(e, AmendOverlay{}, prefix)
+}
+
+func matchesEntrySubjectPrefixWithAmend(e EntryV4, amend AmendOverlay, prefix string) bool {
 	if prefix == "" {
 		return true
 	}
-	if e.SubjectKey != "" && strings.HasPrefix(e.SubjectKey, prefix) {
+	eff := EffectiveSubjectKey(e, amend)
+	if eff != "" && SubjectPrefixMatches(eff, prefix) {
 		return true
 	}
-	return e.KeyGiven != "" && strings.HasPrefix(e.KeyGiven, prefix)
+	return e.KeyGiven != "" && SubjectPrefixMatches(e.KeyGiven, prefix)
 }
 
 // CollectDueReviews returns active entries whose review_at date is overdue or
 // within 7 days of now, excluding erased entries and entries tagged "reviewed"
-// or annotated as reviewed.
+// or annotated as reviewed. Uses strict shadow-fold dismissal consistently.
 func CollectDueReviews(entries []EntryV3, superseded map[string]bool, now time.Time, scopeFilter, topicFilter, layerFilter string, policy redact.Policy) []DueReview {
-	return CollectDueReviewsWithOptions(entries, superseded, nil, now, DueReviewOptions{
+	return CollectEntityDueReviews(entries, FoldEntriesV4(entries), ConfigV3{}, now, DueReviewOptions{
 		Scope: scopeFilter,
 		Topic: topicFilter,
 		Layer: layerFilter,
 	}, policy)
 }
 
+// CollectEntityDueReviews is the single unified due-review collector shared by
+// World, PortraitV2, DescribeWithNow, DescribeFull, and RenderBrief so all views
+// apply identical strict shadow-folding, amend-key resolution, and PeerScope rules.
+func CollectEntityDueReviews(entries []EntryV3, fold FoldResult, cfg ConfigV3, now time.Time, opts DueReviewOptions, policy redact.Policy) []DueReview {
+	hasLive := false
+	for _, e := range fold.Canonical {
+		if !e.Erased && e.ReviewAt != "" && !fold.SupersededSet[e.ID] && e.Kind != "observation" && e.Kind != "amend" {
+			hasLive = true
+			break
+		}
+	}
+	if !hasLive {
+		return nil
+	}
+	hasCtrl := opts.HasControllers || len(cfg.ActiveControllers()) > 0
+	opts.HasControllers = hasCtrl
+	if opts.ContestedSet == nil {
+		opts.ContestedSet = fold.ContestedSet
+	}
+	if opts.Amend.KeyByTarget == nil && opts.Amend.AliasGroups == nil && opts.Amend.FoldByTarget == nil {
+		opts.Amend = ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
+	}
+	if opts.SlotIndex == nil {
+		aliases := ExtractTrustedConceptAliases(fold)
+		opts.SlotIndex = BuildSlotIndexWithGovernance(fold.Canonical, opts.Amend, aliases, hasCtrl)
+	}
+	return CollectDueReviewsWithOptions(fold.Canonical, fold.SupersededSet, opts.SlotIndex.ShadowFolded, now, opts, policy)
+}
+
+func slotEntryIsExplicitlyAliased(kA, kB string, amend AmendOverlay) bool {
+	if kA == "" || kB == "" {
+		return false
+	}
+	for _, grp := range amend.AliasGroups {
+		hasA, hasB := false, false
+		for _, raw := range grp {
+			ck := canonExactKey(raw)
+			if ck == kA {
+				hasA = true
+			}
+			if ck == kB {
+				hasB = true
+			}
+		}
+		if hasA && hasB {
+			return true
+		}
+	}
+	return false
+}
+
 // CollectDueReviewsWithOptions returns active entries whose review_at matches
 // the requested calibration window, skipping erased entries, explicitly superseded
-// entries, implicitly shadow-folded state entries ([⊃~n] in shadowFolded), and
-// reviewed entries. Unfolded contested/split entries are absent from shadowFolded
-// and therefore preserved.
+// entries, strictly shadow-folded same-key same-scope same-or-higher-trust state
+// entries, and reviewed entries. Implicitly folded entries that fail strict
+// dismissal criteria are preserved with FoldedInto populated.
 func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool, shadowFolded map[string]string, now time.Time, opts DueReviewOptions, policy redact.Policy) []DueReview {
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+	byID := make(map[string]EntryV3, len(entries))
+	for _, e := range entries {
+		if _, exists := byID[e.ID]; !exists {
+			byID[e.ID] = e
+		}
+	}
+	splitSlotEntry := map[string]bool{}
+	if opts.SlotIndex != nil {
+		for _, sl := range opts.SlotIndex.Slots {
+			if sl.Split {
+				splitSlotEntry[sl.Head] = true
+				for _, id := range sl.SplitHeads {
+					splitSlotEntry[id] = true
+				}
+				for _, id := range sl.Chain {
+					splitSlotEntry[id] = true
+				}
+			}
+		}
+	}
+	explicitConflictEntry := map[string]bool{}
+	for _, e := range entries {
+		if e.Erased || superseded[e.ID] {
+			continue
+		}
+		for _, cid := range e.ConflictsWith {
+			if cid != "" && !superseded[cid] {
+				explicitConflictEntry[e.ID] = true
+				explicitConflictEntry[cid] = true
+			}
+		}
 	}
 	reviewed := map[string]bool{}
 	for _, e := range entries {
@@ -209,20 +307,29 @@ func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool,
 			continue
 		}
 		if e.Kind == "annotation" && e.Annotates != "" && slices.Contains(e.Tags, "reviewed") {
+			if target, ok := byID[e.Annotates]; ok {
+				if humanTrustTier(e, opts.HasControllers) < humanTrustTier(target, opts.HasControllers) {
+					continue
+				}
+			}
 			reviewed[e.Annotates] = true
 		}
 	}
 
 	beforeStr := strings.TrimSpace(opts.DueBefore)
 	var beforeTime time.Time
+	var beforeDay time.Time
 	beforeIsDateOnly := false
 	hasBefore := false
 	if beforeStr != "" {
 		if bt, err := ParseReviewAt(beforeStr); err == nil {
-			beforeTime = bt.UTC()
 			beforeIsDateOnly = dateOnlyPattern.MatchString(beforeStr)
 			if beforeIsDateOnly {
-				beforeTime = beforeTime.Add(24*time.Hour - time.Nanosecond)
+				by, bm, bd := bt.UTC().Date()
+				beforeDay = time.Date(by, bm, bd, 0, 0, 0, 0, time.UTC)
+				beforeTime = time.Date(by, bm, bd, 23, 59, 59, 999999999, time.Local)
+			} else {
+				beforeTime = bt.UTC()
 			}
 			hasBefore = true
 		}
@@ -233,14 +340,38 @@ func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool,
 		withinDays = *opts.DueWithin
 	}
 
-	today := now.UTC().Truncate(24 * time.Hour)
+	ny, nm, nd := now.In(time.Local).Date()
+	todayLocal := time.Date(ny, nm, nd, 0, 0, 0, 0, time.UTC)
 	var due []DueReview
 	for _, e := range entries {
 		if e.Erased || e.ReviewAt == "" || e.Kind == "observation" || e.Kind == "amend" || superseded[e.ID] {
 			continue
 		}
-		if shadowFolded != nil && shadowFolded[e.ID] != "" {
+		effKey := EffectiveSubjectKey(e, opts.Amend)
+		if opts.PeerScope != nil && !opts.PeerScope.AllowsEntry(e, effKey) {
 			continue
+		}
+		foldedInto := ""
+		if shadowFolded != nil {
+			if headID := shadowFolded[e.ID]; headID != "" {
+				strictDismiss := false
+				if head, ok := byID[headID]; ok {
+					kE := canonExactKey(GivenSubjectKey(e, opts.Amend))
+					kH := canonExactKey(GivenSubjectKey(head, opts.Amend))
+					explicitSlot := kE != "" && kH != "" && (kE == kH || slotEntryIsExplicitlyAliased(kE, kH, opts.Amend))
+					sameScope := head.Scope == e.Scope
+					trustOK := humanTrustTier(head, opts.HasControllers) >= humanTrustTier(e, opts.HasControllers)
+					contested := explicitConflictEntry[e.ID] || explicitConflictEntry[head.ID] ||
+						splitSlotEntry[e.ID] || splitSlotEntry[head.ID]
+					if explicitSlot && sameScope && trustOK && !contested {
+						strictDismiss = true
+					}
+				}
+				if strictDismiss {
+					continue
+				}
+				foldedInto = headID
+			}
 		}
 		if slices.Contains(e.Tags, "reviewed") || reviewed[e.ID] {
 			continue
@@ -257,29 +388,41 @@ func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool,
 		if !matchesModelFilter(e.Model, opts.Model) || !matchesRoleFilter(e.ActorRole, opts.Role) {
 			continue
 		}
-		if opts.SubjectPrefix != "" && !matchesEntrySubjectPrefix(e, opts.SubjectPrefix) {
+		if opts.SubjectPrefix != "" && !matchesEntrySubjectPrefixWithAmend(e, opts.Amend, opts.SubjectPrefix) {
 			continue
 		}
-		if opts.Subject != "" && !matchesSubjectFilter(e.SubjectKey, e, opts.Subject) {
+		if opts.Subject != "" && !matchesSubjectFilter(effKey, e, opts.Subject) {
 			continue
 		}
 		rt, err := ParseReviewAt(e.ReviewAt)
 		if err != nil {
 			continue
 		}
-		dueDay := rt.UTC().Truncate(24 * time.Hour)
-		daysUntil := int(dueDay.Sub(today).Hours() / 24)
+		isDateOnly := dateOnlyPattern.MatchString(strings.TrimSpace(e.ReviewAt))
+		var dueDay time.Time
+		if isDateOnly {
+			ry, rm, rd := rt.UTC().Date()
+			dueDay = time.Date(ry, rm, rd, 0, 0, 0, 0, time.UTC)
+		} else {
+			ry, rm, rd := rt.In(time.Local).Date()
+			dueDay = time.Date(ry, rm, rd, 0, 0, 0, 0, time.UTC)
+		}
+		daysUntil := int(dueDay.Sub(todayLocal).Hours() / 24)
 		// Window evaluation:
 		//   - Neither due_within nor due_before -> default 7-day ceiling (daysUntil <= 7)
 		//   - Only due_within -> daysUntil <= *DueWithin (0 => overdue or due today)
-		//   - Only due_before -> !rt.After(beforeTime) (overrides default 7-day ceiling)
+		//   - Only due_before -> due <= before (overrides default 7-day ceiling)
 		//   - Both -> intersection (both must hold)
 		if !hasBefore {
 			if daysUntil > withinDays {
 				continue
 			}
 		} else {
-			if rt.UTC().After(beforeTime) {
+			if beforeIsDateOnly && isDateOnly {
+				if dueDay.After(beforeDay) {
+					continue
+				}
+			} else if rt.UTC().After(beforeTime.UTC()) {
 				continue
 			}
 			if hasWithin && daysUntil > withinDays {
@@ -287,7 +430,7 @@ func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool,
 			}
 		}
 		title := e.Title
-		subj := e.SubjectKey
+		subj := effKey
 		if policy.ID() != "" {
 			title = policy.Redact(title).Text
 			if subj != "" {
@@ -308,6 +451,7 @@ func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool,
 			Overdue:    daysUntil < 0,
 			DaysUntil:  daysUntil,
 			Scope:      e.Scope,
+			FoldedInto: foldedInto,
 		})
 	}
 	slices.SortFunc(due, func(a, b DueReview) int {
@@ -407,12 +551,101 @@ func validateRoleOption(role string) error {
 	return fail("E_INVALID_REQUEST", "role must be owner|coordinator|executor|reviewer|observer|guard|imported")
 }
 
+func slotProvenanceForCard(sl Slot, entryByID map[string]EntryV3, hasCtrl bool) string {
+	if sl.Challenger != nil {
+		return "sessions/"
+	}
+	checkIDs := make([]string, 0, 1+len(sl.SplitHeads))
+	if sl.Head != "" {
+		checkIDs = append(checkIDs, sl.Head)
+	}
+	checkIDs = append(checkIDs, sl.SplitHeads...)
+	if len(checkIDs) == 0 {
+		return "told:agent"
+	}
+	for _, id := range checkIDs {
+		e, ok := entryByID[id]
+		if !ok {
+			return "told:agent"
+		}
+		if humanTrustTier(e, hasCtrl) < 1 {
+			if e.Provenance != "" {
+				return e.Provenance
+			}
+			if e.SourceType != "" {
+				return e.SourceType
+			}
+			return "told:agent"
+		}
+	}
+	if head, ok := entryByID[sl.Head]; ok && head.Provenance != "" {
+		return head.Provenance
+	}
+	if hasCtrl {
+		return "told:human✓"
+	}
+	return "told:human"
+}
+
+// FilterEntriesForPeerScope filters entries while preserving true FoldEntriesV4
+// supersession semantics (never resurrecting a superseded or erased entry when
+// its successor falls outside scope).
+func FilterEntriesForPeerScope(entries []EntryV3, cfg ConfigV3, scope *PeerScope) []EntryV3 {
+	if scope == nil || !scope.IsRestricted() {
+		return entries
+	}
+	fold := FoldEntriesV4(entries)
+	hasCtrl := len(cfg.ActiveControllers()) > 0
+	amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
+	out := make([]EntryV3, 0, len(fold.ActiveEntries))
+	for _, e := range fold.ActiveEntries {
+		if e.Erased || e.Kind == "amend" {
+			continue
+		}
+		if scope.AllowsEntry(e, EffectiveSubjectKey(e, amend)) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// FilterLawsForPeerScope filters standing laws and evaluated law records to
+// scopes permitted by PeerScope.
+func FilterLawsForPeerScope(laws LawLedger, scope *PeerScope) LawLedger {
+	if scope == nil || !scope.IsRestricted() {
+		return laws
+	}
+	out := laws
+	out.Rules = nil
+	for _, r := range laws.Rules {
+		if scope.AllowsLawScope(r.Scope) {
+			out.Rules = append(out.Rules, r)
+		}
+	}
+	if laws.Laws != nil {
+		out.Laws = make(map[string]EvaluatedLaw)
+		for lid, el := range laws.Laws {
+			lawScope := "core"
+			if len(el.Variants) > 0 && el.Variants[0].Scope != "" {
+				lawScope = el.Variants[0].Scope
+			}
+			if scope.AllowsLawScope(lawScope) {
+				out.Laws[lid] = el
+			}
+		}
+	}
+	return out
+}
+
 func (s *Service) RecallV3(h *store.Home, cfg ConfigV3, query RecallOptions) (RecallPage, error) {
 	return s.RecallV3Cached(h, cfg, query, false)
 }
 
 func (s *Service) RecallV3Cached(h *store.Home, cfg ConfigV3, query RecallOptions, allowWriteCache bool) (RecallPage, error) {
 	if strings.TrimSpace(query.Ore) != "" {
+		if query.PeerScope != nil && (!query.PeerScope.SessionsAllowed() || query.PeerScope.IsRestricted()) {
+			return RecallPage{}, fail(ErrPeerScopeDenied, "peer scope forbids ore session distillation")
+		}
 		pkt, err := s.BuildDistillPacket(h, cfg, query.Ore, allowWriteCache)
 		if err != nil {
 			return RecallPage{}, err
@@ -520,6 +753,14 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 	fold := FoldEntriesV4(entries)
 	entries = fold.Canonical
 	superseded := fold.SupersededSet
+	hasCtrl := len(cfg.ActiveControllers()) > 0
+	amend := ApplyAmendmentsWithGovernance(entries, hasCtrl)
+	entryByID := make(map[string]EntryV3, len(entries))
+	for _, e := range entries {
+		if _, ok := entryByID[e.ID]; !ok {
+			entryByID[e.ID] = e
+		}
+	}
 	aliases := ExtractTrustedConceptAliases(fold)
 	slotIdx, _, _ := LoadOrBuildQuantizeCaches(h, cfg, entries, aliases, allowWriteCache)
 	plan := BuildQueryPlan(query.Query, aliases)
@@ -530,11 +771,22 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 	if hasQuery && slotIdx != nil && len(slotIdx.Slots) > 0 {
 		resolved := slotIdx.ResolveSlotsForQuery(query.Query, 3)
 		for _, sm := range resolved {
+			headEntry, hasHead := entryByID[sm.Slot.Head]
+			if query.PeerScope != nil && (!hasHead || !query.PeerScope.AllowsEntry(headEntry, EffectiveSubjectKey(headEntry, amend))) {
+				continue
+			}
+			cardProv := slotProvenanceForCard(sm.Slot, entryByID, hasCtrl)
 			if sm.PremiseConflict != "" {
 				page.PremiseMirrors = append(page.PremiseMirrors, sm.PremiseConflict)
+				page.PremiseMirrorProvenances = append(page.PremiseMirrorProvenances, cardProv)
 			}
 			if plan.Intent == IntentCurrent {
-				page.SlotCards = append(page.SlotCards, FormatSlotAnswerCard(sm.Slot, sm.PremiseConflict))
+				sl := sm.Slot
+				if query.PeerScope != nil && !query.PeerScope.SessionsAllowed() {
+					sl.Challenger = nil
+				}
+				page.SlotCards = append(page.SlotCards, FormatSlotAnswerCard(sl, sm.PremiseConflict))
+				page.SlotCardProvenances = append(page.SlotCardProvenances, cardProv)
 			}
 		}
 	}
@@ -545,6 +797,9 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 	matched := map[string]lawMatch{}
 	if hasQuery && !plan.HandoverProgress && (query.ViaLaws == nil || *query.ViaLaws) {
 		for _, rule := range laws.Rules {
+			if query.PeerScope != nil && !query.PeerScope.AllowsLawScope(rule.Scope) {
+				continue
+			}
 			if sc := MatchQueryPlanText(plan, rule.Text); sc > 0 {
 				for _, ref := range rule.SourceRefs {
 					if id, ok := strings.CutPrefix(ref, "entry:"); ok {
@@ -562,6 +817,9 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 			continue
 		}
 		if e.Kind == "amend" && query.ID == "" && !slices.Contains(query.Kinds, "amend") {
+			continue
+		}
+		if query.PeerScope != nil && !query.PeerScope.AllowsEntry(e, EffectiveSubjectKey(e, amend)) {
 			continue
 		}
 		if query.ID != "" && !strings.HasPrefix(e.ID, query.ID) || !query.IncludeSuperseded && superseded[e.ID] && query.ID == "" ||
@@ -674,7 +932,7 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 		raw, _ := canonicalJSON(cursor)
 		page.Cursor = "c3." + base64.RawURLEncoding.EncodeToString(raw)
 	}
-	if hasQuery && query.ID == "" && encoded == "" {
+	if hasQuery && query.ID == "" && encoded == "" && (query.PeerScope == nil || query.PeerScope.SessionsAllowed()) {
 		sessLim := query.SessionLimit
 		if sessLim <= 0 {
 			if query.IncludeSessions {
@@ -1021,7 +1279,7 @@ func DescribeWithNow(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host
 		hiddenTag = " · hidden"
 	}
 	header := fmt.Sprintf("# %s\n%s · %s · %s%s · laws %s\n", cfg.DisplayName, cfg.EntityKind, cfg.EntityID, cfg.RoleKind, hiddenTag, laws.Head[:min(len(laws.Head), 17)])
-	dueBlock := renderDueReviewsBlock(CollectDueReviews(entries, superseded, now, "", "", "", redact.Policy{}), 3)
+	dueBlock := renderDueReviewsBlock(CollectEntityDueReviews(entries, fold, cfg, now, DueReviewOptions{}, redact.Policy{}), 3)
 	grainBlock := renderGrainBlock(sorted, superseded, 3, 3)
 	sessBlock := renderSessionsBlock(sessions, 3)
 
@@ -1252,7 +1510,7 @@ func DescribeFull(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host st
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	dueBlock := renderDueReviewsBlock(CollectDueReviews(entries, superseded, now, "", "", "", redact.Policy{}), 8)
+	dueBlock := renderDueReviewsBlock(CollectEntityDueReviews(entries, fold, cfg, now, DueReviewOptions{}, redact.Policy{}), 8)
 	grainBlock := renderGrainBlock(sorted, superseded, 6, 6)
 	sessBlock := renderSessionsBlock(extra.Sessions, 5)
 	blocks := []string{header.String(), live, recent.String(), rulesBlock.String()}

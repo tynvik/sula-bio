@@ -24,8 +24,7 @@ class BioErr(Exception):
         self.code = code
 
 def req(cond, code, msg=""):
-    if not cond:
-        raise BioErr(code, msg)
+    if not cond: raise BioErr(code, msg)
 
 def frame(*parts): return b"".join(struct.pack(">Q", len(p)) + p for p in parts)
 def b32(data): return base64.b32encode(data).decode("ascii").lower().rstrip("=")
@@ -45,9 +44,7 @@ def _lstat(p):
 
 def valid_utc(s):
     if not isinstance(s, str) or not RE_UTC.match(s): return False
-    try:
-        datetime.datetime.strptime(s[:-1].partition(".")[0], "%Y-%m-%dT%H:%M:%S")
-        return True
+    try: datetime.datetime.strptime(s[:-1].partition(".")[0], "%Y-%m-%dT%H:%M:%S"); return True
     except ValueError: return False
 
 def _utf8_chk(val):
@@ -57,9 +54,7 @@ def _utf8_chk(val):
     elif isinstance(val, list):
         for item in val: _utf8_chk(item)
     elif isinstance(val, dict):
-        for k, v in val.items():
-            _utf8_chk(k)
-            _utf8_chk(v)
+        for k, v in val.items(): _utf8_chk(k); _utf8_chk(v)
 
 def jcs_parse(raw, env=True):
     b = raw.encode("utf-8") if isinstance(raw, str) else raw
@@ -75,9 +70,7 @@ def jcs_parse(raw, env=True):
         return out
     def parse_safe_int(tok):
         req(tok != "-0", "E_CANON_FLOAT_FORBIDDEN", tok)
-        n = int(tok)
-        req(-MAX_SAFE <= n <= MAX_SAFE, "E_CANON_FLOAT_FORBIDDEN", tok)
-        return n
+        n = int(tok); req(-MAX_SAFE <= n <= MAX_SAFE, "E_CANON_FLOAT_FORBIDDEN", tok); return n
     def forbid_float(tok): raise BioErr("E_CANON_FLOAT_FORBIDDEN", tok)
     try: val = json.loads(text, parse_float=forbid_float, parse_int=parse_safe_int, parse_constant=forbid_float, object_pairs_hook=hook)
     except BioErr: raise
@@ -468,12 +461,18 @@ def resolve_git_common(start):
         cur = cur.parent
     return None
 
+def _ssh_pk_fp(line):
+    parts = line.strip().split() if isinstance(line, str) else []
+    try: return "" if len(parts) < 2 else "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(parts[1])).digest()).decode("ascii").rstrip("=")
+    except Exception: return ""
+
 def eval_controllers(root, ent, proot):
     eid, inc = ent["entity_id"], ent["genesis"].get("inception")
     enabled, active, threshold, next_digest, fido = (True, list(inc["keys"]), inc["threshold"], inc["next_digest"], bool(inc.get("require_fido_for_laws"))) if inc else (False, [], 0, "", False)
     pk_file = root / "controllers" / "pubkeys.json"
-    pks = jcs_parse(pk_file.read_bytes(), False) if pk_file.exists() else {}
-    req(isinstance(pks, dict), "E_KEY_ROTATION_INVALID")
+    raw_pks = jcs_parse(pk_file.read_bytes(), False) if pk_file.exists() else {}
+    req(isinstance(raw_pks, dict), "E_KEY_ROTATION_INVALID")
+    pks = {k: v for k, v in raw_pks.items() if isinstance(v, str) and _ssh_pk_fp(v) == k}
     revoked, endorsed, cdir, nodes = {}, set(), root / "controllers" / "events", {}
     if not cdir.exists(): return (set(active) or None), pks, fido, revoked, endorsed
     for p in sorted(cdir.glob("*/*.json")):
@@ -483,8 +482,7 @@ def eval_controllers(root, ent, proot):
         req(isinstance(ev, dict) and ev.get("format") == "sula-bio/controller-event@1" and ev.get("entity_id") == eid and RE_DIG.match(eh) is not None and isinstance(ev.get("crit", []), list), "E_KEY_ROTATION_INVALID")
         req(not ev.get("crit"), "E_UNSUPPORTED_CRIT")
         req("sha256:" + dhash("sula-bio/controller-event@1", jcs(ev, True).encode("utf-8")) == eh and p.parent.name == eh[7:9] and p.name == eh[7:] + ".json" and eh not in nodes, "E_KEY_ROTATION_INVALID")
-        if isinstance(ev.get("pubkeys"), dict):
-            pks.update({k: v for k, v in ev["pubkeys"].items() if isinstance(v, str)})
+        if isinstance(ev.get("pubkeys"), dict): pks.update({k: v for k, v in ev["pubkeys"].items() if isinstance(v, str) and _ssh_pk_fp(v) == k})
         nodes[eh] = (w, raw, list(ev.get("parents", [])))
     order, anc, _ = topo_dag({u: v[2] for u, v in nodes.items()}, "E_KEY_ROTATION_INVALID")
     for i, u in enumerate(order):
@@ -495,9 +493,12 @@ def eval_controllers(root, ent, proot):
     tpaths = ([proot / "trust.json"] if proot and proot.resolve() != (root / "private").resolve() else []) + [
         pathlib.Path(os.environ[k]) / suf for k, suf in (("SULA_BIO_DATA", f"trust/{eid}.json"), ("XDG_DATA_HOME", f"sula-bio/trust/{eid}.json"), ("SULA_BIO_CONFIG", "trust.json"), ("XDG_CONFIG_HOME", "sula-bio/trust.json")) if os.environ.get(k)
     ] + [home / ("Library/Application Support/sula-bio/data" if mac else ".local/share/sula-bio") / f"trust/{eid}.json", home / ("Library/Application Support/sula-bio" if mac else ".config/sula-bio") / "trust.json"]
+    def _tp_has(tp, want):
+        try: return tp.is_file() and tp.stat().st_size < (1 << 20) and any(it.get("kind") == "controller_bootstrap" and it.get("digest") == want for it in json.loads(tp.read_text("utf-8")).get("items", []))
+        except (OSError, ValueError, TypeError, AttributeError): return False
     def is_bootstrap_trusted(raw_bytes):
         want = "sha256:" + dhash("sula-bio/trust-item@1", b"controller_bootstrap", raw_bytes)
-        return any(tp.is_file() and tp.stat().st_size < (1 << 20) and any(it.get("kind") == "controller_bootstrap" and it.get("digest") == want for it in json.loads(tp.read_text("utf-8")).get("items", [])) for tp in tpaths)
+        return any(_tp_has(tp, want) for tp in tpaths)
     def verify_ctrl_sigs(w, eh, allowed):
         sigs = dict(w.get("sigs") or {}, **({w["event"]["by"]: w["sig"]} if w.get("sig") and w["event"].get("by") else {}))
         valid = []

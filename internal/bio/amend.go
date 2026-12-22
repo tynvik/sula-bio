@@ -454,6 +454,9 @@ func (s *Service) RecordAmend(ctx context.Context, h *store.Home, expected strin
 	if at == "" {
 		at = s.now().UTC().Format(time.RFC3339Nano)
 	}
+	if strings.TrimSpace(meta.ReviewAt) != "" {
+		return Receipt{}, fail(ErrInvalidInput, "amend entries cannot carry review_at")
+	}
 	req := meta
 	req.Kind = "amend"
 	req.TemporalLaw = "grain"

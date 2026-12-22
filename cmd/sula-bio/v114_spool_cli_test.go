@@ -235,6 +235,16 @@ func TestV114LinkUnlinkSpoolTriageQuietHookSetupAndPurgeCascade(t *testing.T) {
 		t.Fatalf("purge failed: code=%d out=%q err=%q", pCode, pOut, pErr)
 	}
 
+	// v1.1.6 (P1-10): single-entry `purge --entry` MUST preserve entity-level links.json routing.
+	if b, err := os.ReadFile(route.HostLinksPath(cfgDir, home)); err != nil || !strings.Contains(string(b), cfgA.EntityID) {
+		t.Fatalf("P1-10 regression: single-entry purge wiped links.json for entity %s: err=%v", cfgA.EntityID, err)
+	}
+
+	// Entity-level cascade wipe (PurgeSpoolAndStateForEntity) MUST still leave ZERO residual oracles.
+	if err := capture.PurgeSpoolAndStateForEntity(cfgDir, dataDir, home, cfgA.EntityID, filepath.Join(projA, ".sula-bio"), dotGitA); err != nil {
+		t.Fatalf("PurgeSpoolAndStateForEntity: %v", err)
+	}
+
 	// Assert ZERO residual cfgA.EntityID or dotGitA hash across ALL host spool/config state!
 	gitHashA := store.PathMatchHash(dotGitA)
 	canonGitA := store.CanonicalPath(dotGitA)

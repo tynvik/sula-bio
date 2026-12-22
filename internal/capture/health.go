@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -389,29 +390,63 @@ func EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome strin
 		}
 	}
 
-	// Trigger 4 (v1.1.2): MCP Live Witness Reconciliation — detect silent capture outages
-	// when active MCP clients call tools on a writable entity outside the 2h grace window
-	// while 0 matching turns arrive in sessions/.
-	// When evaluating @host while $HOME has default presumed->null (no link targeting @host),
-	// skip Trigger 4 for @host itself to avoid false positives from cross-context host lookups.
-	skipHostWitness := false
-	if opts.IsHost && entityID != "" {
+	// Trigger 4 (v1.1.2 / calibrated v1.1.6): MCP Live Witness Reconciliation — detect
+	// silent capture outages when active MCP clients call tools on a writable attributable
+	// entity outside the 2h grace window while 0 matching turns arrive in sessions/.
+	// Per-record `attributable` flag distinguishes genuine host-linked sessions (e.g.
+	// /srv/ops -> @host) from non-attributable $HOME presumed->null or cross-context
+	// @host reads, working consistently for both entity-scoped and bio_context (entityID=="")
+	// evaluations.
+	hostEntityID := ""
+	hostLedgerPaths := []string{}
+	if userHome != "" {
+		hostLedgerPaths = append(hostLedgerPaths, filepath.Join(userHome, ".sula-bio"))
+	}
+	if sysRoot := store.DefaultSystemRoot(); sysRoot != "" {
+		hostLedgerPaths = append(hostLedgerPaths, sysRoot)
+	}
+	for _, hp := range hostLedgerPaths {
+		if hh, hErr := store.OpenHome(hp, false, userHome); hErr == nil {
+			if hcfg, cErr := bio.OpenConfig(hh); cErr == nil && (hcfg.EntityKind == "machine" || hcfg.EntityKind == "server") {
+				hostEntityID = hcfg.EntityID
+				hh.Close()
+				break
+			}
+			hh.Close()
+		}
+	}
+	if hostEntityID == "" && opts.IsHost && entityID != "" {
+		hostEntityID = entityID
+	}
+	hostHasExplicitTargetLink := false
+	if hostEntityID != "" {
 		if links, _, lErr := route.ReadHostLinks(hostConfigDir, userHome); lErr == nil {
-			hasHostTarget := false
 			for _, lnk := range links.Links {
-				if lnk.To != nil && (*lnk.To == "@host" || *lnk.To == entityID) {
-					hasHostTarget = true
+				if lnk.To == nil {
+					continue
+				}
+				if *lnk.To == "@host" || *lnk.To == hostEntityID {
+					hostHasExplicitTargetLink = true
 					break
 				}
-			}
-			if !hasHostTarget {
-				skipHostWitness = true
+				if lnk.Home != "" {
+					for _, hp := range hostLedgerPaths {
+						if store.SamePath(lnk.Home, hp) {
+							hostHasExplicitTargetLink = true
+							break
+						}
+					}
+					if hostHasExplicitTargetLink {
+						break
+					}
+				}
 			}
 		}
 	}
+
 	hasWitnessTrigger := false
 	witnessRecs := ReadMCPWitnessRecords(sp)
-	if len(witnessRecs) > 0 && !skipHostWitness {
+	if len(witnessRecs) > 0 {
 		graceCutoff := now.Add(-WitnessGraceWindow)
 		retentionCutoff := now.Add(-WitnessRetentionDays * 24 * time.Hour)
 		type witnessGroupKey struct {
@@ -421,6 +456,14 @@ func EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome strin
 		uncovered := make(map[witnessGroupKey]map[string]int)
 		for _, rec := range witnessRecs {
 			if entityID != "" && rec.EntityID != entityID {
+				continue
+			}
+			if rec.Attributable != nil && !*rec.Attributable {
+				continue
+			}
+			// Legacy pre-v1.1.6 witness records without explicit Attributable flag:
+			// skip @host records when no explicit links.json entry targets @host.
+			if rec.Attributable == nil && hostEntityID != "" && rec.EntityID == hostEntityID && !hostHasExplicitTargetLink {
 				continue
 			}
 			ts, pErr := time.Parse(time.RFC3339, rec.TS)

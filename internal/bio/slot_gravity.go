@@ -104,6 +104,53 @@ var slotAttrSynonyms = map[string]string{
 
 var slotKeySplitRe = regexp.MustCompile(`[._\-/: ]+`)
 
+// canonExactKey normalizes separators and case ONLY (without bilingual synonym
+// collapsing), so distinct keys like "cert.expiry" vs "tls.timeout" or
+// "workflow.deploy" vs "ci.deploy" remain distinct for strict due-review dismissal.
+func canonExactKey(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	parts := slotKeySplitRe.Split(s, -1)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return strings.Join(out, ".")
+}
+
+// EffectiveSubjectKey returns the entry's active subject_key after applying any
+// trusted amend.KeyByTarget remap.
+func EffectiveSubjectKey(e EntryV4, amend AmendOverlay) string {
+	if amend.KeyByTarget != nil {
+		if ak, ok := amend.KeyByTarget[e.ID]; ok && strings.TrimSpace(ak) != "" {
+			return strings.TrimSpace(ak)
+		}
+	}
+	return e.SubjectKey
+}
+
+// GivenSubjectKey returns the entry's un-synonymized given key (preferring an
+// explicit amend key remap, then KeyGiven, then SubjectKey).
+func GivenSubjectKey(e EntryV4, amend AmendOverlay) string {
+	if amend.KeyByTarget != nil {
+		if ak, ok := amend.KeyByTarget[e.ID]; ok && strings.TrimSpace(ak) != "" {
+			return strings.TrimSpace(ak)
+		}
+	}
+	if strings.TrimSpace(e.KeyGiven) != "" {
+		return strings.TrimSpace(e.KeyGiven)
+	}
+	return e.SubjectKey
+}
+
 // NormalizeSlotKey normalizes a raw subject_key by lowercasing, splitting on
 // `[._\-/: ]`, and mapping each token through the bilingual attribute synonym table.
 func NormalizeSlotKey(raw string) string {
@@ -1289,11 +1336,23 @@ func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, concept
 			}
 		}
 		if len(activeDistinct) >= 2 {
-			// Check whether second active member is truly concurrent (within 1 second) or explicit conflict.
-			second := activeDistinct[1]
-			isExplicitConflict := slices.Contains(head.entry.ConflictsWith, second.entry.ID) || slices.Contains(second.entry.ConflictsWith, head.entry.ID)
-			concurrent := !head.ts.IsZero() && !second.ts.IsZero() && math.Abs(head.ts.Sub(second.ts).Seconds()) <= 1.0
-			if isExplicitConflict || concurrent {
+			// Check ALL active distinct members for explicit conflicts_with or
+			// concurrency with head (within 1 second) so a 3+ member chain cannot
+			// hide a conflict between head and activeDistinct[2+].
+			split := false
+			for i := 0; i < len(activeDistinct) && !split; i++ {
+				for j := i + 1; j < len(activeDistinct); j++ {
+					a, b := activeDistinct[i], activeDistinct[j]
+					isExplicitConflict := slices.Contains(a.entry.ConflictsWith, b.entry.ID) ||
+						slices.Contains(b.entry.ConflictsWith, a.entry.ID)
+					concurrent := i == 0 && !a.ts.IsZero() && !b.ts.IsZero() && math.Abs(a.ts.Sub(b.ts).Seconds()) <= 1.0
+					if isExplicitConflict || concurrent {
+						split = true
+						break
+					}
+				}
+			}
+			if split {
 				sl.Split = true
 				for _, ad := range activeDistinct {
 					sl.SplitHeads = append(sl.SplitHeads, ad.entry.ID)

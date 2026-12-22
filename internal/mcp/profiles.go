@@ -117,7 +117,7 @@ const (
 	descEntityWildcard = "@here, @host, @peers, @root:<n>, @id:<eid>, alias, dir path, or *"
 	descShapeCompact   = "Shape@1 (!x=avoid): single-point,shared-mutable,hidden-coupling,boundary-erosion,indirection-tax,copy-divergence,ordering-race,feedback-lag,slow-accumulation,staleness,irreversible-step,scale-threshold,hidden-assumption,silent-default,proxy-metric,unobserved-state,name-reality-gap,false-confirmation,ownership-gap,misaligned-incentive,asymmetric-goodwill,premise-manipulation,sunk-cost-lock,overcommitment,partial-migration,version-skew,fix-displaces,environment-drift,workaround-ossified,deferred-cost,cascade,oscillation,lock-in,runaway-loop,slack-removal,echo-amplification"
 	descEntityCore     = "@here,@host,or dir(ro)"
-	descEntityCoreWild = "@here,@host,dir,or *"
+	descEntityCoreWild = "@here,@host,@peers,dir,or *"
 	descRFC3339        = "RFC 3339 UTC timestamp (e.g. 2026-12-09T00:00:00Z); bare YYYY-MM-DD rejected"
 	descScope          = "self | ops | project:<slug>"
 	descLawScope       = "core or topic slug (default core)"
@@ -333,6 +333,8 @@ func applyCoreFieldSchema(toolName, field string, shape map[string]any) {
 		shape["description"] = "top|<id> distill packet"
 	case "quote":
 		shape["description"] = "Verbatim turn substring"
+	case "review_at":
+		shape["description"] = "YYYY-MM-DD or RFC3339"
 	}
 }
 

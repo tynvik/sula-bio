@@ -484,47 +484,51 @@ type SessionContextTurn struct {
 
 // SessionSearchHit is one ranked turn match with bounded snippet and ±context turns.
 type SessionSearchHit struct {
-	Ref          string               `json:"ref"`
-	EntityHandle string               `json:"entity_handle,omitempty"`
-	SessionID    string               `json:"session_id"`
-	TurnSeq      int                  `json:"turn_seq"`
-	TurnID       string               `json:"turn_id"`
-	Timestamp    string               `json:"timestamp"`
-	Role         string               `json:"role"`
-	Actor        string               `json:"actor"`
-	Agent        string               `json:"agent,omitempty"`
-	ActorRole    string               `json:"actor_role,omitempty"`
-	Model        string               `json:"model,omitempty"`
-	Harness      string               `json:"harness,omitempty"`
-	Machine      string               `json:"machine,omitempty"`
-	Voice        string               `json:"voice,omitempty"`
-	Scope        string               `json:"scope,omitempty"`
-	Title        string               `json:"title,omitempty"`
-	Topic        string               `json:"topic,omitempty"`
-	Score        float64              `json:"score"`
-	MatchedTerms []string             `json:"matched_terms,omitempty"`
-	Snippet      string               `json:"snippet"`
-	Context      []SessionContextTurn `json:"context,omitempty"`
+	Ref            string               `json:"ref"`
+	EntityHandle   string               `json:"entity_handle,omitempty"`
+	EntityRoleKind string               `json:"-"`
+	SessionID      string               `json:"session_id"`
+	TurnSeq        int                  `json:"turn_seq"`
+	TurnID         string               `json:"turn_id"`
+	Timestamp      string               `json:"timestamp"`
+	Role           string               `json:"role"`
+	Actor          string               `json:"actor"`
+	Agent          string               `json:"agent,omitempty"`
+	ActorRole      string               `json:"actor_role,omitempty"`
+	Model          string               `json:"model,omitempty"`
+	Harness        string               `json:"harness,omitempty"`
+	Machine        string               `json:"machine,omitempty"`
+	Voice          string               `json:"voice,omitempty"`
+	Scope          string               `json:"scope,omitempty"`
+	Title          string               `json:"title,omitempty"`
+	Topic          string               `json:"topic,omitempty"`
+	Score          float64              `json:"score"`
+	MatchedTerms   []string             `json:"matched_terms,omitempty"`
+	Snippet        string               `json:"snippet"`
+	Context        []SessionContextTurn `json:"context,omitempty"`
 }
 
 // SessionSearchPage is the result of SessionSearch.
 type SessionSearchPage struct {
-	EntityID  string             `json:"entity_id"`
-	Query     string             `json:"query"`
-	TotalHits int                `json:"total_hits"`
-	Hits      []SessionSearchHit `json:"hits"`
+	EntityID   string             `json:"entity_id"`
+	Query      string             `json:"query"`
+	TotalHits  int                `json:"total_hits"`
+	Hits       []SessionSearchHit `json:"hits"`
+	Errors     []WorldEntityError `json:"errors,omitempty"`
+	Incomplete bool               `json:"incomplete,omitempty"`
 }
 
 // SessionHint is a compact session search hint surfaced in default recall.
 type SessionHint struct {
-	Ref          string  `json:"ref"`
-	EntityHandle string  `json:"entity_handle,omitempty"`
-	SessionID    string  `json:"session_id"`
-	TurnSeq      int     `json:"turn_seq"`
-	Title        string  `json:"title,omitempty"`
-	Timestamp    string  `json:"timestamp"`
-	Score        float64 `json:"score"`
-	Snippet      string  `json:"snippet"`
+	Ref            string  `json:"ref"`
+	EntityHandle   string  `json:"entity_handle,omitempty"`
+	EntityRoleKind string  `json:"-"`
+	SessionID      string  `json:"session_id"`
+	TurnSeq        int     `json:"turn_seq"`
+	Title          string  `json:"title,omitempty"`
+	Timestamp      string  `json:"timestamp"`
+	Score          float64 `json:"score"`
+	Snippet        string  `json:"snippet"`
 }
 
 // SessionSearch runs multilingual precision search over all sessions in the

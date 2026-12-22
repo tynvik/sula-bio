@@ -286,10 +286,11 @@ func BuildSpoolTriage(sp SpoolPaths, cat *EntityCatalog, filterEntityID, callerW
 		}
 		var cmds []string
 		if a.cluster.CWDDisplay != "" {
+			quoted := shellSingleQuote(a.cluster.CWDDisplay)
 			if a.cluster.Status == "unowned" {
-				cmds = append(cmds, fmt.Sprintf("cd '%s' && sula-bio --here init", a.cluster.CWDDisplay))
+				cmds = append(cmds, fmt.Sprintf("cd %s && sula-bio --here init", quoted))
 			}
-			cmds = append(cmds, fmt.Sprintf("sula-bio link '%s' %s --host --yes", a.cluster.CWDDisplay, targetPlaceholder))
+			cmds = append(cmds, fmt.Sprintf("sula-bio link %s %s --host --yes", quoted, targetPlaceholder))
 		}
 		cmds = append(cmds, fmt.Sprintf("sula-bio spool assign %s %s --yes", a.cluster.ClusterID, targetPlaceholder))
 		cmds = append(cmds, fmt.Sprintf("sula-bio spool dismiss %s", a.cluster.ClusterID))
@@ -308,6 +309,10 @@ func BuildSpoolTriage(sp SpoolPaths, cat *EntityCatalog, filterEntityID, callerW
 	})
 	rep.Clusters = clusters
 	return rep, nil
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func resolveSpoolRefsBySelectors(sp SpoolPaths, cat *EntityCatalog, selectors []string) ([]string, error) {
@@ -439,9 +444,21 @@ func AssignSpoolTarget(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat
 		receipt, pErr := projectTurnToEntity(projCtx, svc, target, rec.Turn, rec.SpoolRef, sid, ev, cat.opts)
 		if pErr != nil {
 			var be *bio.Error
+			if errors.As(pErr, &be) && be.Code == bio.ErrErased {
+				// P3-06: Skip previously erased turn, remove its residual spool record, and continue.
+				_ = os.Remove(filepath.Join(sp.Records, rec.SpoolRef+".json"))
+				_ = os.Remove(filepath.Join(sp.Unattributed, rec.SpoolRef+".json"))
+				removeHostUnattributedInbox(cat, rec.SpoolRef)
+				idx.deleteRef(rec.SpoolRef)
+				projectedAny = true
+				continue
+			}
 			if errors.As(pErr, &be) && be.Code == bio.ErrIdempotencyConflict {
 				res.Replayed++
 			} else {
+				if projectedAny {
+					_ = saveSpoolIndex(sp, idx)
+				}
 				return res, pErr
 			}
 		} else if receipt.Replayed {
@@ -459,6 +476,8 @@ func AssignSpoolTarget(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat
 		rec.ProjectedEntities[target.EntityID] = tid
 		rec.Status = SpoolStatusProjected
 		rec.ProjectedAt = now.UTC().Format(time.RFC3339)
+		rec.AssignedBy = "manual"
+		rec.ManualEntityID = target.EntityID
 		rec.ConflictCode = ""
 		rec.ConflictTenants = nil
 		rec.CandidateEntities = nil

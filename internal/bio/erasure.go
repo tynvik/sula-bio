@@ -1162,7 +1162,7 @@ func (s *Service) Purge(ctx context.Context, h *store.Home, expected string, in 
 				if scErr != nil {
 					return fmt.Errorf("scrub spool cursors: %w", scErr)
 				}
-				spCleared, spErr := scrubSpoolDir(resolvedSpoolDir, spoolRefs)
+				spCleared, spErr := scrubSpoolDir(resolvedSpoolDir, cfg.EntityID, spoolRefs)
 				res.SpoolCleared = spCleared
 				if spErr != nil {
 					return fmt.Errorf("scrub spool dir: %w", spErr)
@@ -2305,7 +2305,7 @@ func scrubCursorsDir(dir string) (int, error) {
 	return cleared, firstErr
 }
 
-func scrubSpoolDir(spoolDir string, targets map[string]bool) (int, error) {
+func scrubSpoolDir(spoolDir, entityID string, targets map[string]bool) (int, error) {
 	if spoolDir == "" || len(targets) == 0 {
 		return 0, nil
 	}
@@ -2318,6 +2318,7 @@ func scrubSpoolDir(spoolDir string, targets map[string]bool) (int, error) {
 	}
 	cleared := 0
 	var firstErr error
+	deletedRefs := map[string]bool{}
 	walkRes := filepath.WalkDir(spoolDir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if firstErr == nil {
@@ -2337,6 +2338,10 @@ func scrubSpoolDir(spoolDir string, targets map[string]bool) (int, error) {
 		if !strings.HasSuffix(d.Name(), ".jsonl") && !strings.HasSuffix(d.Name(), ".json") {
 			return nil
 		}
+		// Never delete spool_index.json directly; update it cleanly after record removal.
+		if d.Name() == "spool_index.json" {
+			return nil
+		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			if firstErr == nil {
@@ -2351,6 +2356,28 @@ func scrubSpoolDir(spoolDir string, targets map[string]bool) (int, error) {
 				break
 			}
 		}
+		// PB-02: Also match replayed spool records lacking env.spool_ref via deterministic
+		// TurnIDV2(entityID, client, conversation_id, turn_index).
+		var parsedRef string
+		if strings.HasSuffix(d.Name(), ".json") {
+			var probe struct {
+				SpoolRef string `json:"spool_ref"`
+				Turn     struct {
+					Client         string `json:"client"`
+					ConversationID string `json:"conversation_id"`
+					TurnIndex      int    `json:"turn_index"`
+				} `json:"turn"`
+			}
+			if json.Unmarshal(raw, &probe) == nil {
+				parsedRef = probe.SpoolRef
+				if !matched && entityID != "" && probe.Turn.Client != "" && probe.Turn.ConversationID != "" {
+					derivedTID := TurnIDV2(entityID, probe.Turn.Client, probe.Turn.ConversationID, probe.Turn.TurnIndex)
+					if targets[derivedTID] {
+						matched = true
+					}
+				}
+			}
+		}
 		if !matched {
 			return nil
 		}
@@ -2361,6 +2388,11 @@ func scrubSpoolDir(spoolDir string, targets map[string]bool) (int, error) {
 				}
 			} else {
 				cleared++
+				if parsedRef != "" {
+					deletedRefs[parsedRef] = true
+				} else {
+					deletedRefs[strings.TrimSuffix(d.Name(), ".json")] = true
+				}
 			}
 			return nil
 		}
@@ -2412,6 +2444,30 @@ func scrubSpoolDir(spoolDir string, targets map[string]bool) (int, error) {
 	})
 	if walkRes != nil && firstErr == nil {
 		firstErr = walkRes
+	}
+	if len(deletedRefs) > 0 {
+		idxPath := filepath.Join(spoolDir, "spool_index.json")
+		if rawIdx, rErr := os.ReadFile(idxPath); rErr == nil {
+			var obj map[string]any
+			if json.Unmarshal(rawIdx, &obj) == nil {
+				if entriesMap, ok := obj["entries"].(map[string]any); ok {
+					idxChanged := false
+					for ref := range deletedRefs {
+						if _, exists := entriesMap[ref]; exists {
+							delete(entriesMap, ref)
+							idxChanged = true
+						}
+					}
+					if idxChanged {
+						obj["entries"] = entriesMap
+						obj["last_epoch"] = ""
+						if out, mErr := json.Marshal(obj); mErr == nil {
+							_ = store.WriteFileAtomic(idxPath, append(out, '\n'), 0o600)
+						}
+					}
+				}
+			}
+		}
 	}
 	return cleared, firstErr
 }

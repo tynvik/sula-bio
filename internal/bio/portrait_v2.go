@@ -700,7 +700,12 @@ func AssemblePortraitV2(
 	appendLines(submodularSelect(lawCands, min(170, budgetLeft()), 5))
 
 	// 2b. ! Due (<=7d upcoming/overdue review_at items, <= 65 tokens, top 1..3)
-	dueReviews := CollectDueReviewsWithOptions(fold.Canonical, fold.SupersededSet, slots.ShadowFolded, now, DueReviewOptions{}, policy)
+	dueReviews := CollectDueReviewsWithOptions(fold.Canonical, fold.SupersededSet, slots.ShadowFolded, now, DueReviewOptions{
+		Amend:          amend,
+		SlotIndex:      slots,
+		ContestedSet:   fold.ContestedSet,
+		HasControllers: hasCtrl,
+	}, policy)
 	if len(dueReviews) > 0 && budgetLeft() >= 16 {
 		dBudget := min(65, budgetLeft())
 		dUsed := 0
@@ -1011,6 +1016,19 @@ func AssemblePortraitV2(
 		if i >= 2 {
 			break
 		}
+		ea, okA := entryByID[m.EntryA]
+		eb, okB := entryByID[m.EntryB]
+		mTrusted := okA && okB && humanTrustTier(ea, hasCtrl) >= 1 && humanTrustTier(eb, hasCtrl) >= 1
+		mProv := "told:agent"
+		if !mTrusted {
+			if okA && humanTrustTier(ea, hasCtrl) < 1 && ea.Provenance != "" {
+				mProv = ea.Provenance
+			} else if okB && humanTrustTier(eb, hasCtrl) < 1 && eb.Provenance != "" {
+				mProv = eb.Provenance
+			}
+		} else {
+			mProv = "derived"
+		}
 		txt := fmt.Sprintf(" R%d %s: %s(%s) / %s(%s) (0-overlap)",
 			i+1, strings.Join(m.SharedSlugs, "·"),
 			truncateTokensConservative(red(m.TitleA), 10), m.TimeA,
@@ -1019,9 +1037,9 @@ func AssemblePortraitV2(
 			id:         "mirror:" + m.EntryA + ":" + m.EntryB,
 			section:    "↻ Loops",
 			text:       txt,
-			provenance: "derived",
+			provenance: mProv,
 			sourceType: "derived",
-			trusted:    true,
+			trusted:    mTrusted,
 			value:      m.Score + 2.0,
 			cost:       EstimateConservativeTokens(txt),
 		})
@@ -1046,14 +1064,45 @@ func AssemblePortraitV2(
 	// 6. ⚡ 张力 (budget <= 100 tokens; <= 3 tensions)
 	var tensCands []portraitCandidate
 	for i, t := range tensions.Tensions {
+		tTrusted := len(t.Refs) > 0 && t.Kind != "echo-inflation"
+		tProv := "derived"
+		if !tTrusted {
+			tProv = "told:agent"
+			if t.Kind == "echo-inflation" {
+				tProv = "sessions/"
+			}
+		}
+		for _, ref := range t.Refs {
+			if strings.HasPrefix(ref, "session:") {
+				tTrusted = false
+				tProv = "sessions/"
+				break
+			}
+			eid := strings.TrimPrefix(ref, "entry:")
+			if strings.HasPrefix(eid, "k-") {
+				if e, ok := entryByID[eid]; ok {
+					if humanTrustTier(e, hasCtrl) < 1 {
+						tTrusted = false
+						if e.Provenance != "" {
+							tProv = e.Provenance
+						} else {
+							tProv = "told:agent"
+						}
+					}
+				} else {
+					tTrusted = false
+					tProv = "told:agent"
+				}
+			}
+		}
 		txt := fmt.Sprintf(" X%d %s", i+1, truncateTokensConservative(red(t.Summary), 28))
 		tensCands = append(tensCands, portraitCandidate{
 			id:         "tension:" + t.ID,
 			section:    "⚡ Tension",
 			text:       txt,
-			provenance: "derived",
+			provenance: tProv,
 			sourceType: "derived",
-			trusted:    true,
+			trusted:    tTrusted,
 			value:      t.Severity,
 			cost:       EstimateConservativeTokens(txt),
 		})

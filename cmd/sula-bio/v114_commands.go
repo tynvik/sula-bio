@@ -122,7 +122,28 @@ func (c *cli) resolveEntityTarget(rawTarget, userHome, userConfig, cfgDir, dataD
 		if cErr != nil {
 			return "", "", "", false, cErr
 		}
-		return cfg.EntityID, lp, cfg.DisplayName, cfg.EntityKind == "machine" || cfg.EntityKind == "server", nil
+		isActualHost := false
+		if userHome != "" && store.SamePath(lp, filepath.Join(userHome, ".sula-bio")) {
+			isActualHost = true
+		}
+		if envHost := strings.TrimSpace(os.Getenv("SULA_BIO_HOST_HOME")); envHost != "" && store.SamePath(lp, envHost) {
+			isActualHost = true
+		}
+		if sysRoot := store.DefaultSystemRoot(); sysRoot != "" && store.SamePath(lp, sysRoot) {
+			isActualHost = true
+		}
+		if !isActualHost {
+			cat := capture.DiscoverEntities(capture.DiscoverOptions{
+				UserHome:      userHome,
+				UserConfig:    userConfig,
+				HostConfigDir: cfgDir,
+				HostDataDir:   dataDir,
+			})
+			if cat.HostEntity != nil && (cat.HostEntity.EntityID == cfg.EntityID || store.SamePath(cat.HostEntity.LedgerPath, lp)) {
+				isActualHost = true
+			}
+		}
+		return cfg.EntityID, lp, cfg.DisplayName, isActualHost, nil
 	}
 
 	// 3. Fallback: DiscoverEntities by exact eid2.

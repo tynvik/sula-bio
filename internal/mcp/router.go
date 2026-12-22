@@ -3,7 +3,9 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,9 +36,10 @@ type Engine struct {
 	Guard           *guard.Engine
 	NoRefresh       bool
 	Version         string
-	WorkspaceLocked bool
-	RootsTimeout    time.Duration
-	HostConfigDir   string
+	WorkspaceLocked    bool
+	RootsTimeout       time.Duration
+	WorldEntityTimeout time.Duration
+	HostConfigDir      string
 	HostDataDir     string
 	TraceWriter     *capture.TraceWriter
 	WitnessEnabled  bool
@@ -58,6 +61,7 @@ type Engine struct {
 	witnessClient      string
 	witnessCalls       map[string]int
 	witnessEmitted     map[string]int
+	witnessAttrib      map[string]bool
 	witnessProcStart   int64
 	witnessBirths      map[string]witnessBirthEntry // key: p|g|ib
 	witnessedRootDirs  map[string]bool
@@ -397,9 +401,15 @@ func (e *Engine) evaluateCaptureHealthWithBound(h *store.Home, bound route.Bound
 				if ust, uErr := os.Stat(sp.Unattributed); uErr == nil {
 					uMtime = ust.ModTime().UnixNano()
 				}
-				hsStatKey = fmt.Sprintf("%s|%s|%s|%t|%t|%d:%d|u:%d|%s|lc:%d",
+				linksKey := "l:0"
+				if lp := route.HostLinksPath(cfgDir, userHome); lp != "" {
+					if lst, lErr := os.Stat(lp); lErr == nil {
+						linksKey = fmt.Sprintf("l:%d:%d", lst.Size(), lst.ModTime().UnixNano())
+					}
+				}
+				hsStatKey = fmt.Sprintf("%s|%s|%s|%t|%t|%d:%d|u:%d|%s|%s|lc:%d",
 					cfgDir, dataDir, entityID, isHost, allowLocalNearMiss,
-					st.Size(), st.ModTime().UnixNano(), uMtime, wKey, latestCap.UnixNano())
+					st.Size(), st.ModTime().UnixNano(), uMtime, wKey, linksKey, latestCap.UnixNano())
 			}
 		}
 	}
@@ -531,19 +541,81 @@ func (e *Engine) witnessClientRoots(roots []mcpRoot) {
 	}
 }
 
+// resolveWitnessAttributable checks whether the session's current workspace CWD
+// actually attributes captured turns to bound (evaluating links.json & .sula-bio-link
+// for @host so $HOME presumed:null is attributable=false while linked dirs like
+// /srv/ops -> @host are attributable=true).
+func (e *Engine) resolveWitnessAttributable(bound route.BoundEntity) bool {
+	isHost := bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host")
+	if !isHost {
+		return true
+	}
+	sess := e.session()
+	if sess == nil {
+		return false
+	}
+	ws := strings.TrimSpace(sess.Options().WorkspaceCWD)
+	uh := sess.Options().UserHome
+	if ws == "" {
+		return false
+	}
+	// Check in-tree .sula-bio-link first.
+	if linkDir, _, found := route.FindWorkspaceLink(ws, uh); found {
+		if link, _, lErr := route.VerifyWorkspaceLink(linkDir, uh); lErr == nil {
+			if link.EntityID == bound.EntityID || (bound.RootPath != "" && store.SamePath(link.Home, bound.RootPath)) {
+				return true
+			}
+		}
+	}
+	cfgDir := e.HostConfigDir
+	if cfgDir == "" {
+		cfgDir = store.DefaultConfigDir(uh)
+	}
+	links, _, lErr := route.ReadHostLinks(cfgDir, uh)
+	if lErr != nil || len(links.Links) == 0 {
+		return false
+	}
+	ancHashes := store.AncestorPathHashes(ws, uh)
+	if len(ancHashes) == 0 {
+		return false
+	}
+	bestDepth := 1 << 20
+	var best *route.HostLink
+	for i := range links.Links {
+		hl := &links.Links[i]
+		if hl.Hash == "" {
+			continue
+		}
+		d := 1 << 20
+		if hl.Scope == route.LinkScopeExact {
+			if ancHashes[0] == hl.Hash {
+				d = 0
+			}
+		} else if idx := slices.Index(ancHashes, hl.Hash); idx >= 0 {
+			d = idx
+		}
+		if d < bestDepth || (d == bestDepth && best != nil && hl.Scope == route.LinkScopeExact && best.Scope != route.LinkScopeExact) {
+			bestDepth = d
+			best = hl
+		}
+	}
+	if best == nil || best.To == nil {
+		return false
+	}
+	if *best.To == "@host" || *best.To == bound.EntityID {
+		return true
+	}
+	if best.Home != "" && bound.RootPath != "" && store.SamePath(best.Home, bound.RootPath) {
+		return true
+	}
+	return false
+}
+
 func (e *Engine) recordMCPWitness(bound route.BoundEntity) {
 	if bound.CrossEntity || bound.RoleKind == "peer" || !bound.Writable || bound.EntityID == "" {
 		return
 	}
-	if bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host") {
-		if sess := e.session(); sess != nil {
-			uh := sess.Options().UserHome
-			ws := sess.Options().WorkspaceCWD
-			if uh == "" || ws == "" || !store.SamePath(ws, uh) {
-				return
-			}
-		}
-	}
+	attributable := e.resolveWitnessAttributable(bound)
 	dataDir, userHome, ok := e.witnessDataPaths()
 	if !ok {
 		return
@@ -556,9 +628,14 @@ func (e *Engine) recordMCPWitness(bound route.BoundEntity) {
 	if e.witnessCalls == nil {
 		e.witnessCalls = make(map[string]int)
 		e.witnessEmitted = make(map[string]int)
+		e.witnessAttrib = make(map[string]bool)
 	}
 	n := e.witnessCalls[bound.EntityID] + 1
 	e.witnessCalls[bound.EntityID] = n
+	if attributable {
+		e.witnessAttrib[bound.EntityID] = true
+	}
+	attribFinal := e.witnessAttrib[bound.EntityID]
 	// Law 5 Strengthening (v1.1.4): ZERO disk writes on call #1 (e.g. bio_describe)!
 	// Only write mid-session when n == 3 (catching long-running >2h sessions for Trigger 4);
 	// calls == 1 or 2 are flushed cleanly at EOF/shutdown in flushMCPWitnesses().
@@ -573,11 +650,12 @@ func (e *Engine) recordMCPWitness(bound route.BoundEntity) {
 		return
 	}
 	capture.AppendMCPWitness(dataDir, userHome, capture.MCPWitnessRecord{
-		MCPSID:   sid,
-		TS:       now.UTC().Format(time.RFC3339),
-		Client:   client,
-		EntityID: bound.EntityID,
-		Calls:    n,
+		MCPSID:       sid,
+		TS:           now.UTC().Format(time.RFC3339),
+		Client:       client,
+		EntityID:     bound.EntityID,
+		Calls:        n,
+		Attributable: &attribFinal,
 	})
 }
 
@@ -596,15 +674,16 @@ func (e *Engine) flushMCPWitnesses() {
 	}
 	e.witnessBirths = nil
 	type pending struct {
-		eid   string
-		calls int
+		eid    string
+		calls  int
+		attrib bool
 	}
 	var toEmit []pending
 	for eid, calls := range e.witnessCalls {
 		emitted := e.witnessEmitted[eid]
 		if calls >= 1 && emitted < calls && emitted < 3 {
 			e.witnessEmitted[eid] = calls
-			toEmit = append(toEmit, pending{eid: eid, calls: calls})
+			toEmit = append(toEmit, pending{eid: eid, calls: calls, attrib: e.witnessAttrib[eid]})
 		}
 	}
 	e.witnessMu.Unlock()
@@ -628,12 +707,14 @@ func (e *Engine) flushMCPWitnesses() {
 	// 3. Flush call witness records ONLY for entities that actually received >= 1 tool call
 	//    (idle 0-call MCP tabs emit 0 call records and never false-trigger Trigger 4!).
 	for _, p := range toEmit {
+		attrib := p.attrib
 		capture.AppendMCPWitness(dataDir, userHome, capture.MCPWitnessRecord{
-			MCPSID:   sid,
-			TS:       now.UTC().Format(time.RFC3339),
-			Client:   client,
-			EntityID: p.eid,
-			Calls:    p.calls,
+			MCPSID:       sid,
+			TS:           now.UTC().Format(time.RFC3339),
+			Client:       client,
+			EntityID:     p.eid,
+			Calls:        p.calls,
+			Attributable: &attrib,
 		})
 	}
 }
@@ -734,22 +815,44 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 			tokBudget = min(bio.DefaultPortraitTokenBudget, max(250, budget/3))
 		}
 		now := e.now()
-		fp, racy := bio.ComputePortraitFingerprint(h, cfg, hostNote, now)
 		var pv bio.PortraitV2
 		var pvErr error
-		if !racy && fp != "" {
-			if cached, ok := bio.LoadPortraitCache(h, cfg.EntityID, fp); ok && cached.EstimatedToks <= tokBudget+50 {
-				pv = cached
+		if bound.PeerScope != nil && bound.PeerScope.IsRestricted() {
+			rawEntries, eErr := bio.LoadEntriesCataloged(h, cfg, false)
+			if eErr != nil {
+				return nil, eErr
 			}
-		}
-		if pv.Version == "" {
-			live := ""
-			if sample, sErr := observe.SampleSubjectAt(ctx, cfg, h.Path()); sErr == nil {
-				live = observe.SummarizeSampleCompact(sample)
+			rawLaws, _ := bio.ReadLawsTolerant(h, cfg)
+			scopedEntries := bio.FilterEntriesForPeerScope(rawEntries, cfg, bound.PeerScope)
+			scopedLaws := bio.FilterLawsForPeerScope(rawLaws, bound.PeerScope)
+			pol, pErr := e.Bio.PolicyFor(h)
+			if pErr != nil {
+				return nil, pErr
 			}
-			pv, pvErr = e.Bio.BuildPortraitV2(h, cfg, live, hostNote, tokBudget, e.allowCacheWrite(bound))
-			if pvErr != nil {
-				return nil, pvErr
+			var sessOv *bio.SessionOverview
+			if bound.PeerScope.SessionsAllowed() {
+				ov := bio.ListSessionsOverviewCached(h, cfg, scopedEntries, pol, 3, false)
+				if ov.TotalSessions > 0 {
+					sessOv = &ov
+				}
+			}
+			pv = bio.AssemblePortraitV2(cfg, scopedEntries, scopedLaws, sessOv, bio.OreState{}, nil, "", hostNote, pol, now, tokBudget)
+		} else {
+			fp, racy := bio.ComputePortraitFingerprint(h, cfg, hostNote, now)
+			if !racy && fp != "" {
+				if cached, ok := bio.LoadPortraitCache(h, cfg.EntityID, fp); ok && cached.EstimatedToks <= tokBudget+50 {
+					pv = cached
+				}
+			}
+			if pv.Version == "" {
+				live := ""
+				if sample, sErr := observe.SampleSubjectAt(ctx, cfg, h.Path()); sErr == nil {
+					live = observe.SummarizeSampleCompact(sample)
+				}
+				pv, pvErr = e.Bio.BuildPortraitV2(h, cfg, live, hostNote, tokBudget, e.allowCacheWrite(bound))
+				if pvErr != nil {
+					return nil, pvErr
+				}
 			}
 		}
 		nonce, err := GenerateSpotlightingNonce()
@@ -828,16 +931,22 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		return nil, err
 	}
 	laws, lawErr := bio.ReadLawsTolerant(h, cfg)
+	if bound.PeerScope != nil && bound.PeerScope.IsRestricted() {
+		entries = bio.FilterEntriesForPeerScope(entries, cfg, bound.PeerScope)
+		laws = bio.FilterLawsForPeerScope(laws, bound.PeerScope)
+	}
 	live := ""
 	var incomplete []string
-	if sample, err := observe.SampleSubjectAt(ctx, cfg, h.Path()); err == nil {
-		live = observe.SummarizeSample(sample)
-		for gName, g := range sample.Groups {
-			if !g.Complete {
-				incomplete = append(incomplete, gName+":"+g.Reason)
+	if bound.PeerScope == nil || !bound.PeerScope.IsRestricted() {
+		if sample, err := observe.SampleSubjectAt(ctx, cfg, h.Path()); err == nil {
+			live = observe.SummarizeSample(sample)
+			for gName, g := range sample.Groups {
+				if !g.Complete {
+					incomplete = append(incomplete, gName+":"+g.Reason)
+				}
 			}
+			slices.Sort(incomplete)
 		}
-		slices.Sort(incomplete)
 	}
 	p, err := e.Bio.PolicyFor(h)
 	if err != nil {
@@ -855,10 +964,13 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 	if mode == "full" {
 		recentSess = 5
 	}
-	sessOverview := bio.ListSessionsOverviewCached(h, cfg, entries, p, recentSess, e.allowCacheWrite(bound))
+	var sessOverview bio.SessionOverview
 	var sessPtr *bio.SessionOverview
-	if sessOverview.TotalSessions > 0 {
-		sessPtr = &sessOverview
+	if bound.PeerScope == nil || bound.PeerScope.SessionsAllowed() {
+		sessOverview = bio.ListSessionsOverviewCached(h, cfg, entries, p, recentSess, e.allowCacheWrite(bound))
+		if sessOverview.TotalSessions > 0 {
+			sessPtr = &sessOverview
+		}
 	}
 	now := time.Now().UTC()
 	if e.Bio.Clock != nil {
@@ -914,7 +1026,8 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 	// Non-peer entity: spotlight each untrusted item/segment individually with its
 	// true provenance so trusted told:human✓ lines remain outside untrusted envelopes
 	// and untrusted entries can never spoof trusted sections inside a shared block.
-	spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, entries, redactFn)
+	hasCtrl := len(cfg.ActiveControllers()) > 0
+	spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, entries, redactFn)
 	spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, laws, redactFn)
 	spotLive := ""
 	if live != "" {
@@ -1112,13 +1225,25 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}, nil
 	}
 	if common.Entity == "*" || common.Entity == "@peers" {
+		// Witness @here on group calls too so Trigger 4 sees active MCP sessions using * / @peers (P3-09).
+		witnessGroup := func(res any, err error) (any, error) {
+			if err == nil {
+				for _, b := range sess.ListEntities() {
+					if b.Handle == "@here" && b.Online && b.Writable {
+						e.recordMCPWitness(b)
+						break
+					}
+				}
+			}
+			return res, err
+		}
 		switch spec.Name {
 		case "bio_world":
-			return e.worldAll(sess, common.Entity, callerTenant, raw)
+			return witnessGroup(e.worldAll(ctx, sess, common.Entity, callerTenant, raw))
 		case "bio_recall":
-			return e.recallAll(sess, common.Entity, callerTenant, raw)
+			return witnessGroup(e.recallAll(ctx, sess, common.Entity, callerTenant, raw))
 		case "bio_session_search":
-			return e.sessionSearchAll(sess, common.Entity, callerTenant, raw)
+			return witnessGroup(e.sessionSearchAll(ctx, sess, common.Entity, callerTenant, raw))
 		default:
 			return nil, domainError("E_ENTITY_NOT_FOUND", "\"*\" and \"@peers\" are only valid for bio_world, bio_recall, and bio_session_search")
 		}
@@ -1210,6 +1335,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if err != nil {
 			return nil, err
 		}
+		if bound.PeerScope != nil && bound.PeerScope.IsRestricted() {
+			laws = bio.FilterLawsForPeerScope(laws, bound.PeerScope)
+		}
 		p, err := e.Bio.PolicyFor(h)
 		if err != nil {
 			return nil, err
@@ -1253,6 +1381,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if format != "text" && format != "json" {
 			return nil, domainError(bio.ErrInvalidRequest, "bio_world format must be \"text\" or \"json\"")
 		}
+		if format == "text" && args.Limit != 0 {
+			return nil, domainError(bio.ErrInvalidRequest, "bio_world limit is only supported with format=\"json\"")
+		}
 		if format == "json" {
 			if args.Limit < 0 {
 				return nil, domainError(bio.ErrInvalidRequest, "bio_world limit must be >= 0")
@@ -1261,11 +1392,15 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 				return nil, domainError(bio.ErrBudget, "bio_world format=json enforces limit <= 200 claims per call")
 			}
 		}
+		args.WorldOptions.PeerScope = bound.PeerScope
 		snap, err := e.Bio.World(h, cfg, args.WorldOptions, e.allowCacheWrite(bound))
 		if err != nil {
 			return nil, err
 		}
-		entries, _ := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
+		entries, err := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
+		if err != nil {
+			return nil, err
+		}
 		laws, _ := bio.ReadLawsTolerant(h, cfg)
 		nonce, err := GenerateSpotlightingNonce()
 		if err != nil {
@@ -1276,12 +1411,12 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 			if limit == 0 {
 				limit = 200
 			}
-			capWorldClaims(&snap, limit)
-			spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, &snap)
+			capWorldClaimsWithCursor(&snap, limit, args.Cursor)
+			spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, args.Cursor, &snap)
 			e.emitTrace("bio_world", bound.EntityID, "ok", "json")
 			return snap, nil
 		}
-		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, &snap)
+		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, args.Cursor, &snap)
 		e.emitTrace("bio_world", bound.EntityID, "ok", "text")
 		return snap.Text, nil
 	case "bio_associate":
@@ -1292,6 +1427,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		// SPEC-1.0 §9.4: Down-rank and exclude low-trust (inferred:*, signal:*, unverified sessions)
 		// from automatic bio_associate injection unless explicitly requested via include_low_trust.
 		opts.ExcludeLowTrust = !opts.IncludeLowTrust
+		opts.PeerScope = bound.PeerScope
 		res, err := e.Bio.Associate(ctx, h, cfg, opts, e.allowCacheWrite(bound))
 		if err != nil {
 			return nil, err
@@ -1300,15 +1436,16 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if err != nil {
 			return nil, err
 		}
+		hasCtrl := len(cfg.ActiveControllers()) > 0
 		if e.Profile() == route.Core {
 			e.emitTrace("bio_associate", bound.EntityID, "ok", "core")
 			hitch := e.takeHitchhike(res.Hitchhike)
-			return renderCoreAssociate(nonce, cfg.EntityID, bound.RoleKind, len(cfg.ActiveControllers()) > 0, res, hitch), nil
+			return renderCoreAssociate(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, res, hitch), nil
 		}
 		if res.Hitchhike != "" {
 			res.Hitchhike = e.takeHitchhike(res.Hitchhike)
 		}
-		spotlightAssociateResult(nonce, cfg.EntityID, bound.RoleKind, &res)
+		spotlightAssociateResult(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, &res)
 		e.emitTrace("bio_associate", bound.EntityID, "ok", "")
 		return res, nil
 	case "bio_recall":
@@ -1329,6 +1466,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 		fetchFilter := filter
 		fetchFilter.Budget = 0
+		fetchFilter.PeerScope = bound.PeerScope
 		refresh := "skipped:read-purity"
 		page, err := e.Bio.RecallV3Cached(h, cfg, fetchFilter, e.allowCacheWrite(bound))
 		if err != nil {
@@ -1343,22 +1481,25 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 		for i := range page.SessionHints {
 			page.SessionHints[i].EntityHandle = bound.Handle
+			page.SessionHints[i].EntityRoleKind = bound.RoleKind
 		}
 		for i := range page.SessionHits {
 			page.SessionHits[i].EntityHandle = bound.Handle
+			page.SessionHits[i].EntityRoleKind = bound.RoleKind
 		}
 		nonce, err := GenerateSpotlightingNonce()
 		if err != nil {
 			return nil, err
 		}
+		hasCtrl := len(cfg.ActiveControllers()) > 0
 		if e.Profile() == route.Core {
 			hitch := e.takeHitchhike(page.Hitchhike)
-			return renderCoreRecall(nonce, cfg.EntityID, bound.RoleKind, len(cfg.ActiveControllers()) > 0, page, filter, origSeals, effectiveBudget, hitch), nil
+			return renderCoreRecall(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, page, filter, origSeals, effectiveBudget, hitch), nil
 		}
 		if page.Distill != nil {
 			return map[string]any{"distill": page.Distill, "text": WrapSpotlighting(nonce, "sessions/", cfg.EntityID, page.Distill.Text), "refresh": refresh}, nil
 		}
-		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, &page)
+		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, &page)
 		applyPostSpotlightingRecallBudget(&page, refresh, cfg.EntityID, filter, origSeals, effectiveBudget)
 		return map[string]any{"page": page, "refresh": refresh}, nil
 	case "bio_session_append":
@@ -1431,6 +1572,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 		return res, err
 	case "bio_session_show":
+		if bound.PeerScope != nil && !bound.PeerScope.SessionsAllowed() {
+			return nil, domainError(bio.ErrPeerScopeDenied, "peer scope forbids reading session transcripts")
+		}
 		var args bio.SessionShowOptions
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return nil, err
@@ -1446,6 +1590,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		spotlightSessionShow(nonce, cfg.EntityID, bound.RoleKind, &res)
 		return res, nil
 	case "bio_session_search":
+		if bound.PeerScope != nil && !bound.PeerScope.SessionsAllowed() {
+			return nil, domainError(bio.ErrPeerScopeDenied, "peer scope forbids searching session transcripts")
+		}
 		var args bio.SessionSearchOptions
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return nil, err
@@ -1456,6 +1603,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 		for i := range page.Hits {
 			page.Hits[i].EntityHandle = bound.Handle
+			page.Hits[i].EntityRoleKind = bound.RoleKind
 		}
 		nonce, err := GenerateSpotlightingNonce()
 		if err != nil {
@@ -1468,6 +1616,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return nil, err
 		}
+		args.PeerScope = bound.PeerScope
 		res, err := e.Bio.TraceCached(h, cfg, args, e.allowCacheWrite(bound))
 		if err != nil {
 			return nil, err
@@ -1508,6 +1657,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		args.Channel = "mcp"
 		// Pure amend call via bio_record{entity, idempotency_key, amend:[...]} without title/body.
 		if len(amendSpecs) > 0 && strings.TrimSpace(args.Title) == "" && strings.TrimSpace(args.Body) == "" {
+			if strings.TrimSpace(args.ReviewAt) != "" {
+				return nil, domainError(bio.ErrInvalidInput, "amend entries cannot carry review_at")
+			}
 			var receipts []bio.Receipt
 			for i, spec := range amendSpecs {
 				meta := args
@@ -1763,41 +1915,124 @@ func (e *Engine) callGuard(ctx context.Context, spec toolSpec, raw json.RawMessa
 	return nil, domainError("E_GUARD_FORBIDDEN", "unknown guard tool")
 }
 
-func capWorldClaims(snap *bio.WorldSnapshot, limit int) {
+func capWorldClaimsWithCursor(snap *bio.WorldSnapshot, limit int, cursorTok string) {
 	if snap == nil || limit <= 0 {
 		return
 	}
-	remaining := limit
-	keptTopics := make([]bio.WorldTopicState, 0, len(snap.Topics))
-	droppedState := 0
+	cur, hasCur := bio.DecodeWorldCursor(cursorTok)
+
+	// Flatten state claims count so offset & continuation cursors are exact.
+	totalState := 0
 	for _, ts := range snap.Topics {
-		if remaining <= 0 {
-			droppedState += len(ts.Claims)
-			continue
-		}
-		if len(ts.Claims) > remaining {
-			droppedState += len(ts.Claims) - remaining
-			ts.Claims = ts.Claims[:remaining]
-		}
-		remaining -= len(ts.Claims)
-		keptTopics = append(keptTopics, ts)
+		totalState += len(ts.Claims)
 	}
-	snap.Topics = keptTopics
-	droppedGrain := 0
-	if len(snap.Grain) > remaining {
-		droppedGrain = len(snap.Grain) - remaining
-		snap.Grain = snap.Grain[:remaining]
+	totalGrain := snap.TotalGrain
+	if totalGrain < snap.GrainOffset+len(snap.Grain) {
+		totalGrain = snap.GrainOffset + len(snap.Grain)
 	}
-	if droppedState > 0 || droppedGrain > 0 {
+
+	setTrunc := func(sec string, rem int, nextOff int) {
+		if rem <= 0 {
+			return
+		}
 		if snap.Truncated == nil {
 			snap.Truncated = map[string]int{}
 		}
-		if droppedState > 0 {
-			snap.Truncated["state"] += droppedState
+		if snap.Cursors == nil {
+			snap.Cursors = map[string]string{}
 		}
-		if droppedGrain > 0 {
-			snap.Truncated["grain"] += droppedGrain
+		snap.Truncated[sec] = rem
+		snap.Cursors[sec] = bio.EncodeWorldCursor(sec, nextOff, snap.LedgerHead)
+	}
+
+	if hasCur && cur.Section == "grain" {
+		snap.Topics = []bio.WorldTopicState{}
+		start := max(0, cur.Offset-snap.GrainOffset)
+		if start >= len(snap.Grain) {
+			snap.Grain = nil
+			return
 		}
+		slice := snap.Grain[start:]
+		kept := min(limit, len(slice))
+		snap.Grain = slice[:kept]
+		absEnd := snap.GrainOffset + start + kept
+		if absEnd < totalGrain {
+			setTrunc("grain", totalGrain-absEnd, absEnd)
+		} else if snap.Truncated != nil {
+			delete(snap.Truncated, "grain")
+			delete(snap.Cursors, "grain")
+		}
+		return
+	}
+
+	if hasCur && cur.Section == "state" {
+		snap.Grain = nil
+		skip := cur.Offset
+		remaining := limit
+		keptTopics := make([]bio.WorldTopicState, 0, len(snap.Topics))
+		keptCount := 0
+		for _, ts := range snap.Topics {
+			if skip >= len(ts.Claims) {
+				skip -= len(ts.Claims)
+				continue
+			}
+			claims := ts.Claims[skip:]
+			skip = 0
+			if remaining <= 0 {
+				break
+			}
+			if len(claims) > remaining {
+				claims = claims[:remaining]
+			}
+			ts.Claims = claims
+			keptCount += len(claims)
+			remaining -= len(claims)
+			keptTopics = append(keptTopics, ts)
+		}
+		snap.Topics = keptTopics
+		nextOff := cur.Offset + keptCount
+		if nextOff < totalState {
+			setTrunc("state", totalState-nextOff, nextOff)
+		} else if snap.Truncated != nil {
+			delete(snap.Truncated, "state")
+			delete(snap.Cursors, "state")
+		}
+		return
+	}
+
+	// Default (no section cursor or non-state/grain section cursor):
+	// cap state claims first, then spend remaining limit on grain claims.
+	remaining := limit
+	keptTopics := make([]bio.WorldTopicState, 0, len(snap.Topics))
+	keptState := 0
+	for _, ts := range snap.Topics {
+		if remaining <= 0 {
+			continue
+		}
+		claims := ts.Claims
+		if len(claims) > remaining {
+			claims = claims[:remaining]
+		}
+		ts.Claims = claims
+		keptState += len(claims)
+		remaining -= len(claims)
+		keptTopics = append(keptTopics, ts)
+	}
+	snap.Topics = keptTopics
+	if keptState < totalState {
+		setTrunc("state", totalState-keptState, keptState)
+	}
+	if remaining <= 0 {
+		snap.Grain = nil
+		if totalGrain > 0 {
+			setTrunc("grain", totalGrain, 0)
+		}
+		return
+	}
+	keptGrain := min(remaining, len(snap.Grain))
+	snap.Grain = snap.Grain[:keptGrain]
+	if snap.GrainOffset+keptGrain < totalGrain {
+		setTrunc("grain", totalGrain-(snap.GrainOffset+keptGrain), snap.GrainOffset+keptGrain)
 	}
 }
 
@@ -1889,7 +2124,121 @@ func applyPostSpotlightingRecallBudget(page *bio.RecallPage, refresh, entityID s
 	}
 }
 
-func (e *Engine) recallAll(sess *route.Session, selector, callerTenant string, raw []byte) (any, error) {
+func isHereBound(bound route.BoundEntity) bool {
+	return bound.Handle == "@here" || slices.Contains(bound.Aliases, "@here")
+}
+
+// effectiveReadRole unifies Spotlighting role-tier downgrading across worldAll,
+// recallAll, and sessionSearchAll: anything outside @here (or marked CrossEntity
+// or peer) is downgraded to "peer".
+func effectiveReadRole(bound route.BoundEntity, isHere bool) string {
+	if !isHere || bound.CrossEntity || bound.IsPeer || bound.RoleKind == "peer" {
+		return "peer"
+	}
+	if bound.RoleKind == "" {
+		return "primary"
+	}
+	return bound.RoleKind
+}
+
+// resolveGroupTargets resolves "@peers" or "*" with unified tenant-firewall
+// enforcement, high-trust EntityID deduplication, and explicit error surfacing
+// for declared unreachable/corrupt peers, offline registry entries, and --root errors.
+func resolveGroupTargets(sess *route.Session, selector, callerTenant string) ([]route.BoundEntity, []bio.WorldEntityError, error) {
+	var targets []route.BoundEntity
+	var errs []bio.WorldEntityError
+	if selector == "@peers" {
+		peers, peerErrs, pErr := sess.ResolvePeersGroup()
+		if pErr != nil {
+			return nil, nil, pErr
+		}
+		targets = peers
+		for _, pe := range peerErrs {
+			errs = append(errs, bio.WorldEntityError{
+				Handle:   pe.Handle,
+				EntityID: pe.EntityID,
+				Code:     pe.Code,
+				Message:  pe.Message,
+			})
+		}
+		return targets, errs, nil
+	}
+
+	all := sess.ListEntities()
+	if callerTenant == "" {
+		seenTenants := map[string]bool{}
+		for _, b := range all {
+			if b.Online && strings.TrimSpace(b.Tenant) != "" {
+				seenTenants[strings.TrimSpace(b.Tenant)] = true
+			}
+		}
+		if len(seenTenants) >= 2 {
+			return nil, nil, domainError(bio.ErrTenantIsolation, "wildcard query across multiple distinct non-empty tenants is forbidden; pass cwd, workspace, or an explicit entity handle")
+		}
+	}
+	// Prioritize online high-trust bindings (@here > peers > registered aliases > extra roots)
+	// before recording offline stubs so a live --root replaces an offline registry entry cleanly.
+	onlineEIDs := make(map[string]bool, len(all))
+	for _, b := range all {
+		if b.Online && b.EntityID != "" {
+			onlineEIDs[b.EntityID] = true
+		}
+	}
+	seenEID := make(map[string]bool, len(all))
+	for _, b := range all {
+		if !b.Online {
+			if b.EntityID != "" && onlineEIDs[b.EntityID] {
+				continue
+			}
+			errs = append(errs, bio.WorldEntityError{
+				Handle:   b.Handle,
+				EntityID: b.EntityID,
+				Code:     bio.ErrEntityOffline,
+				Message:  "registered entity is offline",
+			})
+			continue
+		}
+		if callerTenant != "" && b.Tenant != "" && b.Tenant != callerTenant {
+			continue
+		}
+		if b.EntityID != "" {
+			if seenEID[b.EntityID] {
+				continue
+			}
+			seenEID[b.EntityID] = true
+		}
+		targets = append(targets, b)
+	}
+	for _, re := range sess.ExtraRootErrors() {
+		errs = append(errs, bio.WorldEntityError{
+			Handle:   re.Handle,
+			EntityID: re.EntityID,
+			Code:     re.Code,
+			Message:  re.Message,
+		})
+	}
+	return targets, errs, nil
+}
+
+func spotlightEntityErrors(nonce string, errs []bio.WorldEntityError) []bio.WorldEntityError {
+	if len(errs) == 0 {
+		return errs
+	}
+	out := make([]bio.WorldEntityError, len(errs))
+	for i, er := range errs {
+		cp := er
+		if cp.Handle != "" {
+			cp.Handle = WrapSpotlighting(nonce, "peer:error", cp.EntityID, cp.Handle)
+		}
+		if cp.Message != "" {
+			cp.Message = WrapSpotlighting(nonce, "peer:error", cp.EntityID, cp.Message)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func (e *Engine) recallAll(ctx context.Context, sess *route.Session, selector, callerTenant string, raw []byte) (any, error) {
 	var filter bio.RecallOptions
 	if err := json.Unmarshal(raw, &filter); err != nil {
 		return nil, err
@@ -1898,7 +2247,7 @@ func (e *Engine) recallAll(sess *route.Session, selector, callerTenant string, r
 		return nil, domainError(bio.ErrBudget, "invalid recall budget")
 	}
 	if filter.Cursor != "" {
-		return nil, domainError("E_CURSOR_MISMATCH", "cross-entity queries do not support cursors")
+		return nil, domainError(bio.ErrCursorMismatch, "cross-entity queries do not support cursors")
 	}
 	if filter.Limit == 0 {
 		filter.Limit = 20
@@ -1911,72 +2260,98 @@ func (e *Engine) recallAll(sess *route.Session, selector, callerTenant string, r
 			effectiveBudget = DefaultMCPRecallBudgetBytes
 		}
 	}
-	fetchFilter := filter
-	fetchFilter.Budget = 0
 	includeSeal := filter.ID != ""
-	// SPEC-1.0 §9.2: Tenant Firewall — wildcard/@peers recall NEVER crosses distinct non-empty tenant boundaries.
-	var entities []route.BoundEntity
-	if selector == "@peers" {
-		var pErr error
-		entities, pErr = sess.ResolvePeersGroup()
-		if pErr != nil {
-			return nil, pErr
-		}
-	} else {
-		entities = sess.ListEntities()
-		if callerTenant == "" {
-			seenTenants := map[string]bool{}
-			for _, b := range entities {
-				if b.Online && strings.TrimSpace(b.Tenant) != "" {
-					seenTenants[strings.TrimSpace(b.Tenant)] = true
-				}
-			}
-			if len(seenTenants) >= 2 {
-				return nil, domainError(bio.ErrTenantIsolation, "wildcard recall across multiple distinct non-empty tenants is forbidden; pass cwd, workspace, or an explicit entity handle")
-			}
-		}
+	targets, errs, err := resolveGroupTargets(sess, selector, callerTenant)
+	if err != nil {
+		return nil, err
 	}
 	nonce, err := GenerateSpotlightingNonce()
 	if err != nil {
 		return nil, err
 	}
 	out := bio.RecallPage{Entries: []bio.RecallHit{}}
-	for _, bound := range entities {
-		if !bound.Online {
+	for _, bound := range targets {
+		if ctx != nil && ctx.Err() != nil {
+			errs = append(errs, bio.WorldEntityError{
+				Handle:   bound.Handle,
+				EntityID: bound.EntityID,
+				Code:     bio.ErrEntityOffline,
+				Message:  ctx.Err().Error(),
+			})
 			continue
 		}
-		if callerTenant != "" && bound.Tenant != "" && bound.Tenant != callerTenant {
+		h, liveBound, bErr := sess.BindVerified(bound)
+		if bErr != nil {
+			ep := bio.ErrorPayload(bErr)
+			if ep.Code == bio.ErrPeerUnauthorized || ep.Code == bio.ErrEntityNotFound {
+				// Revoked peer or newly hidden vault: drop silently with zero leak.
+				continue
+			}
+			if ep.Code == bio.ErrTenantIsolation {
+				if selector == "@peers" {
+					return nil, bErr
+				}
+				continue
+			}
+			errs = append(errs, bio.WorldEntityError{
+				Handle:   bound.Handle,
+				EntityID: bound.EntityID,
+				Code:     ep.Code,
+				Message:  ep.Message,
+			})
 			continue
 		}
-		h, _, err := sess.BindRead(bound.Handle)
-		if err != nil {
-			continue
-		}
-		cfg, err := bio.OpenConfig(h)
-		if err != nil {
+		cfg, cErr := bio.OpenConfig(h)
+		if cErr != nil {
 			h.Close()
+			ep := bio.ErrorPayload(cErr)
+			errs = append(errs, bio.WorldEntityError{
+				Handle:   bound.Handle,
+				EntityID: bound.EntityID,
+				Code:     ep.Code,
+				Message:  ep.Message,
+			})
 			continue
 		}
 		bio.HydrateConfig(h, &cfg)
 		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
 			h.Close()
+			if selector == "@peers" {
+				return nil, &bio.Error{
+					Code:    bio.ErrTenantIsolation,
+					Message: fmt.Sprintf("cross-tenant @peers recall from %q to %q is forbidden", callerTenant, cfg.Tenant),
+					Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+				}
+			}
 			continue
 		}
-		page, err := e.Bio.RecallV3Cached(h, cfg, fetchFilter, e.allowCacheWrite(bound))
+		isHere := isHereBound(liveBound)
+		effRole := effectiveReadRole(liveBound, isHere)
+		allowCache := effRole != "peer" && e.allowCacheWrite(liveBound)
+		fetchFilter := filter
+		fetchFilter.Budget = 0
+		fetchFilter.PeerScope = liveBound.PeerScope
+		page, rErr := e.Bio.RecallV3Cached(h, cfg, fetchFilter, allowCache)
 		h.Close()
-		if err != nil {
-			return out, err
-		}
-		effRole := bound.RoleKind
-		if bound.CrossEntity {
-			effRole = "peer"
+		if rErr != nil {
+			ep := bio.ErrorPayload(rErr)
+			if ep.Code == bio.ErrPeerScopeDenied {
+				continue
+			}
+			errs = append(errs, bio.WorldEntityError{
+				Handle:   bound.Handle,
+				EntityID: cfg.EntityID,
+				Code:     ep.Code,
+				Message:  ep.Message,
+			})
+			continue
 		}
 		entHasCtrl := len(cfg.ActiveControllers()) > 0
 		for i := range page.Entries {
 			compactRecallHitForWire(&page.Entries[i], includeSeal)
 		}
 		if e.Profile() != route.Core {
-			spotlightRecallPage(nonce, cfg.EntityID, effRole, &page)
+			spotlightRecallPage(nonce, cfg.EntityID, effRole, entHasCtrl, &page)
 		}
 		for _, hit := range page.Entries {
 			hit.EntityHandle = bound.Handle
@@ -1987,15 +2362,23 @@ func (e *Engine) recallAll(sess *route.Session, selector, callerTenant string, r
 			}
 			out.Entries = append(out.Entries, hit)
 		}
-		out.SessionHitsCount += page.SessionHitsCount
-		for _, sh := range page.SessionHints {
-			sh.EntityHandle = bound.Handle
-			out.SessionHints = append(out.SessionHints, sh)
+		if liveBound.PeerScope == nil || liveBound.PeerScope.SessionsAllowed() {
+			out.SessionHitsCount += page.SessionHitsCount
+			for _, sh := range page.SessionHints {
+				sh.EntityHandle = bound.Handle
+				sh.EntityRoleKind = effRole
+				out.SessionHints = append(out.SessionHints, sh)
+			}
+			for _, sh := range page.SessionHits {
+				sh.EntityHandle = bound.Handle
+				sh.EntityRoleKind = effRole
+				out.SessionHits = append(out.SessionHits, sh)
+			}
 		}
-		for _, sh := range page.SessionHits {
-			sh.EntityHandle = bound.Handle
-			out.SessionHits = append(out.SessionHits, sh)
-		}
+	}
+	if len(errs) > 0 {
+		out.Errors = spotlightEntityErrors(nonce, errs)
+		out.Incomplete = true
 	}
 	mergePlan := bio.BuildQueryPlan(filter.Query, nil)
 	slices.SortFunc(out.Entries, func(a, b bio.RecallHit) int {
@@ -2019,20 +2402,57 @@ func (e *Engine) recallAll(sess *route.Session, selector, callerTenant string, r
 		out.SessionHits = out.SessionHits[:min(len(out.SessionHits), filter.Limit)]
 	}
 	if e.Profile() == route.Core {
-		return renderCoreRecall(nonce, "", "primary", false, out, filter, nil, effectiveBudget, ""), nil
+		txt := renderCoreRecall(nonce, "", "primary", false, out, filter, nil, effectiveBudget, "")
+		if out.Incomplete {
+			txt = fmt.Sprintf("⚠ INCOMPLETE: errors=%d\n", len(out.Errors)) + txt
+		}
+		return txt, nil
 	}
 	applyPostSpotlightingRecallBudget(&out, "", "", filter, nil, effectiveBudget)
 	return out, nil
 }
 
 type multiWorldCursor struct {
-	Selector string `json:"sel"`
-	Offset   int    `json:"off"`
-	AfterID  string `json:"aid,omitempty"`
+	Selector       string `json:"sel"`
+	FilterDigest   string `json:"fd"`
+	Format         string `json:"fmt"`
+	Limit          int    `json:"lim,omitempty"`
+	LastIsHere     bool   `json:"lh,omitempty"`
+	LastHandle     string `json:"lhn,omitempty"`
+	LastEntityID   string `json:"lid,omitempty"`
+	MatchSetDigest string `json:"md,omitempty"`
 }
 
-func encodeMultiWorldCursor(selector string, offset int, afterID string) string {
-	raw, _ := json.Marshal(multiWorldCursor{Selector: selector, Offset: offset, AfterID: afterID})
+func multiWorldFilterDigest(opts bio.WorldOptions) string {
+	norm := opts
+	norm.Cursor = ""
+	norm.BudgetBytes = 0
+	norm.PeerScope = nil
+	raw, _ := json.Marshal(norm)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}
+
+func multiWorldMatchSetDigest(ids []string) string {
+	sum := sha256.Sum256([]byte(strings.Join(ids, "\x00")))
+	return hex.EncodeToString(sum[:8])
+}
+
+func compareMultiWorldSortKey(aIsHere bool, aHandle, aEID string, bIsHere bool, bHandle, bEID string) int {
+	if aIsHere != bIsHere {
+		if aIsHere {
+			return -1
+		}
+		return 1
+	}
+	if n := strings.Compare(aHandle, bHandle); n != 0 {
+		return n
+	}
+	return strings.Compare(aEID, bEID)
+}
+
+func encodeMultiWorldCursor(c multiWorldCursor) string {
+	raw, _ := json.Marshal(c)
 	return "wmc1:" + base64.RawURLEncoding.EncodeToString(raw)
 }
 
@@ -2046,7 +2466,7 @@ func decodeMultiWorldCursor(tok string) (multiWorldCursor, bool) {
 		return multiWorldCursor{}, false
 	}
 	var c multiWorldCursor
-	if err := json.Unmarshal(raw, &c); err != nil || c.Selector == "" || c.Offset < 0 {
+	if err := json.Unmarshal(raw, &c); err != nil || c.Selector == "" || c.FilterDigest == "" || c.Format == "" || c.LastEntityID == "" {
 		return multiWorldCursor{}, false
 	}
 	return c, true
@@ -2054,8 +2474,20 @@ func decodeMultiWorldCursor(tok string) (multiWorldCursor, bool) {
 
 func renderMultiWorldText(out bio.WorldMultiSnapshot, entityTexts []string) string {
 	var b strings.Builder
-	if out.Incomplete || out.Truncated || len(out.Errors) > 0 {
+	entityTruncated := 0
+	for _, ent := range out.Entities {
+		if ent.Truncated {
+			entityTruncated++
+		}
+	}
+	if out.Incomplete || out.Truncated || len(out.Errors) > 0 || out.SnapshotDrift || entityTruncated > 0 {
 		fmt.Fprintf(&b, "⚠ INCOMPLETE: errors=%d truncated=%t", len(out.Errors), out.Truncated)
+		if entityTruncated > 0 {
+			fmt.Fprintf(&b, " entity_truncated=%d", entityTruncated)
+		}
+		if out.SnapshotDrift {
+			b.WriteString(" snapshot_drift=true")
+		}
 		if out.NextCursor != "" {
 			fmt.Fprintf(&b, " next_cursor=%s", out.NextCursor)
 		}
@@ -2086,14 +2518,19 @@ func renderMultiWorldText(out bio.WorldMultiSnapshot, entityTexts []string) stri
 }
 
 const (
-	defaultMultiWorldMCPBudget = 16 * 1024
-	worldAllMaxWorkers         = 8
+	defaultMultiWorldMCPBudget   = 16 * 1024
+	worldAllMaxWorkers           = 8
+	defaultWorldAllEntityTimeout = 5 * time.Second
 )
 
 // worldAll performs bounded-concurrency independent per-entity world folding across
-// @peers or * with explicit error reporting, deterministic pagination, and per-entity
+// @peers or * with live BindVerified auth, per-entity timeout & panic isolation,
+// explicit Spotlighted error reporting, sort-key cursor pagination, and per-entity
 // Spotlighting sharing one 64-bit CSPRNG response nonce.
-func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, raw []byte) (any, error) {
+func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, callerTenant string, raw []byte) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var args struct {
 		bio.WorldOptions
 		Format string `json:"format"`
@@ -2109,6 +2546,10 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 	if format != "text" && format != "json" {
 		return nil, domainError(bio.ErrInvalidRequest, "bio_world format must be \"text\" or \"json\"")
 	}
+	if format == "text" && args.Limit != 0 {
+		return nil, domainError(bio.ErrInvalidRequest, "bio_world limit is only supported with format=\"json\"")
+	}
+	effectiveLimit := 0
 	if format == "json" {
 		if args.Limit < 0 {
 			return nil, domainError(bio.ErrInvalidRequest, "bio_world limit must be >= 0")
@@ -2116,17 +2557,22 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 		if args.Limit > 200 {
 			return nil, domainError(bio.ErrBudget, "bio_world format=json enforces limit <= 200 claims per call")
 		}
+		effectiveLimit = args.Limit
+		if effectiveLimit == 0 {
+			effectiveLimit = 200
+		}
 	}
 	if err := bio.ValidateWorldOptions(args.WorldOptions); err != nil {
 		return nil, err
 	}
+	filterDigest := multiWorldFilterDigest(args.WorldOptions)
 	var cur multiWorldCursor
 	hasCur := false
 	if strings.TrimSpace(args.Cursor) != "" {
 		var ok bool
 		cur, ok = decodeMultiWorldCursor(args.Cursor)
-		if !ok || cur.Selector != selector {
-			return nil, domainError("E_CURSOR_MISMATCH", "invalid or mismatched multi-entity world cursor")
+		if !ok || cur.Selector != selector || cur.FilterDigest != filterDigest || cur.Format != format || (format == "json" && cur.Limit != effectiveLimit) {
+			return nil, domainError(bio.ErrCursorMismatch, "invalid or mismatched multi-entity world cursor")
 		}
 		hasCur = true
 	}
@@ -2136,50 +2582,9 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 		budget = defaultMultiWorldMCPBudget
 	}
 
-	var targets []route.BoundEntity
-	var errs []bio.WorldEntityError
-	if selector == "@peers" {
-		var pErr error
-		targets, pErr = sess.ResolvePeersGroup()
-		if pErr != nil {
-			return nil, pErr
-		}
-	} else {
-		all := sess.ListEntities()
-		if callerTenant == "" {
-			seenTenants := map[string]bool{}
-			for _, b := range all {
-				if b.Online && strings.TrimSpace(b.Tenant) != "" {
-					seenTenants[strings.TrimSpace(b.Tenant)] = true
-				}
-			}
-			if len(seenTenants) >= 2 {
-				return nil, domainError(bio.ErrTenantIsolation, "wildcard world across multiple distinct non-empty tenants is forbidden; pass cwd, workspace, or an explicit entity handle")
-			}
-		}
-		seenEID := make(map[string]bool, len(all))
-		for _, b := range all {
-			if !b.Online {
-				continue
-			}
-			if callerTenant != "" && b.Tenant != "" && b.Tenant != callerTenant {
-				continue
-			}
-			if b.EntityID != "" {
-				if seenEID[b.EntityID] {
-					continue
-				}
-				seenEID[b.EntityID] = true
-			}
-			targets = append(targets, b)
-		}
-		for _, re := range sess.ExtraRootErrors() {
-			errs = append(errs, bio.WorldEntityError{
-				Handle:  re.Handle,
-				Code:    re.Code,
-				Message: re.Message,
-			})
-		}
+	targets, errs, err := resolveGroupTargets(sess, selector, callerTenant)
+	if err != nil {
+		return nil, err
 	}
 
 	nonce, err := GenerateSpotlightingNonce()
@@ -2191,6 +2596,11 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 	perEntityOpts.Cursor = ""
 	perEntityOpts.BudgetBytes = min(4096, max(512, budget))
 
+	perEntityTimeout := e.WorldEntityTimeout
+	if perEntityTimeout <= 0 {
+		perEntityTimeout = defaultWorldAllEntityTimeout
+	}
+
 	type workerResult struct {
 		hasEntry bool
 		entry    bio.WorldEntityEntry
@@ -2199,6 +2609,118 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 		hasErr   bool
 		entErr   bio.WorldEntityError
 		fatalErr error
+	}
+
+	foldOne := func(bound route.BoundEntity) workerResult {
+		h, liveBound, bErr := sess.BindVerified(bound)
+		if bErr != nil {
+			ep := bio.ErrorPayload(bErr)
+			if ep.Code == bio.ErrPeerUnauthorized || ep.Code == bio.ErrEntityNotFound {
+				// Revoked peer or newly hidden vault: drop silently with zero existence leak.
+				return workerResult{}
+			}
+			if ep.Code == bio.ErrTenantIsolation {
+				if selector == "@peers" {
+					return workerResult{fatalErr: bErr}
+				}
+				return workerResult{}
+			}
+			return workerResult{
+				hasErr: true,
+				entErr: bio.WorldEntityError{
+					Handle:   bound.Handle,
+					EntityID: bound.EntityID,
+					Code:     ep.Code,
+					Message:  ep.Message,
+				},
+			}
+		}
+		cfg, cErr := bio.OpenConfig(h)
+		if cErr != nil {
+			h.Close()
+			ep := bio.ErrorPayload(cErr)
+			return workerResult{
+				hasErr: true,
+				entErr: bio.WorldEntityError{
+					Handle:   bound.Handle,
+					EntityID: bound.EntityID,
+					Code:     ep.Code,
+					Message:  ep.Message,
+				},
+			}
+		}
+		bio.HydrateConfig(h, &cfg)
+		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			h.Close()
+			if selector == "@peers" {
+				return workerResult{
+					fatalErr: &bio.Error{
+						Code:    bio.ErrTenantIsolation,
+						Message: fmt.Sprintf("cross-tenant @peers access from %q to %q is forbidden", callerTenant, cfg.Tenant),
+						Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+					},
+				}
+			}
+			return workerResult{}
+		}
+
+		isHere := isHereBound(liveBound)
+		effRole := effectiveReadRole(liveBound, isHere)
+		allowCache := effRole != "peer" && e.allowCacheWrite(liveBound)
+
+		entOpts := perEntityOpts
+		entOpts.PeerScope = liveBound.PeerScope
+		snap, wErr := e.Bio.World(h, cfg, entOpts, allowCache)
+		if wErr != nil {
+			h.Close()
+			ep := bio.ErrorPayload(wErr)
+			return workerResult{
+				hasErr: true,
+				entErr: bio.WorldEntityError{
+					Handle:   bound.Handle,
+					EntityID: cfg.EntityID,
+					Code:     ep.Code,
+					Message:  ep.Message,
+				},
+			}
+		}
+		entries, eErr := bio.LoadEntriesCataloged(h, cfg, allowCache)
+		if eErr != nil {
+			h.Close()
+			ep := bio.ErrorPayload(eErr)
+			return workerResult{
+				hasErr: true,
+				entErr: bio.WorldEntityError{
+					Handle:   bound.Handle,
+					EntityID: cfg.EntityID,
+					Code:     ep.Code,
+					Message:  ep.Message,
+				},
+			}
+		}
+		laws, _ := bio.ReadLawsTolerant(h, cfg)
+		h.Close()
+
+		if format == "json" {
+			capWorldClaimsWithCursor(&snap, effectiveLimit, "")
+		}
+		spotlightWorldSnapshot(nonce, cfg.EntityID, effRole, cfg, entries, laws, entOpts.BudgetBytes, "", &snap)
+		entText := snap.Text
+		snap.Text = ""
+		entTrunc := len(snap.Truncated) > 0
+
+		return workerResult{
+			hasEntry: true,
+			entry: bio.WorldEntityEntry{
+				Handle:    bound.Handle,
+				EntityID:  cfg.EntityID,
+				RoleKind:  effRole,
+				Truncated: entTrunc,
+				Snapshot:  snap,
+			},
+			text:   entText,
+			isHere: isHere,
+		}
 	}
 
 	results := make([]workerResult, len(targets))
@@ -2216,117 +2738,38 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 			defer wg.Done()
 			for idx := range jobs {
 				bound := targets[idx]
-				h, liveBound, bErr := sess.BindRead(bound.Handle)
-				if bErr != nil {
-					ep := bio.ErrorPayload(bErr)
-					if ep.Code == bio.ErrPeerUnauthorized || ep.Code == bio.ErrEntityNotFound {
-						// For @peers newly linked after OpenSession, ResolvePeersGroup already verified
-						// bilateral authorization and permissions; fall back to opening RootPath read-only.
-						if selector == "@peers" && ep.Code == bio.ErrEntityNotFound && bound.RoleKind == "peer" && bound.RootPath != "" {
-							var oErr error
-							h, oErr = store.OpenHome(bound.RootPath, false, sess.Options().UserHome)
-							if oErr != nil {
-								continue
+				entCtx, cancel := context.WithTimeout(ctx, perEntityTimeout)
+				done := make(chan workerResult, 1)
+				go func(b route.BoundEntity) {
+					defer func() {
+						if r := recover(); r != nil {
+							done <- workerResult{
+								hasErr: true,
+								entErr: bio.WorldEntityError{
+									Handle:   b.Handle,
+									EntityID: b.EntityID,
+									Code:     bio.ErrInternal,
+									Message:  fmt.Sprintf("internal worker panic: %v", r),
+								},
 							}
-							liveBound = bound
-						} else {
-							// Revoked peer or hidden vault: drop silently with zero existence leak.
-							continue
 						}
-					} else {
-						results[idx] = workerResult{
-							hasErr: true,
-							entErr: bio.WorldEntityError{
-								Handle:   bound.Handle,
-								EntityID: bound.EntityID,
-								Code:     ep.Code,
-								Message:  ep.Message,
-							},
-						}
-						continue
-					}
-				}
-				cfg, cErr := bio.OpenConfig(h)
-				if cErr != nil {
-					h.Close()
-					ep := bio.ErrorPayload(cErr)
+					}()
+					done <- foldOne(b)
+				}(bound)
+				select {
+				case results[idx] = <-done:
+				case <-entCtx.Done():
 					results[idx] = workerResult{
 						hasErr: true,
 						entErr: bio.WorldEntityError{
 							Handle:   bound.Handle,
 							EntityID: bound.EntityID,
-							Code:     ep.Code,
-							Message:  ep.Message,
+							Code:     bio.ErrEntityOffline,
+							Message:  "entity world fold timed out: " + entCtx.Err().Error(),
 						},
 					}
-					continue
 				}
-				bio.HydrateConfig(h, &cfg)
-				if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
-					h.Close()
-					if selector == "@peers" {
-						results[idx] = workerResult{
-							fatalErr: &bio.Error{
-								Code:    bio.ErrTenantIsolation,
-								Message: fmt.Sprintf("cross-tenant @peers access from %q to %q is forbidden", callerTenant, cfg.Tenant),
-								Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
-							},
-						}
-					}
-					continue
-				}
-
-				isHere := bound.Handle == "@here" || slices.Contains(bound.Aliases, "@here")
-				effRole := liveBound.RoleKind
-				if effRole == "" {
-					effRole = bound.RoleKind
-				}
-				if liveBound.RoleKind == "peer" || bound.RoleKind == "peer" || liveBound.CrossEntity || bound.CrossEntity || !isHere {
-					effRole = "peer"
-				}
-				allowCache := effRole != "peer" && e.allowCacheWrite(liveBound)
-
-				snap, wErr := e.Bio.World(h, cfg, perEntityOpts, allowCache)
-				if wErr != nil {
-					h.Close()
-					ep := bio.ErrorPayload(wErr)
-					results[idx] = workerResult{
-						hasErr: true,
-						entErr: bio.WorldEntityError{
-							Handle:   bound.Handle,
-							EntityID: cfg.EntityID,
-							Code:     ep.Code,
-							Message:  ep.Message,
-						},
-					}
-					continue
-				}
-				entries, _ := bio.LoadEntriesCataloged(h, cfg, allowCache)
-				laws, _ := bio.ReadLawsTolerant(h, cfg)
-				h.Close()
-
-				if format == "json" {
-					lim := args.Limit
-					if lim == 0 {
-						lim = 200
-					}
-					capWorldClaims(&snap, lim)
-				}
-				spotlightWorldSnapshot(nonce, cfg.EntityID, effRole, cfg, entries, laws, perEntityOpts.BudgetBytes, &snap)
-				entText := snap.Text
-				snap.Text = ""
-
-				results[idx] = workerResult{
-					hasEntry: true,
-					entry: bio.WorldEntityEntry{
-						Handle:   bound.Handle,
-						EntityID: cfg.EntityID,
-						RoleKind: effRole,
-						Snapshot: snap,
-					},
-					text:   entText,
-					isHere: isHere,
-				}
+				cancel()
 			}
 		}()
 	}
@@ -2352,16 +2795,7 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 	}
 
 	slices.SortFunc(healthy, func(a, b healthyItem) int {
-		if a.isHere != b.isHere {
-			if a.isHere {
-				return -1
-			}
-			return 1
-		}
-		if n := strings.Compare(a.entry.Handle, b.entry.Handle); n != 0 {
-			return n
-		}
-		return strings.Compare(a.entry.EntityID, b.entry.EntityID)
+		return compareMultiWorldSortKey(a.isHere, a.entry.Handle, a.entry.EntityID, b.isHere, b.entry.Handle, b.entry.EntityID)
 	})
 	slices.SortFunc(errs, func(a, b bio.WorldEntityError) int {
 		if n := strings.Compare(a.Handle, b.Handle); n != 0 {
@@ -2372,6 +2806,7 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 		}
 		return strings.Compare(a.Code, b.Code)
 	})
+	errs = spotlightEntityErrors(nonce, errs)
 
 	hasFilter := args.Topic != "" || args.Subject != "" || args.SubjectPrefix != "" ||
 		args.Layer != "" || args.Scope != "" || args.Model != "" || args.Role != "" || args.DueOnly
@@ -2395,20 +2830,24 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 		contestedTotal += len(sn.Contested) + len(sn.ContestedLaws)
 	}
 
+	matchIDs := make([]string, len(matched))
+	for i, it := range matched {
+		matchIDs[i] = it.entry.EntityID
+	}
+	matchDigest := multiWorldMatchSetDigest(matchIDs)
+
 	startIdx := 0
+	snapshotDrift := false
 	if hasCur {
-		foundAfter := false
-		if cur.AfterID != "" {
-			for i, it := range matched {
-				if it.entry.EntityID == cur.AfterID {
-					startIdx = i + 1
-					foundAfter = true
-					break
-				}
-			}
+		if cur.MatchSetDigest != "" && cur.MatchSetDigest != matchDigest {
+			snapshotDrift = true
 		}
-		if !foundAfter {
-			startIdx = min(cur.Offset, len(matched))
+		startIdx = len(matched)
+		for i, it := range matched {
+			if compareMultiWorldSortKey(it.isHere, it.entry.Handle, it.entry.EntityID, cur.LastIsHere, cur.LastHandle, cur.LastEntityID) > 0 {
+				startIdx = i
+				break
+			}
 		}
 	}
 
@@ -2421,6 +2860,7 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 		Entities:        []bio.WorldEntityEntry{},
 		Errors:          errs,
 		Incomplete:      len(errs) > 0,
+		SnapshotDrift:   snapshotDrift,
 	}
 
 	// Pack matched[startIdx:] within budget in O(N) using precomputed item sizes,
@@ -2428,10 +2868,20 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 	var returnedTexts []string
 	if startIdx < len(matched) {
 		rem := matched[startIdx:]
+		lastRem := rem[len(rem)-1]
 		baseSnap := out
 		baseSnap.Incomplete = true
 		baseSnap.Truncated = true
-		baseSnap.NextCursor = encodeMultiWorldCursor(selector, len(matched), rem[len(rem)-1].entry.EntityID)
+		baseSnap.NextCursor = encodeMultiWorldCursor(multiWorldCursor{
+			Selector:       selector,
+			FilterDigest:   filterDigest,
+			Format:         format,
+			Limit:          effectiveLimit,
+			LastIsHere:     lastRem.isHere,
+			LastHandle:     lastRem.entry.Handle,
+			LastEntityID:   lastRem.entry.EntityID,
+			MatchSetDigest: matchDigest,
+		})
 		var baseOverhead int
 		if format == "json" {
 			baseOverhead = len(encode(baseSnap))
@@ -2462,12 +2912,25 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 		for i := 0; i < count; i++ {
 			out.Entities[i] = rem[i].entry
 			returnedTexts[i] = rem[i].text
+			if rem[i].entry.Truncated {
+				out.Incomplete = true
+			}
 		}
 		out.ReturnedEntities = count
 		if startIdx+count < len(matched) {
+			lastItem := rem[count-1]
 			out.Truncated = true
 			out.Incomplete = true
-			out.NextCursor = encodeMultiWorldCursor(selector, startIdx+count, rem[count-1].entry.EntityID)
+			out.NextCursor = encodeMultiWorldCursor(multiWorldCursor{
+				Selector:       selector,
+				FilterDigest:   filterDigest,
+				Format:         format,
+				Limit:          effectiveLimit,
+				LastIsHere:     lastItem.isHere,
+				LastHandle:     lastItem.entry.Handle,
+				LastEntityID:   lastItem.entry.EntityID,
+				MatchSetDigest: matchDigest,
+			})
 		}
 	}
 
@@ -2480,7 +2943,7 @@ func (e *Engine) worldAll(sess *route.Session, selector, callerTenant string, ra
 	return out.Text, nil
 }
 
-func (e *Engine) sessionSearchAll(sess *route.Session, selector, callerTenant string, raw []byte) (bio.SessionSearchPage, error) {
+func (e *Engine) sessionSearchAll(ctx context.Context, sess *route.Session, selector, callerTenant string, raw []byte) (bio.SessionSearchPage, error) {
 	var opts bio.SessionSearchOptions
 	if err := json.Unmarshal(raw, &opts); err != nil {
 		return bio.SessionSearchPage{}, err
@@ -2495,64 +2958,100 @@ func (e *Engine) sessionSearchAll(sess *route.Session, selector, callerTenant st
 	if limit > 50 {
 		limit = 50
 	}
-	var entities []route.BoundEntity
-	if selector == "@peers" {
-		var pErr error
-		entities, pErr = sess.ResolvePeersGroup()
-		if pErr != nil {
-			return bio.SessionSearchPage{}, pErr
-		}
-	} else {
-		entities = sess.ListEntities()
-		if callerTenant == "" {
-			seenTenants := map[string]bool{}
-			for _, b := range entities {
-				if b.Online && strings.TrimSpace(b.Tenant) != "" {
-					seenTenants[strings.TrimSpace(b.Tenant)] = true
-				}
-			}
-			if len(seenTenants) >= 2 {
-				return bio.SessionSearchPage{}, domainError(bio.ErrTenantIsolation, "wildcard session search across multiple distinct non-empty tenants is forbidden")
-			}
-		}
+	targets, errs, err := resolveGroupTargets(sess, selector, callerTenant)
+	if err != nil {
+		return bio.SessionSearchPage{}, err
 	}
 	nonce, err := GenerateSpotlightingNonce()
 	if err != nil {
 		return bio.SessionSearchPage{}, err
 	}
 	out := bio.SessionSearchPage{Query: opts.Query, Hits: []bio.SessionSearchHit{}}
-	for _, bound := range entities {
-		if !bound.Online {
+	for _, bound := range targets {
+		if ctx != nil && ctx.Err() != nil {
+			errs = append(errs, bio.WorldEntityError{
+				Handle:   bound.Handle,
+				EntityID: bound.EntityID,
+				Code:     bio.ErrEntityOffline,
+				Message:  ctx.Err().Error(),
+			})
 			continue
 		}
-		if callerTenant != "" && bound.Tenant != "" && bound.Tenant != callerTenant {
+		h, liveBound, bErr := sess.BindVerified(bound)
+		if bErr != nil {
+			ep := bio.ErrorPayload(bErr)
+			if ep.Code == bio.ErrPeerUnauthorized || ep.Code == bio.ErrEntityNotFound {
+				continue
+			}
+			if ep.Code == bio.ErrTenantIsolation {
+				if selector == "@peers" {
+					return bio.SessionSearchPage{}, bErr
+				}
+				continue
+			}
+			errs = append(errs, bio.WorldEntityError{
+				Handle:   bound.Handle,
+				EntityID: bound.EntityID,
+				Code:     ep.Code,
+				Message:  ep.Message,
+			})
 			continue
 		}
-		h, _, err := sess.BindRead(bound.Handle)
-		if err != nil {
-			continue
-		}
-		cfg, err := bio.OpenConfig(h)
-		if err != nil {
+		// Automatically skip scoped peers whose effective PeerScope forbids session access.
+		if liveBound.PeerScope != nil && !liveBound.PeerScope.SessionsAllowed() {
 			h.Close()
+			continue
+		}
+		cfg, cErr := bio.OpenConfig(h)
+		if cErr != nil {
+			h.Close()
+			ep := bio.ErrorPayload(cErr)
+			errs = append(errs, bio.WorldEntityError{
+				Handle:   bound.Handle,
+				EntityID: bound.EntityID,
+				Code:     ep.Code,
+				Message:  ep.Message,
+			})
 			continue
 		}
 		bio.HydrateConfig(h, &cfg)
 		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
 			h.Close()
+			if selector == "@peers" {
+				return bio.SessionSearchPage{}, &bio.Error{
+					Code:    bio.ErrTenantIsolation,
+					Message: fmt.Sprintf("cross-tenant @peers session search from %q to %q is forbidden", callerTenant, cfg.Tenant),
+					Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+				}
+			}
 			continue
 		}
-		page, err := e.Bio.SessionSearchCached(h, cfg, opts, e.allowCacheWrite(bound))
+		isHere := isHereBound(liveBound)
+		effRole := effectiveReadRole(liveBound, isHere)
+		allowCache := effRole != "peer" && e.allowCacheWrite(liveBound)
+		page, sErr := e.Bio.SessionSearchCached(h, cfg, opts, allowCache)
 		h.Close()
-		if err != nil {
-			return out, err
+		if sErr != nil {
+			ep := bio.ErrorPayload(sErr)
+			errs = append(errs, bio.WorldEntityError{
+				Handle:   bound.Handle,
+				EntityID: cfg.EntityID,
+				Code:     ep.Code,
+				Message:  ep.Message,
+			})
+			continue
 		}
-		spotlightSessionSearch(nonce, cfg.EntityID, bound.RoleKind, &page)
+		spotlightSessionSearch(nonce, cfg.EntityID, effRole, &page)
 		out.TotalHits += page.TotalHits
 		for _, hit := range page.Hits {
 			hit.EntityHandle = bound.Handle
+			hit.EntityRoleKind = effRole
 			out.Hits = append(out.Hits, hit)
 		}
+	}
+	if len(errs) > 0 {
+		out.Errors = spotlightEntityErrors(nonce, errs)
+		out.Incomplete = true
 	}
 	slices.SortFunc(out.Hits, bio.CompareSessionHits)
 	out.Hits = out.Hits[:min(len(out.Hits), limit)]
@@ -2642,8 +3141,15 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		if err != nil {
 			return "", "", domainError("E_ENTITY_NOT_FOUND", "entry not found")
 		}
+		if bound.PeerScope != nil && bound.PeerScope.IsRestricted() {
+			allEnts, _ := bio.LoadEntriesCataloged(h, cfg, false)
+			amend := bio.ApplyAmendmentsWithGovernance(allEnts, len(cfg.ActiveControllers()) > 0)
+			if !bound.PeerScope.AllowsEntry(item, bio.EffectiveSubjectKey(item, amend)) {
+				return "", "", domainError(bio.ErrPeerScopeDenied, "peer scope forbids reading entry outside authorized scope")
+			}
+		}
 		out := p.Redact(bio.EntryMarkdown(item)).Text
-		if IsUntrustedProvenance(item.Provenance, item.SourceType, bound.RoleKind) {
+		if IsUntrustedProvenanceWithGovernance(item.Provenance, item.SourceType, bound.RoleKind, len(cfg.ActiveControllers()) > 0) {
 			nonce, nErr := GenerateSpotlightingNonce()
 			if nErr != nil {
 				return "", "", nErr
@@ -2655,6 +3161,9 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		ledger, err := bio.ReadLawsTolerant(h, cfg)
 		if err != nil && ledger.Head == "" {
 			return "", "", err
+		}
+		if bound.PeerScope != nil && bound.PeerScope.IsRestricted() {
+			ledger = bio.FilterLawsForPeerScope(ledger, bound.PeerScope)
 		}
 		var scopes []string
 		if arg != "" {
@@ -2668,19 +3177,25 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		text, _ := bio.RenderLawsV3(spotLaws, scopes, 0)
 		return p.Redact(text).Text, md, nil
 	case "world":
-		snap, err := e.Bio.World(h, cfg, bio.WorldOptions{BudgetBytes: 4096}, e.allowCacheWrite(bound))
+		snap, err := e.Bio.World(h, cfg, bio.WorldOptions{BudgetBytes: 4096, PeerScope: bound.PeerScope}, e.allowCacheWrite(bound))
 		if err != nil {
 			return "", "", err
 		}
-		entries, _ := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
+		entries, err := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
+		if err != nil {
+			return "", "", err
+		}
 		laws, _ := bio.ReadLawsTolerant(h, cfg)
 		nonce, err := GenerateSpotlightingNonce()
 		if err != nil {
 			return "", "", err
 		}
-		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, 4096, &snap)
+		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, 4096, "", &snap)
 		return snap.Text, md, nil
 	case "sessions":
+		if bound.PeerScope != nil && !bound.PeerScope.SessionsAllowed() {
+			return "", "", domainError(bio.ErrPeerScopeDenied, "peer scope forbids reading session transcripts")
+		}
 		entries, _ := bio.LoadEntriesCataloged(h, cfg, e.allowCacheWrite(bound))
 		overview, list := bio.ListSessionsCached(h, cfg, entries, p, 20, e.allowCacheWrite(bound))
 		if len(list) > 0 {
@@ -2719,6 +3234,10 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		if err != nil {
 			return "", "", err
 		}
+		if bound.PeerScope != nil && bound.PeerScope.IsRestricted() {
+			entries = bio.FilterEntriesForPeerScope(entries, cfg, bound.PeerScope)
+		}
+		hasCtrl := len(cfg.ActiveControllers()) > 0
 		nonce, nErr := GenerateSpotlightingNonce()
 		if nErr != nil {
 			return "", "", nErr
@@ -2736,7 +3255,7 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 				if superseded[ent.ID] {
 					continue
 				}
-				if IsUntrustedProvenance(ent.Provenance, ent.SourceType, bound.RoleKind) {
+				if IsUntrustedProvenanceWithGovernance(ent.Provenance, ent.SourceType, bound.RoleKind, hasCtrl) {
 					if _, exists := untrustedTopicProv[ent.Topic]; !exists {
 						untrustedTopicProv[ent.Topic] = effectiveEntryProvenance(ent, bound.RoleKind)
 					}
@@ -2758,12 +3277,15 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 			return strings.Join(lines, "\n"), md, nil
 		}
 		ledger, _ := bio.ReadLawsTolerant(h, cfg)
+		if bound.PeerScope != nil && bound.PeerScope.IsRestricted() {
+			ledger = bio.FilterLawsForPeerScope(ledger, bound.PeerScope)
+		}
 		redactFn := func(s string) string { return p.Redact(s).Text }
 		if bound.RoleKind == "peer" {
 			briefText := redactFn(bio.RenderBrief(cfg, entries, ledger))
 			return WrapSpotlighting(nonce, "peer:told:agent", cfg.EntityID, briefText), md, nil
 		}
-		spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, entries, redactFn)
+		spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, entries, redactFn)
 		spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, ledger, redactFn)
 		briefText := bio.DescribeWithNow(cfg, spotEntries, spotLaws, "", "", -1, 5500, nil, e.now())
 		briefText = mergeAdjacentSpotlightingBlocks(briefText, nonce)

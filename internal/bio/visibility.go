@@ -26,9 +26,12 @@ type VisibilityState struct {
 }
 
 // LoadVisibility reads PrivateRoot(eid)/visibility.json strictly read-only.
-// Missing files default to visible (hidden=false).
+// Missing files default to visible (hidden=false). Any non-NotExist read error
+// or malformed JSON fails closed (hidden=true) so unreadable/corrupt visibility
+// state never exposes a hidden ledger.
 func LoadVisibility(h *store.Home) VisibilityState {
 	def := VisibilityState{Schema: VisibilitySchema, Hidden: false}
+	closed := VisibilityState{Schema: VisibilitySchema, Hidden: true}
 	if h == nil {
 		return def
 	}
@@ -38,11 +41,14 @@ func LoadVisibility(h *store.Home) VisibilityState {
 	}
 	raw, err := store.ReadRegularBounded(pr, visibilityFileName, 64<<10)
 	if err != nil {
-		return def
+		if errors.Is(err, os.ErrNotExist) {
+			return def
+		}
+		return closed
 	}
 	var st VisibilityState
 	if json.Unmarshal(raw, &st) != nil {
-		return def
+		return closed
 	}
 	if st.Schema == "" {
 		st.Schema = VisibilitySchema

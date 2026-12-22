@@ -12,18 +12,19 @@ import (
 
 // WorldOptions filters, paginates, and budgets the folded entity world-state view.
 type WorldOptions struct {
-	Topic         string `json:"topic,omitempty"`
-	Subject       string `json:"subject,omitempty"`
-	SubjectPrefix string `json:"subject_prefix,omitempty"`
-	Layer         string `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
-	Scope         string `json:"scope,omitempty"`
-	Model         string `json:"model,omitempty"`
-	Role          string `json:"role,omitempty"`
-	DueWithin     *int   `json:"due_within,omitempty"`
-	DueBefore     string `json:"due_before,omitempty"`
-	DueOnly       bool   `json:"due_only,omitempty"`
-	Cursor        string `json:"cursor,omitempty"`
-	BudgetBytes   int    `json:"budget_bytes,omitempty"`
+	Topic         string     `json:"topic,omitempty"`
+	Subject       string     `json:"subject,omitempty"`
+	SubjectPrefix string     `json:"subject_prefix,omitempty"`
+	Layer         string     `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
+	Scope         string     `json:"scope,omitempty"`
+	Model         string     `json:"model,omitempty"`
+	Role          string     `json:"role,omitempty"`
+	DueWithin     *int       `json:"due_within,omitempty"`
+	DueBefore     string     `json:"due_before,omitempty"`
+	DueOnly       bool       `json:"due_only,omitempty"`
+	Cursor        string     `json:"cursor,omitempty"`
+	BudgetBytes   int        `json:"budget_bytes,omitempty"`
+	PeerScope     *PeerScope `json:"-"`
 }
 
 // WorldEntityError surfaces an explicit per-entity read/fold failure in multi-entity
@@ -37,10 +38,11 @@ type WorldEntityError struct {
 
 // WorldEntityEntry pairs one entity's routing metadata with its independently folded snapshot.
 type WorldEntityEntry struct {
-	Handle   string        `json:"handle"`
-	EntityID string        `json:"entity_id"`
-	RoleKind string        `json:"role_kind"`
-	Snapshot WorldSnapshot `json:"snapshot"`
+	Handle    string        `json:"handle"`
+	EntityID  string        `json:"entity_id"`
+	RoleKind  string        `json:"role_kind"`
+	Truncated bool          `json:"truncated,omitempty"`
+	Snapshot  WorldSnapshot `json:"snapshot"`
 }
 
 // WorldMultiSnapshot aggregates independently folded world snapshots across @peers or *.
@@ -55,6 +57,7 @@ type WorldMultiSnapshot struct {
 	Errors           []WorldEntityError `json:"errors,omitempty"`
 	Incomplete       bool               `json:"incomplete"`
 	Truncated        bool               `json:"truncated"`
+	SnapshotDrift    bool               `json:"snapshot_drift,omitempty"`
 	NextCursor       string             `json:"next_cursor,omitempty"`
 	Text             string             `json:"text,omitempty"`
 }
@@ -151,37 +154,60 @@ type WorldSnapshot struct {
 	GitBanner      string                   `json:"git_banner,omitempty"`
 	IdentityBanner string                   `json:"identity_banner,omitempty"`
 	Text           string                   `json:"text,omitempty"`
+	GrainOffset    int                      `json:"-"`
+	TotalGrain     int                      `json:"-"`
 }
 
-type worldSectionCursor struct {
+// WorldSectionCursor represents a single-entity wc1: pagination cursor.
+type WorldSectionCursor struct {
 	Section string `json:"s"`
 	Offset  int    `json:"o"`
 	Head    string `json:"h,omitempty"`
 }
 
-func encodeWorldCursor(section string, offset int, head string) string {
+// ValidWorldSection reports whether section is one of the 6 normative world sections.
+func ValidWorldSection(section string) bool {
+	switch section {
+	case "contested", "laws", "due_reviews", "focus", "state", "grain":
+		return true
+	default:
+		return false
+	}
+}
+
+// EncodeWorldCursor encodes a wc1: single-entity section cursor bound to ledger head.
+func EncodeWorldCursor(section string, offset int, head string) string {
 	shortHead := head
 	if len(shortHead) > 12 {
 		shortHead = shortHead[:12]
 	}
-	raw, _ := json.Marshal(worldSectionCursor{Section: section, Offset: offset, Head: shortHead})
+	raw, _ := json.Marshal(WorldSectionCursor{Section: section, Offset: offset, Head: shortHead})
 	return "wc1:" + base64.RawURLEncoding.EncodeToString(raw)
 }
 
-func decodeWorldCursor(tok string) (worldSectionCursor, bool) {
+// DecodeWorldCursor parses and validates a wc1: single-entity section cursor.
+func DecodeWorldCursor(tok string) (WorldSectionCursor, bool) {
 	b64, ok := strings.CutPrefix(strings.TrimSpace(tok), "wc1:")
 	if !ok || b64 == "" {
-		return worldSectionCursor{}, false
+		return WorldSectionCursor{}, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(b64)
 	if err != nil {
-		return worldSectionCursor{}, false
+		return WorldSectionCursor{}, false
 	}
-	var c worldSectionCursor
-	if err := json.Unmarshal(raw, &c); err != nil || c.Section == "" || c.Offset < 0 {
-		return worldSectionCursor{}, false
+	var c WorldSectionCursor
+	if err := json.Unmarshal(raw, &c); err != nil || !ValidWorldSection(c.Section) || c.Offset < 0 {
+		return WorldSectionCursor{}, false
 	}
 	return c, true
+}
+
+func encodeWorldCursor(section string, offset int, head string) string {
+	return EncodeWorldCursor(section, offset, head)
+}
+
+func decodeWorldCursor(tok string) (WorldSectionCursor, bool) {
+	return DecodeWorldCursor(tok)
 }
 
 func fastCompareEntriesEvent(a, b EntryV4) int {
@@ -257,7 +283,7 @@ func firstSummaryLine(body string) string {
 	return LimitUTF8(collapseWhitespace(body), 180)
 }
 
-// ValidateWorldOptions validates filtering, due-window, and budget parameters
+// ValidateWorldOptions validates filtering, due-window, cursor format, and budget parameters
 // for both single-entity and multi-entity world queries.
 func ValidateWorldOptions(opts WorldOptions) error {
 	if opts.Topic != "" && !IsTopic(opts.Topic) {
@@ -275,6 +301,15 @@ func ValidateWorldOptions(opts WorldOptions) error {
 	if err := validateRoleOption(opts.Role); err != nil {
 		return err
 	}
+	if tok := strings.TrimSpace(opts.Cursor); tok != "" {
+		if strings.HasPrefix(tok, "wc1:") {
+			if _, ok := DecodeWorldCursor(tok); !ok {
+				return fail(ErrCursorMismatch, "invalid single-entity world cursor")
+			}
+		} else if !strings.HasPrefix(tok, "wmc1:") {
+			return fail(ErrCursorMismatch, "invalid world cursor")
+		}
+	}
 	return ValidateDueWindow(opts.DueWithin, opts.DueBefore)
 }
 
@@ -285,6 +320,16 @@ func ValidateWorldOptions(opts WorldOptions) error {
 func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWriteCache bool) (WorldSnapshot, error) {
 	if err := ValidateWorldOptions(opts); err != nil {
 		return WorldSnapshot{}, err
+	}
+	var parsedCur WorldSectionCursor
+	hasCur := false
+	if tok := strings.TrimSpace(opts.Cursor); tok != "" {
+		var ok bool
+		parsedCur, ok = DecodeWorldCursor(tok)
+		if !ok {
+			return WorldSnapshot{}, fail(ErrCursorMismatch, "invalid single-entity world cursor")
+		}
+		hasCur = true
 	}
 	policy, err := s.PolicyFor(h)
 	if err != nil {
@@ -301,6 +346,11 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 
 	fold := FoldEntriesV4(entries)
 	ledgerHead := LedgerHead(entries)
+	if hasCur && parsedCur.Head != "" && !strings.HasPrefix(ledgerHead, parsedCur.Head) {
+		return WorldSnapshot{}, fail(ErrCursorMismatch, "ledger changed since world cursor was issued")
+	}
+	hasCtrl := len(cfg.ActiveControllers()) > 0
+	amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
 	byID := make(map[string]EntryV4, len(fold.Canonical))
 	for _, e := range fold.Canonical {
 		if _, exists := byID[e.ID]; !exists {
@@ -319,12 +369,15 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 	}
 	warnings = unique(warnings)
 
-	// Fold standing laws by scope and collect contested law alerts.
+	// Fold standing laws by scope and collect contested law alerts (respecting topic & PeerScope).
 	lawsByScope := map[string][]StandingLaw{}
 	for _, r := range laws.Rules {
 		sc := r.Scope
 		if sc == "" {
 			sc = "core"
+		}
+		if opts.PeerScope != nil && !opts.PeerScope.AllowsLawScope(sc) {
+			continue
 		}
 		if opts.Topic != "" && sc != "core" && sc != opts.Topic {
 			continue
@@ -335,10 +388,21 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		lawsByScope[sc] = append(lawsByScope[sc], red)
 	}
 	var contestedLaws []ContestedLawAlert
-	if opts.SubjectPrefix == "" && opts.Subject == "" {
+	if opts.SubjectPrefix == "" && opts.Subject == "" && opts.Layer != "grain" && opts.Model == "" && opts.Role == "" &&
+		(opts.PeerScope == nil || len(opts.PeerScope.AllowSubjectPrefixes) == 0) {
 		for _, lid := range sortedMapKeys(laws.Laws) {
 			el := laws.Laws[lid]
 			if el.Status != "contested" {
+				continue
+			}
+			lawScope := "core"
+			if len(el.Variants) > 0 && el.Variants[0].Scope != "" {
+				lawScope = el.Variants[0].Scope
+			}
+			if opts.PeerScope != nil && !opts.PeerScope.AllowsLawScope(lawScope) {
+				continue
+			}
+			if opts.Topic != "" && lawScope != "core" && lawScope != opts.Topic {
 				continue
 			}
 			redTexts := make([]string, len(el.Texts))
@@ -354,15 +418,51 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		}
 	}
 
-	// Build active conflict groups from all 4 automatic FoldEntriesV4 conditions.
+	entryMatchesFilters := func(e EntryV4) bool {
+		if e.Kind == "observation" || e.Kind == "amend" {
+			return false
+		}
+		effKey := EffectiveSubjectKey(e, amend)
+		if opts.PeerScope != nil && !opts.PeerScope.AllowsEntry(e, effKey) {
+			return false
+		}
+		if opts.Topic != "" && e.Topic != opts.Topic {
+			return false
+		}
+		law := e.EffectiveTemporalLaw()
+		if !matchesLayerFilter(law, opts.Layer) {
+			return false
+		}
+		if !matchesScopeFilter(e.Scope, opts.Scope) || !matchesModelFilter(e.Model, opts.Model) || !matchesRoleFilter(e.ActorRole, opts.Role) {
+			return false
+		}
+		if opts.SubjectPrefix != "" && !matchesEntrySubjectPrefixWithAmend(e, amend, opts.SubjectPrefix) {
+			return false
+		}
+		if opts.Subject != "" && !matchesSubjectFilter(effKey, e, opts.Subject) {
+			return false
+		}
+		return true
+	}
+
+	// Build active conflict groups from all 4 automatic FoldEntriesV4 conditions,
+	// applying the full filter set (layer/scope/model/role/topic/subject/PeerScope).
 	conflictMap := map[string][]string{}
 	var contested []WorldConflict
 	for _, grp := range fold.ConflictGroups {
 		activeIDs := make([]string, 0, len(grp.EntryIDs))
 		for _, id := range grp.EntryIDs {
-			if fold.ContestedSet[id] {
-				activeIDs = append(activeIDs, id)
+			if !fold.ContestedSet[id] {
+				continue
 			}
+			e, ok := byID[id]
+			if !ok {
+				continue
+			}
+			if !entryMatchesFilters(e) {
+				continue
+			}
+			activeIDs = append(activeIDs, id)
 		}
 		if len(activeIDs) == 0 {
 			continue
@@ -372,27 +472,9 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		if len(activeIDs) > 1 {
 			eb = byID[activeIDs[1]]
 		}
-		if opts.Topic != "" && ea.Topic != opts.Topic && eb.Topic != opts.Topic {
-			continue
-		}
-		subj := ea.SubjectKey
+		subj := EffectiveSubjectKey(ea, amend)
 		if subj == "" {
-			subj = eb.SubjectKey
-		}
-		if opts.SubjectPrefix != "" {
-			matchedPrefix := false
-			for _, id := range activeIDs {
-				if matchesEntrySubjectPrefix(byID[id], opts.SubjectPrefix) {
-					matchedPrefix = true
-					break
-				}
-			}
-			if !matchedPrefix {
-				continue
-			}
-		}
-		if opts.Subject != "" && !matchesSubjectFilter(subj, ea, opts.Subject) && !matchesSubjectFilter(subj, eb, opts.Subject) {
-			continue
+			subj = EffectiveSubjectKey(eb, amend)
 		}
 		titleA, _ := NormalizeInvisibleUnicode(policy.Redact(ea.Title).Text)
 		titleB, _ := NormalizeInvisibleUnicode(policy.Redact(eb.Title).Text)
@@ -429,30 +511,25 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 	byTopic := map[string][]WorldClaim{}
 	var grainRaw []EntryV4
 	anchorCounts := map[string]int{}
-	hasFilter := opts.Topic != "" || opts.Subject != "" || opts.SubjectPrefix != "" || opts.Layer != "" || opts.Scope != "" || opts.Model != "" || opts.Role != "" || opts.DueOnly
+	hasFilter := opts.Topic != "" || opts.Subject != "" || opts.SubjectPrefix != "" || opts.Layer != "" || opts.Scope != "" || opts.Model != "" || opts.Role != "" || opts.DueOnly || (opts.PeerScope != nil && opts.PeerScope.IsRestricted())
 	totalActive := 0
-	totalFolded := len(fold.Superseded)
+	totalFolded := 0
+	if !hasFilter {
+		totalFolded = len(fold.Superseded)
+	} else {
+		for _, id := range fold.Superseded {
+			if e, ok := byID[id]; ok && entryMatchesFilters(e) {
+				totalFolded++
+			}
+		}
+	}
 
 	for _, e := range fold.ActiveEntries {
-		if e.Kind == "observation" || e.Kind == "amend" {
-			continue
-		}
-		if opts.Topic != "" && e.Topic != opts.Topic {
+		if !entryMatchesFilters(e) {
 			continue
 		}
 		law := e.EffectiveTemporalLaw()
-		if !matchesLayerFilter(law, opts.Layer) {
-			continue
-		}
-		if !matchesScopeFilter(e.Scope, opts.Scope) || !matchesModelFilter(e.Model, opts.Model) || !matchesRoleFilter(e.ActorRole, opts.Role) {
-			continue
-		}
-		if opts.SubjectPrefix != "" && !matchesEntrySubjectPrefix(e, opts.SubjectPrefix) {
-			continue
-		}
-		if opts.Subject != "" && !matchesSubjectFilter(e.SubjectKey, e, opts.Subject) {
-			continue
-		}
+		effKey := EffectiveSubjectKey(e, amend)
 		// Lightweight high-signal anchor/concept extraction (fast even at 7,000+ grain entries).
 		var sigAnchors []string
 		for _, c := range e.Concepts {
@@ -468,8 +545,8 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 				sigAnchors = append(sigAnchors, a)
 			}
 		}
-		if e.SubjectKey != "" {
-			anchorCounts["subject:"+e.SubjectKey]++
+		if effKey != "" {
+			anchorCounts["subject:"+effKey]++
 		}
 		if len(fold.ActiveEntries) <= 1500 {
 			for _, a := range ExtractEntryAnchors(e) {
@@ -495,7 +572,7 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 			Kind:         e.Kind,
 			TemporalLaw:  law,
 			Topic:        e.Topic,
-			SubjectKey:   e.SubjectKey,
+			SubjectKey:   effKey,
 			Title:        title,
 			Summary:      summary,
 			SourceType:   e.SourceType,
@@ -522,7 +599,7 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 	}
 
 	// Sort raw grain entries in O(N log N) using fast UTC string comparison (zero time.Parse for RFC3339 Z)
-	// and materialize/redact only the active cursor window (+64 items) so 7,000+ grain ledgers stay <50ms.
+	// and materialize/redact strictly the active cursor window (up to 200 items, zero blank placeholders).
 	slices.SortFunc(grainRaw, func(a, b EntryV4) int {
 		aEthos := a.Kind == "ethos"
 		bEthos := b.Kind == "ethos"
@@ -535,18 +612,13 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		return fastCompareEntriesEvent(a, b)
 	})
 	grainStart := 0
-	if cur, ok := decodeWorldCursor(opts.Cursor); ok && cur.Section == "grain" && cur.Offset > 0 {
-		grainStart = min(cur.Offset, len(grainRaw))
+	if hasCur && parsedCur.Section == "grain" && parsedCur.Offset > 0 {
+		grainStart = min(parsedCur.Offset, len(grainRaw))
 	}
-	grainWindowEnd := min(len(grainRaw), grainStart+128)
-	grainClaims := make([]WorldClaim, 0, len(grainRaw))
-	// Keep placeholder indices before grainStart so renderWorldWaterfall's cursor offset indexes identically,
-	// and append lightweight placeholders after grainWindowEnd so truncated counts (+<N> more) remain exact.
-	for i, e := range grainRaw {
-		if i < grainStart || i >= grainWindowEnd {
-			grainClaims = append(grainClaims, WorldClaim{ID: e.ID, Kind: e.Kind, TemporalLaw: "grain", Topic: e.Topic})
-			continue
-		}
+	grainWindowEnd := min(len(grainRaw), grainStart+200)
+	grainClaims := make([]WorldClaim, 0, grainWindowEnd-grainStart)
+	for i := grainStart; i < grainWindowEnd; i++ {
+		e := grainRaw[i]
 		title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
 		summary, _ := NormalizeInvisibleUnicode(policy.Redact(firstSummaryLine(e.Body)).Text)
 		grainClaims = append(grainClaims, WorldClaim{
@@ -554,7 +626,7 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 			Kind:         e.Kind,
 			TemporalLaw:  "grain",
 			Topic:        e.Topic,
-			SubjectKey:   e.SubjectKey,
+			SubjectKey:   EffectiveSubjectKey(e, amend),
 			Title:        title,
 			Summary:      summary,
 			SourceType:   e.SourceType,
@@ -573,33 +645,22 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		})
 	}
 
-	// Resolve due reviews with ShadowFolded dismissal of implicitly folded [⊃~n] state entries
-	// (only computing SlotIndex when at least one live review_at exists so 7,000+ grain ledgers stay fast).
-	var dueReviews []DueReview
-	hasLiveReviewAt := false
-	for _, e := range fold.Canonical {
-		if !e.Erased && e.ReviewAt != "" && !fold.SupersededSet[e.ID] && e.Kind != "observation" && e.Kind != "amend" {
-			hasLiveReviewAt = true
-			break
-		}
-	}
-	if hasLiveReviewAt {
-		hasCtrl := len(cfg.ActiveControllers()) > 0
-		aliases := ExtractTrustedConceptAliases(fold)
-		amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
-		slotIdx := BuildSlotIndexWithGovernance(fold.Canonical, amend, aliases, hasCtrl)
-		dueReviews = CollectDueReviewsWithOptions(fold.Canonical, fold.SupersededSet, slotIdx.ShadowFolded, s.now(), DueReviewOptions{
-			Scope:         opts.Scope,
-			Topic:         opts.Topic,
-			Layer:         opts.Layer,
-			Model:         opts.Model,
-			Role:          opts.Role,
-			Subject:       opts.Subject,
-			SubjectPrefix: opts.SubjectPrefix,
-			DueWithin:     opts.DueWithin,
-			DueBefore:     opts.DueBefore,
-		}, policy)
-	}
+	// Resolve due reviews via the unified strict shadow-folding collector.
+	dueReviews := CollectEntityDueReviews(fold.Canonical, fold, cfg, s.now(), DueReviewOptions{
+		Scope:          opts.Scope,
+		Topic:          opts.Topic,
+		Layer:          opts.Layer,
+		Model:          opts.Model,
+		Role:           opts.Role,
+		Subject:        opts.Subject,
+		SubjectPrefix:  opts.SubjectPrefix,
+		DueWithin:      opts.DueWithin,
+		DueBefore:      opts.DueBefore,
+		Amend:          amend,
+		ContestedSet:   fold.ContestedSet,
+		HasControllers: hasCtrl,
+		PeerScope:      opts.PeerScope,
+	}, policy)
 
 	uniqueSubjectCount := map[string]int{}
 	for _, e := range fold.ActiveEntries {
@@ -638,22 +699,24 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		return strings.Compare(a.Topic, b.Topic)
 	})
 
-	// Recent sessions via disposable session catalog.
+	// Recent sessions via disposable session catalog (suppressed when PeerScope forbids sessions).
 	var recentSessions []SessionSummary
-	if sessOverview, allSessions := ListSessionsCached(h, cfg, fold.Canonical, policy, 5, allowWriteCache); len(allSessions) > 0 {
-		if !hasFilter {
-			recentSessions = sessOverview.Recent
-		} else {
-			for _, ss := range allSessions {
-				if opts.Topic != "" && ss.Topic != opts.Topic {
-					continue
-				}
-				if !matchesScopeFilter(ss.Scope, opts.Scope) {
-					continue
-				}
-				recentSessions = append(recentSessions, ss)
-				if len(recentSessions) >= 5 {
-					break
+	if opts.PeerScope == nil || opts.PeerScope.SessionsAllowed() {
+		if sessOverview, allSessions := ListSessionsCached(h, cfg, fold.Canonical, policy, 5, allowWriteCache); len(allSessions) > 0 {
+			if !hasFilter {
+				recentSessions = sessOverview.Recent
+			} else {
+				for _, ss := range allSessions {
+					if opts.Topic != "" && ss.Topic != opts.Topic {
+						continue
+					}
+					if !matchesScopeFilter(ss.Scope, opts.Scope) {
+						continue
+					}
+					recentSessions = append(recentSessions, ss)
+					if len(recentSessions) >= 5 {
+						break
+					}
 				}
 			}
 		}
@@ -684,6 +747,7 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		lawsByScope = map[string][]StandingLaw{}
 		topics = []WorldTopicState{}
 		grainClaims = nil
+		grainRaw = nil
 		hot = nil
 		recentSessions = nil
 	}
@@ -712,6 +776,8 @@ func (s *Service) World(h *store.Home, cfg Config, opts WorldOptions, allowWrite
 		TotalFolded:    totalFolded,
 		GitBanner:      h.GitState().Banner(),
 		IdentityBanner: idBanner,
+		GrainOffset:    grainStart,
+		TotalGrain:     len(grainRaw),
 	}
 	snap.Text, snap.Cursors, snap.Truncated = renderWorldWaterfall(snap, opts.BudgetBytes, opts.Cursor)
 	return snap, nil
@@ -908,19 +974,35 @@ func renderWorldWaterfall(w WorldSnapshot, budget int, cursorTok string) (string
 		if hasCur && cur.Section != sec.name {
 			continue
 		}
+		baseOffset := 0
+		totalLines := len(sec.lines)
+		if sec.name == "grain" {
+			baseOffset = w.GrainOffset
+			if w.TotalGrain > totalLines+baseOffset {
+				totalLines = w.TotalGrain
+			} else {
+				totalLines = baseOffset + len(sec.lines)
+			}
+		}
 		start := 0
 		if hasCur && cur.Section == sec.name {
-			start = cur.Offset
+			if sec.name == "grain" {
+				start = max(0, cur.Offset-baseOffset)
+			} else {
+				start = cur.Offset
+			}
 			if start >= len(sec.lines) {
 				continue
 			}
 		}
 		lines := sec.lines[start:]
+		absStart := baseOffset + start
+		totalRemainingFromStart := totalLines - absStart
 		rem := budget - out.Len()
 		if rem <= len(sec.title) {
-			nextCur := encodeWorldCursor(sec.name, start, w.LedgerHead)
+			nextCur := encodeWorldCursor(sec.name, absStart, w.LedgerHead)
 			cursors[sec.name] = nextCur
-			truncated[sec.name] = len(lines)
+			truncated[sec.name] = totalRemainingFromStart
 			continue
 		}
 
@@ -928,17 +1010,16 @@ func renderWorldWaterfall(w WorldSnapshot, budget int, cursorTok string) (string
 		out.WriteString(sec.title)
 		written := 0
 		for i, line := range lines {
-			remainingAfter := len(lines) - (i + 1)
+			remainingAfter := totalLines - (absStart + i + 1)
 			var trailer string
 			if remainingAfter > 0 {
-				nextCur := encodeWorldCursor(sec.name, start+i+1, w.LedgerHead)
+				nextCur := encodeWorldCursor(sec.name, absStart+i+1, w.LedgerHead)
 				trailer = fmt.Sprintf("+%d more (cursor: %s)\n", remainingAfter, nextCur)
 			}
 			needed := len(line) + len(trailer)
 			if out.Len()+needed > budget {
-				// Emit trailer for all remaining lines (including i).
-				remCount := len(lines) - i
-				nextCur := encodeWorldCursor(sec.name, start+i, w.LedgerHead)
+				remCount := totalLines - (absStart + i)
+				nextCur := encodeWorldCursor(sec.name, absStart+i, w.LedgerHead)
 				tLine := fmt.Sprintf("+%d more (cursor: %s)\n", remCount, nextCur)
 				if out.Len()+len(tLine) <= budget {
 					out.WriteString(tLine)
@@ -950,7 +1031,17 @@ func renderWorldWaterfall(w WorldSnapshot, budget int, cursorTok string) (string
 			out.WriteString(line)
 			written++
 		}
-		_ = written
+		// If the materialized grain window ended before TotalGrain, emit the continuation cursor.
+		if written == len(lines) && absStart+written < totalLines {
+			remCount := totalLines - (absStart + written)
+			nextCur := encodeWorldCursor(sec.name, absStart+written, w.LedgerHead)
+			tLine := fmt.Sprintf("+%d more (cursor: %s)\n", remCount, nextCur)
+			if out.Len()+len(tLine) <= budget {
+				out.WriteString(tLine)
+			}
+			cursors[sec.name] = nextCur
+			truncated[sec.name] = remCount
+		}
 	}
 
 	if len(cursors) == 0 {

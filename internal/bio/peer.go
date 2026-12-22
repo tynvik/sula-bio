@@ -17,20 +17,308 @@ const (
 	PeerAccessNone      = "none"
 	PeerAccessReadOnly  = "readonly"
 	PeerAccessReadWrite = "readwrite"
+
+	PeerScopeFull      = "full"
+	PeerScopeStateOnly = "state-only"
 )
 
 var peerAliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
-// Peer declares an explicit, target-verified peer relationship in bio.json.
+// Peer declares an explicit, target-verified peer relationship in PrivateRoot(eid)/peers.json.
 type Peer struct {
-	Alias          string `json:"alias,omitempty"`
-	EntityID       string `json:"entity_id"`
-	Path           string `json:"path"`
-	OutboundAccess string `json:"outbound_access"`
-	InboundGrant   string `json:"inbound_grant"`
-	UpdatedAt      string `json:"updated_at"`
-	Note           string `json:"note,omitempty"`
-	Why            string `json:"why,omitempty"`
+	Alias                string   `json:"alias,omitempty"`
+	EntityID             string   `json:"entity_id"`
+	Path                 string   `json:"path"`
+	OutboundAccess       string   `json:"outbound_access"`
+	InboundGrant         string   `json:"inbound_grant"`
+	ScopeMode            string   `json:"scope_mode,omitempty"`             // "" | "full" | "state-only"
+	AllowTopics          []string `json:"allow_topics,omitempty"`           // optional topic allowlist
+	AllowSubjectPrefixes []string `json:"allow_subject_prefixes,omitempty"` // optional subject_key prefix allowlist
+	AllowSessions        *bool    `json:"allow_sessions,omitempty"`         // nil: true when unscoped, false when scoped
+	UpdatedAt            string   `json:"updated_at"`
+	Note                 string   `json:"note,omitempty"`
+	Why                  string   `json:"why,omitempty"`
+}
+
+// PeerScope is the effective bilateral scope computed as the intersection of
+// caller outbound scope and target inbound scope.
+type PeerScope struct {
+	ScopeMode            string   `json:"scope_mode"`
+	AllowTopics          []string `json:"allow_topics,omitempty"`
+	AllowSubjectPrefixes []string `json:"allow_subject_prefixes,omitempty"`
+	AllowSessions        bool     `json:"allow_sessions"`
+	Restricted           bool     `json:"restricted,omitempty"`
+	EmptyIntersection    bool     `json:"empty_intersection,omitempty"`
+}
+
+// ValidPeerScopeMode reports whether mode is empty, "full", or "state-only".
+func ValidPeerScopeMode(mode string) bool {
+	return mode == "" || mode == PeerScopeFull || mode == PeerScopeStateOnly
+}
+
+func normalizePeerStringList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool, len(items))
+	for _, raw := range items {
+		s := strings.TrimSpace(raw)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// SubjectPrefixMatches performs a segment-boundary-safe prefix match so
+// "state.alpha" matches "state.alpha" and "state.alpha.future" without matching
+// "state.alphabet", while prefixes ending in a separator (e.g. "progress.")
+// match any key with that prefix.
+func SubjectPrefixMatches(key, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	if key == "" {
+		return false
+	}
+	if key == prefix {
+		return true
+	}
+	if !strings.HasPrefix(key, prefix) {
+		return false
+	}
+	last := prefix[len(prefix)-1]
+	if last == '.' || last == '/' || last == '_' || last == ':' || last == '-' {
+		return true
+	}
+	next := key[len(prefix)]
+	return next == '.' || next == '/' || next == '_' || next == ':' || next == '-'
+}
+
+// NormalizedScope derives the effective single-side PeerScope from a Peer record.
+// Unscoped legacy peers default to full read access with sessions allowed.
+// Any scoped peer (state-only, allow_topics, or allow_subject_prefixes) defaults
+// AllowSessions to false unless explicitly set true.
+func (p Peer) NormalizedScope() PeerScope {
+	mode := strings.TrimSpace(p.ScopeMode)
+	if mode == "" {
+		mode = PeerScopeFull
+	}
+	topics := normalizePeerStringList(p.AllowTopics)
+	prefixes := normalizePeerStringList(p.AllowSubjectPrefixes)
+	isScoped := mode == PeerScopeStateOnly || len(topics) > 0 || len(prefixes) > 0
+	allowSess := !isScoped
+	if p.AllowSessions != nil {
+		allowSess = *p.AllowSessions
+	}
+	restricted := isScoped || !allowSess
+	return PeerScope{
+		ScopeMode:            mode,
+		AllowTopics:          topics,
+		AllowSubjectPrefixes: prefixes,
+		AllowSessions:        allowSess,
+		Restricted:           restricted,
+	}
+}
+
+// IntersectPeerScopes computes the strict bilateral intersection of two PeerScopes.
+func IntersectPeerScopes(a, b PeerScope) PeerScope {
+	mode := PeerScopeFull
+	if a.ScopeMode == PeerScopeStateOnly || b.ScopeMode == PeerScopeStateOnly {
+		mode = PeerScopeStateOnly
+	}
+	allowSess := a.AllowSessions && b.AllowSessions
+	empty := a.EmptyIntersection || b.EmptyIntersection
+
+	var topics []string
+	switch {
+	case len(a.AllowTopics) == 0 && len(b.AllowTopics) == 0:
+		topics = nil
+	case len(a.AllowTopics) == 0:
+		topics = slices.Clone(b.AllowTopics)
+	case len(b.AllowTopics) == 0:
+		topics = slices.Clone(a.AllowTopics)
+	default:
+		bSet := make(map[string]bool, len(b.AllowTopics))
+		for _, t := range b.AllowTopics {
+			bSet[t] = true
+		}
+		for _, t := range a.AllowTopics {
+			if bSet[t] {
+				topics = append(topics, t)
+			}
+		}
+		slices.Sort(topics)
+		if len(topics) == 0 {
+			empty = true
+		}
+	}
+
+	var prefixes []string
+	switch {
+	case len(a.AllowSubjectPrefixes) == 0 && len(b.AllowSubjectPrefixes) == 0:
+		prefixes = nil
+	case len(a.AllowSubjectPrefixes) == 0:
+		prefixes = slices.Clone(b.AllowSubjectPrefixes)
+	case len(b.AllowSubjectPrefixes) == 0:
+		prefixes = slices.Clone(a.AllowSubjectPrefixes)
+	default:
+		seen := map[string]bool{}
+		add := func(s string) {
+			if !seen[s] {
+				seen[s] = true
+				prefixes = append(prefixes, s)
+			}
+		}
+		for _, pa := range a.AllowSubjectPrefixes {
+			for _, pb := range b.AllowSubjectPrefixes {
+				switch {
+				case pa == pb:
+					add(pa)
+				case SubjectPrefixMatches(pa, pb):
+					add(pa)
+				case SubjectPrefixMatches(pb, pa):
+					add(pb)
+				}
+			}
+		}
+		slices.Sort(prefixes)
+		if len(prefixes) == 0 {
+			empty = true
+		}
+	}
+
+	if empty {
+		allowSess = false
+	}
+	restricted := mode == PeerScopeStateOnly || len(topics) > 0 || len(prefixes) > 0 || !allowSess || empty
+	return PeerScope{
+		ScopeMode:            mode,
+		AllowTopics:          topics,
+		AllowSubjectPrefixes: prefixes,
+		AllowSessions:        allowSess,
+		Restricted:           restricted,
+		EmptyIntersection:    empty,
+	}
+}
+
+// IsRestricted reports whether any scope restriction is active.
+func (s *PeerScope) IsRestricted() bool {
+	return s != nil && s.Restricted
+}
+
+// SessionsAllowed reports whether session transcripts/hints/hits may be read.
+func (s *PeerScope) SessionsAllowed() bool {
+	if s == nil {
+		return true
+	}
+	return !s.EmptyIntersection && s.AllowSessions
+}
+
+// StateOnly reports whether grain history is filtered out.
+func (s *PeerScope) StateOnly() bool {
+	return s != nil && s.ScopeMode == PeerScopeStateOnly
+}
+
+// AllowsTopic reports whether entries in topic are permitted.
+func (s *PeerScope) AllowsTopic(topic string) bool {
+	if s == nil {
+		return true
+	}
+	if s.EmptyIntersection {
+		return false
+	}
+	if len(s.AllowTopics) == 0 {
+		return true
+	}
+	return slices.Contains(s.AllowTopics, topic)
+}
+
+// AllowsLawScope reports whether standing laws in scope are permitted.
+func (s *PeerScope) AllowsLawScope(scope string) bool {
+	if s == nil {
+		return true
+	}
+	if s.EmptyIntersection {
+		return false
+	}
+	if len(s.AllowTopics) == 0 {
+		return true
+	}
+	if scope == "" {
+		scope = "core"
+	}
+	return slices.Contains(s.AllowTopics, scope)
+}
+
+// AllowsSubjectKey reports whether a subject_key (and optional key_given) matches
+// the allowed subject prefix list (or true if no prefix list is set).
+func (s *PeerScope) AllowsSubjectKey(subjectKey, keyGiven string) bool {
+	if s == nil {
+		return true
+	}
+	if s.EmptyIntersection {
+		return false
+	}
+	if len(s.AllowSubjectPrefixes) == 0 {
+		return true
+	}
+	for _, pref := range s.AllowSubjectPrefixes {
+		if (subjectKey != "" && SubjectPrefixMatches(subjectKey, pref)) ||
+			(keyGiven != "" && SubjectPrefixMatches(keyGiven, pref)) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsEntry reports whether an entry (with optional amend-remapped subject key)
+// falls inside the effective PeerScope.
+func (s *PeerScope) AllowsEntry(e EntryV4, effectiveKey string) bool {
+	if s == nil {
+		return true
+	}
+	if s.EmptyIntersection {
+		return false
+	}
+	if s.StateOnly() && e.EffectiveTemporalLaw() == "grain" {
+		return false
+	}
+	if !s.AllowsTopic(e.Topic) {
+		return false
+	}
+	sk := effectiveKey
+	if sk == "" {
+		sk = e.SubjectKey
+	}
+	return s.AllowsSubjectKey(sk, e.KeyGiven)
+}
+
+// FormatScopeSummary returns a concise human-readable summary of a PeerScope.
+func (s *PeerScope) FormatScopeSummary() string {
+	if s == nil || !s.Restricted {
+		return "full"
+	}
+	parts := []string{s.ScopeMode}
+	if s.EmptyIntersection {
+		parts = append(parts, "empty-intersection")
+	}
+	if len(s.AllowTopics) > 0 {
+		parts = append(parts, "topics="+strings.Join(s.AllowTopics, ","))
+	}
+	if len(s.AllowSubjectPrefixes) > 0 {
+		parts = append(parts, "prefix="+strings.Join(s.AllowSubjectPrefixes, ","))
+	}
+	if !s.AllowSessions {
+		parts = append(parts, "sessions=off")
+	} else {
+		parts = append(parts, "sessions=on")
+	}
+	return strings.Join(parts, " ")
 }
 
 // ValidPeerAlias reports whether alias is a safe bare peer handle (no '@',
@@ -111,6 +399,25 @@ func ValidatePeers(selfEntityID string, peers []Peer) error {
 		if !ValidPeerAccess(p.InboundGrant) {
 			return fmt.Errorf("invalid peer inbound_grant %q", p.InboundGrant)
 		}
+		if !ValidPeerScopeMode(p.ScopeMode) {
+			return fmt.Errorf("invalid peer scope_mode %q", p.ScopeMode)
+		}
+		if len(p.AllowTopics) > 64 {
+			return errors.New("too many peer allow_topics")
+		}
+		for _, t := range p.AllowTopics {
+			if t != "core" && !IsTopic(t) {
+				return fmt.Errorf("invalid peer allow_topic %q", t)
+			}
+		}
+		if len(p.AllowSubjectPrefixes) > 64 {
+			return errors.New("too many peer allow_subject_prefixes")
+		}
+		for _, pref := range p.AllowSubjectPrefixes {
+			if strings.TrimSpace(pref) == "" || !singleLine(pref, 128) {
+				return fmt.Errorf("invalid peer allow_subject_prefix %q", pref)
+			}
+		}
 		if _, err := time.Parse(time.RFC3339Nano, p.UpdatedAt); err != nil || !strings.HasSuffix(p.UpdatedAt, "Z") {
 			return errors.New("invalid peer updated_at timestamp")
 		}
@@ -158,38 +465,48 @@ func VerifyPeerHomePermissions(h *store.Home, cfg ConfigV3) error {
 	return store.VerifyPermissionsForCaps(stBio, perms.File, h.GID(), caps)
 }
 
-// FindPeerInboundGrant returns the inbound_grant granted by targetCfg to callerEntityID.
-func FindPeerInboundGrant(targetCfg ConfigV3, callerEntityID string) string {
+// FindPeerEntry returns the target ledger's Peer entry matching callerEntityID, if any.
+func FindPeerEntry(targetCfg ConfigV3, callerEntityID string) (Peer, bool) {
 	for _, entry := range targetCfg.Peers {
 		if entry.EntityID == callerEntityID {
-			if ValidPeerAccess(entry.InboundGrant) {
-				return entry.InboundGrant
-			}
-			return PeerAccessNone
+			return entry, true
 		}
+	}
+	return Peer{}, false
+}
+
+// FindPeerInboundGrant returns the inbound_grant granted by targetCfg to callerEntityID.
+func FindPeerInboundGrant(targetCfg ConfigV3, callerEntityID string) string {
+	entry, ok := FindPeerEntry(targetCfg, callerEntityID)
+	if !ok {
+		return PeerAccessNone
+	}
+	if ValidPeerAccess(entry.InboundGrant) {
+		return entry.InboundGrant
 	}
 	return PeerAccessNone
 }
 
 // PeerInspection describes the live target-verified state of one configured peer.
 type PeerInspection struct {
-	Alias           string `json:"alias,omitempty"`
-	EntityID        string `json:"entity_id"`
-	DisplayName     string `json:"display_name,omitempty"`
-	Path            string `json:"path"`
-	OutboundAccess  string `json:"outbound_access"`
-	InboundGrant    string `json:"inbound_grant"`
-	TargetInbound   string `json:"target_inbound_grant,omitempty"`
-	EffectiveAccess string `json:"effective_access"`
-	Status          string `json:"status"` // active:readonly | active:readwrite | grant-only | unauthorized | entity_mismatch | unreachable
-	UpdatedAt       string `json:"updated_at"`
-	Why             string `json:"why,omitempty"`
-	Note            string `json:"note,omitempty"`
-	Error           string `json:"error,omitempty"`
+	Alias           string     `json:"alias,omitempty"`
+	EntityID        string     `json:"entity_id"`
+	DisplayName     string     `json:"display_name,omitempty"`
+	Path            string     `json:"path"`
+	OutboundAccess  string     `json:"outbound_access"`
+	InboundGrant    string     `json:"inbound_grant"`
+	TargetInbound   string     `json:"target_inbound_grant,omitempty"`
+	EffectiveAccess string     `json:"effective_access"`
+	EffectiveScope  *PeerScope `json:"effective_scope,omitempty"`
+	Status          string     `json:"status"` // active:readonly | active:readwrite | grant-only | unauthorized | entity_mismatch | unreachable
+	UpdatedAt       string     `json:"updated_at"`
+	Why             string     `json:"why,omitempty"`
+	Note            string     `json:"note,omitempty"`
+	Error           string     `json:"error,omitempty"`
 }
 
 // InspectPeer opens the peer ledger read-only and verifies identity, permissions,
-// and reciprocal inbound_grant.
+// reciprocal inbound_grant, and bilateral effective scope.
 func InspectPeer(callerCfg ConfigV3, p Peer, userHome string) PeerInspection {
 	out := PeerInspection{
 		Alias:           p.Alias,
@@ -226,7 +543,11 @@ func InspectPeer(callerCfg ConfigV3, p Peer, userHome string) PeerInspection {
 		return out
 	}
 	out.DisplayName = targetCfg.DisplayName
-	grant := FindPeerInboundGrant(targetCfg, callerCfg.EntityID)
+	targetEntry, hasTargetEntry := FindPeerEntry(targetCfg, callerCfg.EntityID)
+	grant := PeerAccessNone
+	if hasTargetEntry && ValidPeerAccess(targetEntry.InboundGrant) {
+		grant = targetEntry.InboundGrant
+	}
 	out.TargetInbound = grant
 	if p.OutboundAccess == PeerAccessNone {
 		out.Status = "grant-only"
@@ -242,7 +563,10 @@ func InspectPeer(callerCfg ConfigV3, p Peer, userHome string) PeerInspection {
 	default:
 		out.Status = "unauthorized"
 		out.Error = "target ledger does not grant inbound access to caller"
+		return out
 	}
+	effScope := IntersectPeerScopes(p.NormalizedScope(), targetEntry.NormalizedScope())
+	out.EffectiveScope = &effScope
 	return out
 }
 
@@ -257,32 +581,38 @@ func (s *Service) ListPeers(cfg ConfigV3, userHome string) []PeerInspection {
 
 // PeerLinkOptions configures sula-bio peer link.
 type PeerLinkOptions struct {
-	FromPath    string
-	AsAlias     string
-	ToPath      string
-	BackAsAlias string
-	Access      string
-	Why         string
-	Note        string
-	UserHome    string
+	FromPath             string
+	AsAlias              string
+	ToPath               string
+	BackAsAlias          string
+	Access               string
+	ScopeMode            string
+	AllowTopics          []string
+	AllowSubjectPrefixes []string
+	AllowSessions        *bool
+	Why                  string
+	Note                 string
+	UserHome             string
 }
 
 // PeerEndpointSummary summarizes one side of a peer link result.
 type PeerEndpointSummary struct {
-	Path           string `json:"path"`
-	EntityID       string `json:"entity_id"`
-	DisplayName    string `json:"display_name"`
-	AliasForPeer   string `json:"alias_for_peer,omitempty"`
-	OutboundAccess string `json:"outbound_access"`
-	InboundGrant   string `json:"inbound_grant"`
+	Path           string     `json:"path"`
+	EntityID       string     `json:"entity_id"`
+	DisplayName    string     `json:"display_name"`
+	AliasForPeer   string     `json:"alias_for_peer,omitempty"`
+	OutboundAccess string     `json:"outbound_access"`
+	InboundGrant   string     `json:"inbound_grant"`
+	Scope          *PeerScope `json:"scope,omitempty"`
 }
 
 // PeerLinkResult reports the outcome of LinkPeers.
 type PeerLinkResult struct {
-	Mode   string              `json:"mode"` // bilateral | unilateral
-	Access string              `json:"access"`
-	From   PeerEndpointSummary `json:"from"`
-	To     PeerEndpointSummary `json:"to"`
+	Mode           string              `json:"mode"` // bilateral | unilateral
+	Access         string              `json:"access"`
+	EffectiveScope *PeerScope          `json:"effective_scope,omitempty"`
+	From           PeerEndpointSummary `json:"from"`
+	To             PeerEndpointSummary `json:"to"`
 }
 
 // LinkPeers atomically updates bio.json in both ledgers under lexicographically
@@ -295,6 +625,23 @@ func (s *Service) LinkPeers(ctx context.Context, opts PeerLinkOptions) (PeerLink
 	if access != PeerAccessReadOnly && access != PeerAccessReadWrite {
 		return PeerLinkResult{}, fail("E_INVALID_REQUEST", "access must be readonly or readwrite")
 	}
+	scopeMode := strings.TrimSpace(opts.ScopeMode)
+	if !ValidPeerScopeMode(scopeMode) {
+		return PeerLinkResult{}, fail("E_INVALID_REQUEST", fmt.Sprintf("invalid --scope %q (must be full or state-only)", opts.ScopeMode))
+	}
+	allowTopics := normalizePeerStringList(opts.AllowTopics)
+	for _, t := range allowTopics {
+		if t != "core" && !IsTopic(t) {
+			return PeerLinkResult{}, fail("E_INVALID_REQUEST", fmt.Sprintf("invalid --allow-topic %q", t))
+		}
+	}
+	allowPrefixes := normalizePeerStringList(opts.AllowSubjectPrefixes)
+	for _, pref := range allowPrefixes {
+		if !singleLine(pref, 128) {
+			return PeerLinkResult{}, fail("E_INVALID_REQUEST", fmt.Sprintf("invalid --allow-subject-prefix %q", pref))
+		}
+	}
+	hasScopeInput := scopeMode != "" || len(allowTopics) > 0 || len(allowPrefixes) > 0 || opts.AllowSessions != nil
 	asAlias := strings.TrimSpace(opts.AsAlias)
 	if !ValidPeerAlias(asAlias) {
 		return PeerLinkResult{}, fail("E_INVALID_REQUEST", fmt.Sprintf("invalid --as alias %q", opts.AsAlias))
@@ -384,6 +731,17 @@ func (s *Service) LinkPeers(ctx context.Context, opts PeerLinkOptions) (PeerLink
 			fromPeer.InboundGrant = PeerAccessNone
 		}
 		fromPeer.UpdatedAt = stamp
+		if hasScopeInput {
+			fromPeer.ScopeMode = scopeMode
+			fromPeer.AllowTopics = allowTopics
+			fromPeer.AllowSubjectPrefixes = allowPrefixes
+			if opts.AllowSessions != nil {
+				v := *opts.AllowSessions
+				fromPeer.AllowSessions = &v
+			} else {
+				fromPeer.AllowSessions = nil
+			}
+		}
 		if why != "" {
 			fromPeer.Why = why
 		}
@@ -406,6 +764,17 @@ func (s *Service) LinkPeers(ctx context.Context, opts PeerLinkOptions) (PeerLink
 			toPeer.OutboundAccess = PeerAccessNone
 		}
 		toPeer.UpdatedAt = stamp
+		if hasScopeInput {
+			toPeer.ScopeMode = scopeMode
+			toPeer.AllowTopics = allowTopics
+			toPeer.AllowSubjectPrefixes = allowPrefixes
+			if opts.AllowSessions != nil {
+				v := *opts.AllowSessions
+				toPeer.AllowSessions = &v
+			} else {
+				toPeer.AllowSessions = nil
+			}
+		}
 		if why != "" {
 			toPeer.Why = why
 		}
@@ -452,9 +821,13 @@ func (s *Service) LinkPeers(ctx context.Context, opts PeerLinkOptions) (PeerLink
 		if bilateral {
 			mode = "bilateral"
 		}
+		fromScope := fromPeer.NormalizedScope()
+		toScope := toPeer.NormalizedScope()
+		effScope := IntersectPeerScopes(fromScope, toScope)
 		res = PeerLinkResult{
-			Mode:   mode,
-			Access: access,
+			Mode:           mode,
+			Access:         access,
+			EffectiveScope: &effScope,
 			From: PeerEndpointSummary{
 				Path:           hFrom.Path(),
 				EntityID:       cfgFrom.EntityID,
@@ -462,6 +835,7 @@ func (s *Service) LinkPeers(ctx context.Context, opts PeerLinkOptions) (PeerLink
 				AliasForPeer:   fromPeer.Alias,
 				OutboundAccess: fromPeer.OutboundAccess,
 				InboundGrant:   fromPeer.InboundGrant,
+				Scope:          &fromScope,
 			},
 			To: PeerEndpointSummary{
 				Path:           hTo.Path(),
@@ -470,6 +844,7 @@ func (s *Service) LinkPeers(ctx context.Context, opts PeerLinkOptions) (PeerLink
 				AliasForPeer:   toPeer.Alias,
 				OutboundAccess: toPeer.OutboundAccess,
 				InboundGrant:   toPeer.InboundGrant,
+				Scope:          &toScope,
 			},
 		}
 		return nil

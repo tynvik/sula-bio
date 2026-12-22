@@ -88,6 +88,7 @@ func (c *cli) cmdIngest(args []string) (any, error) {
 func (c *cli) cmdReattribute(args []string) (any, error) {
 	fs := c.flags("reattribute")
 	dryRun := fs.Bool("dry-run", false, "preview re-attribution and reattribution purges without writing")
+	resetManual := fs.Bool("reset-manual", false, "also re-evaluate turns previously assigned via spool assign")
 	dataDir := fs.String("data-dir", "", "override $SULA_BIO_DATA host spool root")
 	configDir := fs.String("config-dir", "", "override $SULA_BIO_CONFIG directory")
 	if err := c.parse(fs, args); err != nil {
@@ -120,7 +121,10 @@ func (c *cli) cmdReattribute(args []string) (any, error) {
 	ctx, cancel := c.timeoutCtx()
 	defer cancel()
 
-	rep, err := capture.Reattribute(ctx, c.svc, sp, cat, time.Now().UTC(), *dryRun)
+	rep, err := capture.ReattributeWithOptions(ctx, c.svc, sp, cat, time.Now().UTC(), capture.ReattributeOptions{
+		DryRun:      *dryRun,
+		ResetManual: *resetManual,
+	})
 	if err != nil {
 		return nil, err
 	}

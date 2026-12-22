@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"slices"
@@ -22,7 +23,8 @@ func (c *cli) cmdPeer(args []string) (any, error) {
 
 Subcommands:
   link     establish target-verified peer access between two ledgers
-           (--from A --as aliasForB --to B [--back-as aliasForA] [--access readonly|readwrite] [--why text])
+           (--from A --as aliasForB --to B [--back-as aliasForA] [--access readonly|readwrite]
+            [--scope full|state-only] [--allow-topic T]... [--allow-subject-prefix P]... [--allow-sessions] [--why text])
   list     list outbound peer mounts and inbound grants with live verification (--json)
   revoke   unilaterally revoke peer authorization immediately
            (--target <alias-or-entity-id> [--direction both|inbound|outbound])
@@ -37,6 +39,12 @@ Subcommands:
 		to := fs.String("to", "", "target ledger path (B)")
 		backAs := fs.String("back-as", "", "optional bare handle alias for A inside B (enables bilateral link)")
 		access := fs.String("access", bio.PeerAccessReadOnly, "readonly|readwrite")
+		scopeMode := fs.String("scope", "", "optional peer read scope (full|state-only)")
+		var allowTopics repeatFlag
+		var allowPrefixes repeatFlag
+		fs.Var(&allowTopics, "allow-topic", "optional allowed topic (repeatable)")
+		fs.Var(&allowPrefixes, "allow-subject-prefix", "optional allowed subject_key prefix (repeatable)")
+		allowSessions := fs.Bool("allow-sessions", false, "explicitly allow or forbid session reads (defaults false when scoped)")
 		why := fs.String("why", "", "single-line authorization reason")
 		note := fs.String("note", "", "optional single-line note")
 		if err := c.parse(fs, rest); err != nil {
@@ -45,18 +53,29 @@ Subcommands:
 		if strings.TrimSpace(*from) == "" || strings.TrimSpace(*asAlias) == "" || strings.TrimSpace(*to) == "" {
 			return nil, usage("peer link requires --from, --as, and --to")
 		}
+		var allowSessionsPtr *bool
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "allow-sessions" {
+				v := *allowSessions
+				allowSessionsPtr = &v
+			}
+		})
 		userHome, _ := os.UserHomeDir()
 		ctx, cancel := c.timeoutCtx()
 		defer cancel()
 		res, err := c.svc.LinkPeers(ctx, bio.PeerLinkOptions{
-			FromPath:    *from,
-			AsAlias:     *asAlias,
-			ToPath:      *to,
-			BackAsAlias: *backAs,
-			Access:      *access,
-			Why:         *why,
-			Note:        *note,
-			UserHome:    userHome,
+			FromPath:             *from,
+			AsAlias:              *asAlias,
+			ToPath:               *to,
+			BackAsAlias:          *backAs,
+			Access:               *access,
+			ScopeMode:            *scopeMode,
+			AllowTopics:          []string(allowTopics),
+			AllowSubjectPrefixes: []string(allowPrefixes),
+			AllowSessions:        allowSessionsPtr,
+			Why:                  *why,
+			Note:                 *note,
+			UserHome:             userHome,
 		})
 		if err != nil {
 			return nil, err
@@ -68,6 +87,9 @@ Subcommands:
 		} else {
 			fmt.Fprintf(&b, "linked unilateral (%s): %s --(%s)--> %s\n",
 				res.Access, res.From.DisplayName, res.From.AliasForPeer, res.To.DisplayName)
+		}
+		if res.EffectiveScope != nil && res.EffectiveScope.Restricted {
+			fmt.Fprintf(&b, "  scope: %s\n", res.EffectiveScope.FormatScopeSummary())
 		}
 		fmt.Fprintf(&b, "  from: %s (%s) as=%s outbound=%s inbound=%s\n",
 			res.From.Path, res.From.EntityID, res.From.AliasForPeer, res.From.OutboundAccess, res.From.InboundGrant)
@@ -101,8 +123,11 @@ Subcommands:
 					alias = "-"
 				}
 				extra := ""
+				if p.EffectiveScope != nil && p.EffectiveScope.Restricted {
+					extra += " scope=[" + p.EffectiveScope.FormatScopeSummary() + "]"
+				}
 				if p.Error != "" {
-					extra = " (" + p.Error + ")"
+					extra += " (" + p.Error + ")"
 				}
 				fmt.Fprintf(&b, "%-12s %s out=%-9s in=%-9s status=%-16s %s%s\n",
 					alias, p.EntityID, p.OutboundAccess, p.InboundGrant, p.Status, p.Path, extra)

@@ -110,7 +110,7 @@ Sula Bio 是一份开放规范（`sula-bio/standard@1`，SPEC-1.0），也是一
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.1.5 -X main.releaseSeq=10" \
+  -ldflags="-s -w -X main.version=1.1.6 -X main.releaseSeq=11" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -244,7 +244,7 @@ make repro-check
 | 0 | `Sula` | 2026 年 4–5 月 | `v0.11.0` – `v0.18.15` | 945 KB 单文件、12 个状态目录、30+ 子命令，以及 5 月 23 日那次诊断。标签 `0.12.0`–`v0.18.15` 留存于前身仓库。 |
 | 1 | `Sula Vector` | 2026 年 5 月 23 日 – 11 月 7 日 | `v1.0` – `v1.7.0` | `project_view = render(fragments, conventions)`；纯标准库，无守护进程，无数据库；67 次公开提交。 |
 | 2 | Sula Bio 预标准 Go 原型 | 2026 年 11 月 – 12 月 8 日 | `v0.1.0` – `v1.2.1` | 上文全部核心机制，由机器（`@host`）、卷、设备与 24 年语料逼出。内部版本。 |
-| 3 | Sula Bio 标准版 1.0 | 2026 年 12 月 10 日至今 | `v1.0.0` – `v1.1.5`（`release_seq` 1–10） | 冻结 `sula-bio/standard@1`；洁净室公开创世；70+ 账本无损迁入。 |
+| 3 | Sula Bio 标准版 1.0 | 2026 年 12 月 10 日至今 | `v1.0.0` – `v1.1.6`（`release_seq` 1–11） | 冻结 `sula-bio/standard@1`；洁净室公开创世；70+ 账本无损迁入。 |
 
 内部原型的版本号与公开版本号有重叠，二者不可比较。公开编号从 `v1.0.0`、`release_seq=1` 重新开始。
 

@@ -19,6 +19,140 @@ func stripWindowsExtendedPrefix(p string) string {
 	return p
 }
 
+// LexicalPath returns a clean absolute-style path without issuing any
+// filesystem syscalls (no Stat, Lstat, Open, EvalSymlinks, or F_GETPATH).
+func LexicalPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	p = stripWindowsExtendedPrefix(p)
+	if filepath.IsAbs(p) || HasWindowsDrivePrefix(p) {
+		return filepath.Clean(p)
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
+
+// LexicalAncestorPathHashes computes ordered path-match hashes walking upward
+// purely lexically (zero syscalls), stopping at userHome (included at depth 0
+// only) and filesystem root. Safe for macOS TCC-protected and unmounted volume paths.
+func LexicalAncestorPathHashes(p, userHome string) []string {
+	lex := LexicalPath(p)
+	if lex == "" {
+		return nil
+	}
+	lexHome := ""
+	if strings.TrimSpace(userHome) != "" {
+		lexHome = LexicalPath(userHome)
+	}
+	seen := make(map[string]bool, 8)
+	var out []string
+	cur := lex
+	for depth := 0; depth < 32; depth++ {
+		if depth > 0 && lexHome != "" && lexicalPathEqual(cur, lexHome) {
+			break
+		}
+		if h := PathMatchHashFromCanon(cur); h != "" && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+		if depth == 0 && lexHome != "" && lexicalPathEqual(cur, lexHome) {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return out
+}
+
+func lexicalPathEqual(a, b string) bool {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+// LexicalPathHasPrefix reports purely lexically (zero syscalls) whether child
+// equals base or is a path-segment descendant of base.
+func LexicalPathHasPrefix(base, child string) bool {
+	return lexicalPathHasPrefixForOS(runtime.GOOS, base, child)
+}
+
+func lexicalPathHasPrefixForOS(goos, base, child string) bool {
+	b := filepath.Clean(stripWindowsExtendedPrefix(strings.TrimSpace(base)))
+	c := filepath.Clean(stripWindowsExtendedPrefix(strings.TrimSpace(child)))
+	if b == "" || c == "" || b == "." || c == "." {
+		return false
+	}
+	if goos == "windows" || goos == "darwin" {
+		b = strings.ToLower(b)
+		c = strings.ToLower(c)
+	}
+	if b == c {
+		return true
+	}
+	if strings.HasSuffix(b, string(filepath.Separator)) || strings.HasSuffix(b, "/") {
+		return strings.HasPrefix(c, b)
+	}
+	return strings.HasPrefix(c, b+"/") || strings.HasPrefix(c, b+string(filepath.Separator))
+}
+
+var darwinTCCSubtrees = []string{
+	"Documents",
+	"Desktop",
+	"Downloads",
+	".Trash",
+	"Library/Mail",
+	"Library/Messages",
+	"Library/Safari",
+	"Library/Calendars",
+	"Library/Contacts",
+	"Library/Reminders",
+	"Library/Mobile Documents",
+	"Library/CloudStorage",
+}
+
+// IsDarwinRestrictedOrExternalPath reports purely lexically (zero syscalls)
+// whether p falls under a macOS TCC-protected user subtree or external/network
+// volume (/Volumes/*, /Network/*) where a headless background process invoking
+// stat/open/EvalSymlinks could block indefinitely inside the kernel __open call.
+func IsDarwinRestrictedOrExternalPath(p, userHome string) bool {
+	return IsDarwinRestrictedOrExternalPathForOS(runtime.GOOS, p, userHome)
+}
+
+// IsDarwinRestrictedOrExternalPathForOS is the testable OS-parameterized variant
+// of IsDarwinRestrictedOrExternalPath.
+func IsDarwinRestrictedOrExternalPathForOS(goos, p, userHome string) bool {
+	if goos != "darwin" {
+		return false
+	}
+	clean := filepath.Clean(stripWindowsExtendedPrefix(strings.TrimSpace(p)))
+	if clean == "" || clean == "." {
+		return false
+	}
+	for _, root := range []string{"/Volumes", "/Network", "/System/Volumes/Data/Volumes"} {
+		if lexicalPathHasPrefixForOS("darwin", root, clean) {
+			return true
+		}
+	}
+	uh := filepath.Clean(stripWindowsExtendedPrefix(strings.TrimSpace(userHome)))
+	if uh != "" && uh != "." && uh != "/" {
+		for _, sub := range darwinTCCSubtrees {
+			target := filepath.Join(uh, sub)
+			if lexicalPathHasPrefixForOS("darwin", target, clean) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // CanonicalPath resolves symlinks and OS-level canonical casing/normalization
 // (e.g. macOS F_GETPATH for APFS/HFS+ case & Unicode NFD/NFC) along the longest
 // existing prefix of p.

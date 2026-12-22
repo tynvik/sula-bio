@@ -14,9 +14,10 @@ import (
 
 // TraceOptions configures a bidirectional trace query.
 type TraceOptions struct {
-	Target          string `json:"target"`
-	ContextTurns    *int   `json:"context_turns,omitempty"`
-	SuggestSessions *bool  `json:"suggest_sessions,omitempty"`
+	Target          string     `json:"target"`
+	ContextTurns    *int       `json:"context_turns,omitempty"`
+	SuggestSessions *bool      `json:"suggest_sessions,omitempty"`
+	PeerScope       *PeerScope `json:"-"`
 }
 
 // TraceEntrySummary is a compact reference to a related entry in a trace graph.
@@ -144,7 +145,14 @@ func (s *Service) TraceCached(h *store.Home, cfg ConfigV3, opts TraceOptions, al
 	laws, lawErr := ReadLawsTolerant(h, cfg)
 
 	if strings.HasPrefix(target, "session:") {
-		return s.traceSession(h, cfg, target, ctxTurns, entries, laws, policy)
+		if opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed() {
+			return TraceResult{}, fail(ErrPeerScopeDenied, "peer scope forbids tracing session transcripts")
+		}
+		res, err := s.traceSession(h, cfg, target, ctxTurns, entries, laws, policy)
+		if err != nil {
+			return TraceResult{}, err
+		}
+		return filterTraceResultByPeerScope(res, entries, cfg, opts.PeerScope), nil
 	}
 	if rawLaw, ok := strings.CutPrefix(target, "law:"); ok {
 		lawQuery := strings.TrimSpace(rawLaw)
@@ -154,22 +162,142 @@ func (s *Service) TraceCached(h *store.Home, cfg ConfigV3, opts TraceOptions, al
 		if lawErr != nil {
 			return TraceResult{}, lawErr
 		}
-		return s.traceLaw(h, cfg, lawQuery, ctxTurns, opts.SuggestSessions, entries, laws, policy, allowWriteCache)
+		suggest := opts.SuggestSessions
+		if opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed() {
+			f := false
+			suggest = &f
+		}
+		res, err := s.traceLaw(h, cfg, lawQuery, ctxTurns, suggest, entries, laws, policy, allowWriteCache)
+		if err != nil {
+			return TraceResult{}, err
+		}
+		if opts.PeerScope != nil && res.Law != nil && !opts.PeerScope.AllowsLawScope(res.Law.Scope) {
+			return TraceResult{}, fail(ErrPeerScopeDenied, "peer scope forbids tracing law outside allowed topics")
+		}
+		return filterTraceResultByPeerScope(res, entries, cfg, opts.PeerScope), nil
 	}
 	if rawEntry, ok := strings.CutPrefix(target, "entry:"); ok {
 		entryQuery := strings.TrimSpace(rawEntry)
 		if entryQuery == "" {
 			return TraceResult{}, fail(ErrInvalidRequest, "entry target ID is required (use entry:k-<id> or k-<id>)")
 		}
-		return s.traceEntry(h, cfg, entryQuery, ctxTurns, opts.SuggestSessions, entries, laws, policy, allowWriteCache)
+		suggest := opts.SuggestSessions
+		if opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed() {
+			f := false
+			suggest = &f
+		}
+		res, err := s.traceEntry(h, cfg, entryQuery, ctxTurns, suggest, entries, laws, policy, allowWriteCache)
+		if err != nil {
+			return TraceResult{}, err
+		}
+		if opts.PeerScope != nil && res.Entry != nil {
+			amend := ApplyAmendmentsWithGovernance(entries, len(cfg.ActiveControllers()) > 0)
+			if !opts.PeerScope.AllowsEntry(res.Entry.EntryV3, EffectiveSubjectKey(res.Entry.EntryV3, amend)) {
+				return TraceResult{}, fail(ErrPeerScopeDenied, "peer scope forbids tracing entry outside authorized scope")
+			}
+		}
+		return filterTraceResultByPeerScope(res, entries, cfg, opts.PeerScope), nil
 	}
 	if strings.HasPrefix(target, "L-") {
 		if lawErr != nil {
 			return TraceResult{}, lawErr
 		}
-		return s.traceLaw(h, cfg, target, ctxTurns, opts.SuggestSessions, entries, laws, policy, allowWriteCache)
+		suggest := opts.SuggestSessions
+		if opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed() {
+			f := false
+			suggest = &f
+		}
+		res, err := s.traceLaw(h, cfg, target, ctxTurns, suggest, entries, laws, policy, allowWriteCache)
+		if err != nil {
+			return TraceResult{}, err
+		}
+		if opts.PeerScope != nil && res.Law != nil && !opts.PeerScope.AllowsLawScope(res.Law.Scope) {
+			return TraceResult{}, fail(ErrPeerScopeDenied, "peer scope forbids tracing law outside allowed topics")
+		}
+		return filterTraceResultByPeerScope(res, entries, cfg, opts.PeerScope), nil
 	}
-	return s.traceEntry(h, cfg, target, ctxTurns, opts.SuggestSessions, entries, laws, policy, allowWriteCache)
+	suggest := opts.SuggestSessions
+	if opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed() {
+		f := false
+		suggest = &f
+	}
+	res, err := s.traceEntry(h, cfg, target, ctxTurns, suggest, entries, laws, policy, allowWriteCache)
+	if err != nil {
+		return TraceResult{}, err
+	}
+	if opts.PeerScope != nil && res.Entry != nil {
+		amend := ApplyAmendmentsWithGovernance(entries, len(cfg.ActiveControllers()) > 0)
+		if !opts.PeerScope.AllowsEntry(res.Entry.EntryV3, EffectiveSubjectKey(res.Entry.EntryV3, amend)) {
+			return TraceResult{}, fail(ErrPeerScopeDenied, "peer scope forbids tracing entry outside authorized scope")
+		}
+	}
+	return filterTraceResultByPeerScope(res, entries, cfg, opts.PeerScope), nil
+}
+
+func filterTraceResultByPeerScope(res TraceResult, entries []EntryV3, cfg ConfigV3, scope *PeerScope) TraceResult {
+	if scope == nil || !scope.IsRestricted() {
+		return res
+	}
+	amend := ApplyAmendmentsWithGovernance(entries, len(cfg.ActiveControllers()) > 0)
+	byID := make(map[string]EntryV3, len(entries))
+	for _, e := range entries {
+		if _, ok := byID[e.ID]; !ok {
+			byID[e.ID] = e
+		}
+	}
+	allowedSummary := func(sum TraceEntrySummary) bool {
+		e, ok := byID[sum.ID]
+		if !ok {
+			return false
+		}
+		return scope.AllowsEntry(e, EffectiveSubjectKey(e, amend))
+	}
+	filterSums := func(in []TraceEntrySummary) []TraceEntrySummary {
+		if len(in) == 0 {
+			return nil
+		}
+		var out []TraceEntrySummary
+		for _, s := range in {
+			if allowedSummary(s) {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	res.RelatedEntries = filterSums(res.RelatedEntries)
+	res.SourceEntries = filterSums(res.SourceEntries)
+	res.MentionedBy = filterSums(res.MentionedBy)
+	res.Predecessors = filterSums(res.Predecessors)
+	res.Successors = filterSums(res.Successors)
+	res.AdditionalParents = filterSums(res.AdditionalParents)
+	res.ConflictsWith = filterSums(res.ConflictsWith)
+	res.Resolves = filterSums(res.Resolves)
+	res.ResolvedBy = filterSums(res.ResolvedBy)
+	res.Annotations = filterSums(res.Annotations)
+	res.EvidenceEntries = filterSums(res.EvidenceEntries)
+	res.ReferencedBy = filterSums(res.ReferencedBy)
+	res.DerivedEntries = filterSums(res.DerivedEntries)
+	if res.Annotates != nil && !allowedSummary(*res.Annotates) {
+		res.Annotates = nil
+	}
+	if len(res.RelatedLaws) > 0 {
+		var kept []StandingLaw
+		for _, r := range res.RelatedLaws {
+			if scope.AllowsLawScope(r.Scope) {
+				kept = append(kept, r)
+			}
+		}
+		res.RelatedLaws = kept
+	}
+	if !scope.SessionsAllowed() {
+		res.SessionEvidence = nil
+		res.DirectSessionEvidence = nil
+		res.ViaEntrySessionEvidence = nil
+		res.SuggestedSessions = nil
+		res.Session = nil
+		res.SessionTurns = nil
+	}
+	return res
 }
 
 func summarizeTraceEntry(e EntryV3, superseded map[string]bool, policy redact.Policy) TraceEntrySummary {

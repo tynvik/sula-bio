@@ -313,13 +313,26 @@ func TrustPathsForHome(h *store.Home, extra ...string) []string {
 }
 
 // PeerTrustPayload returns the canonical JCS bytes hash-locked under KindPeer
-// for a single Peer grant.
+// for a single Peer grant. Optional scope restrictions are omitted when default
+// so existing unscoped peer trust digests remain 100% byte-identical.
 func PeerTrustPayload(p Peer) []byte {
 	m := map[string]any{
 		"entity_id":       p.EntityID,
 		"inbound_grant":   p.InboundGrant,
 		"outbound_access": p.OutboundAccess,
 		"path":            p.Path,
+	}
+	if mode := strings.TrimSpace(p.ScopeMode); mode != "" && mode != PeerScopeFull {
+		m["scope_mode"] = mode
+	}
+	if topics := normalizePeerStringList(p.AllowTopics); len(topics) > 0 {
+		m["allow_topics"] = topics
+	}
+	if prefixes := normalizePeerStringList(p.AllowSubjectPrefixes); len(prefixes) > 0 {
+		m["allow_subject_prefixes"] = prefixes
+	}
+	if p.AllowSessions != nil {
+		m["allow_sessions"] = *p.AllowSessions
 	}
 	b, err := MarshalJCS(m, true)
 	if err != nil {

@@ -33,6 +33,12 @@ func (c *cli) cmdPurge(args []string) (any, error) {
 		return nil, err
 	}
 	defer h.Close()
+	userHome, _ := os.UserHomeDir()
+	dataDir := strings.TrimSpace(os.Getenv("SULA_BIO_DATA"))
+	spoolRoot := ""
+	if sp, spErr := capture.ResolveSpoolPaths(dataDir, userHome); spErr == nil {
+		spoolRoot = sp.Root
+	}
 	ctx, cancel := c.timeoutCtx()
 	defer cancel()
 	res, err := c.svc.Purge(ctx, h, bound.EntityID, bio.PurgeInput{
@@ -42,18 +48,11 @@ func (c *cli) cmdPurge(args []string) (any, error) {
 		Note:        strings.TrimSpace(*note),
 		By:          strings.TrimSpace(*by),
 		Sig:         strings.TrimSpace(*sig),
+		SpoolDir:    spoolRoot,
 	})
 	if err != nil {
 		return nil, err
 	}
-	userHome, _ := os.UserHomeDir()
-	cfgDir := strings.TrimSpace(os.Getenv("SULA_BIO_CONFIG"))
-	dataDir := strings.TrimSpace(os.Getenv("SULA_BIO_DATA"))
-	gitCommonDir := ""
-	if gs := h.GitState(); gs.IsGit && gs.GitCommonDir != "" {
-		gitCommonDir = gs.GitCommonDir
-	}
-	_ = capture.PurgeSpoolAndStateForEntity(cfgDir, dataDir, userHome, bound.EntityID, h.Path(), gitCommonDir)
 	var b strings.Builder
 	fmt.Fprintf(&b, "purged %d entry(s), %d session turn(s)\n", len(res.PurgedEntries), len(res.PurgedTurns))
 	if res.SharedTombstone != "" {

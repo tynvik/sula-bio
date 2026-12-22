@@ -78,7 +78,10 @@ type SpoolRecord struct {
 	SourceFile            string            `json:"source_file,omitempty"`
 	Status                string            `json:"status"`
 	ProjectedAt           string            `json:"projected_at,omitempty"`
-	ProjectedEntities     map[string]string `json:"projected_entities,omitempty"` // eid2 -> turn_id (sk-...)
+	ProjectedEntities     map[string]string `json:"projected_entities,omitempty"`     // eid2 -> turn_id (sk-...)
+	PendingPurgeEntities  map[string]string `json:"pending_purge_entities,omitempty"` // eid2 -> turn_id awaiting reattribute purge
+	AssignedBy            string            `json:"assigned_by,omitempty"`            // "manual" when set by spool assign
+	ManualEntityID        string            `json:"manual_entity_id,omitempty"`       // target entity_id for manual assignment
 	LastAttribRule        string            `json:"last_attrib_rule,omitempty"`
 	LastAttribFingerprint string            `json:"last_attrib_fingerprint,omitempty"`
 	ConflictCode          string            `json:"conflict_code,omitempty"`
@@ -98,6 +101,11 @@ func pathMatchHash(p string) string {
 func collectPathProofHashes(resolved, userHome string) ([]string, string, string) {
 	if resolved == "" {
 		return nil, "", ""
+	}
+	// On macOS, avoid triggering kernel __open / TCC prompts or external-volume
+	// hangs on protected user subtrees or /Volumes/* during background spooling.
+	if store.IsDarwinRestrictedOrExternalPath(resolved, userHome) {
+		return store.LexicalAncestorPathHashes(resolved, userHome), "", ""
 	}
 	hashes := store.AncestorPathHashes(resolved, userHome)
 	gitHash := ""
@@ -128,12 +136,28 @@ func buildSpoolPathProof(rawTurn TurnV1) *SpoolPathProof {
 }
 
 func buildSpoolPathProofWithHome(rawTurn TurnV1, userHome string) *SpoolPathProof {
+	if strings.TrimSpace(userHome) == "" {
+		if uh, err := os.UserHomeDir(); err == nil {
+			userHome = uh
+		}
+	}
 	var proof SpoolPathProof
 	var linked []string
 
+	safeResolve := func(raw string) string {
+		lex := resolveWorkspacePathLexical(raw)
+		if lex == "" {
+			return ""
+		}
+		if store.IsDarwinRestrictedOrExternalPath(lex, userHome) {
+			return lex
+		}
+		return store.CanonicalPath(lex)
+	}
+
 	resolvedCWD := ""
 	if strings.TrimSpace(rawTurn.CWD) != "" {
-		resolvedCWD = resolveWorkspacePath(rawTurn.CWD)
+		resolvedCWD = safeResolve(rawTurn.CWD)
 		if resolvedCWD != "" {
 			h, gh, le := collectPathProofHashes(resolvedCWD, userHome)
 			proof.CWDHashes = h
@@ -144,7 +168,7 @@ func buildSpoolPathProofWithHome(rawTurn TurnV1, userHome string) *SpoolPathProo
 		}
 	}
 	for _, rawURI := range rawTurn.WorkspaceURIs {
-		if wp := resolveWorkspacePath(rawURI); wp != "" {
+		if wp := safeResolve(rawURI); wp != "" {
 			h, gh, le := collectPathProofHashes(wp, userHome)
 			proof.WorkspaceHashes = append(proof.WorkspaceHashes, h...)
 			if gh != "" {
@@ -160,13 +184,20 @@ func buildSpoolPathProofWithHome(rawTurn TurnV1, userHome string) *SpoolPathProo
 		if pt == "" {
 			continue
 		}
-		var rp string
+		var lex string
 		if strings.HasPrefix(strings.ToLower(pt), "file://") {
-			rp = resolveWorkspacePath(pt)
+			lex = resolveWorkspacePathLexical(pt)
 		} else if filepath.IsAbs(pt) || store.HasWindowsDrivePrefix(pt) {
-			rp = store.CanonicalPath(pt)
+			lex = store.LexicalPath(pt)
 		} else if resolvedCWD != "" {
-			rp = store.CanonicalPath(filepath.Join(resolvedCWD, filepath.FromSlash(pt)))
+			lex = store.LexicalPath(filepath.Join(resolvedCWD, filepath.FromSlash(pt)))
+		}
+		if lex == "" {
+			continue
+		}
+		rp := lex
+		if !store.IsDarwinRestrictedOrExternalPath(lex, userHome) {
+			rp = store.CanonicalPath(lex)
 		}
 		if rp != "" {
 			h, gh, le := collectPathProofHashes(rp, userHome)
@@ -660,7 +691,7 @@ func pruneSpoolWithIndex(sp SpoolPaths, now time.Time, dryRun bool, idx *spoolIn
 				shouldPrune = true
 				rep.PrunedOwnerless++
 			}
-		case SpoolStatusUnowned, SpoolStatusUnresolved, SpoolStatusUnattributed, SpoolStatusUnattributedTenantConflict:
+		case SpoolStatusPending, SpoolStatusUnowned, SpoolStatusUnresolved, SpoolStatusUnattributed, SpoolStatusUnattributedTenantConflict:
 			if ts.Before(undecidedCutoff) {
 				shouldPrune = true
 				rep.PrunedUnattributed++

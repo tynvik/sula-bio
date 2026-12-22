@@ -154,31 +154,7 @@ func sessionProvenance(roleKind string) string {
 }
 
 func isUntrustedLaw(r bio.StandingLaw, ledger bio.LawLedger, cfg bio.ConfigV3, roleKind string) (bool, string) {
-	if roleKind == "peer" {
-		return true, "peer:law"
-	}
-	if r.Contested {
-		return true, "proposal:contested-law"
-	}
-	// Check backing event wrapper for valid controller signature.
-	var matched *bio.LawEventWrapper
-	for i := range ledger.Events {
-		if ledger.Events[i].EventHash == r.EventHash && r.EventHash != "" {
-			matched = &ledger.Events[i]
-			break
-		}
-	}
-	if matched == nil || strings.TrimSpace(matched.Sig) == "" {
-		// Unsigned law on an ungoverned ledger (or unattributed event) is untrusted.
-		return true, "told:agent"
-	}
-	if ctrls := cfg.ActiveControllers(); len(ctrls) > 0 {
-		by, _ := matched.Event["by"].(string)
-		if !ctrls[by] {
-			return true, "proposal"
-		}
-	}
-	return false, ""
+	return isUntrustedLawEvent(r.EventHash, true, r.Contested, ledger, cfg, roleKind)
 }
 
 func isUntrustedLawEvent(evHash string, enforced, contested bool, ledger bio.LawLedger, cfg bio.ConfigV3, roleKind string) (bool, string) {
@@ -430,7 +406,7 @@ func parseSpotlightingHeaderAttrs(attrs string) (prov, eid string) {
 // spotlightDescribeEntries clones entries and redacts+wraps untrusted entry
 // titles individually so Describe/Brief never merge trusted told:human✓ lines
 // and untrusted told:agent lines into one shared envelope.
-func spotlightDescribeEntries(nonce, entityID, roleKind string, entries []bio.EntryV3, redactFn func(string) string) []bio.EntryV3 {
+func spotlightDescribeEntries(nonce, entityID, roleKind string, hasCtrl bool, entries []bio.EntryV3, redactFn func(string) string) []bio.EntryV3 {
 	out := make([]bio.EntryV3, len(entries))
 	copy(out, entries)
 
@@ -471,7 +447,7 @@ func spotlightDescribeEntries(nonce, entityID, roleKind string, entries []bio.En
 		if redactFn != nil {
 			title = redactFn(title)
 		}
-		if IsUntrustedProvenance(e.Provenance, e.SourceType, roleKind) {
+		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
 			prov := effectiveEntryProvenance(e, roleKind)
 			e.Title = WrapSpotlighting(nonce, prov, entityID, title)
 		} else {
@@ -518,15 +494,47 @@ func spotlightLiveSample(nonce, entityID, roleKind string, sample observe.Sample
 	return out
 }
 
-func spotlightRecallPage(nonce, entityID, roleKind string, page *bio.RecallPage) {
+func spotlightCardText(nonce, entityID, roleKind string, hasCtrl bool, text, cardProv string) string {
+	if text == "" {
+		return ""
+	}
+	prov := cardProv
+	if prov == "" {
+		prov = "told:agent"
+	}
+	if roleKind == "peer" || IsUntrustedProvenanceWithGovernance(prov, prov, roleKind, hasCtrl) {
+		if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+			prov = "peer:" + prov
+		}
+		return WrapSpotlighting(nonce, prov, entityID, text)
+	}
+	clean, _ := bio.NormalizeInvisibleUnicode(text)
+	return clean
+}
+
+func spotlightRecallPage(nonce, entityID, roleKind string, hasCtrl bool, page *bio.RecallPage) {
 	if page == nil {
 		return
 	}
 	sessProv := sessionProvenance(roleKind)
+	for i := range page.SlotCards {
+		prov := ""
+		if i < len(page.SlotCardProvenances) {
+			prov = page.SlotCardProvenances[i]
+		}
+		page.SlotCards[i] = spotlightCardText(nonce, entityID, roleKind, hasCtrl, page.SlotCards[i], prov)
+	}
+	for i := range page.PremiseMirrors {
+		prov := ""
+		if i < len(page.PremiseMirrorProvenances) {
+			prov = page.PremiseMirrorProvenances[i]
+		}
+		page.PremiseMirrors[i] = spotlightCardText(nonce, entityID, roleKind, hasCtrl, page.PremiseMirrors[i], prov)
+	}
 	for i := range page.Entries {
 		e := &page.Entries[i]
 		prov := effectiveEntryProvenance(e.EntryV3, roleKind)
-		if IsUntrustedProvenance(e.Provenance, e.SourceType, roleKind) {
+		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
 			e.Title = WrapSpotlighting(nonce, prov, entityID, e.Title)
 			if e.Body != "" {
 				e.Body = WrapSpotlighting(nonce, prov, entityID, e.Body)
@@ -634,10 +642,11 @@ func spotlightTraceResult(nonce, entityID, roleKind string, cfg bio.ConfigV3, en
 	if res == nil {
 		return
 	}
+	hasCtrl := len(cfg.ActiveControllers()) > 0
 	sessProv := sessionProvenance(roleKind)
-	untrustedByID := buildEntryProvMap(entries, roleKind)
+	untrustedByID := buildEntryProvMapWithGovernance(entries, roleKind, hasCtrl)
 
-	if res.Entry != nil && IsUntrustedProvenance(res.Entry.Provenance, res.Entry.SourceType, roleKind) {
+	if res.Entry != nil && IsUntrustedProvenanceWithGovernance(res.Entry.Provenance, res.Entry.SourceType, roleKind, hasCtrl) {
 		prov := effectiveEntryProvenance(res.Entry.EntryV3, roleKind)
 		res.Entry.Title = WrapSpotlighting(nonce, prov, entityID, res.Entry.Title)
 		if res.Entry.Body != "" {
@@ -660,9 +669,12 @@ func spotlightTraceResult(nonce, entityID, roleKind string, cfg bio.ConfigV3, en
 			s.Title = WrapSpotlighting(nonce, prov, entityID, s.Title)
 			return
 		}
-		if IsUntrustedProvenance("", s.SourceType, roleKind) {
+		if IsUntrustedProvenanceWithGovernance("", s.SourceType, roleKind, hasCtrl) {
 			prov := s.SourceType
-			if roleKind == "peer" {
+			if prov == "" {
+				prov = "told:agent"
+			}
+			if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
 				prov = "peer:" + prov
 			}
 			s.Title = WrapSpotlighting(nonce, prov, entityID, s.Title)
@@ -808,18 +820,47 @@ func spotlightTraceResult(nonce, entityID, roleKind string, cfg bio.ConfigV3, en
 	}
 }
 
-func spotlightAssociateResult(nonce, entityID, roleKind string, res *bio.AssociateResult) {
+func spotlightAssociateResult(nonce, entityID, roleKind string, hasCtrl bool, res *bio.AssociateResult) {
 	if res == nil || res.Quiet {
 		return
 	}
 	anyWrapped := false
+	for i := range res.SlotCards {
+		prov := ""
+		if i < len(res.SlotCardProvenances) {
+			prov = res.SlotCardProvenances[i]
+		}
+		wrapped := spotlightCardText(nonce, entityID, roleKind, hasCtrl, res.SlotCards[i], prov)
+		if wrapped != res.SlotCards[i] {
+			anyWrapped = true
+		}
+		res.SlotCards[i] = wrapped
+	}
+	for i := range res.PremiseMirrors {
+		prov := ""
+		if i < len(res.PremiseMirrorProvenances) {
+			prov = res.PremiseMirrorProvenances[i]
+		}
+		wrapped := spotlightCardText(nonce, entityID, roleKind, hasCtrl, res.PremiseMirrors[i], prov)
+		if wrapped != res.PremiseMirrors[i] {
+			anyWrapped = true
+		}
+		res.PremiseMirrors[i] = wrapped
+	}
+	if res.MirrorLine != "" {
+		wrapped := spotlightCardText(nonce, entityID, roleKind, hasCtrl, res.MirrorLine, res.MirrorLineProvenance)
+		if wrapped != res.MirrorLine {
+			anyWrapped = true
+		}
+		res.MirrorLine = wrapped
+	}
 	for i := range res.Items {
 		it := &res.Items[i]
 		prov := it.Provenance
 		if it.Kind == "session" {
 			prov = "sessions/"
 		}
-		if roleKind == "peer" || it.Kind == "session" || IsUntrustedProvenance(prov, it.SourceType, roleKind) {
+		if roleKind == "peer" || it.Kind == "session" || IsUntrustedProvenanceWithGovernance(prov, it.SourceType, roleKind, hasCtrl) {
 			if prov == "" {
 				prov = "told:agent"
 			}
@@ -847,6 +888,16 @@ func spotlightAssociateResult(nonce, entityID, roleKind string, res *bio.Associa
 	// Rebuild res.Text per-item so trusted and untrusted associations are never
 	// merged into a single shared block where an untrusted item can spoof a trusted one.
 	var b strings.Builder
+	for _, card := range res.SlotCards {
+		b.WriteString(card)
+		b.WriteByte('\n')
+	}
+	if len(res.SlotCards) == 0 {
+		for _, pm := range res.PremiseMirrors {
+			b.WriteString(pm)
+			b.WriteByte('\n')
+		}
+	}
 	fmt.Fprintf(&b, "## Associations (%d)\n", len(res.Items))
 	for _, it := range res.Items {
 		label := it.Title
@@ -862,10 +913,14 @@ func spotlightAssociateResult(nonce, entityID, roleKind string, res *bio.Associa
 			fmt.Fprintf(&b, "  %s\n", it.Snippet)
 		}
 	}
+	if res.MirrorLine != "" {
+		b.WriteString(res.MirrorLine)
+		b.WriteByte('\n')
+	}
 	res.Text = b.String()
 }
 
-func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, entries []bio.EntryV3, laws bio.LawLedger, budget int, snap *bio.WorldSnapshot) {
+func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, entries []bio.EntryV3, laws bio.LawLedger, budget int, cursorTok string, snap *bio.WorldSnapshot) {
 	if snap == nil {
 		return
 	}
@@ -1036,6 +1091,22 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 				snap.Focus.HotAnchors[i].Anchor = WrapSpotlighting(nonce, "peer:anchor", entityID, snap.Focus.HotAnchors[i].Anchor)
 			}
 		}
+		if snap.DisplayName != "" {
+			snap.DisplayName = WrapSpotlighting(nonce, "peer:meta", entityID, snap.DisplayName)
+		}
+		if snap.GitBanner != "" {
+			snap.GitBanner = WrapSpotlighting(nonce, "peer:meta", entityID, snap.GitBanner)
+		}
+		if snap.IdentityBanner != "" {
+			snap.IdentityBanner = WrapSpotlighting(nonce, "peer:meta", entityID, snap.IdentityBanner)
+		}
+		snap.Warnings = wrapStringSlice(nonce, "peer:meta", entityID, snap.Warnings)
+	} else {
+		// Normalize own-ledger metadata & anchors for invisible Unicode controls.
+		snap.DisplayName, _ = bio.NormalizeInvisibleUnicode(snap.DisplayName)
+		for i := range snap.Focus.HotAnchors {
+			snap.Focus.HotAnchors[i].Anchor, _ = bio.NormalizeInvisibleUnicode(snap.Focus.HotAnchors[i].Anchor)
+		}
 	}
 
 	// Render snap.Text with per-item Spotlighting (never merging trusted
@@ -1046,16 +1117,14 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 		}
 		return
 	}
-	snap.Text = renderSpotlightedWorldText(nonce, entityID, sessProv, snap, rawSessLabels, budget)
+	snap.Text = renderSpotlightedWorldText(nonce, entityID, sessProv, snap, rawSessLabels, budget, cursorTok)
 }
 
-func renderSpotlightedWorldText(nonce, entityID, sessProv string, w *bio.WorldSnapshot, rawSessLabels []string, budget int) string {
+func renderSpotlightedWorldText(nonce, entityID, sessProv string, w *bio.WorldSnapshot, rawSessLabels []string, budget int, cursorTok string) string {
 	if budget <= 0 {
 		budget = 4096
 	}
-	// Expand internal text budget slightly when per-item spotlighting envelopes
-	// are present so genuine content isn't starved by delimiter framing while
-	// still keeping bounded output.
+	cur, hasCur := bio.DecodeWorldCursor(cursorTok)
 	var out strings.Builder
 	if w.GitBanner != "" {
 		out.WriteString(w.GitBanner + "\n")
@@ -1068,6 +1137,7 @@ func renderSpotlightedWorldText(nonce, entityID, sessProv string, w *bio.WorldSn
 		w.TotalActive, w.TotalFolded, len(w.Contested)+len(w.ContestedLaws), w.IndexVersion)
 
 	type section struct {
+		name  string
 		title string
 		lines []string
 	}
@@ -1122,8 +1192,12 @@ func renderSpotlightedWorldText(nonce, entityID, sessProv string, w *bio.WorldSn
 		if dr.SubjectKey != "" {
 			subjTag = " [" + dr.SubjectKey + "]"
 		}
-		dueLines = append(dueLines, fmt.Sprintf("- %s [%s/%s %s]%s %s (review_at: %s)\n",
-			dr.ID[:min(len(dr.ID), 14)], dr.Kind, dr.Topic, state, subjTag, dr.Title, dr.ReviewAt))
+		foldTag := ""
+		if dr.FoldedInto != "" {
+			foldTag = fmt.Sprintf(" (folded_into: %s)", dr.FoldedInto[:min(len(dr.FoldedInto), 14)])
+		}
+		dueLines = append(dueLines, fmt.Sprintf("- %s [%s/%s %s]%s %s (review_at: %s)%s\n",
+			dr.ID[:min(len(dr.ID), 14)], dr.Kind, dr.Topic, state, subjTag, dr.Title, dr.ReviewAt, foldTag))
 	}
 
 	var focusLines []string
@@ -1176,34 +1250,100 @@ func renderSpotlightedWorldText(nonce, entityID, sessProv string, w *bio.WorldSn
 	}
 
 	sections := []section{
-		{title: "\n## Contested\n", lines: contestedLines},
-		{title: "\n## Standing Laws\n", lines: lawLines},
-		{title: "\n## Due Reviews\n", lines: dueLines},
-		{title: "\n## Active Focus\n", lines: focusLines},
-		{title: "\n## Active State\n", lines: stateLines},
-		{title: "\n## Grain\n", lines: grainLines},
+		{name: "contested", title: "\n## Contested\n", lines: contestedLines},
+		{name: "laws", title: "\n## Standing Laws\n", lines: lawLines},
+		{name: "due_reviews", title: "\n## Due Reviews\n", lines: dueLines},
+		{name: "focus", title: "\n## Active Focus\n", lines: focusLines},
+		{name: "state", title: "\n## Active State\n", lines: stateLines},
+		{name: "grain", title: "\n## Grain\n", lines: grainLines},
 	}
 
+	cursors := map[string]string{}
+	truncated := map[string]int{}
 	// Count total envelope overhead so we never silently drop items solely due
-	// to nonce delimiter framing, while still capping at a sane bound.
+	// to nonce delimiter framing, while still honoring cursor pagination.
 	envelopeBudget := budget + 2048
 	for _, sec := range sections {
 		if len(sec.lines) == 0 {
 			continue
 		}
+		if hasCur && cur.Section != sec.name {
+			continue
+		}
+		baseOffset := 0
+		totalLines := len(sec.lines)
+		if sec.name == "grain" {
+			baseOffset = w.GrainOffset
+			if w.TotalGrain > baseOffset+len(sec.lines) {
+				totalLines = w.TotalGrain
+			} else {
+				totalLines = baseOffset + len(sec.lines)
+			}
+		}
+		start := 0
+		if hasCur && cur.Section == sec.name {
+			if sec.name == "grain" {
+				start = max(0, cur.Offset-baseOffset)
+			} else {
+				start = cur.Offset
+			}
+			if start >= len(sec.lines) {
+				continue
+			}
+		}
+		lines := sec.lines[start:]
+		absStart := baseOffset + start
+		totalRemFromStart := totalLines - absStart
 		if out.Len()+len(sec.title) > envelopeBudget {
-			break
+			nextCur := bio.EncodeWorldCursor(sec.name, absStart, w.LedgerHead)
+			cursors[sec.name] = nextCur
+			truncated[sec.name] = totalRemFromStart
+			continue
 		}
 		out.WriteString(sec.title)
-		for i, line := range sec.lines {
-			if out.Len()+len(line) > envelopeBudget {
-				rem := len(sec.lines) - i
-				if rem > 0 {
-					fmt.Fprintf(&out, "+%d more\n", rem)
-				}
+		written := 0
+		for i, line := range lines {
+			remAfter := totalLines - (absStart + i + 1)
+			var trailer string
+			if remAfter > 0 {
+				nextCur := bio.EncodeWorldCursor(sec.name, absStart+i+1, w.LedgerHead)
+				trailer = fmt.Sprintf("+%d more (cursor: %s)\n", remAfter, nextCur)
+			}
+			if i > 0 && out.Len()+len(line)+len(trailer) > envelopeBudget {
+				rem := totalLines - (absStart + i)
+				nextCur := bio.EncodeWorldCursor(sec.name, absStart+i, w.LedgerHead)
+				fmt.Fprintf(&out, "+%d more (cursor: %s)\n", rem, nextCur)
+				cursors[sec.name] = nextCur
+				truncated[sec.name] = rem
 				break
 			}
 			out.WriteString(line)
+			written++
+		}
+		if written == len(lines) && absStart+written < totalLines {
+			rem := totalLines - (absStart + written)
+			nextCur := bio.EncodeWorldCursor(sec.name, absStart+written, w.LedgerHead)
+			fmt.Fprintf(&out, "+%d more (cursor: %s)\n", rem, nextCur)
+			cursors[sec.name] = nextCur
+			truncated[sec.name] = rem
+		}
+	}
+	if len(cursors) > 0 {
+		if w.Cursors == nil {
+			w.Cursors = map[string]string{}
+		}
+		for k, v := range cursors {
+			w.Cursors[k] = v
+		}
+	}
+	if len(truncated) > 0 {
+		if w.Truncated == nil {
+			w.Truncated = map[string]int{}
+		}
+		for k, v := range truncated {
+			if v > w.Truncated[k] {
+				w.Truncated[k] = v
+			}
 		}
 	}
 	return ensureClosedEnvelopes(out.String(), nonce)

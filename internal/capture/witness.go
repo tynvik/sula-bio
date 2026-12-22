@@ -51,13 +51,14 @@ const (
 // MCPWitnessRecord is a content-free operational call witness line appended to
 // $SULA_BIO_DATA/spool/mcp/witness.jsonl by active MCP processes.
 type MCPWitnessRecord struct {
-	Format   string `json:"format"`
-	Kind     string `json:"kind,omitempty"` // "" or "call"
-	MCPSID   string `json:"mcp_sid"`
-	TS       string `json:"ts"`
-	Client   string `json:"client"`
-	EntityID string `json:"entity_id"`
-	Calls    int    `json:"calls"`
+	Format       string `json:"format"`
+	Kind         string `json:"kind,omitempty"` // "" or "call"
+	MCPSID       string `json:"mcp_sid"`
+	TS           string `json:"ts"`
+	Client       string `json:"client"`
+	EntityID     string `json:"entity_id"`
+	Calls        int    `json:"calls"`
+	Attributable *bool  `json:"attributable,omitempty"`
 }
 
 // WitnessObsRecord is a pure-fact spatial observation appended to

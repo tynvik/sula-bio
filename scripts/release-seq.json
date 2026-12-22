@@ -2,20 +2,20 @@
   "format": "sula-bio/release-seq@1",
   "channels": {
     "stable": {
-      "version": "1.1.5",
-      "release_seq": 10,
-      "previous_release_seq": 9,
+      "version": "1.1.6",
+      "release_seq": 11,
+      "previous_release_seq": 10,
       "channel_manifest_url": "https://bio.sula.page/releases/latest.json"
     },
     "beta": {
-      "version": "1.1.5",
-      "release_seq": 10,
-      "previous_release_seq": 9
+      "version": "1.1.6",
+      "release_seq": 11,
+      "previous_release_seq": 10
     },
     "nightly": {
-      "version": "1.1.5",
-      "release_seq": 10,
-      "previous_release_seq": 9
+      "version": "1.1.6",
+      "release_seq": 11,
+      "previous_release_seq": 10
     }
   }
 }
