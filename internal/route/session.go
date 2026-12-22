@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/tynvik/sula-bio/internal/bio"
 	"github.com/tynvik/sula-bio/internal/store"
@@ -101,15 +100,14 @@ type SessionRootError struct {
 
 type Session struct {
 	opts                  SessionOptions
-	entries               []binding
+	entries               []binding // immutable after OpenSession returns (P1-4 race-free)
 	handles               map[string]int
 	deniedPeers           []deniedPeer
 	extraRootErrors       []SessionRootError
 	workspaceLinkPath     string
 	workspaceLinkErr      error
+	hereCaptureErr        error
 	defaultRead, explicit string
-	hereHydrateMu         sync.Mutex
-	hereHydrated          bool
 }
 
 var aliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
@@ -254,7 +252,7 @@ func OpenSession(opts SessionOptions) (*Session, error) {
 	if opts.EnvHome == "" {
 		opts.EnvHome = os.Getenv("SULA_BIO_HOME")
 	}
-	session := &Session{opts: opts, handles: map[string]int{}, hereHydrated: !opts.DeferHydrate}
+	session := &Session{opts: opts, handles: map[string]int{}}
 	var hostCandidates []string
 	if opts.SystemRoot != "" {
 		hostCandidates = append(hostCandidates, opts.SystemRoot)
@@ -498,7 +496,19 @@ func (s *Session) captureExtraRoot(raw string) {
 		return
 	}
 	if !s.opts.DeferHydrate {
-		bio.HydrateConfig(h, &cfg)
+		if hErr := bio.HydrateConfigChecked(h, &cfg); hErr != nil {
+			if bio.IsHidden(h) {
+				return
+			}
+			ep := bio.ErrorPayload(hErr)
+			s.extraRootErrors = append(s.extraRootErrors, SessionRootError{
+				Handle:   "path:" + displayDir,
+				RootPath: absolute,
+				Code:     ep.Code,
+				Message:  ep.Message,
+			})
+			return
+		}
 	}
 	caps := h.Caps()
 	isSelf := s.isWorkspaceInsideLedger(absolute, cfg)
@@ -590,7 +600,10 @@ func (s *Session) ResolvePeersGroup() ([]BoundEntity, []SessionRootError, error)
 		return nil, nil, err
 	}
 	if !s.opts.DeferHydrate {
-		bio.HydrateConfig(h, &hereCfg)
+		if hErr := bio.HydrateConfigChecked(h, &hereCfg); hErr != nil {
+			h.Close()
+			return nil, nil, routeError(bio.ErrEntityChanged, "caller @here configuration could not be verified")
+		}
 	}
 	h.Close()
 
@@ -655,7 +668,9 @@ func (s *Session) ResolvePeersGroup() ([]BoundEntity, []SessionRootError, error)
 		}
 		pcfg, cfgErr := bio.OpenConfig(ph)
 		if cfgErr == nil && !s.opts.DeferHydrate {
-			bio.HydrateConfig(ph, &pcfg)
+			if hErr := bio.HydrateConfigChecked(ph, &pcfg); hErr != nil && hereTenant != "" {
+				cfgErr = routeError(bio.ErrEntityChanged, "peer configuration could not be verified")
+			}
 		}
 		caps := ph.Caps()
 		ph.Close()
@@ -767,51 +782,50 @@ func (s *Session) callerEntityIDs() []string {
 	return ids
 }
 
+// isHereEntityID reports whether entityID strictly matches the session's bound
+// @here entity (never true for nested outer ledgers, @host, or peers; P1-2).
+func (s *Session) isHereEntityID(entityID string) bool {
+	if entityID == "" {
+		return false
+	}
+	hereIdx, ok := s.handles["@here"]
+	return ok && s.entries[hereIdx].Online && s.entries[hereIdx].EntityID == entityID
+}
+
+// HereTenantChecked performs a live, non-sticky checked hydration of @here's
+// tenant (backed by hydrateMem on warm steady-state) and fails closed on any
+// load/governance/corruption error (P0-1). Never mutates s.entries (P1-4).
+func (s *Session) HereTenantChecked() (string, error) {
+	return s.hereTenantChecked()
+}
+
 func (s *Session) hereTenantChecked() (string, error) {
 	hereIdx, ok := s.handles["@here"]
 	if !ok || !s.entries[hereIdx].Online {
 		return "", nil
 	}
-	s.hereHydrateMu.Lock()
-	defer s.hereHydrateMu.Unlock()
-	if !s.hereHydrated {
-		h, err := store.OpenHome(s.entries[hereIdx].RootPath, false, s.opts.UserHome)
-		if err != nil {
-			return "", err
-		}
-		cfg, err := bio.OpenConfig(h)
-		if err == nil {
-			err = bio.HydrateConfigChecked(h, &cfg)
-		}
-		h.Close()
-		if err != nil {
-			return "", err
-		}
-		s.entries[hereIdx].Tenant = cfg.Tenant
-		s.entries[hereIdx].Name = cfg.DisplayName
-		s.hereHydrated = true
+	here := s.entries[hereIdx]
+	h, err := store.OpenHome(here.RootPath, false, s.opts.UserHome)
+	if err != nil {
+		return "", err
 	}
-	return strings.TrimSpace(s.entries[hereIdx].Tenant), nil
+	cfg, err := bio.OpenConfig(h)
+	if err == nil {
+		err = bio.HydrateConfigChecked(h, &cfg)
+	}
+	h.Close()
+	if err != nil {
+		return "", err
+	}
+	if here.EntityID != "" && cfg.EntityID != here.EntityID {
+		return "", routeError(bio.ErrEntityChanged, "@here entity identity changed")
+	}
+	return strings.TrimSpace(cfg.Tenant), nil
 }
 
 func (s *Session) hereTenant() string {
 	t, _ := s.hereTenantChecked()
 	return t
-}
-
-// RecordHereHydrated records a freshly hydrated @here tenant/name on the session
-// (e.g. after BindVerifiedLedger already loaded @here) so subsequent peer checks
-// do not trigger a redundant @here catalog load.
-func (s *Session) RecordHereHydrated(cfg bio.ConfigV3) {
-	hereIdx, ok := s.handles["@here"]
-	if !ok || !s.entries[hereIdx].Online || s.entries[hereIdx].EntityID != cfg.EntityID {
-		return
-	}
-	s.hereHydrateMu.Lock()
-	defer s.hereHydrateMu.Unlock()
-	s.entries[hereIdx].Tenant = cfg.Tenant
-	s.entries[hereIdx].Name = cfg.DisplayName
-	s.hereHydrated = true
 }
 
 func (s *Session) targetGrantsPeer(targetHome *store.Home, targetCfg bio.ConfigV3) (grant, callerID string) {
@@ -862,7 +876,9 @@ func (s *Session) captureWithVisibility(path, handle, expected string, allowSelf
 		return 0, err
 	}
 	if !s.opts.DeferHydrate {
-		bio.HydrateConfig(h, &cfg)
+		if hErr := bio.HydrateConfigChecked(h, &cfg); hErr != nil && handle == "@here" {
+			s.hereCaptureErr = hErr
+		}
 	}
 	if expected != "" && cfg.EntityID != expected {
 		return 0, routeError("E_ENTITY_CHANGED", "registered entity identity changed")
@@ -981,7 +997,7 @@ func (s *Session) capturePeer(p bio.Peer, callerEntityID, callerPath, effective 
 		return err
 	}
 	if !s.opts.DeferHydrate {
-		bio.HydrateConfig(h, &cfg)
+		_ = bio.HydrateConfigChecked(h, &cfg)
 	}
 	if cfg.EntityID != p.EntityID {
 		return routeError("E_ENTITY_CHANGED", "peer entity_id changed")
@@ -1281,30 +1297,42 @@ func (s *Session) bindPathCore(ctx context.Context, raw string, write, needLedge
 		return nil, BoundEntity{}, nil, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
 	}
 	isSelf := s.isWorkspaceInsideLedger(ledgerPath, cfg)
+	isHereTarget := s.isHereEntityID(cfg.EntityID)
 	var led *bio.LoadedLedger
+	var hErr error
 	if needLedger {
-		var hErr error
 		led, hErr = bio.HydrateConfigLoaded(ctx, h, &cfg)
 		if hErr != nil {
 			h.Close()
 			return nil, BoundEntity{}, nil, hErr
 		}
-	} else if hErr := bio.HydrateConfigChecked(h, &cfg); hErr != nil && !isSelf && s.hereTenant() != "" {
-		h.Close()
-		return nil, BoundEntity{}, nil, routeError(bio.ErrEntityChanged, "entity configuration could not be verified")
+	} else {
+		hErr = bio.HydrateConfigChecked(h, &cfg)
 	}
 
 	// If the path resolves to our own @here (including sibling git worktree) or
-	// @host when cwd is UserHome, delegate to the self binding with full access.
+	// @host when cwd is UserHome, delegate cleanly to the bound handle.
+	// P1-3: if ledgerPath differs from @here's RootPath (e.g. sibling worktree),
+	// close h and delegate to bindLedger(ctx, "@here") so we preserve inode checks
+	// and never substitute a sibling branch's ledger or config for @here.
 	if isSelf {
 		if hereIdx, ok := s.handles["@here"]; ok && s.entries[hereIdx].EntityID == cfg.EntityID {
 			if needLedger {
-				s.RecordHereHydrated(cfg)
-				b := s.entries[hereIdx].BoundEntity
+				here := s.entries[hereIdx]
+				if !store.SamePath(here.RootPath, ledgerPath) {
+					h.Close()
+					return s.bindLedger(ctx, "@here")
+				}
+				caps := h.Caps()
+				if here.stableInode && caps.StableInode && caps.Dev == here.dev && caps.RootIno != here.ino {
+					h.Close()
+					return nil, BoundEntity{}, nil, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
+				}
+				b := here.BoundEntity
 				b.Tenant = cfg.Tenant
 				b.Name = cfg.DisplayName
-				b.FSType = h.Caps().FSType
-				b.LockMode = h.Caps().LockMode()
+				b.FSType = caps.FSType
+				b.LockMode = caps.LockMode()
 				return h, b, led, nil
 			}
 			h.Close()
@@ -1312,26 +1340,27 @@ func (s *Session) bindPathCore(ctx context.Context, raw string, write, needLedge
 			return bh, bb, nil, bErr
 		}
 		if hostIdx, ok := s.handles["@host"]; ok && s.entries[hostIdx].EntityID == cfg.EntityID {
-			if needLedger {
-				b := s.entries[hostIdx].BoundEntity
-				b.Tenant = cfg.Tenant
-				b.Name = cfg.DisplayName
-				b.FSType = h.Caps().FSType
-				b.LockMode = h.Caps().LockMode()
-				return h, b, led, nil
-			}
 			h.Close()
+			if needLedger {
+				return s.bindLedger(ctx, "@host")
+			}
 			bh, bb, bErr := s.bind("@host", write)
 			return bh, bb, nil, bErr
 		}
 	}
 
-	// Enforce tenant isolation across directories when both sides declare unequal non-empty tenants.
-	if !isSelf {
+	// P1-2 / P0-1: Enforce tenant isolation whenever target is NOT strictly @here
+	// (including nested outer ledgers where isSelf may be true). Fail closed on
+	// either caller or target hydration failure.
+	if !isHereTarget {
 		callerTenant, tErr := s.hereTenantChecked()
 		if tErr != nil {
 			h.Close()
 			return nil, BoundEntity{}, nil, routeError(bio.ErrEntityChanged, "caller entity configuration could not be verified")
+		}
+		if hErr != nil && callerTenant != "" {
+			h.Close()
+			return nil, BoundEntity{}, nil, routeError(bio.ErrEntityChanged, "entity configuration could not be verified")
 		}
 		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
 			h.Close()
@@ -1569,6 +1598,7 @@ func (s *Session) bindVerified(ctx context.Context, bound BoundEntity, needLedge
 		return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity directory or identity changed")
 	}
 	isSelf := s.isSelfBinding(bound, cfg)
+	isHereTarget := s.isHereEntityID(cfg.EntityID)
 	var led *bio.LoadedLedger
 	var hErr error
 	if needLedger {
@@ -1577,21 +1607,24 @@ func (s *Session) bindVerified(ctx context.Context, bound BoundEntity, needLedge
 			h.Close()
 			return nil, bound, nil, hErr
 		}
-	} else if hErr = bio.HydrateConfigChecked(h, &cfg); hErr != nil && !isSelf && s.hereTenant() != "" {
-		h.Close()
-		return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity configuration could not be verified")
+	} else {
+		hErr = bio.HydrateConfigChecked(h, &cfg)
 	}
 	if bound.EntityID != "" && cfg.EntityID != bound.EntityID {
 		h.Close()
 		return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity directory or identity changed")
 	}
-	if isSelf {
-		s.RecordHereHydrated(cfg)
-	} else {
+	// P1-2 / P0-1: Skip tenant isolation ONLY when target strictly equals @here.
+	// Always fail closed if either caller @here or target hydration fails.
+	if !isHereTarget {
 		callerTenant, tErr := s.hereTenantChecked()
 		if tErr != nil {
 			h.Close()
 			return nil, bound, nil, routeError(bio.ErrEntityChanged, "caller entity configuration could not be verified")
+		}
+		if hErr != nil && callerTenant != "" {
+			h.Close()
+			return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity configuration could not be verified")
 		}
 		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
 			h.Close()
@@ -1676,9 +1709,7 @@ func (s *Session) bindLedger(ctx context.Context, handle string) (*store.Home, B
 		return nil, bound.BoundEntity, nil, hErr
 	}
 	isSelf := s.isSelfBinding(bound.BoundEntity, cfg)
-	if isSelf {
-		s.RecordHereHydrated(cfg)
-	} else {
+	if !s.isHereEntityID(cfg.EntityID) {
 		callerTenant, tErr := s.hereTenantChecked()
 		if tErr != nil {
 			h.Close()
@@ -1745,11 +1776,25 @@ func (s *Session) bind(handle string, write bool) (*store.Home, BoundEntity, err
 			}
 			return cfg, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
 		}
-		if hErr := bio.HydrateConfigChecked(home, &cfg); hErr != nil && !s.isSelfBinding(bound.BoundEntity, cfg) && s.hereTenant() != "" {
-			return cfg, routeError("E_ENTITY_CHANGED", "entity configuration could not be verified")
-		}
+		hErr := bio.HydrateConfigChecked(home, &cfg)
 		if cfg.EntityID != bound.EntityID {
 			return cfg, routeError("E_ENTITY_CHANGED", "entity directory or identity changed")
+		}
+		if !s.isHereEntityID(cfg.EntityID) {
+			callerTenant, tErr := s.hereTenantChecked()
+			if tErr != nil {
+				return cfg, routeError("E_ENTITY_CHANGED", "caller entity configuration could not be verified")
+			}
+			if hErr != nil && callerTenant != "" {
+				return cfg, routeError("E_ENTITY_CHANGED", "entity configuration could not be verified")
+			}
+			if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+				return cfg, &bio.Error{
+					Code:    bio.ErrTenantIsolation,
+					Message: fmt.Sprintf("cross-tenant access from %q to %q is forbidden", callerTenant, cfg.Tenant),
+					Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+				}
+			}
 		}
 		// On authoritative stable-inode POSIX filesystems, a directory swap on
 		// the same mount changes RootIno. On overlayfs/btrfs-remount/FAT/FUSE/SMB,

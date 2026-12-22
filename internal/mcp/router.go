@@ -31,18 +31,18 @@ import (
 // concurrently when the client supplies workspace roots (unless WorkspaceLocked
 // is set via --workspace).
 type Engine struct {
-	Session            *route.Session
-	Bio                *bio.Service
-	Guard              *guard.Engine
-	NoRefresh          bool
-	Version            string
+	Session         *route.Session
+	Bio             *bio.Service
+	Guard           *guard.Engine
+	NoRefresh       bool
+	Version         string
 	WorkspaceLocked    bool
 	RootsTimeout       time.Duration
 	WorldEntityTimeout time.Duration
 	HostConfigDir      string
-	HostDataDir        string
-	TraceWriter        *capture.TraceWriter
-	WitnessEnabled     bool
+	HostDataDir     string
+	TraceWriter     *capture.TraceWriter
+	WitnessEnabled  bool
 
 	sessionMu          sync.RWMutex
 	multiRootAmbiguous bool
@@ -263,6 +263,14 @@ func sessionHereTenant(sess *route.Session) string {
 	if sess == nil {
 		return ""
 	}
+	// Deferred CLI sessions evaluate live @here tenant inside Bind*Ledger / worldAll
+	// so cold single-entity CLI avoids redundant pre-bind catalog loads.
+	if sess.Options().DeferHydrate {
+		return ""
+	}
+	if t, err := sess.HereTenantChecked(); err == nil {
+		return t
+	}
 	for _, b := range sess.ListEntities() {
 		if b.Handle == "@here" || slices.Contains(b.Aliases, "@here") {
 			return strings.TrimSpace(b.Tenant)
@@ -331,13 +339,22 @@ func (e *Engine) allowCacheWrite(bound route.BoundEntity) bool {
 	if prof == route.Readonly || prof == route.Guard {
 		return false
 	}
-	if !bound.Writable || bound.RoleKind == "peer" || bound.CrossEntity {
+	if !bound.Writable || bound.IsPeer || bound.RoleKind == "peer" || bound.CrossEntity {
 		return false
 	}
 	if os.Getenv("SULA_BIO_READONLY_CACHE") == "1" {
 		return false
 	}
 	return true
+}
+
+// effectiveSingleWorldRole resolves the unified effective read role for single-entity
+// bio_world and sula-bio://entity/<handle>/world resource reads via effectiveReadRole
+// so peer/cross-entity targets are always downgraded to "peer" and never write caches (P1-7).
+func effectiveSingleWorldRole(bound route.BoundEntity) string {
+	isOwn := isHereBound(bound) || bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host") ||
+		(!bound.IsPeer && !bound.CrossEntity && bound.RoleKind != "peer")
+	return effectiveReadRole(bound, isOwn)
 }
 
 func (e *Engine) now() time.Time {
@@ -1292,6 +1309,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 				return nil, domainError(bio.ErrBudget, "bio_world format=json enforces limit <= 200 claims per call")
 			}
 		}
+		if strings.HasPrefix(strings.TrimSpace(args.Cursor), "wmc1:") {
+			return nil, domainError(bio.ErrCursorMismatch, "multi-entity cursor is not valid for single-entity bio_world")
+		}
 		if err := bio.ValidateWorldOptions(args.WorldOptions); err != nil {
 			return nil, err
 		}
@@ -1314,12 +1334,14 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 				e.recordMCPWitness(bound)
 			}
 		}()
-		// INV-1.1b: PersistCatalog ONLY when effRole != "peer" && allowCacheWrite.
-		allowCache := bound.RoleKind != "peer" && e.allowCacheWrite(bound)
+		// P1-7 / INV-1.1b: unified effectiveReadRole + allowCacheWrite gate; peers NEVER write caches.
+		effRole := effectiveSingleWorldRole(bound)
+		allowCache := effRole != "peer" && e.allowCacheWrite(bound)
 		if allowCache {
 			_ = led.PersistCatalog(h)
 		}
 		args.WorldOptions.PeerScope = bound.PeerScope
+		args.WorldOptions.AllowSessionCacheWrite = allowCache
 		snap, entries, laws, err := e.Bio.WorldFromLedger(ctx, h, cfg, led, args.WorldOptions)
 		if err != nil {
 			return nil, err
@@ -1334,11 +1356,11 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 				limit = 200
 			}
 			capWorldClaimsWithCursor(&snap, limit, args.Cursor)
-			spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, args.Cursor, &snap)
+			spotlightWorldSnapshot(nonce, cfg.EntityID, effRole, cfg, entries, laws, args.BudgetBytes, args.Cursor, &snap)
 			e.emitTrace("bio_world", bound.EntityID, "ok", "json")
 			return snap, nil
 		}
-		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, args.BudgetBytes, args.Cursor, &snap)
+		spotlightWorldSnapshot(nonce, cfg.EntityID, effRole, cfg, entries, laws, args.BudgetBytes, args.Cursor, &snap)
 		e.emitTrace("bio_world", bound.EntityID, "ok", "text")
 		return snap.Text, nil
 	}
@@ -2638,8 +2660,8 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 		fatalErr error
 	}
 
-	foldOne := func(bound route.BoundEntity) workerResult {
-		h, liveBound, led, bErr := sess.BindVerifiedLedger(ctx, bound)
+	foldOne := func(entCtx context.Context, bound route.BoundEntity) workerResult {
+		h, liveBound, led, bErr := sess.BindVerifiedLedger(entCtx, bound)
 		if bErr != nil {
 			ep := bio.ErrorPayload(bErr)
 			if ep.Code == bio.ErrPeerUnauthorized || ep.Code == bio.ErrEntityNotFound {
@@ -2687,7 +2709,8 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 
 		entOpts := perEntityOpts
 		entOpts.PeerScope = liveBound.PeerScope
-		snap, entries, laws, wErr := e.Bio.WorldFromLedger(ctx, h, cfg, led, entOpts)
+		entOpts.AllowSessionCacheWrite = allowCache
+		snap, entries, laws, wErr := e.Bio.WorldFromLedger(entCtx, h, cfg, led, entOpts)
 		h.Close()
 		if wErr != nil {
 			ep := bio.ErrorPayload(wErr)
@@ -2725,6 +2748,44 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 		}
 	}
 
+	// P1-5 & P2: unified timeout + recover + entCtx cancellation wrapper used for BOTH
+	// @here and every peer target so a hung or panicking @here cannot stall or crash worldAll.
+	runOne := func(bound route.BoundEntity) workerResult {
+		entCtx, cancel := context.WithTimeout(ctx, perEntityTimeout)
+		defer cancel()
+		done := make(chan workerResult, 1)
+		go func(b route.BoundEntity) {
+			defer func() {
+				if r := recover(); r != nil {
+					done <- workerResult{
+						hasErr: true,
+						entErr: bio.WorldEntityError{
+							Handle:   b.Handle,
+							EntityID: b.EntityID,
+							Code:     bio.ErrInternal,
+							Message:  fmt.Sprintf("internal worker panic: %v", r),
+						},
+					}
+				}
+			}()
+			done <- foldOne(entCtx, b)
+		}(bound)
+		select {
+		case res := <-done:
+			return res
+		case <-entCtx.Done():
+			return workerResult{
+				hasErr: true,
+				entErr: bio.WorldEntityError{
+					Handle:   bound.Handle,
+					EntityID: bound.EntityID,
+					Code:     bio.ErrEntityOffline,
+					Message:  "entity world fold timed out: " + entCtx.Err().Error(),
+				},
+			}
+		}
+	}
+
 	results := make([]workerResult, len(targets))
 	hereTargetIdx := -1
 	for i, b := range targets {
@@ -2733,10 +2794,10 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 			break
 		}
 	}
-	// Bind & fold @here first on the main goroutine so deferred sessions hydrate
-	// callerTenant exactly once before peers evaluate tenant isolation in parallel.
+	// Fold @here first through runOne (with timeout & panic recovery) so deferred
+	// sessions resolve callerTenant before peers run in parallel.
 	if hereTargetIdx >= 0 {
-		results[hereTargetIdx] = foldOne(targets[hereTargetIdx])
+		results[hereTargetIdx] = runOne(targets[hereTargetIdx])
 		if results[hereTargetIdx].fatalErr != nil {
 			return nil, results[hereTargetIdx].fatalErr
 		}
@@ -2766,39 +2827,7 @@ func (e *Engine) worldAll(ctx context.Context, sess *route.Session, selector, ca
 			go func() {
 				defer wg.Done()
 				for idx := range jobs {
-					bound := targets[idx]
-					entCtx, cancel := context.WithTimeout(ctx, perEntityTimeout)
-					done := make(chan workerResult, 1)
-					go func(b route.BoundEntity) {
-						defer func() {
-							if r := recover(); r != nil {
-								done <- workerResult{
-									hasErr: true,
-									entErr: bio.WorldEntityError{
-										Handle:   b.Handle,
-										EntityID: b.EntityID,
-										Code:     bio.ErrInternal,
-										Message:  fmt.Sprintf("internal worker panic: %v", r),
-									},
-								}
-							}
-						}()
-						done <- foldOne(b)
-					}(bound)
-					select {
-					case results[idx] = <-done:
-					case <-entCtx.Done():
-						results[idx] = workerResult{
-							hasErr: true,
-							entErr: bio.WorldEntityError{
-								Handle:   bound.Handle,
-								EntityID: bound.EntityID,
-								Code:     bio.ErrEntityOffline,
-								Message:  "entity world fold timed out: " + entCtx.Err().Error(),
-							},
-						}
-					}
-					cancel()
+					results[idx] = runOne(targets[idx])
 				}
 			}()
 		}
@@ -3214,7 +3243,10 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		text, _ := bio.RenderLawsV3(spotLaws, scopes, 0)
 		return p.Redact(text).Text, md, nil
 	case "world":
-		snap, entries, laws, err := e.Bio.WorldWithEntries(h, cfg, bio.WorldOptions{BudgetBytes: 4096, PeerScope: bound.PeerScope}, e.allowCacheWrite(bound))
+		// P1-7 / INV-1.1b: unify effectiveReadRole + allowCacheWrite gate on world resource too.
+		effRole := effectiveSingleWorldRole(bound)
+		allowCache := effRole != "peer" && e.allowCacheWrite(bound)
+		snap, entries, laws, err := e.Bio.WorldWithEntries(h, cfg, bio.WorldOptions{BudgetBytes: 4096, PeerScope: bound.PeerScope}, allowCache)
 		if err != nil {
 			return "", "", err
 		}
@@ -3222,7 +3254,7 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 		if err != nil {
 			return "", "", err
 		}
-		spotlightWorldSnapshot(nonce, cfg.EntityID, bound.RoleKind, cfg, entries, laws, 4096, "", &snap)
+		spotlightWorldSnapshot(nonce, cfg.EntityID, effRole, cfg, entries, laws, 4096, "", &snap)
 		return snap.Text, md, nil
 	case "sessions":
 		if bound.PeerScope != nil && !bound.PeerScope.SessionsAllowed() {

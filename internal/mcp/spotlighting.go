@@ -957,6 +957,13 @@ func worldSpotlightIDs(snap bio.WorldSnapshot) map[string]struct{} {
 	for _, c := range snap.Grain {
 		add(c.ID)
 	}
+	// Focus references: include any entry-shaped anchor refs (e.g. "entry:k-...")
+	// in case future focus fields surface entry references directly.
+	for _, ha := range snap.Focus.HotAnchors {
+		if id, ok := strings.CutPrefix(ha.Anchor, "entry:"); ok {
+			add(id)
+		}
+	}
 	return need
 }
 
@@ -1031,16 +1038,18 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 	verdicts, untrustedProv := buildWorldProvVerdicts(entries, *snap, roleKind, hasCtrl)
 
 	entryProvIfUntrusted := func(id string) (string, bool) {
-		if id == "" {
-			return "", false
-		}
 		if roleKind == "peer" {
-			if prov, ok := untrustedProv[id]; ok {
-				return prov, true
+			if id != "" {
+				if prov, ok := untrustedProv[id]; ok {
+					return prov, true
+				}
 			}
 			return "peer:told:agent", true
 		}
-		// Fail closed: provUnknown and provUntrusted both require Spotlighting.
+		// Fail closed: empty, unknown (provUnknown), and untrusted IDs all require Spotlighting.
+		if id == "" {
+			return "told:agent", true
+		}
 		if needsSpotlight(verdicts, id) {
 			if prov, ok := untrustedProv[id]; ok {
 				return prov, true
@@ -1108,8 +1117,8 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 		if prov, bad := entryProvIfUntrusted(cf.EntryA); bad && cf.TitleA != "" {
 			cf.TitleA = WrapSpotlighting(nonce, prov, entityID, cf.TitleA)
 		}
-		if cf.EntryB != "" {
-			if prov, bad := entryProvIfUntrusted(cf.EntryB); bad && cf.TitleB != "" {
+		if cf.TitleB != "" {
+			if prov, bad := entryProvIfUntrusted(cf.EntryB); bad {
 				cf.TitleB = WrapSpotlighting(nonce, prov, entityID, cf.TitleB)
 			}
 		}
@@ -1119,9 +1128,12 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 		conflictBad := false
 		if prov, bad := entryProvIfUntrusted(cf.EntryA); bad {
 			conflictBadProv, conflictBad = prov, true
-		} else if prov, bad := entryProvIfUntrusted(cf.EntryB); bad {
-			conflictBadProv, conflictBad = prov, true
-		} else {
+		} else if cf.EntryB != "" {
+			if prov, bad := entryProvIfUntrusted(cf.EntryB); bad {
+				conflictBadProv, conflictBad = prov, true
+			}
+		}
+		if !conflictBad {
 			for _, eid := range cf.Entries {
 				if prov, bad := entryProvIfUntrusted(eid); bad {
 					conflictBadProv, conflictBad = prov, true
@@ -1133,7 +1145,7 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 			if cf.Subject != "" {
 				cf.Subject = WrapSpotlighting(nonce, conflictBadProv, entityID, cf.Subject)
 			}
-			if cf.Key != "" && cf.Reason == string(bio.ConflictSubjectKey) {
+			if cf.Key != "" {
 				cf.Key = WrapSpotlighting(nonce, conflictBadProv, entityID, cf.Key)
 			}
 		}

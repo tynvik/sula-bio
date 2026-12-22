@@ -181,7 +181,7 @@ func runWithTTY(args []string, stdin io.Reader, stdout, stderr io.Writer, isTTY 
 	}
 	commands := map[string]func([]string) (any, error){
 		"onboard": c.cmdOnboard,
-		"init":    c.cmdInit, "context": c.cmdContext, "register": c.cmdRegister, "unregister": c.cmdUnregister,
+		"init": c.cmdInit, "context": c.cmdContext, "register": c.cmdRegister, "unregister": c.cmdUnregister,
 		"hide": c.cmdHide, "unhide": c.cmdUnhide,
 		"rebind": c.cmdRebind, "peer": c.cmdPeer, "link": c.cmdLink, "unlink": c.cmdUnlink, "link-workspace": c.cmdLinkWorkspace,
 		"describe": c.cmdDescribe, "live": c.cmdLive, "probe": c.cmdLive,
@@ -1019,17 +1019,17 @@ func (c *cli) cmdArchaeology(args []string) (any, error) {
 }
 
 type recordFlags struct {
-	fs                                                                                                       *flag.FlagSet
-	kind, topic, title, text, textFile, tags, actor                                                          *string
-	concepts                                                                                                 *repeatFlag
-	shapes                                                                                                   *repeatFlag
-	validFrom, quote                                                                                         *string
+	fs                                                       *flag.FlagSet
+	kind, topic, title, text, textFile, tags, actor          *string
+	concepts                                                 *repeatFlag
+	shapes                                                   *repeatFlag
+	validFrom, quote                                         *string
 	key, expectLedgerHead, expectGovDigest, requireActiveEntries, evidence, subjectKey, eventTime, precision *string
-	eventEnd, basis, relayed, conflicts, source, super                                                       *string
-	temporalLaw, reviewAt, role, model, harness, machine                                                     *string
-	voice, scope                                                                                             *string
-	signKey, signer, sig, signerPubKey                                                                       *string
-	now                                                                                                      *bool
+	eventEnd, basis, relayed, conflicts, source, super       *string
+	temporalLaw, reviewAt, role, model, harness, machine     *string
+	voice, scope                                             *string
+	signKey, signer, sig, signerPubKey                       *string
+	now                                                      *bool
 }
 
 func (c *cli) recordFlags(name string) recordFlags {
@@ -1039,18 +1039,18 @@ func (c *cli) recordFlags(name string) recordFlags {
 	fs.Var(&concepts, "concept", "bilingual concept anchor slug (repeatable)")
 	fs.Var(&shapes, "shape", "Shape@1 primitive slug (repeatable, prefix '!' for Avoid)")
 	return recordFlags{fs: fs,
-		kind:  fs.String("kind", "fact", "entry kind (fact|event|decision|boundary|incident|ethos|impression|reflection|question|amend|...)"),
+		kind: fs.String("kind", "fact", "entry kind (fact|event|decision|boundary|incident|ethos|impression|reflection|question|amend|...)"),
 		topic: fs.String("topic", "", "kebab-case topic"),
 		title: fs.String("title", "", "single-line title"), text: fs.String("text", "", "body text"),
 		textFile: fs.String("text-file", "", "body file or - for stdin"), tags: fs.String("tags", "", "comma separated"),
 		concepts: &concepts, shapes: &shapes,
 		validFrom: fs.String("valid-from", "", "effective valid_from date or RFC 3339 timestamp"),
-		quote:     fs.String("quote", "", "verbatim substring quote verified against cited session turn"),
-		actor:     fs.String("actor", "", "actor"), key: fs.String("idempotency-key", "", "client idempotency key"),
-		expectLedgerHead:     fs.String("expect-ledger-head", "", "optional atomic CAS precondition on current ledger_head for first write"),
-		expectGovDigest:      fs.String("expect-gov-digest", "", "optional atomic precondition on current governance/erasure digest"),
+		quote: fs.String("quote", "", "verbatim substring quote verified against cited session turn"),
+		actor: fs.String("actor", "", "actor"), key: fs.String("idempotency-key", "", "client idempotency key"),
+		expectLedgerHead: fs.String("expect-ledger-head", "", "optional atomic CAS precondition on current ledger_head for first write"),
+		expectGovDigest: fs.String("expect-gov-digest", "", "optional atomic precondition on current governance/erasure digest"),
 		requireActiveEntries: fs.String("require-active-entries", "", "comma-separated entry IDs (optional id@sha256:seal) required active and unique in lock"),
-		evidence:             fs.String("evidence", "", "comma separated evidence refs"), subjectKey: fs.String("subject-key", "", "subject key"),
+		evidence: fs.String("evidence", "", "comma separated evidence refs"), subjectKey: fs.String("subject-key", "", "subject key"),
 		eventTime: fs.String("event-time", "", "RFC 3339 event time"), precision: fs.String("precision", "", "event time precision"),
 		eventEnd: fs.String("event-end", "", "range end"), basis: fs.String("event-basis", "", "event time basis"),
 		relayed: fs.String("relayed-by", "", "relaying agent"), conflicts: fs.String("conflicts-with", "", "comma separated entry IDs"),
@@ -1761,14 +1761,14 @@ Subcommands:
 			RequireActiveSources: *requireActiveSources,
 			RequireActiveEntries: splitList(*requireActiveEntries),
 			OpID:                 *op,
-			Scope:                *scope,
-			LawID:                *lawID,
-			Outcome:              *outcome,
-			Parents:              []string(parentFlags),
-			Text:                 strings.TrimSpace(body),
-			Why:                  strings.TrimSpace(reason),
-			Actor:                *actor,
-			SourceRefs:           splitList(*source),
+			Scope:      *scope,
+			LawID:      *lawID,
+			Outcome:    *outcome,
+			Parents:    []string(parentFlags),
+			Text:       strings.TrimSpace(body),
+			Why:        strings.TrimSpace(reason),
+			Actor:      *actor,
+			SourceRefs: splitList(*source),
 		})
 		if err != nil {
 			return nil, err

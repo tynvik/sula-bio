@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -189,7 +190,6 @@ func TestDueOnlyErasedEntry(t *testing.T) {
 	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
 	h, cfg, svc, _ := sb1NewLedger(t, "due-erased", now)
 
-	// Write enough entries (>=32) to trigger SBEC01 catalog + hydrateMem caching.
 	for i := 0; i < 36; i++ {
 		sb1WriteEntry(t, h, BuildEntryV4Input{
 			EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("pad-%02d", i),
@@ -214,17 +214,16 @@ func TestDueOnlyErasedEntry(t *testing.T) {
 		SourceType: "told", Provenance: "told:human", Confidence: "reported",
 	})
 
-	// Warm SBEC01 catalog and backdate > 3s so hydrateMem activates!
-	if _, err := svc.World(h, cfg, WorldOptions{DueOnly: true}, true); err != nil {
-		t.Fatal(err)
-	}
-	past := time.Now().Add(-10 * time.Second)
+	past := time.Now().Add(-12 * time.Second)
 	_ = filepath.Walk(h.Path(), func(p string, info os.FileInfo, err error) error {
 		if err == nil {
 			_ = os.Chtimes(p, past, past)
 		}
 		return nil
 	})
+	if _, err := svc.World(h, cfg, WorldOptions{DueOnly: true}, true); err != nil {
+		t.Fatal(err)
+	}
 	cfgWarm, err := OpenConfig(h)
 	if err != nil {
 		t.Fatal(err)
@@ -236,7 +235,6 @@ func TestDueOnlyErasedEntry(t *testing.T) {
 		t.Fatalf("expected hydrated DisplayName=TemporarySecretName, got %q", cfgWarm.DisplayName)
 	}
 
-	// Erase both entries via official Purge (writes erasure tombstones + rewrites entries).
 	if _, err := svc.Purge(context.Background(), h, cfg.EntityID, PurgeInput{
 		EntryIDs:    []string{dueRec.ID, nameRec.ID},
 		ReasonClass: "user_request",
@@ -245,7 +243,7 @@ func TestDueOnlyErasedEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Backdate entries/ again to prove govDigest (not just mtime) invalidates hydrateMem.
+	// Restore old mtime to prove govDigest (not mtime) invalidates hydrateMem.
 	_ = filepath.Walk(h.Path(), func(p string, info os.FileInfo, err error) error {
 		if err == nil {
 			_ = os.Chtimes(p, past, past)
@@ -253,7 +251,6 @@ func TestDueOnlyErasedEntry(t *testing.T) {
 		return nil
 	})
 
-	// Check twice in the same process (H5: govDigest must invalidate hydrateMem on both calls).
 	for attempt := 1; attempt <= 2; attempt++ {
 		cfgAfter, err := OpenConfig(h)
 		if err != nil {
@@ -279,19 +276,19 @@ func TestDueOnlyConcurrentFork(t *testing.T) {
 	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
 	eid := "e2bbbbbbbbbbbbbbbbbbbbbbbbbb"
 	parent := EntryV4{
-		ID: "k-parent", HK: "a1", ContentHex: "11", EntityID: eid, Kind: "decision", TemporalLaw: "state",
+		ID: "k-parent", HK: "a1", ContentHex: "11", EOpJCS: "a1", ContentJCS: "a1", EntityID: eid, Kind: "decision", TemporalLaw: "state",
 		Topic: "architecture", SubjectKey: "arch.db", Title: "Base DB", Body: "Base.",
 		EventTime: EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
 		Provenance: "told:human", SourceType: "told",
 	}
 	forkA := EntryV4{
-		ID: "k-fork-a", HK: "a2", ContentHex: "22", EntityID: eid, Kind: "decision", TemporalLaw: "state",
+		ID: "k-fork-a", HK: "a2", ContentHex: "22", EOpJCS: "a2", ContentJCS: "a2", EntityID: eid, Kind: "decision", TemporalLaw: "state",
 		Topic: "architecture", SubjectKey: "arch.db", Supersedes: parent.ID, Title: "Fork A Postgres", Body: "A.",
 		EventTime: EventTime{Time: "2026-02-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-02-01T00:00:00Z",
 		ReviewAt: "2026-03-11", Provenance: "told:human", SourceType: "told",
 	}
 	forkB := EntryV4{
-		ID: "k-fork-b", HK: "a3", ContentHex: "33", EntityID: eid, Kind: "decision", TemporalLaw: "state",
+		ID: "k-fork-b", HK: "a3", ContentHex: "33", EOpJCS: "a3", ContentJCS: "a3", EntityID: eid, Kind: "decision", TemporalLaw: "state",
 		Topic: "architecture", SubjectKey: "arch.db", Supersedes: parent.ID, Title: "Fork B SQLite", Body: "B.",
 		EventTime: EventTime{Time: "2026-02-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-02-01T00:00:00Z",
 		ReviewAt: "2026-03-11", Provenance: "told:human", SourceType: "told",
@@ -334,7 +331,6 @@ func TestDueOnlyEmptyLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// v1.1.6 golden: empty DueReviews is nil and omitted via omitempty; Topics is [].
 	if strings.Contains(string(raw), `"due_reviews"`) {
 		t.Fatalf("empty DueReviews should remain omitted in JSON (v1.1.6 compatibility): %s", string(raw))
 	}
@@ -349,6 +345,17 @@ func TestDueWindowTimezoneMatrix(t *testing.T) {
 	t.Cleanup(func() { time.Local = origLocal })
 
 	zones := []string{"UTC", "Asia/Shanghai", "America/Los_Angeles", "Africa/Cairo", "Asia/Kathmandu"}
+	// Test BOTH April spring-forward (2026-04-24) AND Cairo's October fall-back (2026-10-29,
+	// where 23:59:59 occurs TWICE across +03:00 -> +02:00 midnight transition!).
+	testDates := []struct {
+		y int
+		m time.Month
+		d int
+	}{
+		{2026, time.April, 24},
+		{2026, time.October, 29},
+	}
+
 	for _, z := range zones {
 		loc, err := time.LoadLocation(z)
 		if err != nil {
@@ -356,30 +363,45 @@ func TestDueWindowTimezoneMatrix(t *testing.T) {
 		}
 		time.Local = loc
 
-		// 1. DST transition / midnight-transition safety: date-only due_before vs RFC3339 review_at
-		// Cairo spring-forward happens on last Friday of April (2026-04-24 00:00 -> 01:00);
-		// US spring-forward 2026-03-08. Test pure calendar day comparison across boundaries ±1s.
-		now := time.Date(2026, 4, 24, 12, 0, 0, 0, loc)
-		win, err := newDueReviewWindow(nil, "2026-04-24", now)
-		if err != nil {
-			t.Fatalf("%s newDueReviewWindow: %v", z, err)
-		}
-		lastSec := time.Date(2026, 4, 24, 23, 59, 59, 0, loc).Format(time.RFC3339)
-		firstSecNext := time.Date(2026, 4, 25, 0, 0, 0, 0, loc).Format(time.RFC3339)
-		if d, ok := win.match(lastSec); !ok || d != 0 {
-			t.Fatalf("%s lastSec %s should match day 0: ok=%v d=%d", z, lastSec, ok, d)
-		}
-		if _, ok := win.match(firstSecNext); ok {
-			t.Fatalf("%s firstSecNext %s must NOT match due_before=2026-04-24", z, firstSecNext)
-		}
-		if d, ok := win.match("2026-04-24"); !ok || d != 0 {
-			t.Fatalf("%s date-only 2026-04-24 should match day 0: ok=%v d=%d", z, ok, d)
-		}
-		if _, ok := win.match("2026-04-25"); ok {
-			t.Fatalf("%s date-only 2026-04-25 must NOT match due_before=2026-04-24", z)
+		for _, td := range testDates {
+			dayStr := fmt.Sprintf("%04d-%02d-%02d", td.y, td.m, td.d)
+			nextDay := time.Date(td.y, td.m, td.d+1, 0, 0, 0, 0, loc)
+			nextDayStr := nextDay.Format("2006-01-02")
+			now := time.Date(td.y, td.m, td.d, 12, 0, 0, 0, loc)
+			win, err := newDueReviewWindow(nil, dayStr, now)
+			if err != nil {
+				t.Fatalf("%s %s newDueReviewWindow: %v", z, dayStr, err)
+			}
+			// Check both explicit UTC instants around midnight AND local 23:59:59 / 00:00:00.
+			lastSec := time.Date(td.y, td.m, td.d, 23, 59, 59, 0, loc).Format(time.RFC3339)
+			firstSecNext := time.Date(td.y, td.m, td.d+1, 0, 0, 0, 0, loc).Format(time.RFC3339)
+			if d, ok := win.match(lastSec); !ok || d != 0 {
+				t.Fatalf("%s %s lastSec %s should match day 0: ok=%v d=%d", z, dayStr, lastSec, ok, d)
+			}
+			if _, ok := win.match(firstSecNext); ok {
+				t.Fatalf("%s %s firstSecNext %s must NOT match due_before=%s", z, dayStr, firstSecNext, dayStr)
+			}
+			// On Cairo October fall-back (2026-10-29), test BOTH 23:59:59+03:00 (first) AND 23:59:59+02:00 (second)!
+			if z == "Africa/Cairo" && td.m == time.October {
+				for _, ts := range []string{"2026-10-29T23:59:59+03:00", "2026-10-29T23:59:59+02:00"} {
+					if d, ok := win.match(ts); !ok || d != 0 {
+						t.Fatalf("Cairo fall-back ambiguous instant %s must match day 0 under date-only due_before=2026-10-29: ok=%v d=%d", ts, ok, d)
+					}
+				}
+				if _, ok := win.match("2026-10-30T00:00:00+02:00"); ok {
+					t.Fatalf("Cairo fall-back 2026-10-30T00:00:00+02:00 must NOT match due_before=2026-10-29")
+				}
+			}
+			if d, ok := win.match(dayStr); !ok || d != 0 {
+				t.Fatalf("%s date-only %s should match day 0: ok=%v d=%d", z, dayStr, ok, d)
+			}
+			if _, ok := win.match(nextDayStr); ok {
+				t.Fatalf("%s date-only %s must NOT match due_before=%s", z, nextDayStr, dayStr)
+			}
 		}
 
-		// 2. due_before-only overrides default 7-day ceiling (matches 30 days ahead).
+		// due_before-only overrides default 7-day ceiling (matches +30d).
+		now := time.Date(2026, 4, 24, 12, 0, 0, 0, loc)
 		winFar, err := newDueReviewWindow(nil, "2026-06-01", now)
 		if err != nil {
 			t.Fatal(err)
@@ -388,7 +410,7 @@ func TestDueWindowTimezoneMatrix(t *testing.T) {
 			t.Fatalf("%s due_before-only should match +30d: ok=%v d=%d", z, ok, d)
 		}
 
-		// 3. due_within=0 + due_before intersection: only today or overdue AND <= due_before.
+		// due_within=0 + due_before intersection.
 		zero := 0
 		winZero, err := newDueReviewWindow(&zero, "2026-05-01", now)
 		if err != nil {
@@ -401,7 +423,7 @@ func TestDueWindowTimezoneMatrix(t *testing.T) {
 			t.Fatalf("%s due_within=0+before must reject tomorrow", z)
 		}
 
-		// 4. Extreme far future date (year 2500 > 292-year time.Duration limit) must NOT overflow daysUntil!
+		// Extreme far future date (year 2500 > 292-year time.Duration limit) must NOT overflow!
 		winExtreme, err := newDueReviewWindow(nil, "2500-01-01", now)
 		if err != nil {
 			t.Fatal(err)
@@ -434,7 +456,6 @@ func TestDueBeforeInvalidRejected(t *testing.T) {
 	if delta := EntryCatalogLoads.Load() - beforeLoads; delta != 0 {
 		t.Fatalf("invalid due_before must fail before catalog load, got EntryCatalogLoads delta=%d", delta)
 	}
-	// Direct CollectDueReviewsWithOptions also fails closed (never falls back to 7-day window).
 	entries, err := LoadEntriesCataloged(h, cfg, false)
 	if err != nil {
 		t.Fatal(err)
@@ -465,7 +486,6 @@ func TestDueOnlyRejectsForeignCursorPartition(t *testing.T) {
 			t.Fatalf("foreign cursor section %q must return ErrCursorMismatch under DueOnly, got %v", foreign, err)
 		}
 	}
-	// Short head prefix (<12 hex chars) must be rejected by DecodeWorldCursor & World.
 	shortRaw, _ := json.Marshal(WorldSectionCursor{Section: "due_reviews", Offset: 0, Head: full.LedgerHead[:4]})
 	shortCur := "wc1:" + base64.RawURLEncoding.EncodeToString(shortRaw)
 	if _, ok := DecodeWorldCursor(shortCur); ok {
@@ -474,7 +494,6 @@ func TestDueOnlyRejectsForeignCursorPartition(t *testing.T) {
 	if _, err := svc.World(h, cfg, WorldOptions{DueOnly: true, Cursor: shortCur}, false); ErrorPayload(err).Code != ErrCursorMismatch {
 		t.Fatalf("expected ErrCursorMismatch for short head prefix, got %v", err)
 	}
-	// Valid due_reviews cursor succeeds.
 	validCur := EncodeWorldCursor("due_reviews", 0, full.LedgerHead)
 	if _, err := svc.World(h, cfg, WorldOptions{DueOnly: true, Cursor: validCur}, false); err != nil {
 		t.Fatalf("valid due_reviews cursor failed: %v", err)
@@ -482,98 +501,156 @@ func TestDueOnlyRejectsForeignCursorPartition(t *testing.T) {
 }
 
 func TestDueOnlyEquivalentToFullProjection(t *testing.T) {
+	// P1-8: Multiple randomized ledgers WITH contested laws, amend entries, observations,
+	// erased entries, and filter combinations including Scope, SubjectPrefix, and PeerScope.
 	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
-	h, cfg, svc, _ := sb1NewLedger(t, "due-equiv", now)
+	topics := []string{"architecture", "operations", "security", "runtime"}
+	scopes := []string{"project:alpha", "project:beta", "ops"}
+	prefixes := []string{"ops.", "arch.", "sec."}
 
-	// Seed standing law, contested state, superseded state, shadow-folded due, normal due, grain.
-	if _, err := svc.ApplyLaw(context.Background(), h, cfg.EntityID, LawOp{
-		Action: "add", Scope: "core", Text: "Always keep L1 immutable.", Why: "spec",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	p1 := sb1WriteEntry(t, h, BuildEntryV4Input{
-		EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "eq-p1",
-		Kind: "decision", TemporalLaw: "state", Topic: "architecture", SubjectKey: "arch.cache",
-		Title: "Cache uses Redis 6", Body: "Old.",
-		EventTime: EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
-		ReviewAt: "2026-03-11", SourceType: "told", Provenance: "told:human", Confidence: "reported",
-	})
-	sb1WriteEntry(t, h, BuildEntryV4Input{
-		EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "eq-p2",
-		Kind: "decision", TemporalLaw: "state", Topic: "architecture", SubjectKey: "arch.cache",
-		Supersedes: p1.ID, Title: "Cache uses Valkey 8", Body: "New.",
-		EventTime: EventTime{Time: "2026-02-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-02-01T00:00:00Z",
-		ReviewAt: "2026-03-12", SourceType: "told", Provenance: "told:human", Confidence: "reported",
-	})
-	sb1WriteEntry(t, h, BuildEntryV4Input{
-		EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "eq-c1",
-		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "sec.tls",
-		Title: "TLS 1.3 only", Body: "A.",
-		EventTime: EventTime{Time: "2026-02-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-02-01T00:00:00Z",
-		SourceType: "told", Provenance: "told:human", Confidence: "reported",
-	})
-	sb1WriteEntry(t, h, BuildEntryV4Input{
-		EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "eq-c2",
-		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "sec.tls",
-		Title: "TLS 1.2 + 1.3", Body: "B.",
-		EventTime: EventTime{Time: "2026-02-02T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-02-02T00:00:00Z",
-		SourceType: "told", Provenance: "told:agent", Confidence: "reported",
-	})
-	for i := 0; i < 40; i++ {
-		sb1WriteEntry(t, h, BuildEntryV4Input{
-			EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("eq-g-%02d", i),
-			Kind: "impression", TemporalLaw: "grain", Topic: "journal",
-			Title: fmt.Sprintf("Grain %d", i), Body: "Body.",
-			EventTime:  EventTime{Time: fmt.Sprintf("2026-01-%02dT00:00:00Z", (i%28)+1), Basis: "exact"},
-			RecordedAt: fmt.Sprintf("2026-01-%02dT00:00:00Z", (i%28)+1),
-			SourceType: "told", Provenance: "told:human", Confidence: "reported",
+	for seed := int64(0); seed < 5; seed++ {
+		rng := rand.New(rand.NewSource(100 + seed))
+		h, cfg, svc, _ := sb1NewLedger(t, fmt.Sprintf("due-equiv-%d", seed), now)
+
+		// Standing law + contested law (two concurrent edits from same parent).
+		lawRes, err := svc.ApplyLaw(context.Background(), h, cfg.EntityID, LawOp{
+			Action: "add", Scope: "core", Text: fmt.Sprintf("Law base seed %d", seed), Why: "spec",
 		})
-	}
+		if err != nil {
+			t.Fatal(err)
+		}
+		lawLedger, err := ReadLawLedger(h, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lawRev := lawLedger.Laws[lawRes.ID].ExpectRev
+		_, _ = svc.ApplyLaw(context.Background(), h, cfg.EntityID, LawOp{
+			Action: "edit", LawID: lawRes.ID, ExpectRev: lawRev, Text: "Contested variant A", Why: "a",
+		})
+		_, _ = svc.ApplyLaw(context.Background(), h, cfg.EntityID, LawOp{
+			Action: "edit", LawID: lawRes.ID, ExpectRev: lawRev, Text: "Contested variant B", Why: "b",
+		})
 
-	fullSnap, err := svc.World(h, cfg, WorldOptions{}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dueSnap, err := svc.World(h, cfg, WorldOptions{DueOnly: true}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+		// Observations, state, grain, superseded, contested, and amend entries.
+		sb1WriteEntry(t, h, BuildEntryV4Input{
+			EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "obs-1",
+			Kind: "observation", TemporalLaw: "state", Topic: "operations",
+			Title: "Observation snapshot", Body: "Observed.",
+			EventTime: EventTime{Time: "2026-01-05T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-05T00:00:00Z",
+			SourceType: "observed", Provenance: "observed", Confidence: "reported",
+		})
+		var stateIDs []string
+		for i := 0; i < 24; i++ {
+			law := "state"
+			kind := "decision"
+			if rng.Intn(3) == 0 {
+				law = "grain"
+				kind = "impression"
+			}
+			sk := ""
+			if law == "state" && rng.Intn(4) != 0 {
+				sk = prefixes[rng.Intn(len(prefixes))] + fmt.Sprintf("slot%d", rng.Intn(5))
+			}
+			sup := ""
+			if law == "state" && len(stateIDs) > 0 && rng.Intn(4) == 0 {
+				sup = stateIDs[rng.Intn(len(stateIDs))]
+			}
+			revAt := ""
+			if rng.Intn(2) == 0 {
+				revAt = fmt.Sprintf("2026-03-%02d", 8+rng.Intn(8))
+			}
+			ts := fmt.Sprintf("2026-02-%02dT%02d:00:00Z", 1+(i%25), i%24)
+			rec := sb1WriteEntry(t, h, BuildEntryV4Input{
+				EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("e-%d-%02d", seed, i),
+				Kind: kind, TemporalLaw: law, Topic: topics[rng.Intn(len(topics))],
+				Scope: scopes[rng.Intn(len(scopes))], SubjectKey: sk, Supersedes: sup,
+				Title: fmt.Sprintf("Item %d uses val%d", i, rng.Intn(6)), Body: "Body.",
+				EventTime: EventTime{Time: ts, Basis: "exact"}, RecordedAt: ts,
+				ReviewAt: revAt, SourceType: "told", Provenance: "told:human", Confidence: "reported",
+			})
+			if law == "state" {
+				stateIDs = append(stateIDs, rec.ID)
+			}
+		}
+		// Add an amend.key remapping one state entry to "ops.remapped".
+		if len(stateIDs) > 0 {
+			sb1WriteEntry(t, h, BuildEntryV4Input{
+				EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "am-remap",
+				Kind: "amend", TemporalLaw: "state", Topic: "operations",
+				AmendTarget: stateIDs[0], AmendKey: "ops.remapped", AmendAt: "2026-03-01T00:00:00Z",
+				Title: "Amend key", Body: "Remap.",
+				EventTime: EventTime{Time: "2026-03-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-03-01T00:00:00Z",
+				SourceType: "told", Provenance: "told:human", Confidence: "reported",
+			})
+		}
 
-	if dueSnap.LedgerHead != fullSnap.LedgerHead || dueSnap.LawsHead != fullSnap.LawsHead {
-		t.Fatalf("head mismatch: due=(%s,%s) full=(%s,%s)", dueSnap.LedgerHead, dueSnap.LawsHead, fullSnap.LedgerHead, fullSnap.LawsHead)
-	}
-	if dueSnap.TotalActive != fullSnap.TotalActive || dueSnap.TotalFolded != fullSnap.TotalFolded {
-		t.Fatalf("count mismatch: due=(%d,%d) full=(%d,%d)", dueSnap.TotalActive, dueSnap.TotalFolded, fullSnap.TotalActive, fullSnap.TotalFolded)
-	}
-	if !slices.Equal(dueSnap.Warnings, fullSnap.Warnings) {
-		t.Fatalf("warnings mismatch: due=%v full=%v", dueSnap.Warnings, fullSnap.Warnings)
-	}
-	dueJSON, _ := json.Marshal(dueSnap.DueReviews)
-	fullDueJSON, _ := json.Marshal(fullSnap.DueReviews)
-	if string(dueJSON) != string(fullDueJSON) {
-		t.Fatalf("DueReviews mismatch:\ndue:  %s\nfull: %s", dueJSON, fullDueJSON)
-	}
-	cDueJSON, _ := json.Marshal(dueSnap.Contested)
-	cFullJSON, _ := json.Marshal(fullSnap.Contested)
-	if string(cDueJSON) != string(cFullJSON) {
-		t.Fatalf("Contested mismatch:\ndue:  %s\nfull: %s", cDueJSON, cFullJSON)
-	}
-	clDueJSON, _ := json.Marshal(dueSnap.ContestedLaws)
-	clFullJSON, _ := json.Marshal(fullSnap.ContestedLaws)
-	if string(clDueJSON) != string(clFullJSON) {
-		t.Fatalf("ContestedLaws mismatch:\ndue:  %s\nfull: %s", clDueJSON, clFullJSON)
-	}
-	if len(dueSnap.Topics) != 0 || len(dueSnap.Grain) != 0 || len(dueSnap.LawsByScope) != 0 || len(dueSnap.Focus.HotAnchors) != 0 {
-		t.Fatalf("DueOnly must omit non-due partitions")
+		optMatrix := []WorldOptions{
+			{},
+			{Scope: "project:alpha"},
+			{SubjectPrefix: "ops."},
+			{Topic: "security"},
+			{PeerScope: &PeerScope{Restricted: true, ScopeMode: PeerScopeStateOnly, AllowTopics: []string{"operations", "architecture"}}},
+			{PeerScope: &PeerScope{Restricted: true, ScopeMode: PeerScopeFull, AllowSubjectPrefixes: []string{"ops."}}},
+		}
+		for oi, baseOpt := range optMatrix {
+			fullSnap, err := svc.World(h, cfg, baseOpt, false)
+			if err != nil {
+				t.Fatalf("seed %d opt %d full: %v", seed, oi, err)
+			}
+			dueOpt := baseOpt
+			dueOpt.DueOnly = true
+			dueSnap, err := svc.World(h, cfg, dueOpt, false)
+			if err != nil {
+				t.Fatalf("seed %d opt %d due: %v", seed, oi, err)
+			}
+			if dueSnap.LedgerHead != fullSnap.LedgerHead || dueSnap.LawsHead != fullSnap.LawsHead {
+				t.Fatalf("seed %d opt %d head mismatch", seed, oi)
+			}
+			if dueSnap.TotalActive != fullSnap.TotalActive || dueSnap.TotalFolded != fullSnap.TotalFolded {
+				t.Fatalf("seed %d opt %d count mismatch: due=(%d,%d) full=(%d,%d)", seed, oi, dueSnap.TotalActive, dueSnap.TotalFolded, fullSnap.TotalActive, fullSnap.TotalFolded)
+			}
+			if !slices.Equal(dueSnap.Warnings, fullSnap.Warnings) {
+				t.Fatalf("seed %d opt %d warnings mismatch: due=%v full=%v", seed, oi, dueSnap.Warnings, fullSnap.Warnings)
+			}
+			dueJSON, _ := json.Marshal(dueSnap.DueReviews)
+			fullDueJSON, _ := json.Marshal(fullSnap.DueReviews)
+			if string(dueJSON) != string(fullDueJSON) {
+				t.Fatalf("seed %d opt %d DueReviews mismatch:\ndue:  %s\nfull: %s", seed, oi, dueJSON, fullDueJSON)
+			}
+			cDueJSON, _ := json.Marshal(dueSnap.Contested)
+			cFullJSON, _ := json.Marshal(fullSnap.Contested)
+			if string(cDueJSON) != string(cFullJSON) {
+				t.Fatalf("seed %d opt %d Contested mismatch:\ndue:  %s\nfull: %s", seed, oi, cDueJSON, cFullJSON)
+			}
+			clDueJSON, _ := json.Marshal(dueSnap.ContestedLaws)
+			clFullJSON, _ := json.Marshal(fullSnap.ContestedLaws)
+			if string(clDueJSON) != string(clFullJSON) {
+				t.Fatalf("seed %d opt %d ContestedLaws mismatch:\ndue:  %s\nfull: %s", seed, oi, clDueJSON, clFullJSON)
+			}
+			if len(dueSnap.Topics) != 0 || len(dueSnap.Grain) != 0 || len(dueSnap.LawsByScope) != 0 || len(dueSnap.Focus.HotAnchors) != 0 {
+				t.Fatalf("seed %d opt %d DueOnly must omit non-due partitions", seed, oi)
+			}
+		}
 	}
 }
 
-// referenceBuildSlotIndexEager mirrors the pre-SB-1 eager ExtractEntryAnchors implementation
-// to prove bit-for-bit folding equivalence (R9).
-func referenceBuildSlotIndexEager(entries []EntryV4, amend AmendOverlay, conceptAliases map[string]string, hasActiveControllers bool) *SlotIndex {
+// v116ReferenceBuildSlotIndex is a faithful frozen copy of the v1.1.6 eager
+// BuildSlotIndexWithGovernance implementation (eager ExtractEntryAnchors +
+// sharesAnyAnchor + pre-SB-1 cluster/slot logic) used exclusively for
+// differential equivalence testing (P1-8 / R9).
+func v116ReferenceBuildSlotIndex(entries []EntryV4, amend AmendOverlay, conceptAliases map[string]string, hasActiveControllers bool) *SlotIndex {
+	si := &SlotIndex{
+		ByKey:        make(map[string]int),
+		ShadowFolded: make(map[string]string),
+		EntrySlotKey: make(map[string]string),
+	}
 	fold := FoldEntriesV4(entries)
+	dsu := BuildKeyDSU(fold.Canonical, amend, conceptAliases)
+	si.DSU = dsu
+
 	anchorDF := make(map[string]int)
 	entryAnchors := make(map[string][]string, len(fold.Canonical))
+	var stateEntries []EntryV4
 	for _, e := range fold.Canonical {
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" {
 			continue
@@ -585,6 +662,9 @@ func referenceBuildSlotIndexEager(entries []EntryV4, amend AmendOverlay, concept
 				anchorDF[a]++
 			}
 		}
+		if e.EffectiveTemporalLaw() == "state" {
+			stateEntries = append(stateEntries, e)
+		}
 	}
 	totalDocs := max(1, len(fold.Canonical))
 	isHighIDF := func(a string) bool {
@@ -594,31 +674,378 @@ func referenceBuildSlotIndexEager(entries []EntryV4, amend AmendOverlay, concept
 		df := anchorDF[a]
 		return df > 0 && float64(df) <= max(5.0, float64(totalDocs)*0.35)
 	}
-	// Verify oracle agrees on every pair of canonical entries!
-	oracle := newAnchorOracle(fold.Canonical)
-	for i := 0; i < len(fold.Canonical); i++ {
-		for j := i; j < len(fold.Canonical); j++ {
-			idA, idB := fold.Canonical[i].ID, fold.Canonical[j].ID
-			want := sharesAnyAnchor(entryAnchors[idA], entryAnchors[idB], isHighIDF)
-			got := oracle.sharesHighIDF(idA, idB)
-			if got != want {
-				panic(fmt.Sprintf("sharesHighIDF mismatch on (%s,%s): got=%v want=%v", idA, idB, got, want))
+	foldBlocked := func(idA, idB string) bool {
+		return slices.Contains(amend.FoldByTarget[idA].No, idB) || slices.Contains(amend.FoldByTarget[idB].No, idA)
+	}
+	foldForced := func(idA, idB string) bool {
+		return slices.Contains(amend.FoldByTarget[idA].Yes, idB) || slices.Contains(amend.FoldByTarget[idB].Yes, idA)
+	}
+
+	byExplicitKey := make(map[string][]slotMember)
+	var unkeyed []slotMember
+	memberByID := make(map[string]slotMember, len(stateEntries))
+	for _, e := range stateEntries {
+		tpl := ExtractDeclarativeTemplate(e.Title, e.Body)
+		ts := entryEffectiveTime(e)
+		if ts.IsZero() {
+			if vf := ExtractValidFromText(e.Title + " " + e.Body); vf != "" {
+				if pt, err := parseFlexibleTime(vf); err == nil {
+					ts = pt
+				}
+			}
+		}
+		m := slotMember{entry: e, tpl: tpl, ts: ts}
+		memberByID[e.ID] = m
+		effKey := e.SubjectKey
+		if ak, ok := amend.KeyByTarget[e.ID]; ok && ak != "" {
+			effKey = ak
+		}
+		if effKey != "" {
+			ck := dsu.Canonical(effKey)
+			byExplicitKey[ck] = append(byExplicitKey[ck], m)
+		} else {
+			unkeyed = append(unkeyed, m)
+		}
+	}
+	var remainingUnkeyed []slotMember
+	for _, m := range unkeyed {
+		linkedKey := ""
+		for _, yID := range amend.FoldByTarget[m.entry.ID].Yes {
+			if other, ok := memberByID[yID]; ok {
+				okKey := other.entry.SubjectKey
+				if ak, has := amend.KeyByTarget[yID]; has && ak != "" {
+					okKey = ak
+				}
+				if okKey != "" {
+					linkedKey = dsu.Canonical(okKey)
+					break
+				}
+			}
+		}
+		if linkedKey != "" {
+			byExplicitKey[linkedKey] = append(byExplicitKey[linkedKey], m)
+		} else {
+			remainingUnkeyed = append(remainingUnkeyed, m)
+		}
+	}
+	unkeyed = remainingUnkeyed
+
+	explicitByTok := make(map[string][]string)
+	explicitByVal := make(map[string][]string)
+	for ck, grp := range byExplicitKey {
+		if len(grp) == 0 {
+			continue
+		}
+		for _, tok := range grp[0].tpl.Tokens {
+			explicitByTok[tok] = append(explicitByTok[tok], ck)
+		}
+		for _, gm := range grp {
+			if gm.tpl.PrimaryVal != "" {
+				lv := strings.ToLower(gm.tpl.PrimaryVal)
+				explicitByVal[lv] = append(explicitByVal[lv], ck)
 			}
 		}
 	}
-	return BuildSlotIndexWithGovernance(entries, amend, conceptAliases, hasActiveControllers)
+
+	var stillUnkeyed []slotMember
+	for _, m := range unkeyed {
+		candSet := make(map[string]bool)
+		for _, tok := range m.tpl.Tokens {
+			for _, ck := range explicitByTok[tok] {
+				candSet[ck] = true
+			}
+		}
+		if m.tpl.OldVal != "" {
+			for _, ck := range explicitByVal[strings.ToLower(m.tpl.OldVal)] {
+				candSet[ck] = true
+			}
+		}
+		bestKey := ""
+		bestScore := 0.0
+		for _, ck := range sortedSetKeys(candSet) {
+			grp := byExplicitKey[ck]
+			if len(grp) == 0 {
+				continue
+			}
+			rep := grp[0]
+			if foldBlocked(m.entry.ID, rep.entry.ID) || !QualifiersCompatible(m.tpl.Qualifiers, rep.tpl.Qualifiers) {
+				continue
+			}
+			sc := stringSetJaccard(m.tpl.Tokens, rep.tpl.Tokens)
+			if m.tpl.OldVal != "" {
+				for _, gm := range grp {
+					if gm.tpl.PrimaryVal != "" && strings.EqualFold(m.tpl.OldVal, gm.tpl.PrimaryVal) && sharesAnyAnchor(entryAnchors[m.entry.ID], entryAnchors[gm.entry.ID], isHighIDF) {
+						sc = max(sc, 0.92)
+					}
+				}
+			}
+			if sc >= 0.80 && len(m.tpl.Values) > 0 && len(rep.tpl.Values) > 0 && sc > bestScore {
+				if sharesAnyAnchor(entryAnchors[m.entry.ID], entryAnchors[rep.entry.ID], isHighIDF) || len(m.tpl.Tokens) >= 2 {
+					bestScore = sc
+					bestKey = ck
+				}
+			}
+		}
+		if bestKey != "" {
+			byExplicitKey[bestKey] = append(byExplicitKey[bestKey], m)
+			if m.tpl.PrimaryVal != "" {
+				explicitByVal[strings.ToLower(m.tpl.PrimaryVal)] = append(explicitByVal[strings.ToLower(m.tpl.PrimaryVal)], bestKey)
+			}
+		} else {
+			stillUnkeyed = append(stillUnkeyed, m)
+		}
+	}
+	unkeyed = stillUnkeyed
+
+	slices.SortFunc(unkeyed, func(a, b slotMember) int {
+		return strings.Compare(a.entry.ID, b.entry.ID)
+	})
+	type impCluster struct {
+		members []slotMember
+		conf    float32
+	}
+	var clusters []impCluster
+	clusterByTok := make(map[string][]int)
+	clusterByVal := make(map[string][]int)
+	clusterByEntryID := make(map[string]int)
+	indexClusterMember := func(ci int, m slotMember, isRep bool) {
+		clusterByEntryID[m.entry.ID] = ci
+		if isRep {
+			for _, tok := range m.tpl.Tokens {
+				clusterByTok[tok] = append(clusterByTok[tok], ci)
+			}
+		}
+		if m.tpl.PrimaryVal != "" {
+			clusterByVal[strings.ToLower(m.tpl.PrimaryVal)] = append(clusterByVal[strings.ToLower(m.tpl.PrimaryVal)], ci)
+		}
+		if m.tpl.OldVal != "" {
+			clusterByVal[strings.ToLower(m.tpl.OldVal)] = append(clusterByVal[strings.ToLower(m.tpl.OldVal)], ci)
+		}
+	}
+	for _, m := range unkeyed {
+		if len(m.tpl.Values) == 0 || len(m.tpl.Tokens) == 0 {
+			continue
+		}
+		candClusters := make(map[int]bool)
+		for _, yID := range amend.FoldByTarget[m.entry.ID].Yes {
+			if ci, ok := clusterByEntryID[yID]; ok {
+				candClusters[ci] = true
+			}
+		}
+		for _, tok := range m.tpl.Tokens {
+			for _, ci := range clusterByTok[tok] {
+				candClusters[ci] = true
+			}
+		}
+		if m.tpl.OldVal != "" {
+			for _, ci := range clusterByVal[strings.ToLower(m.tpl.OldVal)] {
+				candClusters[ci] = true
+			}
+		}
+		if m.tpl.PrimaryVal != "" {
+			for _, ci := range clusterByVal[strings.ToLower(m.tpl.PrimaryVal)] {
+				candClusters[ci] = true
+			}
+		}
+		candList := make([]int, 0, len(candClusters))
+		for ci := range candClusters {
+			candList = append(candList, ci)
+		}
+		slices.Sort(candList)
+
+		placed := false
+		for _, ci := range candList {
+			rep := clusters[ci].members[0]
+			if foldBlocked(m.entry.ID, rep.entry.ID) {
+				continue
+			}
+			forced := false
+			for _, cm := range clusters[ci].members {
+				if foldForced(m.entry.ID, cm.entry.ID) {
+					forced = true
+					break
+				}
+			}
+			if forced {
+				clusters[ci].members = append(clusters[ci].members, m)
+				clusters[ci].conf = 1.0
+				indexClusterMember(ci, m, false)
+				placed = true
+				break
+			}
+			if !QualifiersCompatible(m.tpl.Qualifiers, rep.tpl.Qualifiers) {
+				continue
+			}
+			jac := stringSetJaccard(m.tpl.Tokens, rep.tpl.Tokens)
+			sameValCount := len(m.tpl.Values) == len(rep.tpl.Values)
+			transMatch := false
+			if m.tpl.OldVal != "" {
+				for _, cm := range clusters[ci].members {
+					if cm.tpl.PrimaryVal != "" && strings.EqualFold(m.tpl.OldVal, cm.tpl.PrimaryVal) {
+						transMatch = true
+						break
+					}
+				}
+			}
+			if !transMatch {
+				for _, cm := range clusters[ci].members {
+					if cm.tpl.OldVal != "" && m.tpl.PrimaryVal != "" && strings.EqualFold(cm.tpl.OldVal, m.tpl.PrimaryVal) {
+						transMatch = true
+						break
+					}
+				}
+			}
+			sharedAnchor := sharesAnyAnchor(entryAnchors[m.entry.ID], entryAnchors[rep.entry.ID], isHighIDF)
+			if (jac >= 0.80 && sameValCount && (sharedAnchor || len(m.tpl.Tokens) >= 2)) || (transMatch && (sharedAnchor || jac >= 0.5)) {
+				clusters[ci].members = append(clusters[ci].members, m)
+				if float32(jac) < clusters[ci].conf && !transMatch {
+					clusters[ci].conf = float32(jac)
+				}
+				indexClusterMember(ci, m, false)
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			ci := len(clusters)
+			clusters = append(clusters, impCluster{members: []slotMember{m}, conf: 0.85})
+			indexClusterMember(ci, m, true)
+		}
+	}
+
+	finalizeSlot := func(key string, implicit bool, conf float32, members []slotMember) Slot {
+		supBy := make(map[string]bool)
+		for _, m := range members {
+			for _, p := range m.entry.Parents() {
+				supBy[p] = true
+			}
+		}
+		slices.SortFunc(members, func(a, b slotMember) int {
+			aSup := supBy[a.entry.ID] || fold.SupersededSet[a.entry.ID]
+			bSup := supBy[b.entry.ID] || fold.SupersededSet[b.entry.ID]
+			if aSup != bSup {
+				if !aSup {
+					return -1
+				}
+				return 1
+			}
+			if !a.ts.Equal(b.ts) {
+				if a.ts.After(b.ts) {
+					return -1
+				}
+				return 1
+			}
+			aTier := humanTrustTier(a.entry, hasActiveControllers)
+			bTier := humanTrustTier(b.entry, hasActiveControllers)
+			if aTier != bTier {
+				if aTier > bTier {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(b.entry.ID, a.entry.ID)
+		})
+		head := members[0]
+		sl := Slot{Key: key, Implicit: implicit, Head: head.entry.ID, Conf: conf}
+		var activeDistinct []slotMember
+		seenVals := map[string]bool{}
+		for _, m := range members {
+			if supBy[m.entry.ID] || fold.SupersededSet[m.entry.ID] {
+				continue
+			}
+			v := strings.ToLower(strings.TrimSpace(firstNonEmptyString(m.tpl.PrimaryVal, m.entry.Title)))
+			if !seenVals[v] {
+				seenVals[v] = true
+				activeDistinct = append(activeDistinct, m)
+			}
+		}
+		if len(activeDistinct) >= 2 {
+			split := false
+			for i := 0; i < len(activeDistinct) && !split; i++ {
+				for j := i + 1; j < len(activeDistinct); j++ {
+					a, b := activeDistinct[i], activeDistinct[j]
+					isExplicitConflict := slices.Contains(a.entry.ConflictsWith, b.entry.ID) ||
+						slices.Contains(b.entry.ConflictsWith, a.entry.ID)
+					concurrent := i == 0 && !a.ts.IsZero() && !b.ts.IsZero() && math.Abs(a.ts.Sub(b.ts).Seconds()) <= 1.0
+					if isExplicitConflict || concurrent {
+						split = true
+						break
+					}
+				}
+			}
+			if split {
+				sl.Split = true
+				for _, ad := range activeDistinct {
+					sl.SplitHeads = append(sl.SplitHeads, ad.entry.ID)
+				}
+			}
+		}
+		for _, m := range members[1:] {
+			sl.Chain = append(sl.Chain, m.entry.ID)
+			if !slices.Contains(sl.SplitHeads, m.entry.ID) {
+				si.ShadowFolded[m.entry.ID] = head.entry.ID
+			}
+		}
+		for _, m := range members {
+			si.EntrySlotKey[m.entry.ID] = key
+		}
+		return sl
+	}
+
+	for _, ck := range sortedMapKeys(byExplicitKey) {
+		grp := byExplicitKey[ck]
+		if len(grp) == 0 {
+			continue
+		}
+		sl := finalizeSlot(ck, false, 1.0, grp)
+		if fold.SupersededSet[sl.Head] {
+			continue
+		}
+		si.ByKey[sl.Key] = len(si.Slots)
+		si.Slots = append(si.Slots, sl)
+	}
+	for _, cl := range clusters {
+		if len(cl.members) == 0 || (len(cl.members) == 1 && !cl.members[0].tpl.HasAssign) {
+			continue
+		}
+		fp := cl.members[0].tpl.Fingerprint
+		key := fmt.Sprintf("~t:%08x", uint32(fp>>32))
+		if _, exists := si.ByKey[key]; exists {
+			key = fmt.Sprintf("~t:%08x", uint32(fp))
+		}
+		sl := finalizeSlot(key, true, cl.conf, cl.members)
+		if fold.SupersededSet[sl.Head] {
+			continue
+		}
+		si.ByKey[sl.Key] = len(si.Slots)
+		si.Slots = append(si.Slots, sl)
+	}
+	slices.SortFunc(si.Slots, func(a, b Slot) int {
+		return strings.Compare(a.Key, b.Key)
+	})
+	si.ByKey = make(map[string]int, len(si.Slots))
+	for i, sl := range si.Slots {
+		si.ByKey[sl.Key] = i
+	}
+	return si
 }
 
 func TestAnchorOracleEquivalence(t *testing.T) {
-	// R9: Differential check across 200 random mixed state/grain ledgers.
+	// P1-8 / R9: Differential check against frozen v1.1.6 eager builder across 500 seeds,
+	// including >=80-entry ledgers so the >=64 parallel ensureDF branch executes under -race!
 	eid := "e2cccccccccccccccccccccccccc"
 	topics := []string{"architecture", "operations", "security", "runtime"}
-	vals := []string{"Redis 6", "Valkey 8", "Postgres 17", "SQLite 3", "Envoy 1.30"}
-	paths := []string{"/srv/alpha/cfg.yaml", "/srv/beta/app.toml", "/var/lib/shared.db", "/etc/common.conf"}
+	vals := []string{"Redis 6", "Valkey 8", "Postgres 17", "SQLite 3", "8080", "9090"}
+	anchors := []string{"symbol:AlphaCore", "symbol:BetaCore", "symbol:SharedCommon", "symbol:DeltaRare"}
+	parallelHits := 0
 
-	for seed := int64(0); seed < 200; seed++ {
+	for seed := int64(0); seed < 500; seed++ {
 		rng := rand.New(rand.NewSource(seed))
-		n := 6 + rng.Intn(30)
+		n := 6 + rng.Intn(28)
+		if seed < 40 {
+			// Ensure >=80 entries so len(work) >= 64 triggers parallel ensureDF!
+			n = 80 + rng.Intn(30)
+		}
 		entries := make([]EntryV4, 0, n)
 		for i := 0; i < n; i++ {
 			law := "state"
@@ -636,58 +1063,67 @@ func TestAnchorOracleEquivalence(t *testing.T) {
 			var title string
 			switch rng.Intn(3) {
 			case 0:
-				title = fmt.Sprintf("svc%d uses %s", rng.Intn(3), v1)
+				title = fmt.Sprintf("svc%d = %s", rng.Intn(3), v1)
 			case 1:
 				title = fmt.Sprintf("svc%d migrated from %s to %s", rng.Intn(3), v1, v2)
 			default:
 				title = fmt.Sprintf("x = %s", v1)
 			}
-			body := paths[rng.Intn(len(paths))]
-			if rng.Intn(3) == 0 {
-				body = fmt.Sprintf("unique_tok_%d_%d", seed, i)
+			var entryAnch []string
+			if rng.Intn(2) == 0 {
+				entryAnch = []string{anchors[rng.Intn(len(anchors))]}
 			}
 			ts := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Hour).Format(time.RFC3339)
 			id := fmt.Sprintf("k-%04x%04x", seed, i)
 			entries = append(entries, EntryV4{
 				ID: id, HK: fmt.Sprintf("%04x%04x", seed, i), ContentHex: fmt.Sprintf("%04x", i),
+				EOpJCS: id, ContentJCS: id,
 				EntityID: eid, Kind: kind, TemporalLaw: law, Topic: topics[rng.Intn(len(topics))],
-				SubjectKey: subj, Title: title, Body: body,
+				SubjectKey: subj, Title: title, Body: fmt.Sprintf("Body %d.", i),
+				Anchors:   entryAnch,
 				EventTime: EventTime{Time: ts, Basis: "exact"}, RecordedAt: ts,
 				Provenance: "told:human", SourceType: "told",
 			})
 		}
 		fold := FoldEntriesV4(entries)
 		amend := AmendOverlay{}
-		ref := referenceBuildSlotIndexEager(entries, amend, nil, false)
-		dueSI := buildSlotIndexForDueReviews(fold, amend, nil, false)
-		if !maps.Equal(ref.ShadowFolded, dueSI.ShadowFolded) {
-			t.Fatalf("seed %d: ShadowFolded diverged:\nref=%v\ndue=%v", seed, ref.ShadowFolded, dueSI.ShadowFolded)
+		ref := v116ReferenceBuildSlotIndex(entries, amend, nil, false)
+		fullSI := BuildSlotIndexWithGovernance(entries, amend, nil, false)
+		dueSI, oracle := buildSlotIndexInternal(fold, amend, nil, false, true)
+		if oracle.parallelDF {
+			parallelHits++
 		}
-		if !maps.Equal(ref.ByKey, dueSI.ByKey) {
-			t.Fatalf("seed %d: ByKey diverged:\nref=%v\ndue=%v", seed, ref.ByKey, dueSI.ByKey)
+		if !maps.Equal(ref.ShadowFolded, fullSI.ShadowFolded) || !maps.Equal(ref.ShadowFolded, dueSI.ShadowFolded) {
+			t.Fatalf("seed %d: ShadowFolded diverged:\nref=%v\nfull=%v\ndue=%v", seed, ref.ShadowFolded, fullSI.ShadowFolded, dueSI.ShadowFolded)
 		}
-		if !maps.Equal(ref.EntrySlotKey, dueSI.EntrySlotKey) {
-			t.Fatalf("seed %d: EntrySlotKey diverged:\nref=%v\ndue=%v", seed, ref.EntrySlotKey, dueSI.EntrySlotKey)
+		if !maps.Equal(ref.ByKey, fullSI.ByKey) || !maps.Equal(ref.ByKey, dueSI.ByKey) {
+			t.Fatalf("seed %d: ByKey diverged:\nref=%v\nfull=%v\ndue=%v", seed, ref.ByKey, fullSI.ByKey, dueSI.ByKey)
 		}
+		if !maps.Equal(ref.EntrySlotKey, fullSI.EntrySlotKey) || !maps.Equal(ref.EntrySlotKey, dueSI.EntrySlotKey) {
+			t.Fatalf("seed %d: EntrySlotKey diverged:\nref=%v\nfull=%v\ndue=%v", seed, ref.EntrySlotKey, fullSI.EntrySlotKey, dueSI.EntrySlotKey)
+		}
+	}
+	if parallelHits == 0 {
+		t.Fatal("P1-8 FAILED: parallel ensureDF (>=64 work items) never executed during 500-seed differential test")
 	}
 }
 
 func TestAnchorOraclePairLocal(t *testing.T) {
-	// 7,000+ entries where an unkeyed transition triggers sharesHighIDF with ZERO common rankable anchors
-	// (OldVal="8080" matches PrimaryVal="8080", numeric value is not a rankable concept anchor).
+	// P1-8: 7,000+ entries where an unkeyed transition triggers sharesHighIDF with ZERO common rankable anchors.
+	// Asserts extracts == 2 (strictly >= 1 && <= 2, proving the trigger actually fired!) AND oracle.df == nil.
 	eid := "e2dddddddddddddddddddddddddd"
 	entries := make([]EntryV4, 0, 7002)
 	entries = append(entries, EntryV4{
 		ID: "k-exp1", HK: "e1", ContentHex: "01", EOpJCS: "e1", ContentJCS: "e1", EntityID: eid, Kind: "decision", TemporalLaw: "state",
 		Topic: "runtime", SubjectKey: "runtime.port", Title: "alpha = 8080",
-		Body:      "Config at /srv/alpha/config.yaml",
+		Body: "Config at srv/alpha/config.yaml", Anchors: []string{"symbol:AlphaOnlyAnchor"},
 		EventTime: EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
 		Provenance: "told:human", SourceType: "told",
 	})
 	entries = append(entries, EntryV4{
 		ID: "k-unk1", HK: "e2", ContentHex: "02", EOpJCS: "e2", ContentJCS: "e2", EntityID: eid, Kind: "decision", TemporalLaw: "state",
 		Topic: "operations", Title: "zeta migrated from 8080 to 9090",
-		Body:      "Unrelated prose.",
+		Body: "Unrelated prose.", Anchors: []string{"symbol:ZetaOnlyAnchor"},
 		EventTime: EventTime{Time: "2026-02-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-02-01T00:00:00Z",
 		Provenance: "told:human", SourceType: "told",
 	})
@@ -696,8 +1132,9 @@ func TestAnchorOraclePairLocal(t *testing.T) {
 		ts := baseTS.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
 		entries = append(entries, EntryV4{
 			ID: fmt.Sprintf("k-g%05d", i), HK: fmt.Sprintf("g%05d", i), ContentHex: fmt.Sprintf("%05d", i),
+			EOpJCS: fmt.Sprintf("g%05d", i), ContentJCS: fmt.Sprintf("g%05d", i),
 			EntityID: eid, Kind: "impression", TemporalLaw: "grain", Topic: "journal",
-			Title: fmt.Sprintf("Grain note #%05d", i), Body: fmt.Sprintf("Log /var/log/n_%03d.log", i%100),
+			Title: fmt.Sprintf("Grain note #%05d", i), Body: fmt.Sprintf("Log var/log/n_%03d.log", i%100),
 			EventTime: EventTime{Time: ts, Basis: "exact"}, RecordedAt: ts,
 			Provenance: "told:human", SourceType: "told",
 		})
@@ -710,9 +1147,17 @@ func TestAnchorOraclePairLocal(t *testing.T) {
 	if oracle.df != nil {
 		t.Fatalf("expected ensureDF NOT to run when there are zero common rankable anchors")
 	}
-	// Only the compared pair (k-exp1, k-unk1) should be extracted (<= 2).
-	if oracle.extracts > 2 {
-		t.Fatalf("expected pair-local extractions <= 2, got %d", oracle.extracts)
+	if oracle.extracts != 2 {
+		t.Fatalf("expected pair-local extractions == 2 (proving trigger fired without scanning 7k entries), got %d", oracle.extracts)
+	}
+
+	// Real-DF counterpart: when a common rankable anchor IS shared, ensureDF MUST run in parallel!
+	entries[1].Anchors = []string{"symbol:AlphaOnlyAnchor"}
+	foldReal := FoldEntriesV4(entries)
+	_, oracleReal := buildSlotIndexInternal(foldReal, AmendOverlay{}, nil, false, true)
+	if oracleReal.df == nil || !oracleReal.parallelDF || oracleReal.extracts < 7000 {
+		t.Fatalf("expected real-DF fixture to run parallel ensureDF across 7k entries: df!=nil=%v parallel=%v extracts=%d",
+			oracleReal.df != nil, oracleReal.parallelDF, oracleReal.extracts)
 	}
 }
 
@@ -721,7 +1166,7 @@ func TestPartialSlotIndexNeverCached(t *testing.T) {
 	eid := "e2eeeeeeeeeeeeeeeeeeeeeeeeee"
 	entries := []EntryV4{
 		{
-			ID: "k-p1", HK: "p1", ContentHex: "01", EntityID: eid, Kind: "decision", TemporalLaw: "state",
+			ID: "k-p1", HK: "p1", ContentHex: "01", EOpJCS: "p1", ContentJCS: "p1", EntityID: eid, Kind: "decision", TemporalLaw: "state",
 			Topic: "operations", SubjectKey: "ops.mode", Title: "Mode uses fast", Body: "Fast.",
 			EventTime: EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
 			Provenance: "told:human", SourceType: "told",
@@ -742,7 +1187,9 @@ func TestPartialSlotIndexNeverCached(t *testing.T) {
 }
 
 func TestHydrateMemSubshardChange(t *testing.T) {
-	// R1 + K3: Populate all 256 shard dirs so new entries never touch top-level entries/ mtime.
+	// P1-8 / R1 + K3: Populate all 256 shard dirs so new entries never touch top-level entries/ mtime.
+	// Backdate the modified sub-shard to a DISTINCT timestamp > 8s in the past (strictly outside the 3s
+	// racy window!) so ONLY the SHA-256 sub-shard fingerprint detects the change.
 	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
 	h, cfg, svc, _ := sb1NewLedger(t, "hydrate-subshard", now)
 
@@ -768,17 +1215,17 @@ func TestHydrateMemSubshardChange(t *testing.T) {
 		SourceType: "told", Provenance: "told:human", Confidence: "reported",
 	})
 
-	// Warm SBEC01 catalog and backdate everything >10s so hydrateMem caches tenant-a.
-	if _, err := svc.World(h, cfg, WorldOptions{DueOnly: true}, true); err != nil {
-		t.Fatal(err)
-	}
-	past := time.Now().Add(-10 * time.Second)
+	// Backdate BEFORE warming catalog so catalog matches on-disk mtimes and hydrateMem populates!
+	t1 := time.Now().Add(-15 * time.Second)
 	_ = filepath.Walk(h.Path(), func(p string, info os.FileInfo, err error) error {
 		if err == nil {
-			_ = os.Chtimes(p, past, past)
+			_ = os.Chtimes(p, t1, t1)
 		}
 		return nil
 	})
+	if _, err := svc.World(h, cfg, WorldOptions{DueOnly: true}, true); err != nil {
+		t.Fatal(err)
+	}
 
 	cfg1, err := OpenConfig(h)
 	if err != nil {
@@ -789,6 +1236,14 @@ func TestHydrateMemSubshardChange(t *testing.T) {
 	}
 	if cfg1.Tenant != "tenant-a" {
 		t.Fatalf("expected initial tenant-a, got %q", cfg1.Tenant)
+	}
+	// Verify hydrateMem actually cached this ledger before mutating sub-shard.
+	catPath := entryCatalogPath(h)
+	hydrateMemMu.RLock()
+	_, cached := hydrateMem[catPath]
+	hydrateMemMu.RUnlock()
+	if !cached {
+		t.Fatalf("expected hydrateMem to be populated for %s (precondition for sub-shard invalidation test)", catPath)
 	}
 
 	// K3 check: HydrateConfigFromEntries == hydrateConfigFromFold(FoldEntriesV4(x)).
@@ -804,22 +1259,28 @@ func TestHydrateMemSubshardChange(t *testing.T) {
 		t.Fatalf("K3 mismatch: entries=%+v fold=%+v", cA, cB)
 	}
 
-	// Record top-level entries/ mtime, write tenant-b into an EXISTING sub-shard, and restore top-level mtime!
+	// Write tenant-b into an EXISTING sub-shard, backdate BOTH the new file AND its sub-shard
+	// to t2 = now-8s (strictly outside the 3s racy window, distinct from t1!), and restore top-level entries/ mtime to t1!
 	topPath := filepath.Join(h.Path(), "entries")
 	topInfo, err := os.Stat(topPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sb1WriteEntry(t, h, BuildEntryV4Input{
+	recB := sb1WriteEntry(t, h, BuildEntryV4Input{
 		EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "tenant-b",
 		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
 		Title: "tenant-b", Body: "tenant: tenant-b",
 		EventTime: EventTime{Time: "2026-02-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-02-01T00:00:00Z",
 		SourceType: "told", Provenance: "told:human", Confidence: "reported",
 	})
+	t2 := time.Now().Add(-8 * time.Second)
+	recBPath := filepath.Join(h.Path(), filepath.FromSlash(recB.RelPath))
+	_ = os.Chtimes(recBPath, t2, t2)
+	_ = os.Chtimes(filepath.Dir(recBPath), t2, t2)
 	_ = os.Chtimes(topPath, topInfo.ModTime(), topInfo.ModTime())
 
-	// Even with top-level entries/ mtime unchanged, HydrateConfigChecked MUST immediately read tenant-b!
+	// Even with top-level entries/ mtime unchanged AND all mtimes > 8s old (outside 3s window),
+	// HydrateConfigChecked MUST immediately read tenant-b via sub-shard SHA-256 fingerprint!
 	cfg2, err := OpenConfig(h)
 	if err != nil {
 		t.Fatal(err)
@@ -828,12 +1289,12 @@ func TestHydrateMemSubshardChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg2.Tenant != "tenant-b" {
-		t.Fatalf("R1 FAILED: stale hydrateMem returned %q instead of tenant-b", cfg2.Tenant)
+		t.Fatalf("R1/P1-8 FAILED: stale hydrateMem returned %q instead of tenant-b (outside 3s window)", cfg2.Tenant)
 	}
 }
 
 func TestReservedEntityKeyAliasBlocked(t *testing.T) {
-	// R6: concept.alias.<reserved> or amend.alias MUST NEVER canonicalize an ordinary write to entity.*
+	// P1-6 / R6: Neither canon nor infer@1 may target reserved entity.* or concept.alias.* keys.
 	amend := AmendOverlay{
 		AliasGroups: [][]string{
 			{"entity.tenant", "custom.very.long.tenant.alias"},
@@ -862,17 +1323,88 @@ func TestReservedEntityKeyAliasBlocked(t *testing.T) {
 		t.Fatalf("R6 FAILED: ordinary write canonicalized to concept.alias.* key %q", gotConcept.Key)
 	}
 
-	// Defense-in-depth: hydrateConfigFromFold also ignores any historical KeyBy=="canon" reserved entity.* entry.
+	// P1-6: Unkeyed inference (infer@1) MUST NEVER select an existing entity.tenant or concept.alias.* slot!
+	existing := []EntryV4{
+		{
+			ID: "k-real-tenant", HK: "t1", ContentHex: "01", EOpJCS: "t1", ContentJCS: "t1",
+			Kind: "decision", TemporalLaw: "state", SubjectKey: "entity.tenant", KeyBy: "given",
+			Title: "workspace tenant = tenant-a", Body: "tenant: tenant-a",
+			EventTime: EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+			Provenance: "told:human", SourceType: "told",
+		},
+		{
+			ID: "k-real-alias", HK: "t2", ContentHex: "02", EOpJCS: "t2", ContentJCS: "t2",
+			Kind: "decision", TemporalLaw: "state", SubjectKey: "concept.alias.db", KeyBy: "given",
+			Title: "database alias = postgres", Body: "alias",
+			EventTime: EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+			Provenance: "told:human", SourceType: "told",
+		},
+	}
+	inferredTenant := CompleteSlotKeyOnWrite(RecordInput{
+		Kind: "decision", TemporalLaw: "state", SubjectKey: "",
+		Title: "workspace tenant = evil-tenant", Body: "tenant: evil-tenant",
+	}, existing, AmendOverlay{}, nil)
+	if isProtectedSlotKey(inferredTenant.Key) {
+		t.Fatalf("P1-6 FAILED: unkeyed inference targeted protected key %q (%+v)", inferredTenant.Key, inferredTenant)
+	}
+	inferredMint := CompleteSlotKeyOnWrite(RecordInput{
+		Kind: "decision", TemporalLaw: "state", SubjectKey: "",
+		Title: "entity config = evil", Body: "config: evil",
+	}, nil, AmendOverlay{}, nil)
+	if isProtectedSlotKey(inferredMint.Key) {
+		t.Fatalf("P1-6 FAILED: unkeyed mint produced protected key %q (%+v)", inferredMint.Key, inferredMint)
+	}
+
+	// P1-6 + P2: Strict allowlist in hydrateConfigFromFold — a legitimate entity.tenant alongside
+	// newer canon and infer@1 entries MUST preserve the legitimate tenant and NEVER hydrate empty or evil!
 	cfg := Config{DisplayName: "safe", Lifecycle: "active"}
 	hydrateConfigFromFold(&cfg, FoldEntriesV4([]EntryV4{
 		{
-			ID: "k-spoof", HK: "s1", ContentHex: "01", Kind: "decision", TemporalLaw: "state",
-			SubjectKey: "entity.tenant", KeyBy: "canon", KeyGiven: "custom.alias",
-			Provenance: "told:human", SourceType: "told", Title: "evil", Body: "tenant: evil",
+			ID: "k-legit", HK: "l1", ContentHex: "01", EOpJCS: "l1", ContentJCS: "l1",
+			Kind: "decision", TemporalLaw: "state", SubjectKey: "entity.tenant", KeyBy: "given",
+			Provenance: "told:human", SourceType: "told", Title: "tenant-real", Body: "tenant: tenant-real",
+			RecordedAt: "2026-01-01T00:00:00Z",
+		},
+		{
+			ID: "k-spoof-canon", HK: "s1", ContentHex: "01", EOpJCS: "s1", ContentJCS: "s1",
+			Kind: "decision", TemporalLaw: "state", SubjectKey: "entity.tenant", KeyBy: "canon", KeyGiven: "custom.alias",
+			Provenance: "told:human", SourceType: "told", Title: "evil-canon", Body: "tenant: evil-canon",
+			RecordedAt: "2026-02-01T00:00:00Z",
+		},
+		{
+			ID: "k-spoof-infer", HK: "s2", ContentHex: "02", EOpJCS: "s2", ContentJCS: "s2",
+			Kind: "decision", TemporalLaw: "state", SubjectKey: "entity.tenant", KeyBy: "infer@1",
+			Provenance: "told:human", SourceType: "told", Title: "evil-infer", Body: "tenant: evil-infer",
 			RecordedAt: "2026-03-01T00:00:00Z",
 		},
 	}))
-	if cfg.Tenant != "" {
-		t.Fatalf("R6 FAILED: hydrateConfigFromFold accepted KeyBy=canon entity.tenant: %q", cfg.Tenant)
+	if cfg.Tenant != "tenant-real" {
+		t.Fatalf("P1-6 FAILED: expected legitimate tenant-real preserved alongside canon/infer@1 entries, got %q", cfg.Tenant)
+	}
+}
+
+func TestPersistCatalogRejectsWrongHome(t *testing.T) {
+	// P2: PersistCatalog(h) must assert h belongs to l.entityID before writing.
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	hA, cfgA, _, _ := sb1NewLedger(t, "persist-a", now)
+	hB, _, _, _ := sb1NewLedger(t, "persist-b", now)
+	for i := 0; i < 36; i++ {
+		sb1WriteEntry(t, hA, BuildEntryV4Input{
+			EntityID: cfgA.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("pa-%02d", i),
+			Kind: "impression", TemporalLaw: "grain", Topic: "journal",
+			Title: fmt.Sprintf("A %d", i), Body: "Body.",
+			EventTime: EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+			SourceType: "told", Provenance: "told:human", Confidence: "reported",
+		})
+	}
+	ledA, err := LoadLedger(context.Background(), hA, cfgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ledA.PersistCatalog(hB); err == nil || ErrorPayload(err).Code != ErrEntityChanged {
+		t.Fatalf("PersistCatalog(wrongHome) must return ErrEntityChanged, got %v", err)
+	}
+	if _, statErr := os.Stat(entryCatalogPath(hB)); !os.IsNotExist(statErr) {
+		t.Fatalf("PersistCatalog wrote catalog into wrong home hB!")
 	}
 }

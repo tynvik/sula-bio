@@ -665,12 +665,16 @@ func QualifiersCompatible(a, b []string) bool {
 // KeyCompletionResult captures the outcome of write-time slot key completion (A3).
 type KeyCompletionResult struct {
 	Key         string
-	KeyBy       string // "given" | "canon" | "infer@1"
+	KeyBy       string   // "given" | "canon" | "infer@1"
 	KeyGiven    string
 	Confidence  float64
 	AltKeys     []string
 	FoldedPrev  string // ID of existing head this write likely updates
 	FoldedTitle string
+}
+
+func isProtectedSlotKey(k string) bool {
+	return isReservedEntitySubjectKey(k) || strings.HasPrefix(strings.TrimSpace(k), "concept.alias.")
 }
 
 // CompleteSlotKeyOnWrite executes A1 canonicalization + A3 write-time key completion
@@ -690,12 +694,11 @@ func CompleteSlotKeyOnWrite(req RecordInput, existing []EntryV4, amend AmendOver
 	dsu := BuildKeyDSU(existing, amend, conceptAliases)
 	given := strings.TrimSpace(req.SubjectKey)
 	if given != "" {
-		if isReservedEntitySubjectKey(given) || strings.HasPrefix(given, "concept.alias.") {
+		if isProtectedSlotKey(given) {
 			return KeyCompletionResult{Key: given, KeyBy: "given"}
 		}
 		canon := dsu.Canonical(given)
-		if canon != "" && canon != given && subjectPattern.MatchString(canon) &&
-			!isReservedEntitySubjectKey(canon) && !strings.HasPrefix(canon, "concept.alias.") {
+		if canon != "" && canon != given && subjectPattern.MatchString(canon) && !isProtectedSlotKey(canon) {
 			prevID, prevTitle := latestActiveEntryForKey(existing, amend, dsu, canon)
 			return KeyCompletionResult{
 				Key:         canon,
@@ -737,11 +740,11 @@ func CompleteSlotKeyOnWrite(req RecordInput, existing []EntryV4, amend AmendOver
 		if ak, ok := amend.KeyByTarget[e.ID]; ok && ak != "" {
 			ek = ak
 		}
-		if ek == "" {
+		if ek == "" || isProtectedSlotKey(ek) {
 			continue
 		}
 		ck := dsu.Canonical(ek)
-		if ck == "" || strings.HasPrefix(ck, "~t:") {
+		if ck == "" || strings.HasPrefix(ck, "~t:") || isProtectedSlotKey(ck) {
 			continue
 		}
 		ts := entryEffectiveTime(e)
@@ -812,7 +815,7 @@ func CompleteSlotKeyOnWrite(req RecordInput, existing []EntryV4, amend AmendOver
 	// where both a clean ASCII subject anchor and a known attribute exist.
 	if len(tpl.Tokens) <= 5 {
 		minted := mintSlotKeyFromTemplate(tpl)
-		if minted != "" && subjectPattern.MatchString(minted) {
+		if minted != "" && subjectPattern.MatchString(minted) && !isProtectedSlotKey(minted) {
 			return KeyCompletionResult{
 				Key:        minted,
 				KeyBy:      "infer@1",
@@ -935,11 +938,11 @@ type SlotIndex struct {
 	DSU          *KeyDSU           `json:"-"`
 	partial      bool              `json:"-"` // true when built with skipCoreAnchors (must never be cached)
 
-	bm25Once     sync.Once                    `json:"-"`
-	bm25Postings map[string][]slotBM25Posting `json:"-"`
-	bm25DF       map[string]int               `json:"-"`
-	bm25DL       []float64                    `json:"-"`
-	bm25AvgDL    float64                      `json:"-"`
+	bm25Once     sync.Once                     `json:"-"`
+	bm25Postings map[string][]slotBM25Posting  `json:"-"`
+	bm25DF       map[string]int                `json:"-"`
+	bm25DL       []float64                     `json:"-"`
+	bm25AvgDL    float64                       `json:"-"`
 }
 
 func (si *SlotIndex) ensureBM25() {
@@ -981,13 +984,14 @@ func BuildSlotIndex(entries []EntryV4, amend AmendOverlay, conceptAliases map[st
 }
 
 type anchorOracle struct {
-	docs      []EntryV4
-	lastIdx   map[string]int // skips erased/amend/observation; duplicate ID last-wins (matches old entryAnchors)
-	memo      map[string][]string
-	df        map[string]int // nil until ensureDF() runs
-	totalDocs int            // max(1, len(canonical))
-	eligible  int            // count of non-erased, non-amend, non-observation entries in canonical
-	extracts  int            // instrumentation for pair-local extraction tests
+	docs       []EntryV4
+	lastIdx    map[string]int // skips erased/amend/observation; duplicate ID last-wins (matches old entryAnchors)
+	memo       map[string][]string
+	df         map[string]int // nil until ensureDF() runs
+	totalDocs  int            // max(1, len(canonical))
+	eligible   int            // count of non-erased, non-amend, non-observation entries in canonical
+	extracts   int            // instrumentation for pair-local extraction tests
+	parallelDF bool           // true if ensureDF executed its parallel worker branch
 }
 
 func newAnchorOracle(canonical []EntryV4) *anchorOracle {
@@ -1085,7 +1089,9 @@ func (o *anchorOracle) ensureDF() {
 			if workers > len(work) {
 				workers = len(work)
 			}
+			o.parallelDF = true
 			localDFs := make([]map[string]int, workers)
+			workerPanics := make([]any, workers)
 			extracted := make([][]string, len(work))
 			chunk := (len(work) + workers - 1) / workers
 			var wg sync.WaitGroup
@@ -1098,6 +1104,11 @@ func (o *anchorOracle) ensureDF() {
 				wg.Add(1)
 				go func(wi, s, e int) {
 					defer wg.Done()
+					defer func() {
+						if r := recover(); r != nil {
+							workerPanics[wi] = r
+						}
+					}()
 					ldf := make(map[string]int)
 					for p := s; p < e; p++ {
 						idx := work[p]
@@ -1113,6 +1124,11 @@ func (o *anchorOracle) ensureDF() {
 				}(w, start, end)
 			}
 			wg.Wait()
+			for _, pv := range workerPanics {
+				if pv != nil {
+					panic(pv)
+				}
+			}
 			o.extracts += len(work)
 			for _, ldf := range localDFs {
 				for a, c := range ldf {

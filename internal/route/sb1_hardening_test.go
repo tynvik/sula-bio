@@ -4,12 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,8 +105,9 @@ func TestBindTenantFailClosedOnLoadError(t *testing.T) {
 		SourceType: "told", Provenance: "told:human", Confidence: "reported",
 	})
 
-	// Subtest A (R1): All 256 shards exist in target; target starts as tenant-a, then switches to tenant-b
-	// inside an existing shard while restoring top-level entries/ mtime -> BindVerified MUST reject!
+	// Subtest A (R1 / P1-8): All 256 shards exist in target; target starts as tenant-a, then switches to tenant-b
+	// inside an existing shard with BOTH new file and sub-shard backdated to t2 = now-8s (strictly outside 3s window!)
+	// while restoring top-level entries/ mtime to t1 = now-15s -> BindVerified MUST reject via SHA-256 sub-shard finger!
 	targetLedger := filepath.Join(targetDir, ".sula-bio")
 	for i := 0; i < 256; i++ {
 		if err := os.MkdirAll(filepath.Join(targetLedger, "entries", fmt.Sprintf("%02x", i)), 0o700); err != nil {
@@ -129,7 +130,13 @@ func TestBindTenantFailClosedOnLoadError(t *testing.T) {
 		EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
 		SourceType: "told", Provenance: "told:human", Confidence: "reported",
 	})
-	// Warm catalog and backdate > 10s so hydrateMem caches tenant-a.
+	t1 := time.Now().Add(-15 * time.Second)
+	_ = filepath.Walk(targetLedger, func(p string, info os.FileInfo, err error) error {
+		if err == nil {
+			_ = os.Chtimes(p, t1, t1)
+		}
+		return nil
+	})
 	th, err := store.OpenHome(targetLedger, true, userHome)
 	if err != nil {
 		t.Fatal(err)
@@ -138,13 +145,6 @@ func TestBindTenantFailClosedOnLoadError(t *testing.T) {
 		t.Fatal(err)
 	}
 	th.Close()
-	past := time.Now().Add(-10 * time.Second)
-	_ = filepath.Walk(targetLedger, func(p string, info os.FileInfo, err error) error {
-		if err == nil {
-			_ = os.Chtimes(p, past, past)
-		}
-		return nil
-	})
 
 	sess, err := OpenSession(SessionOptions{
 		Profile:      Full,
@@ -167,37 +167,41 @@ func TestBindTenantFailClosedOnLoadError(t *testing.T) {
 		t.Fatal("target entity not bound in session")
 	}
 
-	// First bind succeeds (both tenant-a).
+	// First bind succeeds (both tenant-a) and warms hydrateMem.
 	h1, _, err := sess.BindVerified(targetBound)
 	if err != nil {
 		t.Fatalf("expected initial same-tenant BindVerified to succeed: %v", err)
 	}
 	h1.Close()
 
-	// Now write tenant-b into existing shard and restore top-level entries/ mtime.
+	// Write tenant-b into existing shard, backdate new file & shard dir to t2 = now-8s (outside 3s window!),
+	// and restore top-level entries/ mtime to t1!
 	topPath := filepath.Join(targetLedger, "entries")
 	topInfo, err := os.Stat(topPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sb1RouteWriteEntry(t, targetLedger, bio.BuildEntryV4Input{
+	recB := sb1RouteWriteEntry(t, targetLedger, bio.BuildEntryV4Input{
 		EntityID: targetCfg.EntityID, Namespace: "client", IdempotencyKey: "target-tenant-b",
 		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
 		Title: "tenant-b", Body: "tenant: tenant-b",
 		EventTime: bio.EventTime{Time: "2026-02-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-02-01T00:00:00Z",
 		SourceType: "told", Provenance: "told:human", Confidence: "reported",
 	})
+	t2 := time.Now().Add(-8 * time.Second)
+	recBPath := filepath.Join(targetLedger, filepath.FromSlash(recB.RelPath))
+	_ = os.Chtimes(recBPath, t2, t2)
+	_ = os.Chtimes(filepath.Dir(recBPath), t2, t2)
 	_ = os.Chtimes(topPath, topInfo.ModTime(), topInfo.ModTime())
 
 	if h2, _, bErr := sess.BindVerified(targetBound); bio.ErrorPayload(bErr).Code != bio.ErrTenantIsolation {
 		if h2 != nil {
 			h2.Close()
 		}
-		t.Fatalf("R1 FAILED: stale tenant accepted by BindVerified: err=%v", bErr)
+		t.Fatalf("R1/P1-8 FAILED: stale tenant accepted by BindVerified (outside 3s window): err=%v", bErr)
 	}
 
-	// Subtest B (H6 + INV-1.1a): Corrupt an entry in a second target ledger so HydrateConfigChecked fails ->
-	// BindVerified MUST fail closed (ErrEntityChanged), and BindVerifiedLedger MUST return nil ledger!
+	// Subtest B (H6 + INV-1.1a): Corrupt target entry -> fail closed & nil ledger!
 	corruptDir := filepath.Join(base, "corrupt-target")
 	corruptCfg, _ := sb1RouteInitLedger(t, corruptDir, userHome, "corrupt")
 	corruptLedger := filepath.Join(corruptDir, ".sula-bio")
@@ -215,7 +219,7 @@ func TestBindTenantFailClosedOnLoadError(t *testing.T) {
 		if hBad != nil {
 			hBad.Close()
 		}
-		t.Fatalf("H6 FAILED: BindVerified must fail closed on hydration load error, got err=%v", bErr)
+		t.Fatalf("H6 FAILED: BindVerified must fail closed on target hydration error, got err=%v", bErr)
 	}
 	if hBad, _, ledBad, bErr := sess.BindVerifiedLedger(context.Background(), corruptBound); bErr == nil || ledBad != nil {
 		if hBad != nil {
@@ -225,103 +229,395 @@ func TestBindTenantFailClosedOnLoadError(t *testing.T) {
 	}
 }
 
-func TestPeerBindNeverPersistsCatalog(t *testing.T) {
-	// R11 / INV-1.1b: Binding a peer with >=32 entries and no entry_catalog.bin MUST NEVER touch peer's tree.
+func TestBindCallerCorruptBeforeAndAfterSessionOpen(t *testing.T) {
+	// P0-1: A corrupt caller @here ledger (either BEFORE session open or AFTER session open)
+	// MUST NEVER disable the tenant firewall! Also verifies live caller tenant changes in
+	// long-lived sessions (non-sticky HereTenantChecked).
 	base := t.TempDir()
 	userHome := filepath.Join(base, "home")
 	userCfg := filepath.Join(base, "config")
 	_ = os.MkdirAll(userHome, 0o700)
 	_ = os.MkdirAll(userCfg, 0o700)
 
-	callerDir := filepath.Join(base, "caller")
-	peerDir := filepath.Join(base, "peer")
-	callerCfg, _ := sb1RouteInitLedger(t, callerDir, userHome, "caller")
-	peerCfg, _ := sb1RouteInitLedger(t, peerDir, userHome, "peer")
-
-	peerLedger := filepath.Join(peerDir, ".sula-bio")
-	for i := 0; i < 48; i++ {
-		sb1RouteWriteEntry(t, peerLedger, bio.BuildEntryV4Input{
-			EntityID: peerCfg.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("peer-e-%02d", i),
-			Kind: "impression", TemporalLaw: "grain", Topic: "journal",
-			Title: fmt.Sprintf("Peer note %d", i), Body: "Body.",
-			EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
-			SourceType: "told", Provenance: "told:human", Confidence: "reported",
-		})
+	targetDir := filepath.Join(base, "target-b")
+	targetCfg, _ := sb1RouteInitLedger(t, targetDir, userHome, "target-b")
+	sb1RouteWriteEntry(t, filepath.Join(targetDir, ".sula-bio"), bio.BuildEntryV4Input{
+		EntityID: targetCfg.EntityID, Namespace: "client", IdempotencyKey: "tb-1",
+		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
+		Title: "tenant-b", Body: "tenant: tenant-b",
+		EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+		SourceType: "told", Provenance: "told:human", Confidence: "reported",
+	})
+	targetBound := BoundEntity{
+		Handle:   "@id:" + targetCfg.EntityID,
+		RootPath: filepath.Join(targetDir, ".sula-bio"),
+		EntityID: targetCfg.EntityID,
+		Online:   true,
 	}
 
-	// Configure bilateral readonly peer link + trust approvals.
-	ch, err := store.OpenHome(filepath.Join(callerDir, ".sula-bio"), true, userHome)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ph, err := store.OpenHome(peerLedger, true, userHome)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	pOut := bio.Peer{EntityID: peerCfg.EntityID, Alias: "peer-ro", Path: peerLedger, OutboundAccess: bio.PeerAccessReadOnly}
-	pIn := bio.Peer{EntityID: callerCfg.EntityID, Alias: "caller", Path: filepath.Join(callerDir, ".sula-bio"), InboundGrant: bio.PeerAccessReadOnly}
-	outBytes, _ := json.MarshalIndent(map[string]any{"format": "sula-bio/peers@1", "peers": []bio.Peer{pOut}}, "", "  ")
-	inBytes, _ := json.MarshalIndent(map[string]any{"format": "sula-bio/peers@1", "peers": []bio.Peer{pIn}}, "", "  ")
-	_ = os.WriteFile(filepath.Join(ch.PrivatePath(), "peers.json"), outBytes, 0o600)
-	_ = os.WriteFile(filepath.Join(ph.PrivatePath(), "peers.json"), inBytes, 0o600)
-	if _, err := bio.ApprovePeerTrust(ch, pOut, "test", now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := bio.ApprovePeerTrust(ph, pIn, "test", now); err != nil {
-		t.Fatal(err)
-	}
-	peerPrivate := ph.PrivatePath()
-	ch.Close()
-	ph.Close()
+	// Case 1: Caller corrupted BEFORE OpenSession (non-deferred MCP session!).
+	callerBeforeDir := filepath.Join(base, "caller-before")
+	callerBeforeCfg, _ := sb1RouteInitLedger(t, callerBeforeDir, userHome, "caller-before")
+	sb1RouteWriteEntry(t, filepath.Join(callerBeforeDir, ".sula-bio"), bio.BuildEntryV4Input{
+		EntityID: callerBeforeCfg.EntityID, Namespace: "client", IdempotencyKey: "cb-t",
+		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
+		Title: "tenant-a", Body: "tenant: tenant-a",
+		EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+		SourceType: "told", Provenance: "told:human", Confidence: "reported",
+	})
+	// Plant corrupt stray .md in caller's entries/ BEFORE OpenSession.
+	badBefore := filepath.Join(callerBeforeDir, ".sula-bio", "entries", "stray-corrupt.md")
+	_ = os.WriteFile(badBefore, []byte("corrupt"), 0o600)
 
-	// Ensure peer has NO entry_catalog.bin before binding.
-	_ = os.Remove(filepath.Join(peerPrivate, "local", bio.EntryCatalogFileName))
-
-	beforeLedger := sb1TreeDigest(t, peerDir)
-	beforePrivate := sb1TreeDigest(t, peerPrivate)
-
-	sess, err := OpenSession(SessionOptions{
+	sessBefore, err := OpenSession(SessionOptions{
 		Profile:      Full,
-		WorkspaceCWD: callerDir,
+		WorkspaceCWD: callerBeforeDir,
 		UserHome:     userHome,
 		UserConfig:   userCfg,
 		SystemRoot:   filepath.Join(base, "no-sys"),
-		DeferHydrate: true,
+		ExtraRoots:   []string{targetDir},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	targets, _, err := sess.ResolvePeersGroup()
+	if h, _, bErr := sessBefore.BindVerified(targetBound); bErr == nil || bio.ErrorPayload(bErr).Code != bio.ErrEntityChanged {
+		if h != nil {
+			h.Close()
+		}
+		t.Fatalf("P0-1 FAILED (corrupt BEFORE open): BindVerified bypassed tenant firewall: err=%v", bErr)
+	}
+	if h, _, led, bErr := sessBefore.BindVerifiedLedger(context.Background(), targetBound); bErr == nil || led != nil || bio.ErrorPayload(bErr).Code != bio.ErrEntityChanged {
+		if h != nil {
+			h.Close()
+		}
+		t.Fatalf("P0-1 FAILED (corrupt BEFORE open): BindVerifiedLedger bypassed tenant firewall: led=%v err=%v", led, bErr)
+	}
+	if h, _, bErr := sessBefore.BindRead("path:" + targetDir); bErr == nil || bio.ErrorPayload(bErr).Code != bio.ErrEntityChanged {
+		if h != nil {
+			h.Close()
+		}
+		t.Fatalf("P0-1 FAILED (corrupt BEFORE open): BindRead(path) bypassed tenant firewall: err=%v", bErr)
+	}
+
+	// Case 2: Caller clean at OpenSession, then corrupted AFTER OpenSession, AND self-BindVerified
+	// is invoked first (which previously overwrote caller tenant to "" via RecordHereHydrated!).
+	callerAfterDir := filepath.Join(base, "caller-after")
+	callerAfterCfg, _ := sb1RouteInitLedger(t, callerAfterDir, userHome, "caller-after")
+	sb1RouteWriteEntry(t, filepath.Join(callerAfterDir, ".sula-bio"), bio.BuildEntryV4Input{
+		EntityID: callerAfterCfg.EntityID, Namespace: "client", IdempotencyKey: "ca-t",
+		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
+		Title: "tenant-a", Body: "tenant: tenant-a",
+		EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+		SourceType: "told", Provenance: "told:human", Confidence: "reported",
+	})
+	sessAfter, err := OpenSession(SessionOptions{
+		Profile:      Full,
+		WorkspaceCWD: callerAfterDir,
+		UserHome:     userHome,
+		UserConfig:   userCfg,
+		SystemRoot:   filepath.Join(base, "no-sys"),
+		ExtraRoots:   []string{targetDir},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var peerBound BoundEntity
-	for _, b := range targets {
-		if b.EntityID == peerCfg.EntityID {
-			peerBound = b
+	// Corrupt caller AFTER OpenSession.
+	badAfter := filepath.Join(callerAfterDir, ".sula-bio", "entries", "bb", "k-bb0000000000.000000000000.md")
+	_ = os.MkdirAll(filepath.Dir(badAfter), 0o700)
+	_ = os.WriteFile(badAfter, []byte("corrupt-entry"), 0o600)
+
+	// Bind self (@here) via BindVerified(needLedger=false): must NOT clear caller tenant or turn off firewall!
+	var hereBound BoundEntity
+	for _, b := range sessAfter.ListEntities() {
+		if b.Handle == "@here" {
+			hereBound = b
 		}
 	}
-	if peerBound.EntityID == "" || !peerBound.IsPeer {
-		t.Fatalf("peer not resolved in @peers: %+v", targets)
+	if hSelf, _, err := sessAfter.BindVerified(hereBound); err == nil {
+		hSelf.Close()
 	}
-	h, liveBound, led, err := sess.BindVerifiedLedger(context.Background(), peerBound)
+	// Now attempting to bind tenant-b target MUST STILL FAIL CLOSED!
+	if h, _, bErr := sessAfter.BindVerified(targetBound); bErr == nil || bio.ErrorPayload(bErr).Code != bio.ErrEntityChanged {
+		if h != nil {
+			h.Close()
+		}
+		t.Fatalf("P0-1 FAILED (corrupt AFTER open): BindVerified bypassed tenant firewall: err=%v", bErr)
+	}
+	if h, _, led, bErr := sessAfter.BindReadLedger(context.Background(), "path:"+targetDir); bErr == nil || led != nil || bio.ErrorPayload(bErr).Code != bio.ErrEntityChanged {
+		if h != nil {
+			h.Close()
+		}
+		t.Fatalf("P0-1 FAILED (corrupt AFTER open): BindReadLedger(path) bypassed tenant firewall: led=%v err=%v", led, bErr)
+	}
+
+	// Case 3: Caller tenant mutates live from tenant-b -> tenant-c in a long-lived session (no sticky cache!).
+	_ = os.Remove(badAfter)
+	callerLiveDir := filepath.Join(base, "caller-live")
+	callerLiveCfg, _ := sb1RouteInitLedger(t, callerLiveDir, userHome, "caller-live")
+	sb1RouteWriteEntry(t, filepath.Join(callerLiveDir, ".sula-bio"), bio.BuildEntryV4Input{
+		EntityID: callerLiveCfg.EntityID, Namespace: "client", IdempotencyKey: "cl-tb",
+		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
+		Title: "tenant-b", Body: "tenant: tenant-b",
+		EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+		SourceType: "told", Provenance: "told:human", Confidence: "reported",
+	})
+	sessLive, err := OpenSession(SessionOptions{
+		Profile:      Full,
+		WorkspaceCWD: callerLiveDir,
+		UserHome:     userHome,
+		UserConfig:   userCfg,
+		SystemRoot:   filepath.Join(base, "no-sys"),
+		ExtraRoots:   []string{targetDir},
+	})
 	if err != nil {
-		t.Fatalf("BindVerifiedLedger(peer): %v", err)
-	}
-	if liveBound.RoleKind != "peer" || led == nil || len(led.Entries()) != 48 {
-		t.Fatalf("unexpected peer bind result: role=%q entries=%d", liveBound.RoleKind, len(led.Entries()))
-	}
-	svc := &bio.Service{BlocklistPath: filepath.Join(base, "absent-blocklist")}
-	if _, _, _, err := svc.WorldFromLedger(context.Background(), h, led.Config(), led, bio.WorldOptions{DueOnly: true}); err != nil {
 		t.Fatal(err)
 	}
-	h.Close()
-
-	if afterLedger := sb1TreeDigest(t, peerDir); afterLedger != beforeLedger {
-		t.Fatal("R11 FAILED: peer ledger directory tree was modified during read!")
+	hOK, _, err := sessLive.BindVerified(targetBound)
+	if err != nil {
+		t.Fatalf("expected same-tenant (tenant-b) bind to succeed initially: %v", err)
 	}
-	if afterPrivate := sb1TreeDigest(t, peerPrivate); afterPrivate != beforePrivate {
-		t.Fatal("R11 FAILED: peer PrivateRoot directory tree was modified (catalog persisted on peer)!")
+	hOK.Close()
+
+	// Mutate caller's tenant on disk to tenant-c!
+	sb1RouteWriteEntry(t, filepath.Join(callerLiveDir, ".sula-bio"), bio.BuildEntryV4Input{
+		EntityID: callerLiveCfg.EntityID, Namespace: "client", IdempotencyKey: "cl-tc",
+		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
+		Title: "tenant-c", Body: "tenant: tenant-c",
+		EventTime: bio.EventTime{Time: "2026-02-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-02-01T00:00:00Z",
+		SourceType: "told", Provenance: "told:human", Confidence: "reported",
+	})
+	if hDeny, _, bErr := sessLive.BindVerified(targetBound); bio.ErrorPayload(bErr).Code != bio.ErrTenantIsolation {
+		if hDeny != nil {
+			hDeny.Close()
+		}
+		t.Fatalf("P0-1 FAILED (live caller tenant drift): expected ErrTenantIsolation, got err=%v", bErr)
+	}
+}
+
+func TestBindNestedLedgerEnforcesTenantIsolation(t *testing.T) {
+	// P1-2: cwd is in /outer/inner (@here = inner, tenant-inner); path selector points to /outer
+	// (different EntityID, tenant-outer). Even though isWorkspaceInsideLedger(/outer) is true,
+	// cfg.EntityID != @here.EntityID so tenant isolation MUST reject!
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	userCfg := filepath.Join(base, "config")
+	_ = os.MkdirAll(userHome, 0o700)
+	_ = os.MkdirAll(userCfg, 0o700)
+
+	outerDir := filepath.Join(base, "outer")
+	innerDir := filepath.Join(outerDir, "inner")
+	outerCfg, _ := sb1RouteInitLedger(t, outerDir, userHome, "outer")
+	innerCfg, _ := sb1RouteInitLedger(t, innerDir, userHome, "inner")
+
+	sb1RouteWriteEntry(t, filepath.Join(outerDir, ".sula-bio"), bio.BuildEntryV4Input{
+		EntityID: outerCfg.EntityID, Namespace: "client", IdempotencyKey: "outer-t",
+		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
+		Title: "tenant-outer", Body: "tenant: tenant-outer",
+		EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+		SourceType: "told", Provenance: "told:human", Confidence: "reported",
+	})
+	sb1RouteWriteEntry(t, filepath.Join(innerDir, ".sula-bio"), bio.BuildEntryV4Input{
+		EntityID: innerCfg.EntityID, Namespace: "client", IdempotencyKey: "inner-t",
+		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
+		Title: "tenant-inner", Body: "tenant: tenant-inner",
+		EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+		SourceType: "told", Provenance: "told:human", Confidence: "reported",
+	})
+
+	for _, deferHydrate := range []bool{false, true} {
+		sess, err := OpenSession(SessionOptions{
+			Profile:      Full,
+			WorkspaceCWD: innerDir,
+			UserHome:     userHome,
+			UserConfig:   userCfg,
+			SystemRoot:   filepath.Join(base, "no-sys"),
+			DeferHydrate: deferHydrate,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h, _, led, bErr := sess.BindReadLedger(context.Background(), "path:"+outerDir); bio.ErrorPayload(bErr).Code != bio.ErrTenantIsolation || led != nil {
+			if h != nil {
+				h.Close()
+			}
+			t.Fatalf("P1-2 FAILED (defer=%v): BindReadLedger(nested outer) expected ErrTenantIsolation & nil led, got led=%v err=%v", deferHydrate, led, bErr)
+		}
+		if h, _, bErr := sess.BindRead("path:" + outerDir); bio.ErrorPayload(bErr).Code != bio.ErrTenantIsolation {
+			if h != nil {
+				h.Close()
+			}
+			t.Fatalf("P1-2 FAILED (defer=%v): BindRead(nested outer) expected ErrTenantIsolation, got err=%v", deferHydrate, bErr)
+		}
+		outerBound := BoundEntity{
+			Handle:   "@here^1",
+			RootPath: filepath.Join(outerDir, ".sula-bio"),
+			EntityID: outerCfg.EntityID,
+			Online:   true,
+		}
+		if h, _, led, bErr := sess.BindVerifiedLedger(context.Background(), outerBound); bio.ErrorPayload(bErr).Code != bio.ErrTenantIsolation || led != nil {
+			if h != nil {
+				h.Close()
+			}
+			t.Fatalf("P1-2 FAILED (defer=%v): BindVerifiedLedger(nested outer) expected ErrTenantIsolation, got led=%v err=%v", deferHydrate, led, bErr)
+		}
+	}
+}
+
+func TestBindSiblingWorktreePathSelector(t *testing.T) {
+	// P1-3: A path selector pointing to a sibling git worktree MUST close the sibling handle
+	// and delegate to bindLedger(ctx, "@here"), returning @here's own ledger and tenant!
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	userCfg := filepath.Join(base, "config")
+	_ = os.MkdirAll(userHome, 0o700)
+	_ = os.MkdirAll(userCfg, 0o700)
+
+	mainWT := filepath.Join(base, "repo-main")
+	mainGit := filepath.Join(mainWT, ".git")
+	wtGitDir := filepath.Join(mainGit, "worktrees", "sib")
+	siblingWT := filepath.Join(base, "repo-sibling")
+	for _, d := range []string{mainGit, wtGitDir, siblingWT} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(mainGit, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(wtGitDir, "HEAD"), []byte("ref: refs/heads/sib\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(siblingWT, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o600)
+
+	svc := &bio.Service{BlocklistPath: filepath.Join(base, "absent-blocklist")}
+	cfg, err := svc.InitializeV3WithOptions(context.Background(), filepath.Join(mainWT, ".sula-bio"), bio.Config{
+		EntityKind:  "project",
+		DisplayName: "wt-main",
+	}, bio.InitV3Options{NoGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Copy FORMAT + bio.json into siblingWT/.sula-bio (simulating a sibling worktree checkout without mainWT's tenant entry).
+	sibLedger := filepath.Join(siblingWT, ".sula-bio")
+	_ = os.MkdirAll(sibLedger, 0o700)
+	for _, fn := range []string{"FORMAT", "bio.json"} {
+		raw, err := os.ReadFile(filepath.Join(mainWT, ".sula-bio", fn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sibLedger, fn), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Add tenant-a ONLY in mainWT (uncommitted), leaving siblingWT without any tenant entry!
+	sb1RouteWriteEntry(t, filepath.Join(mainWT, ".sula-bio"), bio.BuildEntryV4Input{
+		EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "wt-tenant",
+		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
+		Title: "tenant-a", Body: "tenant: tenant-a",
+		EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+		SourceType: "told", Provenance: "told:human", Confidence: "reported",
+	})
+
+	sess, err := OpenSession(SessionOptions{
+		Profile:      Full,
+		WorkspaceCWD: mainWT,
+		UserHome:     userHome,
+		UserConfig:   userCfg,
+		SystemRoot:   filepath.Join(base, "no-sys"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, bound, led, err := sess.BindReadLedger(context.Background(), "path:"+siblingWT)
+	if err != nil {
+		t.Fatalf("BindReadLedger(siblingWT): %v", err)
+	}
+	defer h.Close()
+
+	wantPath := filepath.Join(mainWT, ".sula-bio")
+	if !store.SamePath(h.Path(), wantPath) {
+		t.Fatalf("P1-3 FAILED: returned handle path=%q, want @here path=%q", h.Path(), wantPath)
+	}
+	if bound.Tenant != "tenant-a" || led.Config().Tenant != "tenant-a" {
+		t.Fatalf("P1-3 FAILED: sibling worktree blanked tenant: bound=%q led=%q", bound.Tenant, led.Config().Tenant)
+	}
+	liveTenant, tErr := sess.HereTenantChecked()
+	if tErr != nil || liveTenant != "tenant-a" {
+		t.Fatalf("P1-3 FAILED: caller @here tenant corrupted: tenant=%q err=%v", liveTenant, tErr)
+	}
+}
+
+func TestConcurrentBindReadAndVerifiedLedgerRace(t *testing.T) {
+	// P1-4: 12 concurrent goroutines binding @here and an external target on the same Session under -race!
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	userCfg := filepath.Join(base, "config")
+	_ = os.MkdirAll(userHome, 0o700)
+	_ = os.MkdirAll(userCfg, 0o700)
+
+	hereDir := filepath.Join(base, "here")
+	hereCfg, _ := sb1RouteInitLedger(t, hereDir, userHome, "here-race")
+	sb1RouteWriteEntry(t, filepath.Join(hereDir, ".sula-bio"), bio.BuildEntryV4Input{
+		EntityID: hereCfg.EntityID, Namespace: "client", IdempotencyKey: "hr-t",
+		Kind: "decision", TemporalLaw: "state", Topic: "security", SubjectKey: "entity.tenant", KeyBy: "given",
+		Title: "tenant-a", Body: "tenant: tenant-a",
+		EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+		SourceType: "told", Provenance: "told:human", Confidence: "reported",
+	})
+
+	sess, err := OpenSession(SessionOptions{
+		Profile:      Full,
+		WorkspaceCWD: hereDir,
+		UserHome:     userHome,
+		UserConfig:   userCfg,
+		SystemRoot:   filepath.Join(base, "no-sys"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hereBound BoundEntity
+	for _, b := range sess.ListEntities() {
+		if b.Handle == "@here" {
+			hereBound = b
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 48)
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 5; iter++ {
+				h1, b1, l1, err := sess.BindReadLedger(context.Background(), "@here")
+				if err != nil {
+					errCh <- fmt.Errorf("g%d BindReadLedger: %w", id, err)
+					return
+				}
+				if b1.Tenant != "tenant-a" || l1 == nil {
+					h1.Close()
+					errCh <- fmt.Errorf("g%d unexpected tenant=%q", id, b1.Tenant)
+					return
+				}
+				h1.Close()
+
+				h2, b2, l2, err := sess.BindVerifiedLedger(context.Background(), hereBound)
+				if err != nil {
+					errCh <- fmt.Errorf("g%d BindVerifiedLedger: %w", id, err)
+					return
+				}
+				if b2.Tenant != "tenant-a" || l2 == nil {
+					h2.Close()
+					errCh <- fmt.Errorf("g%d unexpected verified tenant=%q", id, b2.Tenant)
+					return
+				}
+				h2.Close()
+
+				_ = sess.ListEntities()
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

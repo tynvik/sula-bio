@@ -70,36 +70,36 @@ func DefaultPolicy() Policy {
 // active state-law entry@4 records with reserved entity.* subject_keys, peers
 // live in PrivateRoot(eid)/peers.json, and topics derive dynamically from entries.
 type Config struct {
-	Format                   string            `json:"format"`
-	SchemaVersion            string            `json:"schema_version"`
-	FormatAccess             FormatAccess      `json:"format_access"`
-	Entity                   EntityV1          `json:"entity"`
-	EntityID                 string            `json:"entity_id"`
-	EntityKind               string            `json:"entity_kind"`
-	DisplayName              string            `json:"display_name"`
-	Lifecycle                string            `json:"lifecycle"` // "active" | "retired"
-	SucceededBy              string            `json:"succeeded_by,omitempty"`
-	Tenant                   string            `json:"tenant,omitempty"`
-	Anchors                  AnchorsV1         `json:"anchors,omitempty"`
-	RoleKind                 string            `json:"role_kind"` // "primary" | "local_proxy" | "backup_readonly"
-	Mode                     string            `json:"mode"`
-	Group                    string            `json:"group,omitempty"`
-	CreatedAt                string            `json:"created_at"`
-	LocalAttachment          bool              `json:"local_attachment"`
-	AttachedTo               Attachment        `json:"attached_to"`
-	Policy                   Policy            `json:"policy"`
-	Topics                   []string          `json:"topics,omitempty"`
-	Attributes               map[string]string `json:"attributes,omitempty"`
-	ForkedFrom               *ForkedFromV1     `json:"forked_from,omitempty"`
-	Peers                    []Peer            `json:"peers,omitempty"`
-	UnapprovedPeers          []Peer            `json:"-"`
-	IdentityCopied           bool              `json:"identity_copied,omitempty"`
-	IdentityCopiedWarning    string            `json:"identity_copied_warning,omitempty"`
-	Hidden                   bool              `json:"hidden,omitempty"`
-	Governance               *ControllerState  `json:"-"`
-	GovernanceErr            error             `json:"-"`
-	GovernanceUnapprovedBoot bool              `json:"-"`
-	TrustDiagnostics         []string          `json:"-"`
+	Format                string         `json:"format"`
+	SchemaVersion         string         `json:"schema_version"`
+	FormatAccess          FormatAccess   `json:"format_access"`
+	Entity                EntityV1       `json:"entity"`
+	EntityID              string         `json:"entity_id"`
+	EntityKind            string         `json:"entity_kind"`
+	DisplayName           string         `json:"display_name"`
+	Lifecycle             string         `json:"lifecycle"` // "active" | "retired"
+	SucceededBy           string         `json:"succeeded_by,omitempty"`
+	Tenant                string         `json:"tenant,omitempty"`
+	Anchors               AnchorsV1      `json:"anchors,omitempty"`
+	RoleKind              string         `json:"role_kind"` // "primary" | "local_proxy" | "backup_readonly"
+	Mode                  string         `json:"mode"`
+	Group                 string         `json:"group,omitempty"`
+	CreatedAt             string         `json:"created_at"`
+	LocalAttachment       bool           `json:"local_attachment"`
+	AttachedTo            Attachment     `json:"attached_to"`
+	Policy                Policy         `json:"policy"`
+	Topics                []string       `json:"topics,omitempty"`
+	Attributes            map[string]string `json:"attributes,omitempty"`
+	ForkedFrom            *ForkedFromV1  `json:"forked_from,omitempty"`
+	Peers                    []Peer           `json:"peers,omitempty"`
+	UnapprovedPeers          []Peer           `json:"-"`
+	IdentityCopied           bool             `json:"identity_copied,omitempty"`
+	IdentityCopiedWarning    string           `json:"identity_copied_warning,omitempty"`
+	Hidden                   bool             `json:"hidden,omitempty"`
+	Governance               *ControllerState `json:"-"`
+	GovernanceErr            error            `json:"-"`
+	GovernanceUnapprovedBoot bool             `json:"-"`
+	TrustDiagnostics         []string         `json:"-"`
 }
 
 // ConfigV3 is kept as a type alias to Config during cross-package cutover so
@@ -594,17 +594,29 @@ func HydrateConfigLoaded(ctx context.Context, h *store.Home, cfg *Config) (*Load
 	if h == nil || cfg == nil {
 		return nil, nil
 	}
+	// P1-1: Capture entriesTreeFinger and catalog fileFinger BEFORE load/fold, and
+	// populate hydrateMem ONLY if the post-load fingerprint matches identically and
+	// the pre-load newest mtime is >= 3s old (eliminates stale-tenant-under-fresh-digest race).
+	catPath := entryCatalogPath(h)
+	var beforeFinger entriesFinger
+	var beforeFF fileFinger
+	var beforeFFOK bool
+	if catPath != "" {
+		beforeFinger = entriesTreeFinger(h)
+		if beforeFinger.ok && time.Since(time.Unix(0, beforeFinger.newest)) >= 3*time.Second {
+			beforeFF, beforeFFOK = statFileFinger(catPath)
+		}
+	}
 	led, err := LoadLedger(ctx, h, *cfg)
 	if err != nil {
 		return nil, err
 	}
 	if len(led.Entries()) > 0 {
 		hydrateConfigFromFold(cfg, led.Fold())
-		catPath := entryCatalogPath(h)
-		if catPath != "" {
-			finger := entriesTreeFinger(h)
-			if finger.ok && time.Since(time.Unix(0, finger.newest)) >= 3*time.Second {
-				if ff, ok := statFileFinger(catPath); ok {
+		if catPath != "" && beforeFinger.ok && beforeFFOK {
+			afterFinger := entriesTreeFinger(h)
+			if afterFinger.ok && afterFinger.digest == beforeFinger.digest && afterFinger.newest == beforeFinger.newest {
+				if afterFF, ok := statFileFinger(catPath); ok && afterFF == beforeFF {
 					hydrateMemMu.Lock()
 					if len(hydrateMem) >= 8 {
 						clear(hydrateMem)
@@ -620,8 +632,8 @@ func HydrateConfigLoaded(ctx context.Context, h *store.Home, cfg *Config) (*Load
 						anchors      AnchorsV1
 						topics       []string
 					}{
-						fingerDigest: finger.digest,
-						catFF:        ff,
+						fingerDigest: beforeFinger.digest,
+						catFF:        beforeFF,
 						govDigest:    led.GovDigest(),
 						name:         cfg.DisplayName,
 						lifecycle:    cfg.Lifecycle,
@@ -723,9 +735,10 @@ func hydrateConfigFromFold(cfg *Config, fold FoldResult) {
 		if e.EffectiveTemporalLaw() != "state" {
 			continue
 		}
-		if isReservedEntitySubjectKey(e.SubjectKey) && e.KeyBy == "canon" {
-			// Defense-in-depth (R6): reserved entity.* attributes must never be hydrated
-			// from canonicalized/aliased ordinary writes.
+		if isReservedEntitySubjectKey(e.SubjectKey) && e.KeyBy != "" && e.KeyBy != "given" {
+			// P1-6 / R6 strict allowlist: reserved entity.* governance attributes may ONLY
+			// be hydrated from explicit "given" (or legacy empty KeyBy) entries, never from
+			// "canon", "infer@1", or any other derived KeyBy value.
 			continue
 		}
 		switch e.SubjectKey {

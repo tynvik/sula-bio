@@ -28,6 +28,7 @@ var EntryCatalogLoads atomic.Int64
 // entry@4 ledger. Callers MUST NOT mutate slices returned by Entries() or Fold().
 type LoadedLedger struct {
 	entityID   string
+	homePath   string
 	govDigest  string
 	cfg        Config
 	entries    []EntryV4
@@ -103,6 +104,16 @@ func (l *LoadedLedger) PersistCatalog(h *store.Home) error {
 	if l == nil || h == nil {
 		return nil
 	}
+	// Verify h belongs to l.entityID before writing any derived cache (P2).
+	if h.Root() == nil {
+		return fail(ErrEntityChanged, "persist target home is closed")
+	}
+	if l.homePath != "" && store.CanonicalPath(h.Path()) != l.homePath {
+		return fail(ErrEntityChanged, "persist target home path does not match loaded ledger")
+	}
+	if cfgCheck, err := LoadEntityConfig(h.Root()); err != nil || cfgCheck.EntityID != l.entityID {
+		return fail(ErrEntityChanged, "persist target home entity_id does not match loaded ledger")
+	}
 	l.persistMu.Lock()
 	defer l.persistMu.Unlock()
 	if l.persisted || l.dirty == nil {
@@ -145,8 +156,13 @@ func LoadLedger(ctx context.Context, h *store.Home, cfg Config) (*LoadedLedger, 
 	if dirty && cat != nil {
 		dirtyCat = cat
 	}
+	homePath := ""
+	if h != nil {
+		homePath = store.CanonicalPath(h.Path())
+	}
 	return &LoadedLedger{
 		entityID:   cfg.EntityID,
+		homePath:   homePath,
 		govDigest:  govDigest,
 		cfg:        cfg,
 		entries:    entries,

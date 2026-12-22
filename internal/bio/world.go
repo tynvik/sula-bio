@@ -24,8 +24,9 @@ type WorldOptions struct {
 	DueBefore     string     `json:"due_before,omitempty"`
 	DueOnly       bool       `json:"due_only,omitempty"`
 	Cursor        string     `json:"cursor,omitempty"`
-	BudgetBytes   int        `json:"budget_bytes,omitempty"`
-	PeerScope     *PeerScope `json:"-"`
+	BudgetBytes            int        `json:"budget_bytes,omitempty"`
+	PeerScope              *PeerScope `json:"-"`
+	AllowSessionCacheWrite bool       `json:"-"` // opt-in for non-peer full-world session catalog warming; strictly false for peers
 }
 
 // WorldEntityError surfaces an explicit per-entity read/fold failure in multi-entity
@@ -361,6 +362,7 @@ func (s *Service) WorldWithEntries(h *store.Home, cfg Config, opts WorldOptions,
 	if allowWriteCache {
 		_ = led.PersistCatalog(h)
 	}
+	opts.AllowSessionCacheWrite = allowWriteCache
 	return s.WorldFromLedger(context.Background(), h, cfg, led, opts)
 }
 
@@ -807,11 +809,10 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 	})
 
 	// Recent sessions via disposable session catalog (suppressed when PeerScope forbids sessions).
-	// WorldFromLedger is strictly read-only on disk caches (allowWriteCache=false here; callers
-	// persist SBEC01 catalog via led.PersistCatalog when appropriate).
+	// Session cache writes only occur when caller explicitly opts in for non-peer writable ledgers.
 	var recentSessions []SessionSummary
 	if opts.PeerScope == nil || opts.PeerScope.SessionsAllowed() {
-		if sessOverview, allSessions := ListSessionsCached(h, cfg, fold.Canonical, policy, 5, false); len(allSessions) > 0 {
+		if sessOverview, allSessions := ListSessionsCached(h, cfg, fold.Canonical, policy, 5, opts.AllowSessionCacheWrite); len(allSessions) > 0 {
 			if !hasFilter {
 				recentSessions = sessOverview.Recent
 			} else {
@@ -848,20 +849,20 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 	}
 
 	snap := WorldSnapshot{
-		EntityID:      cfg.EntityID,
-		DisplayName:   policy.Redact(cfg.DisplayName).Text,
-		EntityKind:    cfg.EntityKind,
-		IndexVersion:  "SBEC01",
-		IndexRebuilt:  !catHit,
-		CatalogHit:    catHit,
-		LedgerHead:    ledgerHead,
-		LawsHead:      laws.Head,
-		LawsByScope:   lawsByScope,
-		ContestedLaws: contestedLaws,
-		Topics:        topics,
-		Grain:         grainClaims,
-		DueReviews:    dueReviews,
-		Contested:     contested,
+		EntityID:       cfg.EntityID,
+		DisplayName:    policy.Redact(cfg.DisplayName).Text,
+		EntityKind:     cfg.EntityKind,
+		IndexVersion:   "SBEC01",
+		IndexRebuilt:   !catHit,
+		CatalogHit:     catHit,
+		LedgerHead:     ledgerHead,
+		LawsHead:       laws.Head,
+		LawsByScope:    lawsByScope,
+		ContestedLaws:  contestedLaws,
+		Topics:         topics,
+		Grain:          grainClaims,
+		DueReviews:     dueReviews,
+		Contested:      contested,
 		Focus: WorldFocus{
 			HotAnchors:     hot,
 			RecentSessions: recentSessions,

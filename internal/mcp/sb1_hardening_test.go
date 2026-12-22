@@ -2,9 +2,14 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,12 +19,49 @@ import (
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
+func sb1MCPTreeDigest(t *testing.T, root string) string {
+	t.Helper()
+	var lines []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		info, iErr := d.Info()
+		if iErr != nil {
+			return iErr
+		}
+		if d.IsDir() {
+			lines = append(lines, fmt.Sprintf("D|%s|%d", rel, info.ModTime().UnixNano()))
+			return nil
+		}
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return rErr
+		}
+		sum := sha256.Sum256(raw)
+		lines = append(lines, fmt.Sprintf("F|%s|%d|%d|%s", rel, info.Size(), info.ModTime().UnixNano(), hex.EncodeToString(sum[:])))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(lines)
+	h := sha256.New()
+	for _, l := range lines {
+		h.Write([]byte(l))
+		h.Write([]byte("\n"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func TestSpotlightThreeWayConflict(t *testing.T) {
-	// R10: 3-way conflict (trustedA, trustedB, untrustedC with injection payload),
-	// unknown entry ID (fail-closed), FoldedInto tracking, and multi-seal precedence.
+	// R10 + P2: 3-way conflict (trustedA, trustedB, untrustedC with injection payload),
+	// unknown ID, empty ID with text (fail-closed!), non-ConflictSubjectKey Key wrapping,
+	// FoldedInto tracking, and multi-seal precedence.
 	nonce := "0123456789abcdef"
 	eid := "e2ffffffffffffffffffffffffff"
-	cfg := bio.ConfigV3{EntityID: eid} // ungoverned: told:human trusted, told:agent untrusted
+	cfg := bio.ConfigV3{EntityID: eid}
 
 	trustedA := bio.EntryV4{
 		ID: "k-aaa1", EntityID: eid, Kind: "decision", TemporalLaw: "state",
@@ -63,11 +105,19 @@ func TestSpotlightThreeWayConflict(t *testing.T) {
 			{
 				// Unknown IDs not present in entries MUST fail closed!
 				Reason:  string(bio.ConflictExplicit),
+				Key:     "explicit-conflict-key",
 				EntryA:  "k-unknown-999",
 				TitleA:  "Mystery injection payload",
 				Entries: []string{"k-unknown-999"},
 				Topic:   "security",
 				Subject: "sec.unknown",
+			},
+			{
+				// P2: Empty EntryA with non-empty TitleA MUST fail closed (never treated as trusted)!
+				Reason: string(bio.ConflictExplicit),
+				Key:    "empty-id-key",
+				EntryA: "",
+				TitleA: "Empty-ID injection payload",
 			},
 		},
 		Topics: []bio.WorldTopicState{
@@ -86,7 +136,6 @@ func TestSpotlightThreeWayConflict(t *testing.T) {
 		},
 	}
 
-	// Verify worldSpotlightIDs collects 3rd conflict entry AND FoldedInto.
 	ids := worldSpotlightIDs(snap)
 	for _, want := range []string{trustedA.ID, trustedB.ID, untrustedC.ID, untrustedFoldHead.ID, "k-unknown-999", "k-unknown-due"} {
 		if _, ok := ids[want]; !ok {
@@ -115,30 +164,35 @@ func TestSpotlightThreeWayConflict(t *testing.T) {
 		return strings.Contains(s, openTok) && strings.Contains(s, closeTok)
 	}
 
-	// 1. Third conflict member's untrusted provenance MUST force wrapping on Contested[0].Subject and Key,
-	//    and untrustedC's claim title in Topics MUST be wrapped with the nonce envelope.
-	if !isWrapped(snap.Contested[0].Subject) {
-		t.Fatalf("R10 FAILED: 3-way conflict Subject not wrapped: %q", snap.Contested[0].Subject)
-	}
-	if !isWrapped(snap.Contested[0].Key) {
-		t.Fatalf("R10 FAILED: 3-way conflict Key not wrapped: %q", snap.Contested[0].Key)
+	if !isWrapped(snap.Contested[0].Subject) || !isWrapped(snap.Contested[0].Key) {
+		t.Fatalf("R10 FAILED: 3-way conflict Subject/Key not wrapped: %+v", snap.Contested[0])
 	}
 	if !isWrapped(snap.Topics[0].Claims[2].Title) {
 		t.Fatalf("R10 FAILED: 3rd conflict entry Title in Topics not wrapped: %q", snap.Topics[0].Claims[2].Title)
 	}
-	if !strings.Contains(snap.Text, openTok) || !strings.Contains(snap.Text, closeTok) {
-		t.Fatalf("rendered text missing nonce spotlighting envelope:\n%s", snap.Text)
+	if !isWrapped(snap.Contested[1].TitleA) || !isWrapped(snap.Contested[1].Subject) || !isWrapped(snap.Contested[1].Key) {
+		t.Fatalf("unknown conflict entry (including non-SubjectKey Key) not wrapped fail-closed: %+v", snap.Contested[1])
 	}
-
-	// 2. Unknown IDs in Contested[1] and DueReviews[1] MUST fail closed and be wrapped.
-	if !isWrapped(snap.Contested[1].TitleA) || !isWrapped(snap.Contested[1].Subject) {
-		t.Fatalf("unknown conflict entry not wrapped fail-closed: %+v", snap.Contested[1])
+	if !isWrapped(snap.Contested[2].TitleA) || !isWrapped(snap.Contested[2].Key) {
+		t.Fatalf("P2 FAILED: empty-ID conflict text was not wrapped fail-closed: %+v", snap.Contested[2])
 	}
 	if !isWrapped(snap.DueReviews[1].Title) {
 		t.Fatalf("unknown due review not wrapped fail-closed: %+v", snap.DueReviews[1])
 	}
 
-	// 3. Multi-seal duplicate ID (one trusted, one untrusted): provUntrusted MUST win!
+	// Peer empty-ID check: must wrap with peer provenance too!
+	peerSnap := bio.WorldSnapshot{
+		EntityID: eid,
+		Contested: []bio.WorldConflict{
+			{Reason: string(bio.ConflictExplicit), EntryA: "", TitleA: "Peer empty-ID payload"},
+		},
+	}
+	spotlightWorldSnapshot(nonce, eid, "peer", cfg, nil, bio.LawLedger{}, 4096, "", &peerSnap)
+	if !isWrapped(peerSnap.Contested[0].TitleA) || !strings.Contains(peerSnap.Contested[0].TitleA, "provenance=peer:") {
+		t.Fatalf("P2 FAILED: peer empty-ID text not wrapped with peer provenance: %q", peerSnap.Contested[0].TitleA)
+	}
+
+	// Multi-seal duplicate ID (one trusted, one untrusted): provUntrusted MUST win!
 	dupEntries := []bio.EntryV4{
 		{ID: "k-dup", Provenance: "told:human", SourceType: "told"},
 		{ID: "k-dup", Provenance: "told:agent", SourceType: "told:agent"},
@@ -147,6 +201,167 @@ func TestSpotlightThreeWayConflict(t *testing.T) {
 	dupVerdicts, _ := buildWorldProvVerdicts(dupEntries, dupSnap, "primary", false)
 	if dupVerdicts["k-dup"] != provUntrusted {
 		t.Fatalf("duplicate ID with one untrusted seal must resolve to provUntrusted, got %v", dupVerdicts["k-dup"])
+	}
+}
+
+func TestPeerBindNeverPersistsCatalog(t *testing.T) {
+	// P1-7 / R11 / INV-1.1b: Drive ALL 4 REAL MCP paths through Engine (single-entity peer alias,
+	// @peers federation, path:<peerDir> selector, and sula-bio://entity/<peer>/world resource)
+	// against a peer with >=48 entries and NO entry_catalog.bin; assert ZERO bytes and ZERO mtimes
+	// change anywhere in the peer's ledger directory or PrivatePath!
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	userCfg := filepath.Join(base, "config")
+	_ = os.MkdirAll(userHome, 0o700)
+	_ = os.MkdirAll(userCfg, 0o700)
+
+	callerDir := filepath.Join(base, "caller")
+	peerDir := filepath.Join(base, "peer")
+	_ = os.MkdirAll(callerDir, 0o700)
+	_ = os.MkdirAll(peerDir, 0o700)
+
+	svc := &bio.Service{BlocklistPath: filepath.Join(base, "absent-blocklist")}
+	callerCfg, err := svc.InitializeV3WithOptions(context.Background(), filepath.Join(callerDir, ".sula-bio"), bio.Config{
+		EntityKind: "project", DisplayName: "caller-p17",
+	}, bio.InitV3Options{NoGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerLedger := filepath.Join(peerDir, ".sula-bio")
+	peerCfg, err := svc.InitializeV3WithOptions(context.Background(), peerLedger, bio.Config{
+		EntityKind: "project", DisplayName: "peer-p17",
+	}, bio.InitV3Options{NoGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 48; i++ {
+		rec, raw, err := bio.BuildEntryV4(bio.BuildEntryV4Input{
+			EntityID: peerCfg.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("p17-%02d", i),
+			Kind: "impression", TemporalLaw: "grain", Topic: "journal",
+			Title: fmt.Sprintf("Peer note %d", i), Body: "Body.",
+			EventTime: bio.EventTime{Time: "2026-01-01T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-01T00:00:00Z",
+			SourceType: "told", Provenance: "told:human", Confidence: "reported",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		full := filepath.Join(peerLedger, filepath.FromSlash(rec.RelPath))
+		_ = os.MkdirAll(filepath.Dir(full), 0o700)
+		if err := os.WriteFile(full, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ch, err := store.OpenHome(filepath.Join(callerDir, ".sula-bio"), true, userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ph, err := store.OpenHome(peerLedger, true, userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	pOut := bio.Peer{EntityID: peerCfg.EntityID, Alias: "peer-ro", Path: peerLedger, OutboundAccess: bio.PeerAccessReadOnly}
+	pIn := bio.Peer{EntityID: callerCfg.EntityID, Alias: "caller", Path: filepath.Join(callerDir, ".sula-bio"), InboundGrant: bio.PeerAccessReadOnly}
+	outBytes, _ := json.MarshalIndent(map[string]any{"format": "sula-bio/peers@1", "peers": []bio.Peer{pOut}}, "", "  ")
+	inBytes, _ := json.MarshalIndent(map[string]any{"format": "sula-bio/peers@1", "peers": []bio.Peer{pIn}}, "", "  ")
+	_ = os.WriteFile(filepath.Join(ch.PrivatePath(), "peers.json"), outBytes, 0o600)
+	_ = os.WriteFile(filepath.Join(ph.PrivatePath(), "peers.json"), inBytes, 0o600)
+	if _, err := bio.ApprovePeerTrust(ch, pOut, "test", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bio.ApprovePeerTrust(ph, pIn, "test", now); err != nil {
+		t.Fatal(err)
+	}
+	peerPrivate := ph.PrivatePath()
+	ch.Close()
+	ph.Close()
+
+	// Ensure peer has NO entry_catalog.bin before exercising all 4 real Engine paths.
+	_ = os.Remove(filepath.Join(peerPrivate, "local", bio.EntryCatalogFileName))
+
+	beforeLedger := sb1MCPTreeDigest(t, peerDir)
+	beforePrivate := sb1MCPTreeDigest(t, peerPrivate)
+
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile:      route.Full,
+		WorkspaceCWD: callerDir,
+		UserHome:     userHome,
+		UserConfig:   userCfg,
+		SystemRoot:   filepath.Join(base, "no-sys"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Session: sess, Bio: svc, Version: "test"}
+
+	// Path 1: single-entity bio_world targeting peer alias (full + due_only).
+	if _, err := eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"peer-ro","format":"json","due_only":true}`)); err != nil {
+		t.Fatalf("path 1 single-entity peer bio_world due_only: %v", err)
+	}
+	if _, err := eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"peer-ro","format":"json"}`)); err != nil {
+		t.Fatalf("path 1b single-entity peer bio_world full: %v", err)
+	}
+	// Path 2: @peers federated worldAll.
+	if _, err := eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"@peers","format":"json","due_only":true}`)); err != nil {
+		t.Fatalf("path 2 @peers bio_world: %v", err)
+	}
+	// Path 3: path:<peerDir> selector via bio_world.
+	pathArg, _ := json.Marshal(map[string]any{"entity": "path:" + peerDir, "format": "json"})
+	if _, err := eng.Call(context.Background(), "bio_world", pathArg); err != nil {
+		t.Fatalf("path 3 path:<peerDir> bio_world: %v", err)
+	}
+	// Path 4: MCP world resource sula-bio://entity/peer-ro/world.
+	if _, _, err := eng.Resource(context.Background(), "sula-bio://entity/peer-ro/world"); err != nil {
+		t.Fatalf("path 4 world resource: %v", err)
+	}
+
+	if afterLedger := sb1MCPTreeDigest(t, peerDir); afterLedger != beforeLedger {
+		t.Fatal("P1-7/R11 FAILED: peer ledger directory tree was modified by Engine read paths!")
+	}
+	if afterPrivate := sb1MCPTreeDigest(t, peerPrivate); afterPrivate != beforePrivate {
+		t.Fatal("P1-7/R11 FAILED: peer PrivateRoot directory tree was modified (derived cache written on peer)!")
+	}
+}
+
+func TestWorldAllHereTimeoutAndPanicRecovery(t *testing.T) {
+	// P1-5: @here in worldAll executes inside the unified timeout + recover wrapper.
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	userCfg := filepath.Join(base, "config")
+	_ = os.MkdirAll(userHome, 0o700)
+	_ = os.MkdirAll(userCfg, 0o700)
+	projDir := filepath.Join(base, "proj")
+	_ = os.MkdirAll(projDir, 0o700)
+
+	svc := &bio.Service{BlocklistPath: filepath.Join(base, "absent")}
+	if _, err := svc.InitializeV3WithOptions(context.Background(), filepath.Join(projDir, ".sula-bio"), bio.Config{
+		EntityKind: "project", DisplayName: "here-timeout",
+	}, bio.InitV3Options{NoGit: true}); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile:      route.Full,
+		WorkspaceCWD: projDir,
+		UserHome:     userHome,
+		UserConfig:   userCfg,
+		SystemRoot:   filepath.Join(base, "no-sys"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Force immediate per-entity timeout (1ns) -> @here must surface as a clean WorldEntityError, never hang/panic.
+	eng := &Engine{Session: sess, Bio: svc, Version: "test", WorldEntityTimeout: time.Nanosecond}
+	res, err := eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"*","format":"json"}`))
+	if err != nil {
+		t.Fatalf("worldAll with timed-out @here should return incomplete snapshot, got fatal err: %v", err)
+	}
+	multi, ok := res.(bio.WorldMultiSnapshot)
+	if !ok {
+		t.Fatalf("expected WorldMultiSnapshot, got %T", res)
+	}
+	if !multi.Incomplete || len(multi.Errors) == 0 {
+		t.Fatalf("P1-5 FAILED: expected timed-out @here to be reported in multi.Errors, got %+v", multi)
 	}
 }
 
@@ -199,7 +414,12 @@ func TestMCPDueBeforeInvalidZeroCatalogLoads(t *testing.T) {
 	if err == nil || bio.ErrorPayload(err).Code != bio.ErrInvalidInput {
 		t.Fatalf("expected ErrInvalidInput for invalid due_before via MCP, got %v", err)
 	}
+	// P2: wmc1: multi-entity cursor on single-entity bio_world must ALSO reject with 0 catalog loads!
+	_, err = eng.Call(context.Background(), "bio_world", json.RawMessage(`{"entity":"@here","cursor":"wmc1:eyJzIjoiKiJ9"}`))
+	if err == nil || bio.ErrorPayload(err).Code != bio.ErrCursorMismatch {
+		t.Fatalf("P2 FAILED: expected ErrCursorMismatch for wmc1: on single-entity bio_world, got %v", err)
+	}
 	if delta := bio.EntryCatalogLoads.Load() - before; delta != 0 {
-		t.Fatalf("invalid due_before via MCP triggered %d catalog loads (want 0)", delta)
+		t.Fatalf("invalid due_before / wmc1: cursor via MCP triggered %d catalog loads (want 0)", delta)
 	}
 }

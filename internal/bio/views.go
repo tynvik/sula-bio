@@ -14,23 +14,23 @@ import (
 )
 
 type RecallOptions struct {
-	ID                  string     `json:"id,omitempty"`
-	Query               string     `json:"query,omitempty"`
-	Topic               string     `json:"topic,omitempty"`
-	Kinds               []string   `json:"kinds,omitempty"`
-	SourceTypes         []string   `json:"source_types,omitempty"`
-	Layer               string     `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
-	Scope               string     `json:"scope,omitempty"`
-	Model               string     `json:"model,omitempty"`
-	Role                string     `json:"role,omitempty"` // actor_role filter
-	Since               string     `json:"since,omitempty"`
-	Until               string     `json:"until,omitempty"`
-	Axis                string     `json:"axis,omitempty"`
-	ViaLaws             *bool      `json:"via_laws,omitempty"`
-	IncludeSuperseded   bool       `json:"include_superseded,omitempty"`
-	IncludeObservations bool       `json:"include_observations,omitempty"`
-	IncludeSessions     bool       `json:"include_sessions,omitempty"`
-	SessionLimit        int        `json:"session_limit,omitempty"`
+	ID                  string   `json:"id,omitempty"`
+	Query               string   `json:"query,omitempty"`
+	Topic               string   `json:"topic,omitempty"`
+	Kinds               []string `json:"kinds,omitempty"`
+	SourceTypes         []string `json:"source_types,omitempty"`
+	Layer               string   `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
+	Scope               string   `json:"scope,omitempty"`
+	Model               string   `json:"model,omitempty"`
+	Role                string   `json:"role,omitempty"` // actor_role filter
+	Since               string   `json:"since,omitempty"`
+	Until               string   `json:"until,omitempty"`
+	Axis                string   `json:"axis,omitempty"`
+	ViaLaws             *bool    `json:"via_laws,omitempty"`
+	IncludeSuperseded   bool     `json:"include_superseded,omitempty"`
+	IncludeObservations bool     `json:"include_observations,omitempty"`
+	IncludeSessions     bool     `json:"include_sessions,omitempty"`
+	SessionLimit        int      `json:"session_limit,omitempty"`
 	Limit               int        `json:"limit,omitempty"`
 	Cursor              string     `json:"cursor,omitempty"`
 	Budget              int        `json:"budget_bytes,omitempty"`
@@ -40,14 +40,14 @@ type RecallOptions struct {
 
 type RecallHit struct {
 	EntryV3
-	Body           string     `json:"body,omitempty"`
-	MatchedVia     string     `json:"matched_via,omitempty"`
-	EntityHandle   string     `json:"entity_handle,omitempty"`
-	Score          float64    `json:"score,omitempty"`
-	MatchedTerms   []string   `json:"matched_terms,omitempty"`
-	TimeBasis      TimeSource `json:"time_basis,omitempty"`
-	Superseded     bool       `json:"superseded,omitempty"`
-	Contested      bool       `json:"contested,omitempty"`
+	Body         string     `json:"body,omitempty"`
+	MatchedVia   string     `json:"matched_via,omitempty"`
+	EntityHandle string     `json:"entity_handle,omitempty"`
+	Score        float64    `json:"score,omitempty"`
+	MatchedTerms []string   `json:"matched_terms,omitempty"`
+	TimeBasis    TimeSource `json:"time_basis,omitempty"`
+	Superseded   bool       `json:"superseded,omitempty"`
+	Contested    bool       `json:"contested,omitempty"`
 	ExactTier      int        `json:"-"`
 	CurrentTier    int        `json:"-"`
 	EntityRoleKind string     `json:"-"`
