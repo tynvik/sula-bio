@@ -8,8 +8,8 @@ RELEASE_SEQ ?= 0
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.releaseSeq=$(RELEASE_SEQ)
 DIST_DIR := dist
 FUZZTIME ?= 15s
-REPRO_VERSION ?= 1.1.6
-REPRO_SEQ ?= 11
+REPRO_VERSION ?= 1.1.7
+REPRO_SEQ ?= 12
 
 # All 10 Standard 1.0 CGO_ENABLED=0 release targets (T1 + T2 + T3).
 PLATFORMS := \

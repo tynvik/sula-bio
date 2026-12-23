@@ -105,7 +105,7 @@ Each property below exists because something specific broke on real data. The br
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.1.6 -X main.releaseSeq=11" \
+  -ldflags="-s -w -X main.version=1.1.7 -X main.releaseSeq=12" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -240,7 +240,7 @@ The Git history of this repository begins in December 2026. That is a decision, 
 | 0 | `Sula` | Apr – May 2026 | `v0.11.0` – `v0.18.15` | A 945 KB single file, 12 state directories, 30+ subcommands, and the May 23 diagnosis. Tags `0.12.0`–`v0.18.15` preserved. |
 | 1 | `Sula Vector` | May 23 – Nov 7, 2026 | `v1.0` – `v1.7.0` | `project_view = render(fragments, conventions)`; Python stdlib, no daemon, no database; 67 public commits. |
 | 2 | Sula Bio, pre-standard (Go) | Nov – Dec 8, 2026 | `v0.1.0` – `v1.2.1` | The mechanisms described above, forced by machines (`@host`), volumes, devices, and the 24-year corpus. Internal. |
-| 3 | Sula Bio Standard Edition 1.0 | Dec 10, 2026 – present | `v1.0.0` – `v1.1.6` (`release_seq` 1–11) | `sula-bio/standard@1` frozen; clean-room public genesis; 70+ ledgers migrated losslessly. |
+| 3 | Sula Bio Standard Edition 1.0 | Dec 10, 2026 – present | `v1.0.0` – `v1.1.7` (`release_seq` 1–12) | `sula-bio/standard@1` frozen; clean-room public genesis; 70+ ledgers migrated losslessly. |
 
 The internal prototype's version numbers overlap the public ones and are not comparable with them. Public numbering restarts at `v1.0.0`, `release_seq=1`.
 
