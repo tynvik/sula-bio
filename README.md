@@ -105,7 +105,7 @@ Each property below exists because something specific broke on real data. The br
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.1.7 -X main.releaseSeq=12" \
+  -ldflags="-s -w -X main.version=1.2.0 -X main.releaseSeq=13" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -174,6 +174,8 @@ Without introducing embeddings, external databases, background daemons, or LLM A
 - Concurrent unlinked active `state` records sharing a `subject_key`, concurrent `supersedes` forks from the same parent, same-key divergent bodies, and explicit `conflicts_with` edges are surfaced automatically in `Contested`.
 - `sula-bio world` allocates output bytes in strict priority waterfall order:
   `Contested → Standing Laws → Due Reviews → Active Focus → Active State → Grain`, backed by the disposable `SBEC01` sharded incremental entry catalog (`PrivateRoot/local/entry_catalog.bin`).
+- **Decoupled Slot Folding (`FoldRev=2`) & Retrieval `ConceptGraph`**: `KeyDSU` folds strictly on canonical slot keys and explicit `amend` aliases (decoupled from `concept.alias.*`, which now lives solely in a retrieval-only single-hop `ConceptGraph`), backed by `world-index@5` / `quantize-cache@3`, read-only `sula-bio migrate keys --suggest`, and the build-tagged `folddiff` comparator.
+- **Federated Multi-View `world` (`wmc2:`, `SBWS01`, `MaxPeers=128`)**: Projects up to 8 named views across 8 orthogonal partitions (`due`, `contested`, `contested_laws`, `active`, `grain`, `laws`, `sessions`, `focus`) under a single fixed `as_of` instant, type-level fold-before-filter `ScopedFold`, dual-lane `worldGate` concurrency isolation (dedicated `@here` lane + per-root `stuck_io` fast-fail), drift-free `wmc2:` cursors, and reader-side HMAC-authenticated zero-plaintext `SBWS01` skeleton caches.
 - High-frequency telemetry writes to `signals/<source>/<YYYY-MM>.jsonl` and promotes debounced state transitions to `entry@4`.
 
 ### Merge-Free Standing Laws DAG (`laws@4`)
@@ -240,7 +242,7 @@ The Git history of this repository begins in December 2026. That is a decision, 
 | 0 | `Sula` | Apr – May 2026 | `v0.11.0` – `v0.18.15` | A 945 KB single file, 12 state directories, 30+ subcommands, and the May 23 diagnosis. Tags `0.12.0`–`v0.18.15` preserved. |
 | 1 | `Sula Vector` | May 23 – Nov 7, 2026 | `v1.0` – `v1.7.0` | `project_view = render(fragments, conventions)`; Python stdlib, no daemon, no database; 67 public commits. |
 | 2 | Sula Bio, pre-standard (Go) | Nov – Dec 8, 2026 | `v0.1.0` – `v1.2.1` | The mechanisms described above, forced by machines (`@host`), volumes, devices, and the 24-year corpus. Internal. |
-| 3 | Sula Bio Standard Edition 1.0 | Dec 10, 2026 – present | `v1.0.0` – `v1.1.7` (`release_seq` 1–12) | `sula-bio/standard@1` frozen; clean-room public genesis; 70+ ledgers migrated losslessly. |
+| 3 | Sula Bio Standard Edition 1.0 | Dec 10, 2026 – present | `v1.0.0` – `v1.2.0` (`release_seq` 1–13) | `sula-bio/standard@1` frozen; clean-room public genesis; 70+ ledgers migrated losslessly. |
 
 The internal prototype's version numbers overlap the public ones and are not comparable with them. Public numbering restarts at `v1.0.0`, `release_seq=1`.
 
