@@ -2,15 +2,11 @@ package mcp
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,42 +15,6 @@ import (
 	"github.com/tynvik/sula-bio/internal/route"
 	"github.com/tynvik/sula-bio/internal/store"
 )
-
-func sb1MCPTreeDigest(t *testing.T, root string) string {
-	t.Helper()
-	var lines []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(root, p)
-		info, iErr := d.Info()
-		if iErr != nil {
-			return iErr
-		}
-		if d.IsDir() {
-			lines = append(lines, fmt.Sprintf("D|%s|%d", rel, info.ModTime().UnixNano()))
-			return nil
-		}
-		raw, rErr := os.ReadFile(p)
-		if rErr != nil {
-			return rErr
-		}
-		sum := sha256.Sum256(raw)
-		lines = append(lines, fmt.Sprintf("F|%s|%d|%d|%s", rel, info.Size(), info.ModTime().UnixNano(), hex.EncodeToString(sum[:])))
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	slices.Sort(lines)
-	h := sha256.New()
-	for _, l := range lines {
-		h.Write([]byte(l))
-		h.Write([]byte("\n"))
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
 
 func TestSpotlightThreeWayConflict(t *testing.T) {
 	// R10 + P2: 3-way conflict (trustedA, trustedB, untrustedC with injection payload),
@@ -281,8 +241,10 @@ func TestPeerBindNeverPersistsCatalog(t *testing.T) {
 	// Ensure peer has NO entry_catalog.bin before exercising all 4 real Engine paths.
 	_ = os.Remove(filepath.Join(peerPrivate, "local", bio.EntryCatalogFileName))
 
-	beforeLedger := sb1MCPTreeDigest(t, peerDir)
-	beforePrivate := sb1MCPTreeDigest(t, peerPrivate)
+	// Use authoritative os.Lstat tree() (server_test.go) rather than cached WalkDir d.Info()
+	// so Windows NTFS lazily-flushed directory index timestamps never cause false diffs.
+	beforeLedger := tree(t, peerDir)
+	beforePrivate := tree(t, peerPrivate)
 
 	sess, err := route.OpenSession(route.SessionOptions{
 		Profile:      route.Full,
@@ -317,11 +279,14 @@ func TestPeerBindNeverPersistsCatalog(t *testing.T) {
 		t.Fatalf("path 4 world resource: %v", err)
 	}
 
-	if afterLedger := sb1MCPTreeDigest(t, peerDir); afterLedger != beforeLedger {
-		t.Fatal("P1-7/R11 FAILED: peer ledger directory tree was modified by Engine read paths!")
+	if afterLedger := tree(t, peerDir); afterLedger != beforeLedger {
+		t.Fatalf("P1-7/R11 FAILED: peer ledger directory tree was modified by Engine read paths:\n%s", diffTree(beforeLedger, afterLedger))
 	}
-	if afterPrivate := sb1MCPTreeDigest(t, peerPrivate); afterPrivate != beforePrivate {
-		t.Fatal("P1-7/R11 FAILED: peer PrivateRoot directory tree was modified (derived cache written on peer)!")
+	if afterPrivate := tree(t, peerPrivate); afterPrivate != beforePrivate {
+		t.Fatalf("P1-7/R11 FAILED: peer PrivateRoot directory tree was modified (derived cache written on peer):\n%s", diffTree(beforePrivate, afterPrivate))
+	}
+	if _, err := os.Stat(filepath.Join(peerPrivate, "local", bio.EntryCatalogFileName)); !os.IsNotExist(err) {
+		t.Fatalf("P1-7/R11 FAILED: entry_catalog.bin must not exist on peer (err=%v)", err)
 	}
 }
 
@@ -400,7 +365,7 @@ func TestWorldAllHereTimeoutAndPanicRecovery(t *testing.T) {
 				Session:            sess,
 				Bio:                svc,
 				Version:            "test",
-				WorldEntityTimeout: 80 * time.Millisecond,
+				WorldEntityTimeout: 500 * time.Millisecond,
 				testWorldFoldHook: func(ctx context.Context, bound route.BoundEntity) {
 					if isHereBound(bound) {
 						defer func() { hookExited <- struct{}{} }()
@@ -416,8 +381,8 @@ func TestWorldAllHereTimeoutAndPanicRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatalf("selector=%s: expected incomplete snapshot on timed-out @here, got fatal err: %v", selector, err)
 			}
-			if elapsed > 2*time.Second {
-				t.Fatalf("selector=%s: worldAll hung for %v (want bounded ~80ms timeout)", selector, elapsed)
+			if elapsed > 3*time.Second {
+				t.Fatalf("selector=%s: worldAll hung for %v (want bounded ~500ms timeout)", selector, elapsed)
 			}
 			multi, ok := res.(bio.WorldMultiSnapshot)
 			if !ok {

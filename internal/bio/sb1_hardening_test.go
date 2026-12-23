@@ -1270,13 +1270,20 @@ func TestHydrateMemSubshardChange(t *testing.T) {
 	if cfg1.Tenant != "tenant-a" {
 		t.Fatalf("expected initial tenant-a, got %q", cfg1.Tenant)
 	}
-	// Verify hydrateMem actually cached this ledger before mutating sub-shard.
+	// Verify hydrateMem caching matches mount capability (Spec H5):
+	// populated on POSIX mounts with fine UTC mtimes; fail-safe disabled on
+	// LocalTimeMtime or PermAuthoritativeNonPOSIX mounts (e.g. Windows NTFS).
 	catPath := entryCatalogPath(h)
 	hydrateMemMu.RLock()
 	_, cached := hydrateMem[catPath]
 	hydrateMemMu.RUnlock()
-	if !cached {
+	caps := h.Caps()
+	expectCached := !caps.LocalTimeMtime && caps.PermClass != store.PermAuthoritativeNonPOSIX
+	if expectCached && !cached {
 		t.Fatalf("expected hydrateMem to be populated for %s (precondition for sub-shard invalidation test)", catPath)
+	}
+	if !expectCached && cached {
+		t.Fatalf("expected hydrateMem to remain disabled on non-POSIX/coarse-mtime mount (%s, perm=%s, localTime=%t)", caps.FSType, caps.PermClass, caps.LocalTimeMtime)
 	}
 
 	// K3 check: HydrateConfigFromEntries == hydrateConfigFromFold(FoldEntriesV4(x)).

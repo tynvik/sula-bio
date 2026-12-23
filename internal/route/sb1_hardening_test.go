@@ -56,7 +56,9 @@ func sb1TreeDigest(t *testing.T, root string) string {
 			return err
 		}
 		rel, _ := filepath.Rel(root, p)
-		info, iErr := d.Info()
+		// Use authoritative os.Lstat rather than cached WalkDir d.Info() (WIN32_FIND_DATA)
+		// so Windows NTFS lazily-flushed directory index timestamps never cause false diffs.
+		info, iErr := os.Lstat(p)
 		if iErr != nil {
 			return iErr
 		}
