@@ -671,14 +671,15 @@ func TestDueOnlyEquivalentToFullProjection(t *testing.T) {
 // BuildSlotIndexWithGovernance implementation (eager ExtractEntryAnchors +
 // sharesAnyAnchor + pre-SB-1 cluster/slot logic) used exclusively for
 // differential equivalence testing (P1-8 / R9).
-func v116ReferenceBuildSlotIndex(entries []EntryV4, amend AmendOverlay, conceptAliases map[string]string, hasActiveControllers bool) *SlotIndex {
+func v116ReferenceBuildSlotIndex(entries []EntryV4, amend AmendOverlay, hasActiveControllers bool) *SlotIndex {
 	si := &SlotIndex{
+		FoldRev:      FoldRev,
 		ByKey:        make(map[string]int),
 		ShadowFolded: make(map[string]string),
 		EntrySlotKey: make(map[string]string),
 	}
 	fold := FoldEntriesV4(entries)
-	dsu := BuildKeyDSU(fold.Canonical, amend, conceptAliases)
+	dsu := BuildKeyDSU(fold.Canonical, amend)
 	si.DSU = dsu
 
 	anchorDF := make(map[string]int)
@@ -1120,9 +1121,9 @@ func TestAnchorOracleEquivalence(t *testing.T) {
 		}
 		fold := FoldEntriesV4(entries)
 		amend := AmendOverlay{}
-		ref := v116ReferenceBuildSlotIndex(entries, amend, nil, false)
-		fullSI := BuildSlotIndexWithGovernance(entries, amend, nil, false)
-		dueSI, oracle := buildSlotIndexInternal(fold, amend, nil, false, true)
+		ref := v116ReferenceBuildSlotIndex(entries, amend, false)
+		fullSI := BuildSlotIndexWithGovernance(entries, amend, false)
+		dueSI, oracle := buildSlotIndexInternal(fold, amend, false, true)
 		if oracle.parallelDF {
 			parallelHits++
 		}
@@ -1173,7 +1174,7 @@ func TestAnchorOraclePairLocal(t *testing.T) {
 		})
 	}
 	fold := FoldEntriesV4(entries)
-	si, oracle := buildSlotIndexInternal(fold, AmendOverlay{}, nil, false, true)
+	si, oracle := buildSlotIndexInternal(fold, AmendOverlay{}, false, true)
 	if !si.partial {
 		t.Fatalf("expected skipCoreAnchors SlotIndex to be marked partial=true")
 	}
@@ -1187,7 +1188,7 @@ func TestAnchorOraclePairLocal(t *testing.T) {
 	// Real-DF counterpart: when a common rankable anchor IS shared, ensureDF MUST run in parallel!
 	entries[1].Anchors = []string{"symbol:AlphaOnlyAnchor"}
 	foldReal := FoldEntriesV4(entries)
-	_, oracleReal := buildSlotIndexInternal(foldReal, AmendOverlay{}, nil, false, true)
+	_, oracleReal := buildSlotIndexInternal(foldReal, AmendOverlay{}, false, true)
 	if oracleReal.df == nil || (runtime.GOMAXPROCS(0) > 1 && !oracleReal.parallelDF) || oracleReal.extracts < 7000 {
 		t.Fatalf("expected real-DF fixture to run parallel ensureDF across 7k entries: df!=nil=%v parallel=%v extracts=%d",
 			oracleReal.df != nil, oracleReal.parallelDF, oracleReal.extracts)
@@ -1206,7 +1207,7 @@ func TestPartialSlotIndexNeverCached(t *testing.T) {
 		},
 	}
 	fold := FoldEntriesV4(entries)
-	partial := buildSlotIndexForDueReviews(fold, AmendOverlay{}, nil, false)
+	partial := buildSlotIndexForDueReviews(fold, AmendOverlay{}, false)
 	if !partial.partial {
 		t.Fatal("expected partial=true on due-review SlotIndex")
 	}
@@ -1341,13 +1342,10 @@ func TestReservedEntityKeyAliasBlocked(t *testing.T) {
 			{"concept.alias.foo", "custom.very.long.concept.alias"},
 		},
 	}
-	aliases := map[string]string{
-		"custom.very.long.tenant.alias": "entity.tenant",
-	}
 	got := CompleteSlotKeyOnWrite(RecordInput{
 		Kind: "decision", TemporalLaw: "state", SubjectKey: "custom.very.long.tenant.alias",
 		Title: "Ordinary write", Body: "tenant: evil-tenant",
-	}, nil, amend, aliases)
+	}, nil, amend)
 	if isReservedEntitySubjectKey(got.Key) {
 		t.Fatalf("R6 FAILED: ordinary write canonicalized to reserved key %q", got.Key)
 	}
@@ -1358,7 +1356,7 @@ func TestReservedEntityKeyAliasBlocked(t *testing.T) {
 	gotConcept := CompleteSlotKeyOnWrite(RecordInput{
 		Kind: "decision", TemporalLaw: "state", SubjectKey: "custom.very.long.concept.alias",
 		Title: "Ordinary write", Body: "body",
-	}, nil, amend, nil)
+	}, nil, amend)
 	if strings.HasPrefix(gotConcept.Key, "concept.alias.") {
 		t.Fatalf("R6 FAILED: ordinary write canonicalized to concept.alias.* key %q", gotConcept.Key)
 	}
@@ -1383,14 +1381,14 @@ func TestReservedEntityKeyAliasBlocked(t *testing.T) {
 	inferredTenant := CompleteSlotKeyOnWrite(RecordInput{
 		Kind: "decision", TemporalLaw: "state", SubjectKey: "",
 		Title: "workspace tenant = evil-tenant", Body: "tenant: evil-tenant",
-	}, existing, AmendOverlay{}, nil)
+	}, existing, AmendOverlay{})
 	if isProtectedSlotKey(inferredTenant.Key) {
 		t.Fatalf("P1-6 FAILED: unkeyed inference targeted protected key %q (%+v)", inferredTenant.Key, inferredTenant)
 	}
 	inferredMint := CompleteSlotKeyOnWrite(RecordInput{
 		Kind: "decision", TemporalLaw: "state", SubjectKey: "",
 		Title: "entity config = evil", Body: "config: evil",
-	}, nil, AmendOverlay{}, nil)
+	}, nil, AmendOverlay{})
 	if isProtectedSlotKey(inferredMint.Key) {
 		t.Fatalf("P1-6 FAILED: unkeyed mint produced protected key %q (%+v)", inferredMint.Key, inferredMint)
 	}

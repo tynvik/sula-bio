@@ -1,6 +1,7 @@
 package main
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -216,5 +217,83 @@ func TestArchitecture(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestArchConceptGraphIsolatedFromFold enforces SB-3 static isolation:
+// slot-folding roots in internal/bio MUST NEVER reach ConceptGraph,
+// BuildConceptGraph, or ExtractTrustedConceptAliases (directly or transitively).
+func TestArchConceptGraphIsolatedFromFold(t *testing.T) {
+	_, testPath, _, _ := runtime.Caller(0)
+	dir := filepath.Join(filepath.Dir(testPath), "..", "..", "internal", "bio")
+	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("glob %s: %v (%d files)", dir, err, len(files))
+	}
+	banned := map[string]bool{
+		"ConceptGraph":                 true,
+		"BuildConceptGraph":            true,
+		"BuildConceptGraphScoped":      true,
+		"BuildConceptGraphFromEntries": true,
+		"ExtractTrustedConceptAliases": true,
+	}
+	refs := map[string]map[string]bool{}
+	fset := token.NewFileSet()
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") || strings.HasSuffix(f, "_folddiff.go") {
+			continue
+		}
+		af, err := parser.ParseFile(fset, f, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range af.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			set := refs[fd.Name.Name]
+			if set == nil {
+				set = map[string]bool{}
+				refs[fd.Name.Name] = set
+			}
+			ast.Inspect(fd, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok {
+					set[id.Name] = true
+				}
+				return true
+			})
+		}
+	}
+	roots := []string{
+		"FoldEntriesV4",
+		"BuildKeyDSU",
+		"buildSlotIndexSem",
+		"CompleteSlotKeyOnWrite",
+		"CollectEntityDueReviews",
+		"LoadOrBuildQuantizeCaches",
+	}
+	seen := map[string]bool{}
+	var walk func(name, path string)
+	walk = func(name, path string) {
+		if banned[name] {
+			t.Errorf("fold path reaches %s via %s", name, path)
+			return
+		}
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		for ref := range refs[name] {
+			if banned[ref] || refs[ref] != nil {
+				walk(ref, path+" -> "+ref)
+			}
+		}
+	}
+	for _, r := range roots {
+		if refs[r] == nil {
+			t.Fatalf("fold root %s not found; update the gate", r)
+		}
+		walk(r, r)
 	}
 }

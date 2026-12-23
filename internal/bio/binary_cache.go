@@ -20,7 +20,7 @@ const (
 	worldIndexBinFileName      = "world_index.bin"
 	sessionPostingsBinFileName = "session_postings.bin"
 
-	worldIndexBinMagic      = "SBWI07\x00\x01"
+	worldIndexBinMagic      = "SBWI08\x00\x01"
 	sessionPostingsBinMagic = "SBSP03\x00\x01"
 	binChecksumBytes        = sha256.Size
 )
@@ -127,6 +127,7 @@ func encodeWorldIndexBin(idx WorldIndex, jsonSize, jsonMtimeNano int64) []byte {
 	w.putString(idx.SessionsDigest)
 	w.putString(idx.BuiltAt)
 	w.putString(idx.GovDigest)
+	w.putString(idx.ConceptDigest)
 
 	st := idx.Stats
 	for _, v := range []int{
@@ -216,6 +217,9 @@ func decodeWorldIndexBin(data []byte, expectJSONSize, expectJSONMtime int64, che
 		return WorldIndex{}, err
 	}
 	if idx.GovDigest, err = r.str(); err != nil {
+		return WorldIndex{}, err
+	}
+	if idx.ConceptDigest, err = r.str(); err != nil {
 		return WorldIndex{}, err
 	}
 
@@ -371,6 +375,9 @@ func decodeWorldIndexBinHeaderPrefix(data []byte, expectJSONSize, expectJSONMtim
 		return WorldIndex{}, err
 	}
 	if idx.GovDigest, err = r.str(); err != nil {
+		return WorldIndex{}, err
+	}
+	if idx.ConceptDigest, err = r.str(); err != nil {
 		return WorldIndex{}, err
 	}
 	var sv [14]int

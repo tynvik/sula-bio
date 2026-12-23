@@ -127,15 +127,33 @@ func canonExactKey(raw string) string {
 	return strings.Join(out, ".")
 }
 
-// EffectiveSubjectKey returns the entry's active subject_key after applying any
-// trusted amend.KeyByTarget remap.
-func EffectiveSubjectKey(e EntryV4, amend AmendOverlay) string {
+// slotKeyOf returns the FoldRev=2 effective slot key for an entry:
+//  1. Explicit trusted amend.KeyByTarget override wins.
+//  2. Historical key_by=="canon" entries resolve back to their non-protected key_given
+//     so concept.alias.* decoupling and R5 never leave historical writes stranded.
+//  3. Otherwise returns e.SubjectKey.
+func slotKeyOf(e EntryV4, amend AmendOverlay) string {
 	if amend.KeyByTarget != nil {
-		if ak, ok := amend.KeyByTarget[e.ID]; ok && strings.TrimSpace(ak) != "" {
-			return strings.TrimSpace(ak)
+		if ak := strings.TrimSpace(amend.KeyByTarget[e.ID]); ak != "" {
+			return ak
+		}
+	}
+	if e.KeyBy == "canon" && e.KeyGiven != "" {
+		g := strings.TrimSpace(e.KeyGiven)
+		n := NormalizeSlotKey(g)
+		if n != "" && subjectPattern.MatchString(n) && !isProtectedSlotKey(g) && !isProtectedSlotKey(n) {
+			if subjectPattern.MatchString(g) {
+				return g
+			}
+			return n
 		}
 	}
 	return e.SubjectKey
+}
+
+// EffectiveSubjectKey returns the entry's active subject_key under FoldRev=2.
+func EffectiveSubjectKey(e EntryV4, amend AmendOverlay) string {
+	return slotKeyOf(e, amend)
 }
 
 // GivenSubjectKey returns the entry's un-synonymized given key (preferring an
@@ -177,8 +195,9 @@ func NormalizeSlotKey(raw string) string {
 	return strings.Join(out, ".")
 }
 
-// KeyDSU implements a deterministic Union-Find over slot keys merging
-// amend.alias, concept.alias.*, and identically normalized keys.
+// KeyDSU implements a deterministic Union-Find over slot keys merging ONLY
+// slotAttrSynonyms (via NormalizeSlotKey) and explicit amend.alias groups.
+// concept.alias.* and KeyGiven<->SubjectKey bridging are strictly excluded (FoldRev=2, R5).
 type KeyDSU struct {
 	parent map[string]string
 	canon  map[string]string // root -> preferred canonical key
@@ -274,25 +293,21 @@ func (d *KeyDSU) Canonical(raw string) string {
 	return norm
 }
 
-// BuildKeyDSU constructs the slot equivalence DSU from entries, AmendOverlay, and concept aliases.
-func BuildKeyDSU(entries []EntryV4, amend AmendOverlay, conceptAliases map[string]string) *KeyDSU {
+// BuildKeyDSU constructs the FoldRev=2 slot equivalence DSU from entries and
+// AmendOverlay. Only two edge classes exist: NormalizeSlotKey (slotAttrSynonyms)
+// and explicit amend.AliasGroups. Single-entry KeyGiven<->SubjectKey bridging
+// and concept.alias.* edges are strictly forbidden (R5, SB-3).
+func BuildKeyDSU(entries []EntryV4, amend AmendOverlay) *KeyDSU {
 	dsu := NewKeyDSU()
-	// 1. Register all explicit and amended subject keys and link each to its normalized form.
+	// 1. Register all explicit and amended subject keys via slotKeyOf and link each to its normalized form.
 	for _, e := range entries {
 		if e.Erased || e.Kind == "amend" {
 			continue
 		}
-		k := e.SubjectKey
-		if ak, ok := amend.KeyByTarget[e.ID]; ok && ak != "" {
-			k = ak
+		if k := slotKeyOf(e, amend); k != "" {
+			dsu.Union(k, NormalizeSlotKey(k))
 		}
-		if k != "" {
-			norm := NormalizeSlotKey(k)
-			dsu.Union(k, norm)
-		}
-		if e.KeyGiven != "" && k != "" {
-			dsu.Union(e.KeyGiven, k)
-		}
+		// Forbidden: Union(e.KeyGiven, k) — a single record cannot prove global slot equivalence (R5).
 	}
 	// 2. Merge explicit amend.alias groups.
 	for _, grp := range amend.AliasGroups {
@@ -304,13 +319,6 @@ func BuildKeyDSU(entries []EntryV4, amend AmendOverlay, conceptAliases map[strin
 		for _, other := range grp[1:] {
 			dsu.Union(base, other)
 			dsu.Union(base, NormalizeSlotKey(other))
-		}
-	}
-	// 3. Merge concept.alias.* pairs.
-	for alias, target := range conceptAliases {
-		if subjectPattern.MatchString(alias) && subjectPattern.MatchString(target) {
-			dsu.Union(target, alias)
-			dsu.Union(NormalizeSlotKey(target), NormalizeSlotKey(alias))
 		}
 	}
 	return dsu
@@ -679,7 +687,7 @@ func isProtectedSlotKey(k string) bool {
 
 // CompleteSlotKeyOnWrite executes A1 canonicalization + A3 write-time key completion
 // for declarative state entries. Never mutates non-state, observation, event, or amend records.
-func CompleteSlotKeyOnWrite(req RecordInput, existing []EntryV4, amend AmendOverlay, conceptAliases map[string]string) KeyCompletionResult {
+func CompleteSlotKeyOnWrite(req RecordInput, existing []EntryV4, amend AmendOverlay) KeyCompletionResult {
 	tLaw := req.TemporalLaw
 	if tLaw == "" {
 		if IsGrainKind(req.Kind) {
@@ -691,7 +699,7 @@ func CompleteSlotKeyOnWrite(req RecordInput, existing []EntryV4, amend AmendOver
 	if tLaw != "state" || req.Kind == "observation" || req.Kind == "event" || req.Kind == "amend" {
 		return KeyCompletionResult{Key: strings.TrimSpace(req.SubjectKey)}
 	}
-	dsu := BuildKeyDSU(existing, amend, conceptAliases)
+	dsu := BuildKeyDSU(existing, amend)
 	given := strings.TrimSpace(req.SubjectKey)
 	if given != "" {
 		if isProtectedSlotKey(given) {
@@ -736,10 +744,7 @@ func CompleteSlotKeyOnWrite(req RecordInput, existing []EntryV4, amend AmendOver
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.EffectiveTemporalLaw() != "state" {
 			continue
 		}
-		ek := e.SubjectKey
-		if ak, ok := amend.KeyByTarget[e.ID]; ok && ak != "" {
-			ek = ak
-		}
+		ek := slotKeyOf(e, amend)
 		if ek == "" || isProtectedSlotKey(ek) {
 			continue
 		}
@@ -871,10 +876,7 @@ func latestActiveEntryForKey(entries []EntryV4, amend AmendOverlay, dsu *KeyDSU,
 		if e.Erased || e.Kind == "amend" || e.EffectiveTemporalLaw() != "state" {
 			continue
 		}
-		k := e.SubjectKey
-		if ak, ok := amend.KeyByTarget[e.ID]; ok && ak != "" {
-			k = ak
-		}
+		k := slotKeyOf(e, amend)
 		if k == "" || dsu.Canonical(k) != canonKey {
 			continue
 		}
@@ -931,6 +933,7 @@ type slotBM25Posting struct {
 
 // SlotIndex holds all folded explicit and implicit slots plus shadow-fold lookups.
 type SlotIndex struct {
+	FoldRev      int               `json:"fold_rev"`
 	Slots        []Slot            `json:"slots"`
 	ByKey        map[string]int    `json:"-"`
 	ShadowFolded map[string]string `json:"-"` // oldEntryID -> headEntryID
@@ -979,8 +982,8 @@ type slotMember struct {
 // BuildSlotIndex folds all canonical state entries into explicit & implicit slots (A1+A2+A4)
 // assuming an ungoverned/personal ledger (no active controllers). Callers holding ConfigV3
 // should use BuildSlotIndexWithGovernance.
-func BuildSlotIndex(entries []EntryV4, amend AmendOverlay, conceptAliases map[string]string) *SlotIndex {
-	return BuildSlotIndexWithGovernance(entries, amend, conceptAliases, false)
+func BuildSlotIndex(entries []EntryV4, amend AmendOverlay) *SlotIndex {
+	return BuildSlotIndexWithGovernance(entries, amend, false)
 }
 
 type anchorOracle struct {
@@ -1178,25 +1181,33 @@ func (o *anchorOracle) isHighIDF(a string) bool {
 
 // BuildSlotIndexWithGovernance folds all canonical state entries into explicit & implicit slots
 // while applying controller-aware human provenance tie-breaking (told:human✓ > told:human > told:agent).
-func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, conceptAliases map[string]string, hasActiveControllers bool) *SlotIndex {
+func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, hasActiveControllers bool) *SlotIndex {
 	fold := FoldEntriesV4(entries)
-	si, _ := buildSlotIndexInternal(fold, amend, conceptAliases, hasActiveControllers, false)
+	si, _ := buildSlotIndexSem(fold, amend, hasActiveControllers, false, defaultSlotSemantics())
 	return si
 }
 
-func buildSlotIndexForDueReviews(fold FoldResult, amend AmendOverlay, conceptAliases map[string]string, hasActiveControllers bool) *SlotIndex {
-	si, _ := buildSlotIndexInternal(fold, amend, conceptAliases, hasActiveControllers, true)
+func buildSlotIndexForDueReviews(fold FoldResult, amend AmendOverlay, hasActiveControllers bool) *SlotIndex {
+	si, _ := buildSlotIndexSem(fold, amend, hasActiveControllers, true, defaultSlotSemantics())
 	return si
 }
 
-func buildSlotIndexInternal(fold FoldResult, amend AmendOverlay, conceptAliases map[string]string, hasActiveControllers bool, skipCoreAnchors bool) (*SlotIndex, *anchorOracle) {
+func buildSlotIndexInternal(fold FoldResult, amend AmendOverlay, hasActiveControllers bool, skipCoreAnchors bool) (*SlotIndex, *anchorOracle) {
+	return buildSlotIndexSem(fold, amend, hasActiveControllers, skipCoreAnchors, defaultSlotSemantics())
+}
+
+func buildSlotIndexSem(fold FoldResult, amend AmendOverlay, hasActiveControllers bool, skipCoreAnchors bool, sem slotSemantics) (*SlotIndex, *anchorOracle) {
+	if sem.KeyOf == nil {
+		sem = defaultSlotSemantics()
+	}
 	si := &SlotIndex{
+		FoldRev:      sem.Rev,
 		ByKey:        make(map[string]int),
 		ShadowFolded: make(map[string]string),
 		EntrySlotKey: make(map[string]string),
 		partial:      skipCoreAnchors,
 	}
-	dsu := BuildKeyDSU(fold.Canonical, amend, conceptAliases)
+	dsu := sem.DSU(fold.Canonical, amend)
 	si.DSU = dsu
 
 	oracle := newAnchorOracle(fold.Canonical)
@@ -1238,10 +1249,7 @@ func buildSlotIndexInternal(fold FoldResult, amend AmendOverlay, conceptAliases 
 		m := slotMember{entry: e, tpl: tpl, ts: ts}
 		memberByID[e.ID] = m
 
-		effKey := e.SubjectKey
-		if ak, ok := amend.KeyByTarget[e.ID]; ok && ak != "" {
-			effKey = ak
-		}
+		effKey := sem.KeyOf(e, amend)
 		if effKey != "" {
 			ck := dsu.Canonical(effKey)
 			byExplicitKey[ck] = append(byExplicitKey[ck], m)
@@ -1256,10 +1264,7 @@ func buildSlotIndexInternal(fold FoldResult, amend AmendOverlay, conceptAliases 
 		linkedKey := ""
 		for _, yID := range amend.FoldByTarget[m.entry.ID].Yes {
 			if other, ok := memberByID[yID]; ok {
-				okKey := other.entry.SubjectKey
-				if ak, has := amend.KeyByTarget[yID]; has && ak != "" {
-					okKey = ak
-				}
+				okKey := sem.KeyOf(other.entry, amend)
 				if okKey != "" {
 					linkedKey = dsu.Canonical(okKey)
 					break

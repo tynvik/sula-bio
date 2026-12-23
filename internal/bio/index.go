@@ -20,7 +20,7 @@ import (
 const (
 	// WorldIndexVersion is bumped whenever the derived index schema or anchor
 	// extraction logic upgrades; older cached indexes are rebuilt automatically.
-	WorldIndexVersion  = "sula-bio/world-index@4"
+	WorldIndexVersion  = "sula-bio/world-index@5"
 	worldIndexFileName = "world_index.json"
 	maxWorldIndexBytes = 128 << 20
 
@@ -84,6 +84,7 @@ type WorldIndex struct {
 	LawsHead       string          `json:"laws_head"`
 	SessionsDigest string          `json:"sessions_digest"`
 	GovDigest      string          `json:"gov_digest,omitempty"`
+	ConceptDigest  string          `json:"concept_digest,omitempty"`
 	BuiltAt        string          `json:"built_at"`
 	Nodes          []IndexedNode   `json:"nodes"`
 	Anchors        []string        `json:"anchors"`
@@ -597,6 +598,7 @@ type worldIndexBuilder struct {
 	nodes         []IndexedNode
 	nodeAnchors   [][]string
 	anchorSet     map[string]struct{}
+	conceptDigest string
 	stats         WorldIndexStats
 }
 
@@ -710,6 +712,7 @@ func (b *worldIndexBuilder) finish(cfg ConfigV3, ledgerHead, lawsHead, sessionsD
 		LedgerHead:     ledgerHead,
 		LawsHead:       lawsHead,
 		SessionsDigest: sessionsDigest,
+		ConceptDigest:  b.conceptDigest,
 		BuiltAt:        now.UTC().Format(time.RFC3339Nano),
 		Nodes:          b.nodes,
 		Anchors:        anchors,
@@ -745,7 +748,8 @@ func entryNodeRef(e EntryV4, multiSeal map[string]bool) string {
 
 func (b *worldIndexBuilder) addEntriesAndLaws(cfg ConfigV3, entries []EntryV4, laws LawLedger) {
 	fold := FoldEntriesV4(entries)
-	aliases := ExtractTrustedConceptAliases(fold)
+	cg := BuildConceptGraph(fold)
+	b.conceptDigest = cg.Digest()
 	amend := ApplyAmendmentsForConfig(cfg, fold.Canonical)
 	multiSeal := multiSealEntryIDs(fold.Canonical)
 	for _, r := range laws.Rules {
@@ -758,16 +762,16 @@ func (b *worldIndexBuilder) addEntriesAndLaws(cfg ConfigV3, entries []EntryV4, l
 		}
 		b.stats.IndexedEntries++
 		anchors := ExtractEntryAnchors(e)
-		if ak, ok := amend.KeyByTarget[e.ID]; ok && ak != "" {
+		if ak := EffectiveSubjectKey(e, amend); ak != "" {
 			sa := "subject:" + ak
 			if !slices.Contains(anchors, sa) {
 				anchors = append(anchors, sa)
 			}
 		}
-		if len(aliases) > 0 && len(e.Concepts) > 0 {
+		if cg.HasEdges() && len(e.Concepts) > 0 {
 			for _, c := range e.Concepts {
-				if canon, ok := aliases[strings.ToLower(c)]; ok {
-					a := "concept:" + canon
+				for _, edge := range cg.Neighbors(c) {
+					a := "concept:" + edge.To
 					if !slices.Contains(anchors, a) {
 						anchors = append(anchors, a)
 					}
@@ -940,6 +944,7 @@ func (s *Service) LoadOrBuildWorldIndex(
 		return WorldIndex{}, false, fmt.Errorf("read governance/erasure digest: %w", govErr)
 	}
 
+	wantConcept := BuildConceptGraph(FoldEntriesV4(entries)).Digest()
 	if cached, err := readCachedWorldIndex(h); err == nil {
 		if cached.IndexVersion == WorldIndexVersion &&
 			cached.EntityID == cfg.EntityID &&
@@ -947,6 +952,7 @@ func (s *Service) LoadOrBuildWorldIndex(
 			cached.LawsHead == wantLaws &&
 			cached.SessionsDigest == wantSessions &&
 			cached.GovDigest != "" && cached.GovDigest == wantGov &&
+			cached.ConceptDigest == wantConcept &&
 			worldIndexMatchesMultiSealNodes(cached, entries) {
 			return cached, false, nil
 		}
@@ -983,6 +989,7 @@ func (s *Service) LoadOrBuildWorldIndexFromCatalog(
 		return WorldIndex{}, false, fmt.Errorf("read governance/erasure digest: %w", govErr)
 	}
 
+	wantConcept := BuildConceptGraph(FoldEntriesV4(entries)).Digest()
 	if cached, err := readCachedWorldIndex(h); err == nil {
 		if cached.IndexVersion == WorldIndexVersion &&
 			cached.EntityID == cfg.EntityID &&
@@ -990,6 +997,7 @@ func (s *Service) LoadOrBuildWorldIndexFromCatalog(
 			cached.LawsHead == wantLaws &&
 			cached.SessionsDigest == wantSessions &&
 			cached.GovDigest != "" && cached.GovDigest == wantGov &&
+			cached.ConceptDigest == wantConcept &&
 			worldIndexMatchesMultiSealNodes(cached, entries) {
 			return cached, false, nil
 		}
@@ -1026,6 +1034,7 @@ func (s *Service) loadOrBuildWorldIndexFast(
 		return WorldIndex{}, false, nil, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading or re-indexing")
 	}
 
+	wantConcept := BuildConceptGraph(FoldEntriesV4(entries)).Digest()
 	if metaCat, ok := loadSessionMetaIfFresh(h, cfg); ok {
 		// 1. Warm compacted hit (zero JSONL reads, zero catalog parse).
 		if cached, err := readCachedWorldIndex(h); err == nil &&
@@ -1035,6 +1044,7 @@ func (s *Service) loadOrBuildWorldIndexFast(
 			cached.LawsHead == wantLaws &&
 			cached.SessionsDigest == metaCat.SessionsDigest &&
 			cached.GovDigest != "" && cached.GovDigest == wantGov &&
+			cached.ConceptDigest == wantConcept &&
 			worldIndexMatchesMultiSealNodes(cached, entries) {
 			return cached, false, metaCat, nil
 		}

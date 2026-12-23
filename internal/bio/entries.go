@@ -62,60 +62,60 @@ func (s *Service) PolicyForPath(p string) (redact.Policy, error) {
 }
 
 type RecordInput struct {
-	Kind  string   `json:"kind"`
-	Topic string   `json:"topic"`
-	Title string   `json:"title"`
-	Body  string   `json:"body"`
-	Tags  []string `json:"tags,omitempty"`
+	Kind     string   `json:"kind"`
+	Topic    string   `json:"topic"`
+	Title    string   `json:"title"`
+	Body     string   `json:"body"`
+	Tags     []string `json:"tags,omitempty"`
 	Concepts []string `json:"concepts,omitempty"`
 	Anchors  []string `json:"anchors,omitempty"`
 	Quotes   []string `json:"quotes,omitempty"`
 	EventTime
-	Now               bool           `json:"-"`
-	SourceType        string         `json:"source_type"`
-	Provenance        string         `json:"provenance,omitempty"`
-	Actor             string         `json:"actor,omitempty"`
-	RelayedBy         string         `json:"relayed_by,omitempty"`
-	Confidence        string         `json:"confidence,omitempty"`
-	EvidenceRefs      []string       `json:"evidence_refs,omitempty"`
-	SubjectKey        string         `json:"subject_key,omitempty"`
-	KeyBy             string         `json:"key_by,omitempty"`
-	KeyGiven          string         `json:"key_given,omitempty"`
-	ValidFrom         string         `json:"valid_from,omitempty"`
-	Shape             []string       `json:"shape,omitempty"`
-	Quote             string         `json:"quote,omitempty"`
-	AmendTarget       string         `json:"target,omitempty"`
-	AmendKey          string         `json:"key,omitempty"`
-	AmendAlias        []string       `json:"alias,omitempty"`
-	AmendFold         string         `json:"fold,omitempty"`
-	AmendVerdict      string         `json:"verdict,omitempty"`
-	AmendAt           string         `json:"at,omitempty"`
-	Amend             []AmendSpec    `json:"amend,omitempty"`
-	IdempotencyKey       string         `json:"idempotency_key,omitempty"`
-	ExpectLedgerHead     string         `json:"expect_ledger_head,omitempty"`
-	ExpectGovDigest      string         `json:"expect_gov_digest,omitempty"`
-	RequireActiveEntries []string       `json:"require_active_entries,omitempty"`
-	Supersedes           string         `json:"supersedes,omitempty"`
-	AdditionalParents []string       `json:"additional_parents,omitempty"`
-	ConflictsWith     []string       `json:"conflicts_with,omitempty"`
-	Annotates         string         `json:"annotates,omitempty"`
-	Resolves          []string       `json:"resolves,omitempty"`
-	ImportedFrom      string         `json:"imported_from,omitempty"`
-	TemporalLaw       string         `json:"temporal_law,omitempty"`
-	ReviewAt          string         `json:"review_at,omitempty"`
-	ActorRole         string         `json:"actor_role,omitempty"`
-	Model             string         `json:"model,omitempty"`
-	Harness           string         `json:"harness,omitempty"`
-	Machine           string         `json:"machine,omitempty"`
-	Voice             string         `json:"voice,omitempty"`
-	Scope             string         `json:"scope,omitempty"`
-	Signer            string                         `json:"signer,omitempty"`
-	SignerPubKey      string                         `json:"-"`
-	Sig               string                         `json:"sig,omitempty"`
-	SignFunc          func(seal string) (string, error) `json:"-"`
-	ExtraEnvelope     map[string]any `json:"-"`
-	ExtraContentMeta  map[string]any `json:"-"`
-	Channel           string         `json:"-"`
+	Now                  bool                              `json:"-"`
+	SourceType           string                            `json:"source_type"`
+	Provenance           string                            `json:"provenance,omitempty"`
+	Actor                string                            `json:"actor,omitempty"`
+	RelayedBy            string                            `json:"relayed_by,omitempty"`
+	Confidence           string                            `json:"confidence,omitempty"`
+	EvidenceRefs         []string                          `json:"evidence_refs,omitempty"`
+	SubjectKey           string                            `json:"subject_key,omitempty"`
+	KeyBy                string                            `json:"key_by,omitempty"`
+	KeyGiven             string                            `json:"key_given,omitempty"`
+	ValidFrom            string                            `json:"valid_from,omitempty"`
+	Shape                []string                          `json:"shape,omitempty"`
+	Quote                string                            `json:"quote,omitempty"`
+	AmendTarget          string                            `json:"target,omitempty"`
+	AmendKey             string                            `json:"key,omitempty"`
+	AmendAlias           []string                          `json:"alias,omitempty"`
+	AmendFold            string                            `json:"fold,omitempty"`
+	AmendVerdict         string                            `json:"verdict,omitempty"`
+	AmendAt              string                            `json:"at,omitempty"`
+	Amend                []AmendSpec                       `json:"amend,omitempty"`
+	IdempotencyKey       string                            `json:"idempotency_key,omitempty"`
+	ExpectLedgerHead     string                            `json:"expect_ledger_head,omitempty"`
+	ExpectGovDigest      string                            `json:"expect_gov_digest,omitempty"`
+	RequireActiveEntries []string                          `json:"require_active_entries,omitempty"`
+	Supersedes           string                            `json:"supersedes,omitempty"`
+	AdditionalParents    []string                          `json:"additional_parents,omitempty"`
+	ConflictsWith        []string                          `json:"conflicts_with,omitempty"`
+	Annotates            string                            `json:"annotates,omitempty"`
+	Resolves             []string                          `json:"resolves,omitempty"`
+	ImportedFrom         string                            `json:"imported_from,omitempty"`
+	TemporalLaw          string                            `json:"temporal_law,omitempty"`
+	ReviewAt             string                            `json:"review_at,omitempty"`
+	ActorRole            string                            `json:"actor_role,omitempty"`
+	Model                string                            `json:"model,omitempty"`
+	Harness              string                            `json:"harness,omitempty"`
+	Machine              string                            `json:"machine,omitempty"`
+	Voice                string                            `json:"voice,omitempty"`
+	Scope                string                            `json:"scope,omitempty"`
+	Signer               string                            `json:"signer,omitempty"`
+	SignerPubKey         string                            `json:"-"`
+	Sig                  string                            `json:"sig,omitempty"`
+	SignFunc             func(seal string) (string, error) `json:"-"`
+	ExtraEnvelope        map[string]any                    `json:"-"`
+	ExtraContentMeta     map[string]any                    `json:"-"`
+	Channel              string                            `json:"-"`
 }
 
 type recordRoute struct {
@@ -628,10 +628,9 @@ func (s *Service) writeEntryV4(h *store.Home, tx *store.Tx, cfg Config, req Reco
 				if len(existing) > 0 {
 					fold := FoldEntriesV4(existing)
 					amend := ApplyAmendmentsForConfig(cfg, fold.Canonical)
-					aliases := ExtractTrustedConceptAliases(fold)
-					keyComp = CompleteSlotKeyOnWrite(req, fold.Canonical, amend, aliases)
+					keyComp = CompleteSlotKeyOnWrite(req, fold.Canonical, amend)
 				} else {
-					keyComp = CompleteSlotKeyOnWrite(req, nil, AmendOverlay{}, nil)
+					keyComp = CompleteSlotKeyOnWrite(req, nil, AmendOverlay{})
 				}
 				if keyComp.Key != "" {
 					req.SubjectKey = keyComp.Key

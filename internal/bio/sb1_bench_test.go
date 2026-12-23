@@ -186,8 +186,7 @@ func TestBenchFixtureTriggerRealDFRunsEnsureDF(t *testing.T) {
 			}
 			fold := FoldEntriesV4(entries)
 			amend := ApplyAmendmentsWithGovernance(fold.Canonical, false)
-			aliases := ExtractTrustedConceptAliases(fold)
-			_, oracle := buildSlotIndexInternal(fold, amend, aliases, false, true)
+			_, oracle := buildSlotIndexInternal(fold, amend, false, true)
 			if (oracle.df != nil) != tc.wantDF {
 				t.Fatalf("%s: oracle.df!=nil is %v, want %v", tc.mode, oracle.df != nil, tc.wantDF)
 			}
@@ -298,15 +297,14 @@ func TestBenchGateSB1(t *testing.T) {
 	}
 	foldRD := FoldEntriesV4(entriesRD)
 	amendRD := ApplyAmendmentsWithGovernance(foldRD.Canonical, false)
-	aliasesRD := ExtractTrustedConceptAliases(foldRD)
 	rNewSlotDF := testing.Benchmark(func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			_, _ = buildSlotIndexInternal(foldRD, amendRD, aliasesRD, false, true)
+			_, _ = buildSlotIndexInternal(foldRD, amendRD, false, true)
 		}
 	})
 	rV116Ref := testing.Benchmark(func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			_ = v116ReferenceBuildSlotIndex(entriesRD, amendRD, aliasesRD, false)
+			_ = v116ReferenceBuildSlotIndex(entriesRD, amendRD, false)
 		}
 	})
 	t.Logf("Gate 3: new_parallel_df_slot_index=%dms vs v116_eager_slot_index=%dms (ratio=%.2f <= 1.00); full_world_real_df=%dms vs baseline_world_plus_eager=%dms",

@@ -488,19 +488,19 @@ func ParseEntryV4(raw []byte, opts VerifyEntryV4Options) (EntryV4, error) {
 
 	// Build typed EntryV4 view from verified maps.
 	rec := EntryV4{
-		Format:        formatStr,
-		ID:            lid,
-		HK:            hk,
-		EntityID:      eid,
-		KeyNS:         stringField(env, "key_ns"),
-		Kind:          stringField(env, "kind"),
-		TemporalLaw:   tLaw,
-		Topic:         stringField(env, "topic"),
-		Body:          body,
-		RecordedAt:    stringField(env, "recorded_at"),
-		SourceType:    stringField(env, "source_type"),
-		Provenance:    provStr,
-		Confidence:    stringField(env, "confidence"),
+		Format:            formatStr,
+		ID:                lid,
+		HK:                hk,
+		EntityID:          eid,
+		KeyNS:             stringField(env, "key_ns"),
+		Kind:              stringField(env, "kind"),
+		TemporalLaw:       tLaw,
+		Topic:             stringField(env, "topic"),
+		Body:              body,
+		RecordedAt:        stringField(env, "recorded_at"),
+		SourceType:        stringField(env, "source_type"),
+		Provenance:        provStr,
+		Confidence:        stringField(env, "confidence"),
 		SubjectKey:        stringField(env, "subject_key"),
 		KeyBy:             stringField(env, "key_by"),
 		KeyGiven:          stringField(env, "key_given"),
@@ -514,30 +514,30 @@ func ParseEntryV4(raw []byte, opts VerifyEntryV4Options) (EntryV4, error) {
 		AmendAt:           stringField(env, "at"),
 		Supersedes:        stringField(env, "supersedes"),
 		AdditionalParents: stringSliceField(env, "additional_parents"),
-		ConflictsWith: stringSliceField(env, "conflicts_with"),
-		Annotates:     stringField(env, "annotates"),
-		Resolves:      stringSliceField(env, "resolves"),
-		EvidenceRefs:  stringSliceField(env, "evidence_refs"),
-		PromotedFrom:  stringField(env, "promoted_from"),
-		ImportedFrom:  stringField(env, "imported_from"),
-		ReviewAt:      stringField(env, "review_at"),
-		Scope:         stringField(env, "scope"),
-		Normalized:    stringSliceField(env, "normalized"),
-		Signer:        signerStr,
-		Tags:          stringSliceField(env, "tags"),
-		Crit:          crit,
-		ContentDigest: cd,
-		ContentHex:    strings.TrimPrefix(cd, "sha256:"),
-		OpDigest:      od,
-		Seal:          seal,
-		Salt:          saltHex,
-		SaltBytes:     saltBytes,
-		Sig:           sigStr,
-		Erased:        erased,
-		Envelope:      env,
-		ContentMeta:   cm,
-		EOpJCS:        string(eOpJCS),
-		ContentJCS:    contentJCS,
+		ConflictsWith:     stringSliceField(env, "conflicts_with"),
+		Annotates:         stringField(env, "annotates"),
+		Resolves:          stringSliceField(env, "resolves"),
+		EvidenceRefs:      stringSliceField(env, "evidence_refs"),
+		PromotedFrom:      stringField(env, "promoted_from"),
+		ImportedFrom:      stringField(env, "imported_from"),
+		ReviewAt:          stringField(env, "review_at"),
+		Scope:             stringField(env, "scope"),
+		Normalized:        stringSliceField(env, "normalized"),
+		Signer:            signerStr,
+		Tags:              stringSliceField(env, "tags"),
+		Crit:              crit,
+		ContentDigest:     cd,
+		ContentHex:        strings.TrimPrefix(cd, "sha256:"),
+		OpDigest:          od,
+		Seal:              seal,
+		Salt:              saltHex,
+		SaltBytes:         saltBytes,
+		Sig:               sigStr,
+		Erased:            erased,
+		Envelope:          env,
+		ContentMeta:       cm,
+		EOpJCS:            string(eOpJCS),
+		ContentJCS:        contentJCS,
 	}
 	if ext, ok := env["extensions"].(map[string]any); ok {
 		rec.Extensions = ext
@@ -742,22 +742,22 @@ const (
 
 // EntryConflictGroup describes one structural conflict group among active entries.
 type EntryConflictGroup struct {
-	Reason  EntryConflictReason `json:"reason"`
-	Key     string              `json:"key,omitempty"`
-	EntryIDs []string           `json:"entry_ids"`
+	Reason   EntryConflictReason `json:"reason"`
+	Key      string              `json:"key,omitempty"`
+	EntryIDs []string            `json:"entry_ids"`
 }
 
 // FoldResult captures the pure, deterministic output of FoldEntriesV4 (SPEC-1.0 §5.3–§5.4).
 type FoldResult struct {
-	Canonical        []EntryV4            `json:"-"`
-	ActiveEntries    []EntryV4            `json:"-"`
-	Active           []string             `json:"active"`
-	Superseded       []string             `json:"superseded"`
-	Contested        []string             `json:"contested"`
-	ConflictGroups   []EntryConflictGroup `json:"conflict_groups,omitempty"`
-	Warnings         []string             `json:"warnings"`
-	SupersededSet    map[string]bool      `json:"-"`
-	ContestedSet     map[string]bool      `json:"-"`
+	Canonical      []EntryV4            `json:"-"`
+	ActiveEntries  []EntryV4            `json:"-"`
+	Active         []string             `json:"active"`
+	Superseded     []string             `json:"superseded"`
+	Contested      []string             `json:"contested"`
+	ConflictGroups []EntryConflictGroup `json:"conflict_groups,omitempty"`
+	Warnings       []string             `json:"warnings"`
+	SupersededSet  map[string]bool      `json:"-"`
+	ContestedSet   map[string]bool      `json:"-"`
 }
 
 // FoldEntriesV4 implements pure, order-independent Standard 1.0 folding:
@@ -913,11 +913,13 @@ func FoldEntriesV4(recs []EntryV4) FoldResult {
 			}
 			byParent[r.Supersedes][r.ID] = true
 		}
-		if r.EffectiveTemporalLaw() == "state" && r.SubjectKey != "" {
-			if bySubject[r.SubjectKey] == nil {
-				bySubject[r.SubjectKey] = make(map[string]bool)
+		if r.EffectiveTemporalLaw() == "state" {
+			if sk := slotKeyOf(r, AmendOverlay{}); sk != "" {
+				if bySubject[sk] == nil {
+					bySubject[sk] = make(map[string]bool)
+				}
+				bySubject[sk][r.ID] = true
 			}
-			bySubject[r.SubjectKey][r.ID] = true
 		}
 	}
 

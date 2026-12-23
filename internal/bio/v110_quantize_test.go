@@ -153,7 +153,7 @@ func TestV110ModuleASlotGravityEnvIsolationAndFreshTail(t *testing.T) {
 	}
 
 	entries, _ := LoadEntriesCataloged(h, cfg, true)
-	slots := BuildSlotIndex(entries, ApplyAmendments(entries), nil)
+	slots := BuildSlotIndex(entries, ApplyAmendments(entries))
 	if len(slots.ShadowFolded) != 0 {
 		t.Fatalf("staging and prod MUST NOT falsely fold together! shadowFolded=%+v", slots.ShadowFolded)
 	}
@@ -236,11 +236,11 @@ func TestV110ModuleCQuoteVerificationAndHumanLawSovereignty(t *testing.T) {
 	// Real normalized substring quote (ignoring punctuation/case/whitespace) MUST succeed!
 	goodRec, err := svc.Record(ctx, h, cfg.EntityID, RecordInput{
 		Kind: "reflection", Topic: "build", Title: "Vendor patch guard",
-		Body: "Never run go mod tidy because vendor has local patches.",
-		Quote: "绝对别跑 go mod tidy vendor 里有本地补丁",
-		Shape: []string{"workaround-ossified", "hidden-assumption"},
+		Body:         "Never run go mod tidy because vendor has local patches.",
+		Quote:        "绝对别跑 go mod tidy vendor 里有本地补丁",
+		Shape:        []string{"workaround-ossified", "hidden-assumption"},
 		EvidenceRefs: []string{"session:ore-s1#turn:2", "session:ore-s2#turn:2"},
-		SourceType: "told:agent", Channel: "mcp", IdempotencyKey: "q-good-1",
+		SourceType:   "told:agent", Channel: "mcp", IdempotencyKey: "q-good-1",
 	})
 	if err != nil {
 		t.Fatalf("expected valid verbatim quote to succeed, got %v", err)

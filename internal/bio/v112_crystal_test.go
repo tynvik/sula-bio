@@ -130,7 +130,7 @@ func TestV112GovernanceAmendAndAntiEcho(t *testing.T) {
 	}
 
 	am0 := ApplyAmendmentsForConfig(cfg, entries)
-	si0 := BuildSlotIndexWithGovernance(entries, am0, nil, false)
+	si0 := BuildSlotIndexWithGovernance(entries, am0, false)
 	sh0 := BuildShapeIndex(cfg.EntityID, entries, am0.ShapeByTarget)
 	tensions0 := DetectTensions(cfg.EntityID, entries, laws, am0, si0, sh0, synthCat, now)
 	var sayDoID string
@@ -292,7 +292,7 @@ func TestV112ExplicitVsInferredFoldAndContested(t *testing.T) {
 		t.Fatal(err)
 	}
 	am := ApplyAmendmentsForConfig(cfg, entries)
-	si := BuildSlotIndexWithGovernance(entries, am, nil, false)
+	si := BuildSlotIndexWithGovernance(entries, am, false)
 
 	expIdx, ok := si.ByKey["db.engine"]
 	if !ok {

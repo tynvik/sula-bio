@@ -187,7 +187,7 @@ func runWithTTY(args []string, stdin io.Reader, stdout, stderr io.Writer, isTTY 
 		"describe": c.cmdDescribe, "live": c.cmdLive, "probe": c.cmdLive,
 		"observe": c.cmdObserve, "archaeology": c.cmdArchaeology, "tell": c.cmdTell, "note": c.cmdNote,
 		"infer": c.cmdInfer, "correct": c.cmdCorrect, "resolve": c.cmdResolve, "annotate": c.cmdAnnotate,
-		"amend": c.cmdAmend, "distill": c.cmdDistill, "bench": c.cmdBench,
+		"amend": c.cmdAmend, "distill": c.cmdDistill, "bench": c.cmdBench, "migrate": c.cmdMigrate,
 		"signal": c.cmdSignal, "recall": c.cmdRecall, "world": c.cmdWorld, "associate": c.cmdAssociate,
 		"harvest": c.cmdHarvest, "ingest": c.cmdIngest, "reattribute": c.cmdReattribute, "spool": c.cmdSpool, "run": c.cmdRun,
 		"index": c.cmdIndex, "session": c.cmdSession, "trace": c.cmdTrace,

@@ -56,8 +56,7 @@ func DetectTensions(
 		shapes = BuildShapeIndex(entityID, fold.Canonical, amend.ShapeByTarget)
 	}
 	if slots == nil {
-		aliases := ExtractTrustedConceptAliases(fold)
-		slots = BuildSlotIndex(fold.Canonical, amend, aliases)
+		slots = BuildSlotIndex(fold.Canonical, amend)
 	}
 
 	var rep TensionReport
@@ -136,7 +135,7 @@ func DetectTensions(
 		}
 		if len(hitIDs) >= 2 || (hasIncident && len(hitIDs) >= 1) {
 			prims := (ShapeCode{Has: hitBits}).HasSlugs()
-			tid := "X-sd-" + digest([]byte(ar.ref+"|"+strings.Join(prims, ",")))[:6]
+			tid := "X-sd-" + digest([]byte(ar.ref + "|" + strings.Join(prims, ",")))[:6]
 			addTension(Tension{
 				ID:         tid,
 				Kind:       "say-do-gap",
@@ -256,7 +255,7 @@ func DetectTensions(
 
 	// 5. Amend Conflicts (注释争议): conflicting agent amends.
 	for _, ac := range amend.Conflicts {
-		tid := "X-ac-" + digest([]byte(ac.Target+"|"+ac.Field))[:6]
+		tid := "X-ac-" + digest([]byte(ac.Target + "|" + ac.Field))[:6]
 		addTension(Tension{
 			ID:       tid,
 			Kind:     "amend-conflict",

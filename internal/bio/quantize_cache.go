@@ -16,21 +16,23 @@ import (
 )
 
 const (
-	QuantizeCacheVersion  = "sula-bio/quantize-cache@2"
+	QuantizeCacheVersion  = "sula-bio/quantize-cache@3"
 	QuantizeCacheFileName = "quantize_v1.cache"
 	maxQuantizeCacheBytes = 16 << 20
 	maxQuantizeMemEntries = 8
 )
 
 type quantizeDiskCache struct {
-	Version        string       `json:"version"`
-	EntityID       string       `json:"entity_id"`
-	LedgerHead     string       `json:"ledger_head"`
-	AliasDigest    string       `json:"alias_digest"`
-	HasControllers bool         `json:"has_controllers,omitempty"`
-	Amend          AmendOverlay `json:"amend"`
-	Slots          *SlotIndex   `json:"slots"`
-	Shapes         *ShapeIndex  `json:"shapes"`
+	Version          string       `json:"version"`
+	FoldRev          int          `json:"fold_rev"`
+	EntityID         string       `json:"entity_id"`
+	LedgerHead       string       `json:"ledger_head"`
+	AmendAliasDigest string       `json:"amend_alias_digest"`
+	GovDigest        string       `json:"gov_digest"`
+	HasControllers   bool         `json:"has_controllers,omitempty"`
+	Amend            AmendOverlay `json:"amend"`
+	Slots            *SlotIndex   `json:"slots"`
+	Shapes           *ShapeIndex  `json:"shapes"`
 }
 
 type quantizeMemEntry struct {
@@ -46,18 +48,38 @@ var (
 	quantizeMem   = map[string]*quantizeMemEntry{}
 )
 
-func aliasMapDigest(aliases map[string]string) string {
-	if len(aliases) == 0 {
+func amendAliasDigest(groups [][]string) string {
+	if len(groups) == 0 {
 		return "none"
 	}
-	keys := make([]string, 0, len(aliases))
-	for k := range aliases {
-		keys = append(keys, k)
+	normGroups := make([]string, 0, len(groups))
+	for _, grp := range groups {
+		if len(grp) < 2 {
+			continue
+		}
+		cp := make([]string, 0, len(grp))
+		for _, g := range grp {
+			if s := strings.TrimSpace(g); s != "" {
+				cp = append(cp, s)
+			}
+		}
+		if len(cp) < 2 {
+			continue
+		}
+		slices.Sort(cp)
+		cp = slices.Compact(cp)
+		if len(cp) >= 2 {
+			normGroups = append(normGroups, strings.Join(cp, "\x00"))
+		}
 	}
-	slices.Sort(keys)
+	if len(normGroups) == 0 {
+		return "none"
+	}
+	slices.Sort(normGroups)
+	normGroups = slices.Compact(normGroups)
 	h := sha256.New()
-	for _, k := range keys {
-		_, _ = fmt.Fprintf(h, "%s=%s\n", k, aliases[k])
+	for _, g := range normGroups {
+		_, _ = fmt.Fprintf(h, "%s\n", g)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
@@ -116,37 +138,53 @@ func putQuantizeMem(key string, amend AmendOverlay, slots *SlotIndex, shapes *Sh
 	}
 }
 
-// LoadOrBuildQuantizeCaches loads or builds the v1.1 AmendOverlay, SlotIndex, and ShapeIndex
-// using a two-tier cache: (1) process-local LRU keyed by (entity_id, ledger_head, alias_digest),
-// and (2) disposable PrivateRoot/local/quantize_v1.cache atomically self-healed when allowWriteCache
-// is true and outside the 3-second racy window. Zero disk writes occur when allowWriteCache is false.
+// LoadOrBuildQuantizeCaches loads or builds the FoldRev=2 AmendOverlay, SlotIndex,
+// and ShapeIndex using a two-tier cache:
+//  1. process-local LRU keyed by (fold_rev, entity_id, ledger_head, amend_alias_digest, gov_digest, has_ctrl),
+//  2. disposable PrivateRoot/local/quantize_v1.cache (@3) atomically self-healed when allowWriteCache
+//     is true and outside the 3-second racy window. Zero disk writes occur when allowWriteCache is false.
 func LoadOrBuildQuantizeCaches(
 	h *store.Home,
 	cfg ConfigV3,
 	canonical []EntryV4,
-	aliases map[string]string,
+	govDigest string,
 	allowWriteCache bool,
 ) (*SlotIndex, *ShapeIndex, AmendOverlay) {
 	lHead := LedgerHead(canonical)
-	aDig := aliasMapDigest(aliases)
 	hasCtrl := len(cfg.ActiveControllers()) > 0
+	amend := ApplyAmendmentsWithGovernance(canonical, hasCtrl)
+	aDig := amendAliasDigest(amend.AliasGroups)
+	govOK := true
+	if govDigest == "" {
+		if h != nil {
+			if gd, _, err := entryGovDigest(h, cfg); err == nil && gd != "" {
+				govDigest = gd
+			} else {
+				govOK = false
+			}
+		} else {
+			govDigest = "none"
+		}
+	}
 	ctrlTag := "0"
 	if hasCtrl {
 		ctrlTag = "1"
 	}
-	memKey := cfg.EntityID + "|" + lHead + "|" + aDig + "|" + ctrlTag
+	memKey := fmt.Sprintf("r%d|%s|%s|%s|%s|%s", FoldRev, cfg.EntityID, lHead, aDig, govDigest, ctrlTag)
 
 	// Tier 1: process-local LRU hit (~0.005 ms).
-	quantizeMemMu.RLock()
-	if hit, ok := quantizeMem[memKey]; ok && hit.slots != nil && hit.shapes != nil {
-		slots, shapes, amend := hit.slots, hit.shapes, hit.amend
+	if govOK {
+		quantizeMemMu.RLock()
+		if hit, ok := quantizeMem[memKey]; ok && hit.slots != nil && hit.slots.FoldRev == FoldRev && hit.shapes != nil {
+			slots, shapes, am := hit.slots, hit.shapes, hit.amend
+			quantizeMemMu.RUnlock()
+			return slots, shapes, am
+		}
 		quantizeMemMu.RUnlock()
-		return slots, shapes, amend
 	}
-	quantizeMemMu.RUnlock()
 
 	// Tier 2: disposable disk cache under PrivateRoot/local/ (~3-5 ms on 1.4k entries).
-	if h != nil && h.CachePath() != "" && lHead != "" {
+	if govOK && h != nil && h.CachePath() != "" && lHead != "" {
 		cp := filepath.Join(h.CachePath(), QuantizeCacheFileName)
 		if dirRoot, err := store.OpenDirPinned(filepath.Dir(cp)); err == nil {
 			raw, rErr := store.ReadRegularBounded(dirRoot, QuantizeCacheFileName, maxQuantizeCacheBytes)
@@ -155,11 +193,13 @@ func LoadOrBuildQuantizeCaches(
 				var dc quantizeDiskCache
 				if json.Unmarshal(raw, &dc) == nil &&
 					dc.Version == QuantizeCacheVersion &&
+					dc.FoldRev == FoldRev &&
 					dc.EntityID == cfg.EntityID &&
 					dc.LedgerHead == lHead &&
-					dc.AliasDigest == aDig &&
+					dc.AmendAliasDigest == aDig &&
+					dc.GovDigest != "" && dc.GovDigest == govDigest &&
 					dc.HasControllers == hasCtrl &&
-					dc.Slots != nil && dc.Shapes != nil {
+					dc.Slots != nil && dc.Slots.FoldRev == FoldRev && dc.Shapes != nil {
 					hydrateSlotIndexMaps(dc.Slots)
 					putQuantizeMem(memKey, dc.Amend, dc.Slots, dc.Shapes)
 					return dc.Slots, dc.Shapes, dc.Amend
@@ -168,13 +208,14 @@ func LoadOrBuildQuantizeCaches(
 		}
 	}
 
-	// Cache miss: build deterministically from canonical entries.
-	amend := ApplyAmendmentsWithGovernance(canonical, hasCtrl)
-	slots := BuildSlotIndexWithGovernance(canonical, amend, aliases, hasCtrl)
+	// Cache miss: build deterministically from canonical entries (strictly isolated from ConceptGraph).
+	slots := BuildSlotIndexWithGovernance(canonical, amend, hasCtrl)
 	shapes := BuildShapeIndex(cfg.EntityID, canonical, amend.ShapeByTarget)
-	putQuantizeMem(memKey, amend, slots, shapes)
+	if govOK {
+		putQuantizeMem(memKey, amend, slots, shapes)
+	}
 
-	if allowWriteCache && (slots == nil || !slots.partial) && h != nil && h.CachePath() != "" && len(canonical) >= 32 {
+	if govOK && allowWriteCache && (slots == nil || !slots.partial) && h != nil && h.CachePath() != "" && len(canonical) >= 32 {
 		// Respect the 3-second racy-clean rule on entries/ before self-healing disk cache.
 		racy := false
 		if h.Root() != nil {
@@ -186,14 +227,16 @@ func LoadOrBuildQuantizeCaches(
 		}
 		if !racy {
 			dc := quantizeDiskCache{
-				Version:        QuantizeCacheVersion,
-				EntityID:       cfg.EntityID,
-				LedgerHead:     lHead,
-				AliasDigest:    aDig,
-				HasControllers: hasCtrl,
-				Amend:          amend,
-				Slots:          slots,
-				Shapes:         shapes,
+				Version:          QuantizeCacheVersion,
+				FoldRev:          FoldRev,
+				EntityID:         cfg.EntityID,
+				LedgerHead:       lHead,
+				AmendAliasDigest: aDig,
+				GovDigest:        govDigest,
+				HasControllers:   hasCtrl,
+				Amend:            amend,
+				Slots:            slots,
+				Shapes:           shapes,
 			}
 			if raw, err := json.Marshal(dc); err == nil {
 				trySelfHealDerivedCache(h, cfg, true, func(writeFn func(string, []byte) error) error {

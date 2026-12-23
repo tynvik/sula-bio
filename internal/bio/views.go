@@ -358,10 +358,9 @@ func CollectEntityDueReviews(entries []EntryV3, fold FoldResult, cfg ConfigV3, n
 	if opts.SlotIndex == nil {
 		if !hasStateCandidate {
 			// Grain candidates can never appear in ShadowFolded or splitSlotEntry.
-			opts.SlotIndex = &SlotIndex{}
+			opts.SlotIndex = &SlotIndex{FoldRev: FoldRev}
 		} else {
-			aliases := ExtractTrustedConceptAliases(fold)
-			opts.SlotIndex = buildSlotIndexForDueReviews(fold, opts.Amend, aliases, hasCtrl)
+			opts.SlotIndex = buildSlotIndexForDueReviews(fold, opts.Amend, hasCtrl)
 		}
 	}
 	return CollectDueReviewsWithOptions(fold.Canonical, fold.SupersededSet, opts.SlotIndex.ShadowFolded, now, opts, policy)
@@ -837,9 +836,10 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 			entryByID[e.ID] = e
 		}
 	}
-	aliases := ExtractTrustedConceptAliases(fold)
-	slotIdx, _, _ := LoadOrBuildQuantizeCaches(h, cfg, entries, aliases, allowWriteCache)
-	plan := BuildQueryPlan(query.Query, aliases)
+	govDigest, _, _ := entryGovDigest(h, cfg)
+	slotIdx, _, _ := LoadOrBuildQuantizeCaches(h, cfg, entries, govDigest, allowWriteCache)
+	cg := BuildConceptGraphScoped(fold, amend, query.PeerScope)
+	plan := BuildQueryPlanWithConceptGraph(query.Query, cg)
 	hasQuery := strings.TrimSpace(query.Query) != ""
 	if hasQuery && plan.EmptyAfterStrip {
 		return page, nil

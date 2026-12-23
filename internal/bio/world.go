@@ -136,6 +136,7 @@ type WorldSnapshot struct {
 	EntityID          string                   `json:"entity_id"`
 	DisplayName       string                   `json:"display_name"`
 	EntityKind        string                   `json:"entity_kind"`
+	FoldRev           int                      `json:"fold_rev"`
 	IndexVersion      string                   `json:"index_version"`
 	IndexRebuilt      bool                     `json:"index_rebuilt,omitempty"`
 	CatalogHit        bool                     `json:"catalog_hit,omitempty"`
@@ -622,6 +623,7 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 			EntityID:          cfg.EntityID,
 			DisplayName:       policy.Redact(cfg.DisplayName).Text,
 			EntityKind:        cfg.EntityKind,
+			FoldRev:           FoldRev,
 			IndexVersion:      "SBEC01",
 			IndexRebuilt:      !catHit,
 			CatalogHit:        catHit,
@@ -773,8 +775,10 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 
 	uniqueSubjectCount := map[string]int{}
 	for _, e := range fold.ActiveEntries {
-		if e.EffectiveTemporalLaw() == "state" && e.SubjectKey != "" && !fold.ContestedSet[e.ID] {
-			uniqueSubjectCount[e.SubjectKey]++
+		if e.EffectiveTemporalLaw() == "state" && !fold.ContestedSet[e.ID] {
+			if sk := EffectiveSubjectKey(e, amend); sk != "" {
+				uniqueSubjectCount[sk]++
+			}
 		}
 	}
 
@@ -852,6 +856,7 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 		EntityID:      cfg.EntityID,
 		DisplayName:   policy.Redact(cfg.DisplayName).Text,
 		EntityKind:    cfg.EntityKind,
+		FoldRev:       FoldRev,
 		IndexVersion:  "SBEC01",
 		IndexRebuilt:  !catHit,
 		CatalogHit:    catHit,

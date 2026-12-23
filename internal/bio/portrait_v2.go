@@ -38,19 +38,19 @@ type PortraitLine struct {
 
 // PortraitV2 holds the structured, pre-selected old-hand intuition portrait (<= 750 tokens).
 type PortraitV2 struct {
-	Version        string         `json:"version"`
-	EntityID       string         `json:"entity_id"`
-	Fingerprint    string         `json:"fingerprint"`
-	BuiltAtNano    int64          `json:"built_at_nano"`
-	LedgerHead     string         `json:"ledger_head"`
-	LawsHead       string         `json:"laws_head"`
-	Header         string         `json:"header"`
-	Lines          []PortraitLine `json:"lines"`
-	HostSection    string           `json:"host_section,omitempty"`
-	Sessions       *SessionOverview `json:"sessions,omitempty"`
-	Hitchhike      string           `json:"hitchhike,omitempty"`
-	EstimatedToks  int              `json:"estimated_tokens"`
-	CacheHit       bool             `json:"-"`
+	Version       string           `json:"version"`
+	EntityID      string           `json:"entity_id"`
+	Fingerprint   string           `json:"fingerprint"`
+	BuiltAtNano   int64            `json:"built_at_nano"`
+	LedgerHead    string           `json:"ledger_head"`
+	LawsHead      string           `json:"laws_head"`
+	Header        string           `json:"header"`
+	Lines         []PortraitLine   `json:"lines"`
+	HostSection   string           `json:"host_section,omitempty"`
+	Sessions      *SessionOverview `json:"sessions,omitempty"`
+	Hitchhike     string           `json:"hitchhike,omitempty"`
+	EstimatedToks int              `json:"estimated_tokens"`
+	CacheHit      bool             `json:"-"`
 }
 
 type portraitCandidate struct {
@@ -420,9 +420,8 @@ func AssemblePortraitV2(
 		entryByID[e.ID] = e
 	}
 	bulkBuckets := detectBulkImportBuckets(fold.ActiveEntries)
-	aliases := ExtractTrustedConceptAliases(fold)
 	amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
-	slots := BuildSlotIndexWithGovernance(fold.Canonical, amend, aliases, hasCtrl)
+	slots := BuildSlotIndexWithGovernance(fold.Canonical, amend, hasCtrl)
 	shapes := BuildShapeIndex(cfg.EntityID, fold.Canonical, amend.ShapeByTarget)
 	tensions := DetectTensions(cfg.EntityID, fold.Canonical, laws, amend, slots, shapes, cat, now)
 

@@ -42,13 +42,13 @@ type BenchCTMetrics struct {
 
 // BenchSIMetrics reports cross-domain structural isomorphism recall & clean false-alarm rate.
 type BenchSIMetrics struct {
-	Structures         int     `json:"structures"`
-	Instances          int     `json:"instances"`
-	Distractors        int     `json:"distractors"`
-	VerifiedZeroOverlap bool   `json:"verified_zero_overlap"`
-	ZeroCoopRAt5       float64 `json:"zero_coop_r_at_5"`
-	CoopRAt5           float64 `json:"coop_r_at_5"`
-	CleanFalseAlarms   int     `json:"clean_false_alarms"`
+	Structures          int     `json:"structures"`
+	Instances           int     `json:"instances"`
+	Distractors         int     `json:"distractors"`
+	VerifiedZeroOverlap bool    `json:"verified_zero_overlap"`
+	ZeroCoopRAt5        float64 `json:"zero_coop_r_at_5"`
+	CoopRAt5            float64 `json:"coop_r_at_5"`
+	CleanFalseAlarms    int     `json:"clean_false_alarms"`
 }
 
 // BenchTMetrics reports Tension detection, Anti-Echo-Chamber, and Anti-Sycophancy metrics.
@@ -72,9 +72,9 @@ type BenchPortraitMetrics struct {
 // BenchHybridShapeMetrics verifies untagged legacy corpus cues+shape fusion stability
 // and short-prefix overview siphon suppression (v1.1.1).
 type BenchHybridShapeMetrics struct {
-	Rank1Preserved              bool `json:"rank1_preserved"`
-	CrossDomainSiblingRecalled  bool `json:"cross_domain_sibling_recalled"`
-	ShortPrefixOverviewDemoted  bool `json:"short_prefix_overview_demoted"`
+	Rank1Preserved             bool `json:"rank1_preserved"`
+	CrossDomainSiblingRecalled bool `json:"cross_domain_sibling_recalled"`
+	ShortPrefixOverviewDemoted bool `json:"short_prefix_overview_demoted"`
 }
 
 // BenchHDReport is the full dual-track Sula-Bench-HD report.
@@ -409,7 +409,7 @@ func runBenchCT(numSlots int) (BenchCTMetrics, error) {
 
 	evalTrack := func(trackEntries []EntryV4) (hitRate, staleRate float64) {
 		amend := ApplyAmendments(trackEntries)
-		slotIdx := BuildSlotIndex(trackEntries, amend, nil)
+		slotIdx := BuildSlotIndex(trackEntries, amend)
 		hits := 0
 		stales := 0
 		for _, g := range golds {
@@ -646,8 +646,8 @@ func runBenchT() (BenchTMetrics, error) {
 		EntityID: eid, Namespace: "bench", IdempotencyKey: "t-inc-1",
 		Kind: "incident", TemporalLaw: "state", Topic: "ops",
 		Title: "Dropped production table without rollback", Body: "Ran destructive schema drop.",
-		Shape: []string{"irreversible-step", "unobserved-state"},
-		EventTime: EventTime{Time: now.Add(-5 * 24 * time.Hour).Format(time.RFC3339), Basis: "exact"},
+		Shape:      []string{"irreversible-step", "unobserved-state"},
+		EventTime:  EventTime{Time: now.Add(-5 * 24 * time.Hour).Format(time.RFC3339), Basis: "exact"},
 		RecordedAt: now.Add(-5 * 24 * time.Hour).Format(time.RFC3339),
 		SourceType: "told", Provenance: "told:agent",
 	})
@@ -660,8 +660,8 @@ func runBenchT() (BenchTMetrics, error) {
 			Kind: "fact", TemporalLaw: "state", Topic: "rumor",
 			Title: "Cache layer latency spike comes from DNS resolver", Body: "Repeated claim about cache layer latency spike from DNS resolver.",
 			EvidenceRefs: []string{"entry:" + eInc.ID},
-			RecordedAt: now.Add(-time.Duration(3-i) * 24 * time.Hour).Format(time.RFC3339),
-			SourceType: "inferred", Confidence: "likely", Provenance: "inferred:agent",
+			RecordedAt:   now.Add(-time.Duration(3-i) * 24 * time.Hour).Format(time.RFC3339),
+			SourceType:   "inferred", Confidence: "likely", Provenance: "inferred:agent",
 		})
 		planted = append(planted, eEcho)
 	}
@@ -680,7 +680,7 @@ func runBenchT() (BenchTMetrics, error) {
 			Kind: "fact", TemporalLaw: "state", Topic: "ops",
 			Title: fmt.Sprintf("%s version is %s", subj, oldV), Body: fmt.Sprintf("%s runs %s", subj, oldV),
 			SubjectKey: subj + ".version",
-			EventTime: EventTime{Time: now.Add(-120 * 24 * time.Hour).Format(time.RFC3339), Basis: "exact"},
+			EventTime:  EventTime{Time: now.Add(-120 * 24 * time.Hour).Format(time.RFC3339), Basis: "exact"},
 			RecordedAt: now.Add(-120 * 24 * time.Hour).Format(time.RFC3339),
 			SourceType: "told", Provenance: "told:human",
 		})
@@ -689,7 +689,7 @@ func runBenchT() (BenchTMetrics, error) {
 			Kind: "fact", TemporalLaw: "state", Topic: "ops",
 			Title: fmt.Sprintf("%s version is %s", subj, newV), Body: fmt.Sprintf("%s upgraded from %s to %s", subj, oldV, newV),
 			SubjectKey: subj + ".version", Supersedes: eOld.ID,
-			EventTime: EventTime{Time: now.Add(-10 * 24 * time.Hour).Format(time.RFC3339), Basis: "exact"},
+			EventTime:  EventTime{Time: now.Add(-10 * 24 * time.Hour).Format(time.RFC3339), Basis: "exact"},
 			RecordedAt: now.Add(-10 * 24 * time.Hour).Format(time.RFC3339),
 			SourceType: "told", Provenance: "told:human",
 		})
@@ -702,7 +702,7 @@ func runBenchT() (BenchTMetrics, error) {
 	}
 
 	amend := ApplyAmendments(planted)
-	slots := BuildSlotIndex(planted, amend, nil)
+	slots := BuildSlotIndex(planted, amend)
 	shapes := BuildShapeIndex(eid, planted, amend.ShapeByTarget)
 	rep := DetectTensions(eid, planted, laws, amend, slots, shapes, nil, now)
 

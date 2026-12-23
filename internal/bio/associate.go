@@ -24,13 +24,13 @@ const (
 
 // AssociateOptions configures an anchor-triggered precision association query.
 type AssociateOptions struct {
-	Cues              []string `json:"cues"`
-	Expand            []string `json:"expand,omitempty"`
-	Shape             []string `json:"shape,omitempty"` // v1.1 Shape@1 structural query primitives
-	Layer             string   `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
-	Scope             string   `json:"scope,omitempty"`
-	Model             string   `json:"model,omitempty"`
-	Role              string   `json:"role,omitempty"`
+	Cues              []string   `json:"cues"`
+	Expand            []string   `json:"expand,omitempty"`
+	Shape             []string   `json:"shape,omitempty"` // v1.1 Shape@1 structural query primitives
+	Layer             string     `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
+	Scope             string     `json:"scope,omitempty"`
+	Model             string     `json:"model,omitempty"`
+	Role              string     `json:"role,omitempty"`
 	Limit             int        `json:"limit,omitempty"`
 	BudgetBytes       int        `json:"budget_bytes,omitempty"`
 	IncludeLowTrust   bool       `json:"include_low_trust,omitempty"`
@@ -287,11 +287,12 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return AssociateResult{}, err
 	}
 	fold := FoldEntriesV4(entries)
-	aliases := ExtractTrustedConceptAliases(fold)
-	slotIdx, shapeIdx, _ := LoadOrBuildQuantizeCaches(h, cfg, fold.Canonical, aliases, allowWriteCache)
-	// S2-2: Do NOT duplicate entity alias canonicals back into cleanCues — BuildQueryPlan
-	// already expands active trusted aliases at weight 0.85 without doubling cue energy.
-	combinedPlan := BuildQueryPlan(strings.Join(cleanCues, " "), aliases)
+	govDigest, _, _ := entryGovDigest(h, cfg)
+	slotIdx, shapeIdx, amend := LoadOrBuildQuantizeCaches(h, cfg, fold.Canonical, govDigest, allowWriteCache)
+	cg := BuildConceptGraphScoped(fold, amend, opts.PeerScope)
+	// S2-2: Do NOT duplicate entity alias canonicals back into cleanCues — BuildQueryPlanWithConceptGraph
+	// already expands active trusted aliases single-hop without doubling cue energy.
+	combinedPlan := BuildQueryPlanWithConceptGraph(strings.Join(cleanCues, " "), cg)
 	laws, err := ReadLawsTolerant(h, cfg)
 	if err != nil && laws.Head == "" {
 		return AssociateResult{}, err
@@ -415,7 +416,6 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return false
 	}
 	hasCtrl := len(cfg.ActiveControllers()) > 0
-	amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
 	entryByID := make(map[string]EntryV3, len(fold.Canonical))
 	for _, e := range fold.Canonical {
 		if !e.Erased {
@@ -521,7 +521,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	var cachedPrepped []scoredEntryDoc
 	wallNow := s.now()
 	for ci, pc := range parsedCues {
-		qp := BuildQueryPlan(pc.raw, aliases)
+		qp := BuildQueryPlanWithConceptGraph(pc.raw, cg)
 		cuePlans[ci] = qp
 		// Preserve untouched multi-hop/hub/ethos/acronym semantics for plain single-word/short
 		// cues and explicit prefixed anchors (e.g. topic:general-hub, "相机 SD 卡");

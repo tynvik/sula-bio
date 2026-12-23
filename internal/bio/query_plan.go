@@ -390,7 +390,15 @@ func ExtractTrustedConceptAliases(fold FoldResult) map[string]string {
 
 // BuildQueryPlan constructs a shared, deterministic QueryPlan for natural-language
 // and technical queries. entityAliases maps lowercase alias -> canonical slug.
+// New retrieval callers should prefer BuildQueryPlanWithConceptGraph.
 func BuildQueryPlan(raw string, entityAliases map[string]string) QueryPlan {
+	return BuildQueryPlanWithConceptGraph(raw, conceptGraphFromMap(entityAliases))
+}
+
+// BuildQueryPlanWithConceptGraph constructs a shared, deterministic QueryPlan using
+// a retrieval-only ConceptGraph (single-hop bidirectional expansion, S2-2 cross-lingual
+// quota preserved ahead of entity alias expansion).
+func BuildQueryPlanWithConceptGraph(raw string, graph *ConceptGraph) QueryPlan {
 	trimmed := strings.TrimSpace(raw)
 	plan := QueryPlan{
 		RawText: trimmed,
@@ -499,11 +507,11 @@ func BuildQueryPlan(raw string, entityAliases map[string]string) QueryPlan {
 		}
 	}
 
-	// Step 3: Build bounded concept groups (original 1.0, entity alias 0.85,
-	// cross-lingual synonym 0.65, weak neighbor 0.35; <=6/group, <=24 total).
+	// Step 3: Build bounded concept groups (original 1.0, S2-2 cross-lingual quota first,
+	// single-hop ConceptGraph entity alias 0.85, remaining synonyms 0.65, weak neighbor 0.35).
 	plan.Intent = intent
 	plan.SecondaryRecent = secRecent
-	plan.Groups = buildConceptGroups(conceptOrder, conceptHits, entityAliases)
+	plan.Groups = buildConceptGroupsWithGraph(conceptOrder, conceptHits, graph)
 
 	// Build independent residual clauses (never concatenating across stripped holes!).
 	seenRes := map[string]bool{}
@@ -943,21 +951,12 @@ func scanCJKPiece(piece string, secRecent *bool) (QueryIntent, bool, []zhConcept
 	return intent, handover, concepts, resFrags
 }
 
-func buildConceptGroups(order []string, origHits map[string][]string, entityAliases map[string]string) []ConceptGroup {
+func buildConceptGroupsWithGraph(order []string, origHits map[string][]string, graph *ConceptGraph) []ConceptGroup {
 	if len(order) == 0 {
 		return nil
 	}
 	totalExpanded := 0
 	groups := make([]ConceptGroup, 0, len(order))
-
-	// Reverse alias lookup: canonical slug -> list of aliases (non-recursive).
-	byCanon := map[string][]string{}
-	for alias, canon := range entityAliases {
-		byCanon[canon] = append(byCanon[canon], alias)
-	}
-	for k := range byCanon {
-		slices.Sort(byCanon[k])
-	}
 
 	for _, cid := range order {
 		mc, ok := metaConceptByID[cid]
@@ -1020,13 +1019,13 @@ func buildConceptGroups(order []string, origHits map[string][]string, entityAlia
 				addTerm(mc.zhTerms[i], 0.65, false, false, true, false)
 			}
 		}
-		// 3. Entity active concept.alias.<slug> (0.85, single-hop, non-recursive)
-		for _, ot := range origs {
-			if canon, ok := entityAliases[ot]; ok {
-				addTerm(canon, 0.85, false, true, false, false)
-			}
-			for _, al := range byCanon[ot] {
-				addTerm(al, 0.85, false, true, false, false)
+		// 3. Entity active concept.alias.<slug> via ConceptGraph (single-hop, non-recursive, preserves all edges).
+		if graph != nil && graph.HasEdges() {
+			for _, qt := range graph.Expand(origs, conceptMaxTerms) {
+				if qt.Original {
+					continue
+				}
+				addTerm(qt.Text, 0.85, false, true, false, false)
 			}
 		}
 		// 4. Remaining same-script and cross-lingual synonyms (0.65)
