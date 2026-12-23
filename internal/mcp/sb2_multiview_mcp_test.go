@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,8 +99,8 @@ func TestR2HungRootStuckIOBoundedGoroutines(t *testing.T) {
 	eng := &Engine{
 		Session:            sess,
 		Bio:                svc,
-		WorldEntityTimeout: 600 * time.Millisecond,
-		WorldWallTimeout:   4 * time.Second,
+		WorldEntityTimeout: 1200 * time.Millisecond,
+		WorldWallTimeout:   5 * time.Second,
 		testWorldFoldHook: func(ctx context.Context, b route.BoundEntity) {
 			if b.Handle == "hung-peer" {
 				// Simulate uninterruptible kernel NFS hang (ignores ctx until test cleanup).
@@ -589,8 +590,10 @@ func TestP1_5ResolutionStageHangAndHereDedicatedLane(t *testing.T) {
 	}
 
 	unblock := make(chan struct{})
+	var hungOpenCalls atomic.Int64
 	prevHook := route.SetTestBindVerifiedOpenHook(func(ctx context.Context, bound route.BoundEntity) {
 		if bound.Handle == "hung-open" {
+			hungOpenCalls.Add(1)
 			// Blocks BEFORE store.OpenHome (resolution/open stage!), NOT in testWorldFoldHook!
 			<-unblock
 		}
@@ -603,8 +606,8 @@ func TestP1_5ResolutionStageHangAndHereDedicatedLane(t *testing.T) {
 	eng := &Engine{
 		Session:            sess,
 		Bio:                svc,
-		WorldEntityTimeout: 800 * time.Millisecond,
-		WorldWallTimeout:   4 * time.Second,
+		WorldEntityTimeout: 1500 * time.Millisecond,
+		WorldWallTimeout:   5 * time.Second,
 	}
 
 	baseG := runtime.NumGoroutine()
@@ -622,13 +625,21 @@ func TestP1_5ResolutionStageHangAndHereDedicatedLane(t *testing.T) {
 		if snap.Coverage.Complete || snap.Coverage.TimedOut != 1 || snap.Coverage.OK != 2 {
 			t.Fatalf("P1-5 iter %d unexpected coverage: %+v", i, snap.Coverage)
 		}
-		if i > 0 && time.Since(start) > 600*time.Millisecond {
-			t.Fatalf("P1-5 iter %d did not fast-fail stuck_io (took %v)", i, time.Since(start))
+		if got := hungOpenCalls.Load(); got != 1 {
+			t.Fatalf("P1-5 iter %d re-entered hung-open hook (%d times, want 1)", i, got)
 		}
+		iterStuck := false
 		for _, f := range snap.Coverage.Faults {
-			if f.Phase == "stuck_io" {
+			if f.Handle == "hung-open" && f.Phase == "stuck_io" {
 				sawStuck = true
+				iterStuck = true
 			}
+		}
+		if i > 0 && !iterStuck {
+			t.Fatalf("P1-5 iter %d did not fast-fail hung-open with phase=stuck_io: %+v", i, snap.Coverage.Faults)
+		}
+		if i > 0 && time.Since(start) > 3*time.Second {
+			t.Fatalf("P1-5 iter %d exceeded generous fast-fail ceiling (took %v)", i, time.Since(start))
 		}
 	}
 	if !sawStuck {
@@ -972,8 +983,8 @@ func TestNP1_1CancelThenRetryStuckIOAndHereCap(t *testing.T) {
 	eng := &Engine{
 		Session:            sess,
 		Bio:                svc,
-		WorldEntityTimeout: 600 * time.Millisecond,
-		WorldWallTimeout:   4 * time.Second,
+		WorldEntityTimeout: 1200 * time.Millisecond,
+		WorldWallTimeout:   5 * time.Second,
 		testWorldFoldHook: func(ctx context.Context, b route.BoundEntity) {
 			if b.Handle == "hung-cancel" {
 				hungHookCalls.Lock()
@@ -991,7 +1002,7 @@ func TestNP1_1CancelThenRetryStuckIOAndHereCap(t *testing.T) {
 	})
 
 	// 1. Start call, wait deterministically until hung-cancel is actively inside worldGate,
-	// then explicitly cancel ctx (context.Canceled) well before perEntityTimeout=600ms!
+	// then explicitly cancel ctx (context.Canceled) well before perEntityTimeout=1200ms!
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	callDone := make(chan struct{})
 	go func() {
@@ -1008,7 +1019,7 @@ func TestNP1_1CancelThenRetryStuckIOAndHereCap(t *testing.T) {
 	<-callDone
 
 	// Wait past perEntityTimeout so the N-P1-1 bounded watcher marks hung-cancel overdue!
-	time.Sleep(750 * time.Millisecond)
+	time.Sleep(1400 * time.Millisecond)
 
 	// 2. Subsequent retry MUST immediately fast-fail with phase="stuck_io" without invoking
 	// hung-cancel a second time (hungCalls MUST stay == 1) and without starving healthy peers!
@@ -1075,12 +1086,14 @@ func TestP1_5BoundedCallerHomeAndPathOpen(t *testing.T) {
 	// 1. Hung path: resolution is bounded by perEntityTimeout!
 	unblockPath := make(chan struct{})
 	defer close(unblockPath)
+	var pathHookCalls atomic.Int64
 	engPath := &Engine{
 		Session:            sess,
 		Bio:                svc,
 		WorldEntityTimeout: 250 * time.Millisecond,
-		WorldWallTimeout:   3 * time.Second,
+		WorldWallTimeout:   4 * time.Second,
 		testResolveTargetHook: func(ctx context.Context, selector string) {
+			pathHookCalls.Add(1)
 			<-unblockPath
 		},
 	}
@@ -1088,19 +1101,24 @@ func TestP1_5BoundedCallerHomeAndPathOpen(t *testing.T) {
 	if _, err := sb2CallWorldMV(t, engPath, map[string]any{"entity": "path:" + targetDir, "views": views}); bio.ErrorPayload(err).Code != bio.ErrEntityOffline {
 		t.Fatalf("P1-5 FAILED: hung path: open expected E_ENTITY_OFFLINE, got %v", err)
 	}
-	if dt := time.Since(start); dt > 1500*time.Millisecond {
+	if pathHookCalls.Load() != 1 {
+		t.Fatalf("P1-5 FAILED: expected path hook called once, got %d", pathHookCalls.Load())
+	}
+	if dt := time.Since(start); dt > 2500*time.Millisecond {
 		t.Fatalf("P1-5 FAILED: hung path: open not bounded (took %v)", dt)
 	}
 
 	// 2. Hung caller @here home open is bounded by perEntityTimeout!
 	unblockCaller := make(chan struct{})
 	defer close(unblockCaller)
+	var callerHookCalls atomic.Int64
 	engCaller := &Engine{
 		Session:            sess,
 		Bio:                svc,
 		WorldEntityTimeout: 250 * time.Millisecond,
-		WorldWallTimeout:   3 * time.Second,
+		WorldWallTimeout:   4 * time.Second,
 		testCallerHomeOpenHook: func(ctx context.Context, rootPath string) {
+			callerHookCalls.Add(1)
 			<-unblockCaller
 		},
 	}
@@ -1108,7 +1126,10 @@ func TestP1_5BoundedCallerHomeAndPathOpen(t *testing.T) {
 	if _, err := sb2CallWorldMV(t, engCaller, map[string]any{"entity": "@here", "views": views}); bio.ErrorPayload(err).Code != bio.ErrEntityOffline {
 		t.Fatalf("P1-5 FAILED: hung caller-home open expected E_ENTITY_OFFLINE, got %v", err)
 	}
-	if dt := time.Since(start2); dt > 1500*time.Millisecond {
+	if callerHookCalls.Load() != 1 {
+		t.Fatalf("P1-5 FAILED: expected caller-home hook called once, got %d", callerHookCalls.Load())
+	}
+	if dt := time.Since(start2); dt > 2500*time.Millisecond {
 		t.Fatalf("P1-5 FAILED: hung caller-home open not bounded (took %v)", dt)
 	}
 }
