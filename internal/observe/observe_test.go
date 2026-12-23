@@ -36,7 +36,7 @@ func runGit(t *testing.T, dir string, args ...string) {
 	defer devnull.Close()
 	env := append(os.Environ(), "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.invalid", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.invalid",
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
-	p, err := os.StartProcess(gitPath, append([]string{"git"}, args...), &os.ProcAttr{Dir: dir, Env: env, Files: []*os.File{devnull, devnull, os.Stderr}})
+	p, err := os.StartProcess(gitPath, append([]string{"git", "-c", "maintenance.auto=false", "-c", "gc.auto=0"}, args...), &os.ProcAttr{Dir: dir, Env: env, Files: []*os.File{devnull, devnull, os.Stderr}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,13 +49,16 @@ func runGit(t *testing.T, dir string, args ...string) {
 func digestTree(t *testing.T, root string) string {
 	t.Helper()
 	h := sha256.New()
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		info, lErr := os.Lstat(p)
 		if lErr != nil {
-			info, _ = d.Info()
+			info, lErr = d.Info()
+		}
+		if lErr != nil || info == nil {
+			return fmt.Errorf("stat %s: %w", p, lErr)
 		}
 		if runtime.GOOS == "windows" && info.IsDir() {
 			fmt.Fprintf(h, "%s %v %d\n", p, info.Mode(), info.Size())
@@ -67,7 +70,9 @@ func digestTree(t *testing.T, root string) string {
 			h.Write(raw)
 		}
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("digestTree(%s): %v", root, err)
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
