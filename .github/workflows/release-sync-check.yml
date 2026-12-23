@@ -1,0 +1,39 @@
+name: Release Site Sync Check
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-release-sync:
+    name: Verify bio.sula.page & GitHub Release Manifest Parity
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout (read-only, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify site manifest & signature parity (strict on manual dispatch, 24h grace on schedule)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          GRACE_HOURS=0
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            GRACE_HOURS=24
+          fi
+          ./scripts/verify-release-sync.sh \
+            --site-url "https://bio.sula.page/releases/latest.json" \
+            --github-url "https://github.com/tynvik/sula-bio/releases/latest/download/latest.json" \
+            --site-sig-url "https://bio.sula.page/releases/MANIFEST.sig" \
+            --github-sig-url "https://github.com/tynvik/sula-bio/releases/latest/download/latest.json.sig" \
+            --github-release-api-url "https://api.github.com/repos/tynvik/sula-bio/releases/latest" \
+            --grace-hours "$GRACE_HOURS"
