@@ -65,6 +65,10 @@ type Engine struct {
 	witnessProcStart   int64
 	witnessBirths      map[string]witnessBirthEntry // key: p|g|ib
 	witnessedRootDirs  map[string]bool
+	worldGateOnce      sync.Once
+	worldGate          *worldGate
+	WorldWallTimeout   time.Duration                                      // optional override for multi-view wall budget (default 8s MCP / 30s CLI)
+	SkeletonHooks      *bio.SkeletonTestHooks                             // test-only hook (nil in production)
 	testWorldFoldHook  func(ctx context.Context, bound route.BoundEntity) // test-only hook (nil in production)
 }
 
@@ -1337,6 +1341,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 		switch spec.Name {
 		case "bio_world":
+			if hasMultiViewPayload(raw) {
+				return witnessGroup(e.worldMultiView(ctx, cs, common.Entity, raw))
+			}
 			return witnessGroup(e.worldAll(ctx, cs, common.Entity, raw))
 		case "bio_recall":
 			return witnessGroup(e.recallAll(ctx, cs, common.Entity, raw))
@@ -1361,6 +1368,13 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 	}
 	if spec.Name == "bio_world" {
+		if hasMultiViewPayload(raw) {
+			res, err := e.worldMultiView(ctx, cs, common.Entity, raw)
+			if err != nil {
+				return nil, err
+			}
+			return res, nil
+		}
 		// Single-entity bio_world fast path (N1): validate ALL options BEFORE any
 		// caller-tenant lookup or ledger load (0 EntryCatalogLoads on invalid input
 		// even in non-deferred MCP sessions), then bind once via BindReadLedger.

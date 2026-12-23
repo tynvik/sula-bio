@@ -1110,6 +1110,33 @@ func buildWriteGuidance(h *store.Home, cfg Config, req RecordInput, entry EntryV
 var shardName = regexp.MustCompile(`^[0-9a-f]{2}$`)
 var entryV4FileRe = regexp.MustCompile(`^k-([0-9a-f]{64})\.([0-9a-f]{12})\.md$`)
 
+// IsCanonicalEntryFilename is the single shared entry filename matcher used by
+// EnumerateEntries, entry_catalog, and ComputeStateRoot (R13) so OS parasites
+// (._*, .DS_Store), sync-conflict copies, and temp files never disturb
+// state_root or shift LedgerListing file indices.
+// Zero-allocation exact equivalent of ^k-([0-9a-f]{64})\.([0-9a-f]{12})\.md$.
+func IsCanonicalEntryFilename(shard, name string) bool {
+	if len(name) != 82 || name[0] != 'k' || name[1] != '-' || name[66] != '.' || name[79] != '.' || name[80] != 'm' || name[81] != 'd' {
+		return false
+	}
+	if shard != "" && (len(shard) != 2 || name[2] != shard[0] || name[3] != shard[1]) {
+		return false
+	}
+	for i := 2; i < 66; i++ {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	for i := 67; i < 79; i++ {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func readShard(root *os.Root, rel string) ([]os.DirEntry, error) {
 	before, err := root.Lstat(rel)
 	if err != nil {

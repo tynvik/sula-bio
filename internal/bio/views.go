@@ -165,6 +165,7 @@ type DueReviewOptions struct {
 	ContestedSet   map[string]bool
 	HasControllers bool
 	PeerScope      *PeerScope
+	Zone           *time.Location // optional fixed zone for --as-of calibration (defaults to time.Local)
 }
 
 // ValidateDueWindow validates due_within and due_before inputs, rejecting
@@ -187,6 +188,7 @@ func ValidateDueReviewOptions(dueWithin *int, dueBefore string) error {
 }
 
 type dueReviewWindow struct {
+	zone             *time.Location
 	todayLocal       time.Time
 	hasWithin        bool
 	withinDays       int
@@ -197,14 +199,22 @@ type dueReviewWindow struct {
 }
 
 func newDueReviewWindow(dueWithin *int, dueBefore string, now time.Time) (dueReviewWindow, error) {
+	return newDueReviewWindowInZone(dueWithin, dueBefore, now, time.Local)
+}
+
+func newDueReviewWindowInZone(dueWithin *int, dueBefore string, now time.Time, zone *time.Location) (dueReviewWindow, error) {
 	if err := ValidateDueWindow(dueWithin, dueBefore); err != nil {
 		return dueReviewWindow{}, err
+	}
+	if zone == nil {
+		zone = time.Local
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	ny, nm, nd := now.In(time.Local).Date()
+	ny, nm, nd := now.In(zone).Date()
 	w := dueReviewWindow{
+		zone:       zone,
 		todayLocal: time.Date(ny, nm, nd, 0, 0, 0, 0, time.UTC),
 		hasWithin:  dueWithin != nil,
 		withinDays: 7,
@@ -241,7 +251,11 @@ func (w dueReviewWindow) match(reviewAt string) (int, bool) {
 		ry, rm, rd := rt.UTC().Date()
 		dueDay = time.Date(ry, rm, rd, 0, 0, 0, 0, time.UTC)
 	} else {
-		ry, rm, rd := rt.In(time.Local).Date()
+		loc := w.zone
+		if loc == nil {
+			loc = time.Local
+		}
+		ry, rm, rd := rt.In(loc).Date()
 		dueDay = time.Date(ry, rm, rd, 0, 0, 0, 0, time.UTC)
 	}
 	// Pure Unix day arithmetic avoids time.Duration 292-year saturation and DST skew.
@@ -298,7 +312,7 @@ func CollectDueReviews(entries []EntryV3, superseded map[string]bool, now time.T
 // World, PortraitV2, DescribeWithNow, DescribeFull, and RenderBrief so all views
 // apply identical strict shadow-folding, amend-key resolution, and PeerScope rules.
 func CollectEntityDueReviews(entries []EntryV3, fold FoldResult, cfg ConfigV3, now time.Time, opts DueReviewOptions, policy redact.Policy) []DueReview {
-	win, err := newDueReviewWindow(opts.DueWithin, opts.DueBefore, now)
+	win, err := newDueReviewWindowInZone(opts.DueWithin, opts.DueBefore, now, opts.Zone)
 	if err != nil {
 		return nil
 	}
@@ -444,7 +458,7 @@ func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool,
 		}
 	}
 
-	win, err := newDueReviewWindow(opts.DueWithin, opts.DueBefore, now)
+	win, err := newDueReviewWindowInZone(opts.DueWithin, opts.DueBefore, now, opts.Zone)
 	if err != nil {
 		return nil
 	}
@@ -476,7 +490,12 @@ func CollectDueReviewsWithOptions(entries []EntryV3, superseded map[string]bool,
 				if strictDismiss {
 					continue
 				}
-				foldedInto = headID
+				// R4: Never leak an out-of-scope head entry ID via FoldedInto.
+				if opts.PeerScope == nil {
+					foldedInto = headID
+				} else if head, ok := byID[headID]; ok && opts.PeerScope.AllowsEntry(head, EffectiveSubjectKey(head, opts.Amend)) {
+					foldedInto = headID
+				}
 			}
 		}
 		if slices.Contains(e.Tags, "reviewed") || reviewed[e.ID] {

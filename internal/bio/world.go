@@ -100,15 +100,16 @@ type WorldTopicState struct {
 
 // WorldConflict describes an unresolved structural conflict among active entries.
 type WorldConflict struct {
-	Reason  string   `json:"reason,omitempty"`
-	Key     string   `json:"key,omitempty"`
-	EntryA  string   `json:"entry_a"`
-	TitleA  string   `json:"title_a"`
-	EntryB  string   `json:"entry_b,omitempty"`
-	TitleB  string   `json:"title_b,omitempty"`
-	Entries []string `json:"entries,omitempty"`
-	Topic   string   `json:"topic,omitempty"`
-	Subject string   `json:"subject_key,omitempty"`
+	Reason            string   `json:"reason,omitempty"`
+	Key               string   `json:"key,omitempty"`
+	EntryA            string   `json:"entry_a"`
+	TitleA            string   `json:"title_a"`
+	EntryB            string   `json:"entry_b,omitempty"`
+	TitleB            string   `json:"title_b,omitempty"`
+	Entries           []string `json:"entries,omitempty"`
+	Topic             string   `json:"topic,omitempty"`
+	Subject           string   `json:"subject_key,omitempty"`
+	CounterpartHidden bool     `json:"counterpart_hidden,omitempty"`
 }
 
 // ContestedLawAlert highlights a standing law with >=2 frontier variants under OR-Set Add-Wins.
@@ -425,9 +426,14 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 	}
 
 	var warnings []string
-	warnings = append(warnings, fold.Warnings...)
+	if opts.PeerScope == nil {
+		warnings = append(warnings, fold.Warnings...)
+	}
 	warnings = append(warnings, laws.Warnings...)
 	for _, e := range entries {
+		if opts.PeerScope != nil && !opts.PeerScope.AllowsEntry(e, EffectiveSubjectKey(e, amend)) {
+			continue
+		}
 		if len(e.InvisibleTags) > 0 {
 			warnings = append(warnings, WarnInvisibleUnicode)
 			break
@@ -519,6 +525,7 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 	var contested []WorldConflict
 	for _, grp := range fold.ConflictGroups {
 		activeIDs := make([]string, 0, len(grp.EntryIDs))
+		counterpartHidden := false
 		for _, id := range grp.EntryIDs {
 			if !fold.ContestedSet[id] {
 				continue
@@ -528,6 +535,9 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 				continue
 			}
 			if !entryMatchesFilters(e) {
+				if opts.PeerScope != nil && !opts.PeerScope.AllowsEntry(e, EffectiveSubjectKey(e, amend)) {
+					counterpartHidden = true
+				}
 				continue
 			}
 			activeIDs = append(activeIDs, id)
@@ -547,15 +557,16 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 		titleA, _ := NormalizeInvisibleUnicode(policy.Redact(ea.Title).Text)
 		titleB, _ := NormalizeInvisibleUnicode(policy.Redact(eb.Title).Text)
 		contested = append(contested, WorldConflict{
-			Reason:  string(grp.Reason),
-			Key:     grp.Key,
-			EntryA:  ea.ID,
-			TitleA:  titleA,
-			EntryB:  eb.ID,
-			TitleB:  titleB,
-			Entries: activeIDs,
-			Topic:   ea.Topic,
-			Subject: subj,
+			Reason:            string(grp.Reason),
+			Key:               grp.Key,
+			EntryA:            ea.ID,
+			TitleA:            titleA,
+			EntryB:            eb.ID,
+			TitleB:            titleB,
+			Entries:           activeIDs,
+			Topic:             ea.Topic,
+			Subject:           subj,
+			CounterpartHidden: counterpartHidden,
 		})
 		for _, a := range activeIDs {
 			for _, b := range activeIDs {

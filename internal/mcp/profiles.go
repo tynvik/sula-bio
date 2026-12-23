@@ -33,7 +33,7 @@ var fullTools = []toolSpec{
 	{"bio_describe", false, nil, []string{"entity", "cwd", "workspace", "mode", "budget_bytes"}, "Compact entity portrait (identity, live state, recent events, core laws)."},
 	{"bio_live", false, nil, []string{"entity", "cwd", "workspace"}, "Live observer sample including transient fields; never writes."},
 	{"bio_laws", false, nil, []string{"entity", "cwd", "workspace", "scopes", "budget_bytes"}, "Standing laws (core always included) and the exact laws_head."},
-	{"bio_world", false, nil, []string{"entity", "cwd", "workspace", "format", "limit", "topic", "subject", "subject_prefix", "layer", "scope", "model", "role", "due_within", "due_before", "due_only", "budget_bytes", "cursor"}, "Folded current world state of an entity or group (@peers or *; default format=text; format=json enforces limit<=200)."},
+	{"bio_world", false, nil, []string{"entity", "cwd", "workspace", "format", "limit", "topic", "subject", "subject_prefix", "layer", "scope", "model", "role", "due_within", "due_before", "due_only", "views", "as_of", "deadline_ms", "budget_bytes", "cursor"}, "Folded current world state of an entity or group (@peers or *; supports multi-view projections via views/as_of/deadline_ms; default format=text; format=json enforces limit<=200)."},
 	{"bio_associate", false, nil, []string{"entity", "cwd", "workspace", "cues", "expand", "shape", "layer", "scope", "model", "role", "limit", "budget_bytes", "include_low_trust"}, "Anchor-triggered precision association for file paths, symbols, error codes, topics, or Shape@1 slugs (quiet when no strong signal)."},
 	{"bio_recall", false, nil, []string{"entity", "cwd", "workspace", "id", "query", "ore", "topic", "kinds", "source_types", "layer", "scope", "model", "role", "since", "until", "axis", "via_laws", "include_superseded", "include_observations", "include_sessions", "session_limit", "limit", "cursor", "budget_bytes"}, "Search the ledger with snapshot cursors, session hints, or ore distillation packets; entity \"*\" merges same-tenant entities."},
 	{"bio_session_show", false, nil, []string{"entity", "cwd", "workspace", "session_id", "from_turn", "to_turn", "limit"}, "List sessions or read turns from a session log."},
@@ -132,13 +132,13 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 	for _, field := range spec.Fields {
 		kind := "string"
 		switch field {
-		case "budget_bytes", "limit", "max", "from_turn", "to_turn", "context_turns", "session_limit", "due_within", "t", "k", "span", "rel":
+		case "budget_bytes", "limit", "max", "from_turn", "to_turn", "context_turns", "session_limit", "due_within", "deadline_ms", "t", "k", "span", "rel":
 			kind = "integer"
 		case "scope":
 			if spec.Name == "guard_answer" {
 				kind = "integer"
 			}
-		case "tags", "concepts", "expand", "parents", "evidence_refs", "scopes", "kinds", "source_types", "signals", "additional_parents", "conflicts_with", "resolves", "source_refs", "cues", "shape":
+		case "tags", "concepts", "expand", "parents", "evidence_refs", "scopes", "kinds", "source_types", "signals", "views", "additional_parents", "conflicts_with", "resolves", "source_refs", "cues", "shape":
 			kind = "array"
 		case "via_laws", "include_superseded", "include_observations", "include_sessions", "include_low_trust", "suggest_sessions", "due_only", "apply", "flush_volatile", "claims_human_origin":
 			kind = "boolean"
@@ -147,7 +147,7 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 		if kind == "array" {
 			shape["items"] = map[string]any{"type": "string"}
 		}
-		if field == "signals" {
+		if field == "signals" || field == "views" {
 			shape["items"] = map[string]any{"type": "object"}
 		}
 		if field == "amend" {
@@ -229,6 +229,12 @@ func applyBioFieldSchema(toolName, field string, profile route.Profile, shape ma
 		shape["description"] = "Include due reviews on or before YYYY-MM-DD or RFC 3339"
 	case "due_only":
 		shape["description"] = "Focus output on due reviews and contested items only"
+	case "views":
+		shape["description"] = "Optional array of up to 8 named multi-view projections (each with name, partitions, and optional filters)"
+	case "as_of":
+		shape["description"] = "Fixed reference timestamp (YYYY-MM-DD or RFC 3339 with offset) for deterministic due calibration and wmc2: pagination"
+	case "deadline_ms":
+		shape["description"] = "Optional wall-clock deadline in milliseconds (0..300000) for federated multi-view world queries"
 	case "idempotency_key":
 		if toolName == "bio_session_append" || toolName == "bio_checkpoint" {
 			shape["description"] = descSessionKey

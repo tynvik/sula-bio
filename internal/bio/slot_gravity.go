@@ -1,6 +1,7 @@
 package bio
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"math"
@@ -987,6 +988,7 @@ func BuildSlotIndex(entries []EntryV4, amend AmendOverlay) *SlotIndex {
 }
 
 type anchorOracle struct {
+	ctx        context.Context
 	docs       []EntryV4
 	lastIdx    map[string]int // skips erased/amend/observation; duplicate ID last-wins (matches old entryAnchors)
 	memo       map[string][]string
@@ -995,10 +997,19 @@ type anchorOracle struct {
 	eligible   int            // count of non-erased, non-amend, non-observation entries in canonical
 	extracts   int            // instrumentation for pair-local extraction tests
 	parallelDF bool           // true if ensureDF executed its parallel worker branch
+	canceled   bool
 }
 
 func newAnchorOracle(canonical []EntryV4) *anchorOracle {
+	return newAnchorOracleCtx(context.Background(), canonical)
+}
+
+func newAnchorOracleCtx(ctx context.Context, canonical []EntryV4) *anchorOracle {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	o := &anchorOracle{
+		ctx:       ctx,
 		docs:      canonical,
 		lastIdx:   make(map[string]int, len(canonical)),
 		memo:      make(map[string][]string),
@@ -1075,7 +1086,11 @@ func (o *anchorOracle) ensureDF() {
 	if len(work) > 0 {
 		workers := min(8, max(1, runtime.GOMAXPROCS(0)))
 		if len(work) < 64 || workers == 1 {
-			for _, idx := range work {
+			for wi, idx := range work {
+				if wi&127 == 0 && o.ctx.Err() != nil {
+					o.canceled = true
+					return
+				}
 				anch := ExtractEntryAnchors(o.docs[idx])
 				o.extracts++
 				e := o.docs[idx]
@@ -1114,6 +1129,9 @@ func (o *anchorOracle) ensureDF() {
 					}()
 					ldf := make(map[string]int)
 					for p := s; p < e; p++ {
+						if (p-s)&127 == 0 && o.ctx.Err() != nil {
+							return
+						}
 						idx := work[p]
 						anch := ExtractEntryAnchors(o.docs[idx])
 						extracted[p] = anch
@@ -1131,6 +1149,10 @@ func (o *anchorOracle) ensureDF() {
 				if pv != nil {
 					panic(pv)
 				}
+			}
+			if o.ctx.Err() != nil {
+				o.canceled = true
+				return
 			}
 			o.extracts += len(work)
 			for _, ldf := range localDFs {
@@ -1197,6 +1219,13 @@ func buildSlotIndexInternal(fold FoldResult, amend AmendOverlay, hasActiveContro
 }
 
 func buildSlotIndexSem(fold FoldResult, amend AmendOverlay, hasActiveControllers bool, skipCoreAnchors bool, sem slotSemantics) (*SlotIndex, *anchorOracle) {
+	return buildSlotIndexSemCtx(context.Background(), fold, amend, hasActiveControllers, skipCoreAnchors, sem)
+}
+
+func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverlay, hasActiveControllers bool, skipCoreAnchors bool, sem slotSemantics) (*SlotIndex, *anchorOracle) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if sem.KeyOf == nil {
 		sem = defaultSlotSemantics()
 	}
@@ -1210,7 +1239,7 @@ func buildSlotIndexSem(fold FoldResult, amend AmendOverlay, hasActiveControllers
 	dsu := sem.DSU(fold.Canonical, amend)
 	si.DSU = dsu
 
-	oracle := newAnchorOracle(fold.Canonical)
+	oracle := newAnchorOracleCtx(ctx, fold.Canonical)
 	var stateEntries []EntryV4
 	for _, e := range fold.Canonical {
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" {

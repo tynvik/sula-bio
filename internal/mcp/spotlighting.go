@@ -1445,3 +1445,220 @@ func renderSpotlightedWorldText(nonce, entityID, sessProv string, w *bio.WorldSn
 	}
 	return ensureClosedEnvelopes(out.String(), nonce)
 }
+
+// spotlightWorldMultiViewEntity applies fail-closed Spotlighting (provUnknown -> wrap)
+// across every field of every WorldViewResult inside ev, sharing one response nonce.
+func spotlightWorldMultiViewEntity(nonce, entityID, roleKind string, cfg bio.ConfigV3, entries []bio.EntryV4, laws bio.LawLedger, ev *bio.WorldEntityViews) {
+	if ev == nil {
+		return
+	}
+	hasCtrl := len(cfg.ActiveControllers()) > 0
+	sessProv := sessionProvenance(roleKind)
+
+	verdicts := make(map[string]provVerdict, len(entries))
+	untrustedProv := make(map[string]string)
+	recordVerdict := func(id, prov, src string) {
+		if id == "" {
+			return
+		}
+		if IsUntrustedProvenanceWithGovernance(prov, src, roleKind, hasCtrl) {
+			verdicts[id] = provUntrusted
+			eff := prov
+			if eff == "" {
+				eff = src
+			}
+			if eff == "" {
+				eff = "told:agent"
+			}
+			if roleKind == "peer" && !strings.HasPrefix(eff, "peer:") {
+				eff = "peer:" + eff
+			}
+			untrustedProv[id] = eff
+			return
+		}
+		if verdicts[id] != provUntrusted {
+			verdicts[id] = provTrusted
+		}
+	}
+	for _, e := range entries {
+		recordVerdict(e.ID, e.Provenance, e.SourceType)
+	}
+	for _, vw := range ev.Views {
+		for _, ts := range vw.Topics {
+			for _, c := range ts.Claims {
+				recordVerdict(c.ID, c.Provenance, c.SourceType)
+			}
+		}
+		for _, c := range vw.Grain {
+			recordVerdict(c.ID, c.Provenance, c.SourceType)
+		}
+	}
+
+	entryProvIfUntrusted := func(id string) (string, bool) {
+		if roleKind == "peer" {
+			if id != "" {
+				if prov, ok := untrustedProv[id]; ok {
+					return prov, true
+				}
+			}
+			return "peer:told:agent", true
+		}
+		if id == "" {
+			return "told:agent", true
+		}
+		if needsSpotlight(verdicts, id) {
+			if prov, ok := untrustedProv[id]; ok {
+				return prov, true
+			}
+			return "told:agent", true
+		}
+		return "", false
+	}
+
+	wrapClaim := func(c *bio.WorldClaim) {
+		prov, bad := entryProvIfUntrusted(c.ID)
+		if !bad {
+			p := c.Provenance
+			if p == "" {
+				p = c.SourceType
+			}
+			if IsUntrustedProvenanceWithGovernance(p, c.SourceType, roleKind, hasCtrl) {
+				if p == "" {
+					p = "told:agent"
+				}
+				if roleKind == "peer" && !strings.HasPrefix(p, "peer:") {
+					p = "peer:" + p
+				}
+				prov, bad = p, true
+			}
+		}
+		if bad {
+			if c.Title != "" {
+				c.Title = WrapSpotlighting(nonce, prov, entityID, c.Title)
+			}
+			if c.Summary != "" {
+				c.Summary = WrapSpotlighting(nonce, prov, entityID, c.Summary)
+			}
+			if c.SubjectKey != "" {
+				c.SubjectKey = WrapSpotlighting(nonce, prov, entityID, c.SubjectKey)
+			}
+			c.Concepts = wrapStringSlice(nonce, prov, entityID, c.Concepts)
+			c.Anchors = wrapStringSlice(nonce, prov, entityID, c.Anchors)
+		}
+	}
+
+	for vi := range ev.Views {
+		vw := &ev.Views[vi]
+		for ti := range vw.Topics {
+			for ci := range vw.Topics[ti].Claims {
+				wrapClaim(&vw.Topics[ti].Claims[ci])
+			}
+		}
+		for gi := range vw.Grain {
+			wrapClaim(&vw.Grain[gi])
+		}
+		for ci := range vw.Contested {
+			cf := &vw.Contested[ci]
+			if prov, bad := entryProvIfUntrusted(cf.EntryA); bad && cf.TitleA != "" {
+				cf.TitleA = WrapSpotlighting(nonce, prov, entityID, cf.TitleA)
+			}
+			if cf.TitleB != "" {
+				if prov, bad := entryProvIfUntrusted(cf.EntryB); bad {
+					cf.TitleB = WrapSpotlighting(nonce, prov, entityID, cf.TitleB)
+				}
+			}
+			conflictBad := false
+			conflictBadProv := ""
+			if prov, bad := entryProvIfUntrusted(cf.EntryA); bad {
+				conflictBad, conflictBadProv = true, prov
+			} else if cf.EntryB != "" {
+				if prov, bad := entryProvIfUntrusted(cf.EntryB); bad {
+					conflictBad, conflictBadProv = true, prov
+				}
+			}
+			if !conflictBad {
+				for _, eid := range cf.Entries {
+					if prov, bad := entryProvIfUntrusted(eid); bad {
+						conflictBad, conflictBadProv = true, prov
+						break
+					}
+				}
+			}
+			if conflictBad {
+				if cf.Subject != "" {
+					cf.Subject = WrapSpotlighting(nonce, conflictBadProv, entityID, cf.Subject)
+				}
+				if cf.Key != "" {
+					cf.Key = WrapSpotlighting(nonce, conflictBadProv, entityID, cf.Key)
+				}
+			}
+		}
+		for li := range vw.ContestedLaws {
+			prov := "proposal:contested-law"
+			if roleKind == "peer" {
+				prov = "peer:contested-law"
+			}
+			vw.ContestedLaws[li].Texts = wrapStringSlice(nonce, prov, entityID, vw.ContestedLaws[li].Texts)
+		}
+		for sc, rules := range vw.LawsByScope {
+			cloned := make([]bio.StandingLaw, len(rules))
+			for i, r := range rules {
+				if untrusted, prov := isUntrustedLaw(r, laws, cfg, roleKind); untrusted && r.Text != "" {
+					r.Text = WrapSpotlighting(nonce, prov, entityID, r.Text)
+				}
+				cloned[i] = r
+			}
+			vw.LawsByScope[sc] = cloned
+		}
+		for di := range vw.DueReviews {
+			if prov, bad := entryProvIfUntrusted(vw.DueReviews[di].ID); bad {
+				if vw.DueReviews[di].Title != "" {
+					vw.DueReviews[di].Title = WrapSpotlighting(nonce, prov, entityID, vw.DueReviews[di].Title)
+				}
+				if vw.DueReviews[di].SubjectKey != "" {
+					vw.DueReviews[di].SubjectKey = WrapSpotlighting(nonce, prov, entityID, vw.DueReviews[di].SubjectKey)
+				}
+			}
+		}
+		if vw.Focus != nil {
+			for si := range vw.Focus.RecentSessions {
+				if vw.Focus.RecentSessions[si].Title != "" {
+					vw.Focus.RecentSessions[si].Title = WrapSpotlighting(nonce, sessProv, entityID, vw.Focus.RecentSessions[si].Title)
+				}
+			}
+			if roleKind == "peer" {
+				for ai := range vw.Focus.HotAnchors {
+					if vw.Focus.HotAnchors[ai].Anchor != "" {
+						vw.Focus.HotAnchors[ai].Anchor = WrapSpotlighting(nonce, "peer:anchor", entityID, vw.Focus.HotAnchors[ai].Anchor)
+					}
+				}
+			} else {
+				for ai := range vw.Focus.HotAnchors {
+					vw.Focus.HotAnchors[ai].Anchor, _ = bio.NormalizeInvisibleUnicode(vw.Focus.HotAnchors[ai].Anchor)
+				}
+			}
+		}
+	}
+	if roleKind == "peer" {
+		ev.Warnings = wrapStringSlice(nonce, "peer:meta", entityID, ev.Warnings)
+	}
+}
+
+func spotlightWorldEntityFaults(nonce string, faults []bio.WorldEntityFault) []bio.WorldEntityFault {
+	if len(faults) == 0 {
+		return faults
+	}
+	out := make([]bio.WorldEntityFault, len(faults))
+	for i, f := range faults {
+		nf := f
+		eid := f.EntityID
+		if eid == "" {
+			eid = f.Handle
+		}
+		if nf.Message != "" {
+			nf.Message = WrapSpotlighting(nonce, "peer:error", eid, nf.Message)
+		}
+		out[i] = nf
+	}
+	return out
+}

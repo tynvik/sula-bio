@@ -19,15 +19,17 @@ func (c *cli) cmdPeer(args []string) (any, error) {
 		if args[0] == "help" && len(args) > 1 {
 			return c.cmdPeer(append(slices.Clone(args[1:]), "--help"))
 		}
-		return c.printGroupHelp(`Usage: sula-bio peer <link|list|revoke> [flags]
+		return c.printGroupHelp(`Usage: sula-bio peer <link|list|revoke|export-legacy> [flags]
 
 Subcommands:
-  link     establish target-verified peer access between two ledgers
-           (--from A --as aliasForB --to B [--back-as aliasForA] [--access readonly|readwrite]
-            [--scope full|state-only] [--allow-topic T]... [--allow-subject-prefix P]... [--allow-sessions] [--why text])
-  list     list outbound peer mounts and inbound grants with live verification (--json)
-  revoke   unilaterally revoke peer authorization immediately
-           (--target <alias-or-entity-id> [--direction both|inbound|outbound])
+  link           establish target-verified peer access between two ledgers
+                 (--from A --as aliasForB --to B [--back-as aliasForA] [--access readonly|readwrite]
+                  [--scope full|state-only] [--allow-topic T]... [--allow-subject-prefix P]...
+                  [--allow-sessions] [--allow-over-64-peers] [--why text])
+  list           list outbound peer mounts and inbound grants with live verification (--json)
+  revoke         unilaterally revoke peer authorization immediately
+                 (--target <alias-or-entity-id> [--direction both|inbound|outbound])
+  export-legacy  export the first 64 peers (v1.1.7 compatible subset) as JSON
 `)
 	}
 	action, rest := args[0], args[1:]
@@ -45,6 +47,7 @@ Subcommands:
 		fs.Var(&allowTopics, "allow-topic", "optional allowed topic (repeatable)")
 		fs.Var(&allowPrefixes, "allow-subject-prefix", "optional allowed subject_key prefix (repeatable)")
 		allowSessions := fs.Bool("allow-sessions", false, "explicitly allow or forbid session reads (defaults false when scoped)")
+		allowOver64 := fs.Bool("allow-over-64-peers", false, "explicitly allow exceeding the v1.1.7 64-peer limit (up to 128; breaks v1.1.7 rollback)")
 		why := fs.String("why", "", "single-line authorization reason")
 		note := fs.String("note", "", "optional single-line note")
 		if err := c.parse(fs, rest); err != nil {
@@ -73,6 +76,7 @@ Subcommands:
 			AllowTopics:          []string(allowTopics),
 			AllowSubjectPrefixes: []string(allowPrefixes),
 			AllowSessions:        allowSessionsPtr,
+			AllowOver64Peers:     *allowOver64,
 			Why:                  *why,
 			Note:                 *note,
 			UserHome:             userHome,
@@ -139,6 +143,31 @@ Subcommands:
 			"peers":     list,
 		}
 		return humanText{b.String(), payload}, nil
+
+	case "export-legacy":
+		fs := c.flags("peer export-legacy")
+		if err := c.parse(fs, rest); err != nil {
+			return nil, err
+		}
+		h, _, _, err := c.bindRead()
+		if err != nil {
+			return nil, err
+		}
+		defer h.Close()
+		cfg, err := bio.OpenConfig(h)
+		if err != nil {
+			return nil, err
+		}
+		legacy := bio.ExportLegacyPeers(cfg.Peers)
+		return humanText{
+			text: fmt.Sprintf("exported %d of %d peers (v1.1.7 legacy cap = %d)\n", len(legacy), len(cfg.Peers), bio.LegacyMaxPeers),
+			data: map[string]any{
+				"entity_id": cfg.EntityID,
+				"total":     len(cfg.Peers),
+				"exported":  len(legacy),
+				"peers":     legacy,
+			},
+		}, nil
 
 	case "revoke":
 		fs := c.flags("peer revoke")

@@ -1295,6 +1295,29 @@ func (s *Session) resolve(handle string) (int, error) {
 	return 0, routeError("E_ENTITY_NOT_FOUND", "entity is outside this session")
 }
 
+// ResolveReadTarget resolves handle (or path:<dir>) to BoundEntity metadata
+// without opening the ledger or loading any catalog. Callers MUST pass the
+// returned BoundEntity through BindVerified / BindVerifiedHydrated.
+func (s *Session) ResolveReadTarget(handle string) (BoundEntity, error) {
+	if IsPathSelector(handle) {
+		lp, err := ResolvePathLedger(handle, s.opts.WorkspaceCWD, s.opts.UserHome)
+		if err != nil {
+			return BoundEntity{}, err
+		}
+		return BoundEntity{
+			Handle:      handle,
+			RootPath:    lp,
+			Online:      true,
+			CrossEntity: true,
+		}, nil
+	}
+	idx, err := s.resolve(handle)
+	if err != nil {
+		return BoundEntity{}, err
+	}
+	return s.entries[idx].BoundEntity, nil
+}
+
 func (s *Session) BindRead(handle string) (*store.Home, BoundEntity, error) {
 	return s.BindReadCtx(context.Background(), handle)
 }
@@ -1660,10 +1683,121 @@ func (s *Session) BindVerifiedLedger(ctx context.Context, bound BoundEntity) (*s
 	return s.bindVerified(ctx, bound, true)
 }
 
+// BindVerifiedHydrated performs the exact same live security chokepoint as
+// BindVerified while delegating config hydration to hy (e.g. SkeletonHydrator
+// for O(1) SBWS01 ConfigRef preads with transparent cold LoadLedger fallback).
+// INV-1.1a: any rejection returns nil Hydration and closes Home cleanly.
+func (s *Session) BindVerifiedHydrated(ctx context.Context, bound BoundEntity, hy bio.ConfigHydrator) (*store.Home, BoundEntity, *bio.Hydration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if hy == nil {
+		hy = bio.LedgerHydrator{}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, bound, nil, err
+	}
+	bio.BindVerifiedRuns.Add(1)
+	if strings.TrimSpace(bound.RootPath) == "" || !bound.Online {
+		return nil, bound, nil, routeError(bio.ErrEntityOffline, "authorized entity is offline")
+	}
+	h, err := store.OpenHome(bound.RootPath, false, s.opts.UserHome)
+	if err != nil {
+		return nil, bound, nil, routeError(bio.ErrEntityOffline, "authorized entity is offline")
+	}
+	if err := ctx.Err(); err != nil {
+		h.Close()
+		return nil, bound, nil, err
+	}
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		h.Close()
+		if strings.HasPrefix(bio.ErrorPayload(err).Code, "E_FORMAT_") {
+			return nil, bound, nil, err
+		}
+		return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity directory or identity changed")
+	}
+	if bound.EntityID != "" && cfg.EntityID != bound.EntityID {
+		h.Close()
+		return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity directory or identity changed")
+	}
+	if err := ctx.Err(); err != nil {
+		h.Close()
+		return nil, bound, nil, err
+	}
+	isSelf := s.isSelfBinding(bound, cfg)
+	isHereTarget := s.isHereTarget(cfg.EntityID, bound.RootPath)
+	hyd, hErr := hy.Hydrate(ctx, h, &cfg)
+	if hErr != nil {
+		h.Close()
+		return nil, bound, nil, hErr
+	}
+	if err := ctx.Err(); err != nil {
+		h.Close()
+		return nil, bound, nil, err
+	}
+	if !isHereTarget {
+		callerTenant, tErr := s.hereTenantChecked(ctx)
+		if tErr != nil {
+			h.Close()
+			if errors.Is(tErr, context.Canceled) || errors.Is(tErr, context.DeadlineExceeded) {
+				return nil, bound, nil, tErr
+			}
+			return nil, bound, nil, routeError(bio.ErrEntityChanged, "caller entity configuration could not be verified")
+		}
+		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			h.Close()
+			return nil, bound, nil, &bio.Error{
+				Code:    bio.ErrTenantIsolation,
+				Message: fmt.Sprintf("cross-tenant access from %q to %q is forbidden", callerTenant, cfg.Tenant),
+				Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+			}
+		}
+	}
+
+	out := bound
+	out.EntityID = cfg.EntityID
+	out.Name = cfg.DisplayName
+	out.Tenant = cfg.Tenant
+	out.FSType = h.Caps().FSType
+	out.LockMode = h.Caps().LockMode()
+
+	if err := ctx.Err(); err != nil {
+		h.Close()
+		return nil, out, nil, err
+	}
+	if out.IsPeer {
+		liveEff, liveScope, pErr := s.livePeerCheck(out.CallerPath, out.CallerID, h, cfg)
+		if pErr != nil || liveEff == bio.PeerAccessNone {
+			h.Close()
+			return nil, out, nil, routeError(bio.ErrPeerUnauthorized, "peer access is no longer authorized")
+		}
+		out.PeerScope = liveScope
+		out.RoleKind = "peer"
+		out.CrossEntity = true
+		out.Writable = false
+		return h, out, hyd, nil
+	}
+
+	if !isSelf {
+		liveEff, liveScope, hasBilateral := s.liveBilateralPeerForTarget(h, cfg)
+		if hasBilateral && liveEff != bio.PeerAccessNone {
+			out.PeerScope = liveScope
+		} else if bio.IsHidden(h) {
+			h.Close()
+			return nil, out, nil, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
+		}
+		out.CrossEntity = true
+		out.Writable = false
+	}
+	return h, out, hyd, nil
+}
+
 func (s *Session) bindVerified(ctx context.Context, bound BoundEntity, needLedger bool) (*store.Home, BoundEntity, *bio.LoadedLedger, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, bound, nil, err
 	}
+	bio.BindVerifiedRuns.Add(1)
 	if strings.TrimSpace(bound.RootPath) == "" || !bound.Online {
 		return nil, bound, nil, routeError(bio.ErrEntityOffline, "authorized entity is offline")
 	}

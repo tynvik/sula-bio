@@ -20,6 +20,13 @@ const (
 
 	PeerScopeFull      = "full"
 	PeerScopeStateOnly = "state-only"
+
+	// MaxPeers is the v1.2.0 hard peer count ceiling.
+	MaxPeers = 128
+	// LegacyMaxPeers is the v1.1.7 peer count ceiling; exceeding it requires
+	// explicit opt-in (--allow-over-64-peers) so operators acknowledge the
+	// downgrade constraint (R12).
+	LegacyMaxPeers = 64
 )
 
 var peerAliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
@@ -212,11 +219,12 @@ func (s *PeerScope) IsRestricted() bool {
 }
 
 // SessionsAllowed reports whether session transcripts/hints/hits may be read.
+// state-only scopes strictly forbid session reads even if AllowSessions was set.
 func (s *PeerScope) SessionsAllowed() bool {
 	if s == nil {
 		return true
 	}
-	return !s.EmptyIntersection && s.AllowSessions
+	return !s.EmptyIntersection && s.AllowSessions && !s.StateOnly()
 }
 
 // StateOnly reports whether grain history is filtered out.
@@ -277,7 +285,7 @@ func (s *PeerScope) AllowsSubjectKey(subjectKey, keyGiven string) bool {
 }
 
 // AllowsEntry reports whether an entry (with optional amend-remapped subject key)
-// falls inside the effective PeerScope.
+// falls inside the effective PeerScope. Unknown temporal_law fails closed under state-only.
 func (s *PeerScope) AllowsEntry(e EntryV4, effectiveKey string) bool {
 	if s == nil {
 		return true
@@ -285,7 +293,7 @@ func (s *PeerScope) AllowsEntry(e EntryV4, effectiveKey string) bool {
 	if s.EmptyIntersection {
 		return false
 	}
-	if s.StateOnly() && e.EffectiveTemporalLaw() == "grain" {
+	if s.StateOnly() && e.EffectiveTemporalLaw() != "state" {
 		return false
 	}
 	if !s.AllowsTopic(e.Topic) {
@@ -295,7 +303,166 @@ func (s *PeerScope) AllowsEntry(e EntryV4, effectiveKey string) bool {
 	if sk == "" {
 		sk = e.SubjectKey
 	}
-	return s.AllowsSubjectKey(sk, e.KeyGiven)
+	return s.AllowsSubjectKey(sk, "")
+}
+
+// ScopedConflictGroup is a post-fold conflict group filtered through PeerScope.
+// When any active member of the original conflict group is outside PeerScope,
+// CounterpartHidden is set true and out-of-scope IDs are omitted.
+type ScopedConflictGroup struct {
+	Reason            EntryConflictReason
+	Key               string
+	VisibleEntryIDs   []string
+	CounterpartHidden bool
+}
+
+// ScopedFold enforces the R3 fold-before-filter invariant at the type level:
+// it can ONLY be constructed from an already-completed global FoldResult via
+// ScopeFold, ensuring superseded or contested state is computed over the full
+// ledger before any PeerScope visibility filtering is applied.
+type ScopedFold struct {
+	fold           FoldResult
+	amend          AmendOverlay
+	scope          *PeerScope
+	byID           map[string]EntryV4
+	active         []EntryV4
+	activeSet      map[string]bool
+	foldedCount    int
+	conflictGroups []ScopedConflictGroup
+	warnings       []string
+	ledgerHead     string
+}
+
+// ScopeFold applies PeerScope visibility filtering AFTER global FoldEntriesV4.
+// Filtering predicates check scope != nil (never relying solely on IsRestricted()).
+func ScopeFold(fold FoldResult, amend AmendOverlay, scope *PeerScope) ScopedFold {
+	byID := make(map[string]EntryV4, len(fold.Canonical))
+	for _, e := range fold.Canonical {
+		if _, exists := byID[e.ID]; !exists {
+			byID[e.ID] = e
+		}
+	}
+	allows := func(e EntryV4) bool {
+		if scope == nil {
+			return true
+		}
+		return scope.AllowsEntry(e, EffectiveSubjectKey(e, amend))
+	}
+
+	active := make([]EntryV4, 0, len(fold.ActiveEntries))
+	activeSet := make(map[string]bool, len(fold.ActiveEntries))
+	for _, e := range fold.ActiveEntries {
+		if !allows(e) {
+			continue
+		}
+		active = append(active, e)
+		activeSet[e.ID] = true
+	}
+
+	foldedCount := 0
+	if scope == nil {
+		foldedCount = len(fold.Superseded)
+	} else {
+		for _, id := range fold.Superseded {
+			if e, ok := byID[id]; ok && allows(e) {
+				foldedCount++
+			}
+		}
+	}
+
+	var cGroups []ScopedConflictGroup
+	for _, grp := range fold.ConflictGroups {
+		var vis []string
+		hidden := false
+		for _, id := range grp.EntryIDs {
+			if !fold.ContestedSet[id] {
+				continue
+			}
+			e, ok := byID[id]
+			if !ok {
+				continue
+			}
+			if allows(e) {
+				vis = append(vis, id)
+			} else {
+				hidden = true
+			}
+		}
+		if len(vis) == 0 {
+			continue
+		}
+		cGroups = append(cGroups, ScopedConflictGroup{
+			Reason:            grp.Reason,
+			Key:               grp.Key,
+			VisibleEntryIDs:   vis,
+			CounterpartHidden: hidden,
+		})
+	}
+
+	// R4: Warnings (especially WarnInvisibleUnicode) MUST ONLY be derived from
+	// entries allowed by scope so out-of-scope grain/private entries never leak.
+	var warnings []string
+	if scope == nil {
+		warnings = append(warnings, fold.Warnings...)
+	}
+	for _, e := range fold.Canonical {
+		if !allows(e) {
+			continue
+		}
+		if len(e.InvisibleTags) > 0 {
+			warnings = append(warnings, WarnInvisibleUnicode)
+			break
+		}
+	}
+	warnings = unique(warnings)
+
+	// Scoped LedgerHead: when scope != nil, derive head strictly from visible
+	// canonical entries so out-of-scope writes are not observable via LedgerHead.
+	var lHead string
+	if scope == nil {
+		lHead = LedgerHead(fold.Canonical)
+	} else {
+		visCanon := make([]EntryV4, 0, len(active))
+		for _, e := range fold.Canonical {
+			if allows(e) {
+				visCanon = append(visCanon, e)
+			}
+		}
+		lHead = LedgerHead(visCanon)
+	}
+
+	return ScopedFold{
+		fold:           fold,
+		amend:          amend,
+		scope:          scope,
+		byID:           byID,
+		active:         active,
+		activeSet:      activeSet,
+		foldedCount:    foldedCount,
+		conflictGroups: cGroups,
+		warnings:       warnings,
+		ledgerHead:     lHead,
+	}
+}
+
+func (sf ScopedFold) ActiveEntries() []EntryV4              { return sf.active }
+func (sf ScopedFold) ActiveCount() int                      { return len(sf.active) }
+func (sf ScopedFold) FoldedCount() int                      { return sf.foldedCount }
+func (sf ScopedFold) ConflictGroups() []ScopedConflictGroup { return sf.conflictGroups }
+func (sf ScopedFold) Warnings() []string                    { return sf.warnings }
+func (sf ScopedFold) LedgerHead() string                    { return sf.ledgerHead }
+func (sf ScopedFold) ContestedSet() map[string]bool         { return sf.fold.ContestedSet }
+func (sf ScopedFold) SupersededSet() map[string]bool        { return sf.fold.SupersededSet }
+func (sf ScopedFold) Canonical() []EntryV4                  { return sf.fold.Canonical }
+func (sf ScopedFold) EntryByID(id string) (EntryV4, bool)   { e, ok := sf.byID[id]; return e, ok }
+func (sf ScopedFold) Scope() *PeerScope                     { return sf.scope }
+func (sf ScopedFold) Amend() AmendOverlay                   { return sf.amend }
+func (sf ScopedFold) Fold() FoldResult                      { return sf.fold }
+func (sf ScopedFold) Allows(e EntryV4) bool {
+	if sf.scope == nil {
+		return true
+	}
+	return sf.scope.AllowsEntry(e, EffectiveSubjectKey(e, sf.amend))
 }
 
 // FormatScopeSummary returns a concise human-readable summary of a PeerScope.
@@ -359,13 +526,13 @@ func EffectivePeerAccess(outbound, inbound string) string {
 	}
 }
 
-// ValidatePeers verifies every peer entry in bio.json.
+// ValidatePeers verifies every peer entry in bio.json / peers.json (up to MaxPeers=128).
 func ValidatePeers(selfEntityID string, peers []Peer) error {
 	if peers == nil {
 		return errors.New("peers must be an array")
 	}
-	if len(peers) > 64 {
-		return errors.New("too many peers configured")
+	if len(peers) > MaxPeers {
+		return fmt.Errorf("too many peers configured (%d > %d)", len(peers), MaxPeers)
 	}
 	seenID := make(map[string]bool, len(peers))
 	seenAlias := make(map[string]bool, len(peers))
@@ -429,6 +596,34 @@ func ValidatePeers(selfEntityID string, peers []Peer) error {
 		}
 	}
 	return nil
+}
+
+// ValidatePeersForSave enforces ValidatePeers plus the R12 downgrade safety
+// gate: exceeding LegacyMaxPeers (64) requires explicit allowOver64 opt-in.
+func ValidatePeersForSave(selfEntityID string, peers []Peer, allowOver64 bool) error {
+	if err := ValidatePeers(selfEntityID, peers); err != nil {
+		return err
+	}
+	if len(peers) > LegacyMaxPeers && !allowOver64 {
+		return fmt.Errorf("saving %d peers exceeds v1.1.7 limit (%d); pass --allow-over-64-peers to acknowledge downgrade incompatibility", len(peers), LegacyMaxPeers)
+	}
+	return nil
+}
+
+// ExportLegacyPeers returns at most the first LegacyMaxPeers (64) peers sorted
+// deterministically by (alias, entity_id) for safe downgrade to v1.1.7 (R12).
+func ExportLegacyPeers(peers []Peer) []Peer {
+	cp := slices.Clone(peers)
+	slices.SortFunc(cp, func(a, b Peer) int {
+		if n := strings.Compare(a.Alias, b.Alias); n != 0 {
+			return n
+		}
+		return strings.Compare(a.EntityID, b.EntityID)
+	})
+	if len(cp) > LegacyMaxPeers {
+		cp = cp[:LegacyMaxPeers]
+	}
+	return cp
 }
 
 // VerifyPeerHomePermissions enforces strict ownership and non-world/group-writable
@@ -593,6 +788,7 @@ type PeerLinkOptions struct {
 	Why                  string
 	Note                 string
 	UserHome             string
+	AllowOver64Peers     bool
 }
 
 // PeerEndpointSummary summarizes one side of a peer link result.
@@ -785,10 +981,10 @@ func (s *Service) LinkPeers(ctx context.Context, opts PeerLinkOptions) (PeerLink
 			return err
 		}
 
-		if err := ValidatePeers(cfgFrom.EntityID, cfgFrom.Peers); err != nil {
+		if err := ValidatePeersForSave(cfgFrom.EntityID, cfgFrom.Peers, opts.AllowOver64Peers); err != nil {
 			return fail(ErrInvalidRequest, "from ledger peers invalid: "+err.Error())
 		}
-		if err := ValidatePeers(cfgTo.EntityID, cfgTo.Peers); err != nil {
+		if err := ValidatePeersForSave(cfgTo.EntityID, cfgTo.Peers, opts.AllowOver64Peers); err != nil {
 			return fail(ErrInvalidRequest, "to ledger peers invalid: "+err.Error())
 		}
 

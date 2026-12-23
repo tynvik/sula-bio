@@ -272,6 +272,7 @@ func TestArchConceptGraphIsolatedFromFold(t *testing.T) {
 		"CompleteSlotKeyOnWrite",
 		"CollectEntityDueReviews",
 		"LoadOrBuildQuantizeCaches",
+		"BuildWorldBase",
 	}
 	seen := map[string]bool{}
 	var walk func(name, path string)
@@ -295,5 +296,63 @@ func TestArchConceptGraphIsolatedFromFold(t *testing.T) {
 			t.Fatalf("fold root %s not found; update the gate", r)
 		}
 		walk(r, r)
+	}
+}
+
+// TestArchNoFilterBeforeFold enforces the R3 fold-before-filter invariant:
+// FilterEntriesForPeerScope MUST NEVER feed into FoldEntriesV4 anywhere in internal/bio.
+func TestArchNoFilterBeforeFold(t *testing.T) {
+	_, testPath, _, _ := runtime.Caller(0)
+	dir := filepath.Join(filepath.Dir(testPath), "..", "..", "internal", "bio")
+	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("glob %s: %v", dir, err)
+	}
+	fset := token.NewFileSet()
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		af, err := parser.ParseFile(fset, f, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range af.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil || fd.Name.Name == "FilterEntriesForPeerScope" {
+				continue
+			}
+			filteredVars := map[string]bool{}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.AssignStmt:
+					for i, rhs := range node.Rhs {
+						if call, ok := rhs.(*ast.CallExpr); ok {
+							if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "FilterEntriesForPeerScope" {
+								if i < len(node.Lhs) {
+									if lid, ok := node.Lhs[i].(*ast.Ident); ok {
+										filteredVars[lid.Name] = true
+									}
+								}
+							}
+						}
+					}
+				case *ast.CallExpr:
+					if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "FoldEntriesV4" {
+						for _, arg := range node.Args {
+							if aid, ok := arg.(*ast.Ident); ok && filteredVars[aid.Name] {
+								t.Errorf("%s (%s): R3 violation — FilterEntriesForPeerScope result %q passed to FoldEntriesV4", filepath.Base(f), fd.Name.Name, aid.Name)
+							}
+							if acall, ok := arg.(*ast.CallExpr); ok {
+								if cid, ok := acall.Fun.(*ast.Ident); ok && cid.Name == "FilterEntriesForPeerScope" {
+									t.Errorf("%s (%s): R3 violation — FilterEntriesForPeerScope passed directly to FoldEntriesV4", filepath.Base(f), fd.Name.Name)
+								}
+							}
+						}
+					}
+				}
+				return true
+			})
+		}
 	}
 }

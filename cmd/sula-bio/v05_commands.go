@@ -218,6 +218,11 @@ func (c *cli) cmdWorld(args []string) (any, error) {
 	dueWithin := fs.Int("due-within", 7, "include due reviews within N days (0 = overdue or due today)")
 	dueBefore := fs.String("due-before", "", "include due reviews on or before YYYY-MM-DD or RFC 3339")
 	dueOnly := fs.Bool("due-only", false, "focus output on due reviews and contested items only")
+	allFlag := fs.Bool("all", false, "aggregate across all authorized entities (equivalent to --entity '*')")
+	var viewFlags repeatFlag
+	fs.Var(&viewFlags, "view", "named multi-view projection: NAME:PART[+PART...][,KEY=VALUE...] (repeatable, max 8)")
+	asOf := fs.String("as-of", "", "fixed reference timestamp (YYYY-MM-DD or RFC3339 with offset)")
+	deadlineMS := fs.Int("deadline-ms", 0, "optional wall-clock deadline in milliseconds")
 	budget := fs.Int("budget", 0, "byte budget for rendered output (default 4096 single / 524288 multi)")
 	cursor := fs.String("cursor", "", "opaque pagination cursor from truncated world output")
 	if err := c.parse(fs, args); err != nil {
@@ -236,36 +241,71 @@ func (c *cli) cmdWorld(args []string) (any, error) {
 	if budgetSet && *budget <= 0 {
 		return nil, usage("--budget must be > 0")
 	}
+	if *allFlag {
+		if c.g.entity != "" && c.g.entity != "*" {
+			return nil, usage("--all cannot be combined with --entity %q", c.g.entity)
+		}
+		c.g.entity = "*"
+	}
+
 	a := map[string]any{}
-	if *topic != "" {
-		a["topic"] = *topic
-	}
-	if *subject != "" {
-		a["subject"] = *subject
-	}
-	if *subjectPrefix != "" {
-		a["subject_prefix"] = *subjectPrefix
-	}
-	if *layer != "" {
-		a["layer"] = *layer
-	}
-	if *scope != "" {
-		a["scope"] = *scope
-	}
-	if *model != "" {
-		a["model"] = *model
-	}
-	if *role != "" {
-		a["role"] = *role
-	}
-	if dueWithinSet {
-		a["due_within"] = *dueWithin
-	}
-	if *dueBefore != "" {
-		a["due_before"] = *dueBefore
-	}
-	if *dueOnly {
-		a["due_only"] = true
+	if len(viewFlags) > 0 {
+		// Reject mixing --view with legacy single-view filter flags or --due-only (§2.2).
+		if *topic != "" || *subject != "" || *subjectPrefix != "" || *layer != "" ||
+			*scope != "" || *model != "" || *role != "" || dueWithinSet || *dueBefore != "" || *dueOnly {
+			return nil, fmt.Errorf("%s: --view cannot be combined with legacy filter flags or --due-only", bio.ErrInvalidRequest)
+		}
+		if len(viewFlags) > bio.MaxWorldViews {
+			return nil, fmt.Errorf("%s: too many --view flags (%d > %d)", bio.ErrInvalidRequest, len(viewFlags), bio.MaxWorldViews)
+		}
+		views := make([]bio.WorldViewSpec, 0, len(viewFlags))
+		for _, rawV := range viewFlags {
+			spec, err := bio.ParseWorldViewArg(rawV)
+			if err != nil {
+				return nil, err
+			}
+			views = append(views, spec)
+		}
+		a["views"] = views
+		if *asOf != "" {
+			a["as_of"] = *asOf
+		}
+		if *deadlineMS > 0 {
+			a["deadline_ms"] = *deadlineMS
+		} else {
+			a["deadline_ms"] = 30_000 // defaultWorldWallCLI
+		}
+	} else {
+		if *topic != "" {
+			a["topic"] = *topic
+		}
+		if *subject != "" {
+			a["subject"] = *subject
+		}
+		if *subjectPrefix != "" {
+			a["subject_prefix"] = *subjectPrefix
+		}
+		if *layer != "" {
+			a["layer"] = *layer
+		}
+		if *scope != "" {
+			a["scope"] = *scope
+		}
+		if *model != "" {
+			a["model"] = *model
+		}
+		if *role != "" {
+			a["role"] = *role
+		}
+		if dueWithinSet {
+			a["due_within"] = *dueWithin
+		}
+		if *dueBefore != "" {
+			a["due_before"] = *dueBefore
+		}
+		if *dueOnly {
+			a["due_only"] = true
+		}
 	}
 	if *budget > 0 {
 		a["budget_bytes"] = *budget
@@ -286,6 +326,8 @@ func (c *cli) cmdWorld(args []string) (any, error) {
 	case bio.WorldSnapshot:
 		return humanText{snap.Text, snap}, nil
 	case bio.WorldMultiSnapshot:
+		return humanText{snap.Text, snap}, nil
+	case bio.WorldMultiViewSnapshot:
 		return humanText{snap.Text, snap}, nil
 	default:
 		return out, nil
