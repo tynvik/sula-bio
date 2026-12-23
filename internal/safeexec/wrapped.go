@@ -14,14 +14,14 @@ import (
 // WrappedRequest configures a zero-MITM `sula-bio run [--entity <handle>] -- <cmd> [args...]`
 // process launch routed strictly through internal/safeexec (SPEC-1.0 §7.3).
 type WrappedRequest struct {
-	Command  string
-	Args     []string
-	WorkDir  string
-	EntityID string // injected into SULA_BIO_ENTITY and OTEL_RESOURCE_ATTRIBUTES
-	BaseEnv  []string
-	Stdin    io.Reader
-	Stdout   io.Writer
-	Stderr   io.Writer
+	Command   string
+	Args      []string
+	WorkDir   string
+	EntityID  string // injected into SULA_BIO_ENTITY and OTEL_RESOURCE_ATTRIBUTES
+	BaseEnv   []string
+	Stdin     io.Reader
+	Stdout    io.Writer
+	Stderr    io.Writer
 }
 
 // MergeOTELResourceAttributes sets or updates key=value pairs in an existing

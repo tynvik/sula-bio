@@ -417,8 +417,8 @@ func (h *Home) mergePrivateCaps(src FSCaps) {
 	h.capsMu.Unlock()
 }
 
-func (h *Home) Root() *os.Root       { return h.root }
-func (h *Home) SharedRoot() *os.Root { return h.root }
+func (h *Home) Root() *os.Root        { return h.root }
+func (h *Home) SharedRoot() *os.Root  { return h.root }
 func (h *Home) PrivateRoot() *os.Root {
 	h.privateMu.Lock()
 	defer h.privateMu.Unlock()
@@ -448,17 +448,15 @@ func (h *Home) PrivateMode() PrivateRootMode { return h.privateMode }
 func (h *Home) Path() string                 { return h.path }
 func (h *Home) EntityRoot() string           { return h.entityRoot }
 func (h *Home) EntityID() string             { return h.entityID }
-func (h *Home) GitState() GitWorktreeState {
-	return InspectGitWorktreeStateWithCeiling(h.entityRoot, h.ceilingDir)
-}
-func (h *Home) CachePath() string     { return h.cachePath }
-func (h *Home) Mode() string          { return h.mode }
-func (h *Home) GID() int              { return h.gid }
-func (h *Home) LocalAttachment() bool { return h.localAttachment }
-func (h *Home) UserHome() string      { return h.userHome }
-func (h *Home) HostConfigDir() string { return h.hostConfigDir }
-func (h *Home) HostDataDir() string   { return h.hostDataDir }
-func (h *Home) CeilingDir() string    { return h.ceilingDir }
+func (h *Home) GitState() GitWorktreeState   { return InspectGitWorktreeStateWithCeiling(h.entityRoot, h.ceilingDir) }
+func (h *Home) CachePath() string            { return h.cachePath }
+func (h *Home) Mode() string                 { return h.mode }
+func (h *Home) GID() int                     { return h.gid }
+func (h *Home) LocalAttachment() bool        { return h.localAttachment }
+func (h *Home) UserHome() string             { return h.userHome }
+func (h *Home) HostConfigDir() string        { return h.hostConfigDir }
+func (h *Home) HostDataDir() string          { return h.hostDataDir }
+func (h *Home) CeilingDir() string           { return h.ceilingDir }
 
 // SessionsRoot returns PrivateRoot when sessions/ resides there (or when no
 // legacy SharedRoot/sessions/ exists), falling back to SharedRoot for read

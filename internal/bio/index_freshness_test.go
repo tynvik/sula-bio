@@ -190,8 +190,8 @@ func TestIndexFreshnessLargeLedgerDeltaAndOracleEquivalence(t *testing.T) {
 	for i := range batch {
 		batch[i] = bio.RecordInput{
 			Kind: "fact", Topic: "benchmark",
-			Title:      fmt.Sprintf("Baseline item %03d", i),
-			Body:       fmt.Sprintf("Synthetic baseline entry payload %03d for scale threshold.", i),
+			Title: fmt.Sprintf("Baseline item %03d", i),
+			Body:  fmt.Sprintf("Synthetic baseline entry payload %03d for scale threshold.", i),
 			SourceType: "told:agent", Actor: "bench", IdempotencyKey: fmt.Sprintf("large-e-%03d", i),
 		}
 	}
@@ -206,7 +206,7 @@ func TestIndexFreshnessLargeLedgerDeltaAndOracleEquivalence(t *testing.T) {
 			Turns: []bio.SessionAppendInput{
 				{
 					SessionID: sid, Role: "user", Title: "Cluster sync notes",
-					Content:    fmt.Sprintf("Cluster sync heartbeat discussion number %02d.", i),
+					Content: fmt.Sprintf("Cluster sync heartbeat discussion number %02d.", i),
 					Provenance: "told:agent", IdempotencyKey: fmt.Sprintf("sim-t-%02d", i),
 				},
 			},
@@ -257,7 +257,7 @@ func TestIndexFreshnessLargeLedgerDeltaAndOracleEquivalence(t *testing.T) {
 	*curTime = baseNow.Add(11 * time.Minute)
 	if _, err := svc.SessionAppend(context.Background(), h, cfg.EntityID, bio.SessionAppendInput{
 		SessionID: "sess-sim-25", Role: "assistant",
-		Content:    "Added ChronoGateLatch recovery token for HyperionMux.",
+		Content: "Added ChronoGateLatch recovery token for HyperionMux.",
 		Provenance: "told:agent", IdempotencyKey: "large-delta-t1",
 	}); err != nil {
 		t.Fatal(err)
@@ -265,7 +265,7 @@ func TestIndexFreshnessLargeLedgerDeltaAndOracleEquivalence(t *testing.T) {
 	*curTime = baseNow.Add(12 * time.Minute)
 	if _, err := svc.SessionAppend(context.Background(), h, cfg.EntityID, bio.SessionAppendInput{
 		SessionID: "sess-00-first", Role: "user", Title: "First-sorted session",
-		Content:    "Verified SolarWindParity checksum for Cluster sync.",
+		Content: "Verified SolarWindParity checksum for Cluster sync.",
 		Provenance: "told:agent", IdempotencyKey: "large-delta-t2",
 	}); err != nil {
 		t.Fatal(err)
@@ -413,7 +413,7 @@ func TestIndexFreshnessPhase3BAuditHardening(t *testing.T) {
 	*curTime = baseNow.Add(5 * time.Minute)
 	turnRes, err := svc.SessionAppend(ctx, h, cfg.EntityID, bio.SessionAppendInput{
 		SessionID: "sess-sentinel", Role: "user", Title: titleSentinel,
-		Content:    "Turn payload containing " + bodySentinel + " for verification.",
+		Content: "Turn payload containing " + bodySentinel + " for verification.",
 		Provenance: "told:agent", IdempotencyKey: "p3b-sent-t1",
 	})
 	if err != nil {

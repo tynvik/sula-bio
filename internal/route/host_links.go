@@ -31,11 +31,11 @@ const (
 type HostLink struct {
 	At        string  `json:"at"`
 	Hash      string  `json:"hash"`
-	Scope     string  `json:"scope"`          // "tree" | "exact"
-	To        *string `json:"to"`             // nil => ∅ (none); "@host" or 32-hex eid2
-	Home      string  `json:"home,omitempty"` // canonical ledger/.sula-bio path when To != nil
-	Presumed  bool    `json:"presumed"`       // true for seeded OS defaults
-	UpdatedAt string  `json:"updated_at"`     // RFC3339
+	Scope     string  `json:"scope"`              // "tree" | "exact"
+	To        *string `json:"to"`                 // nil => ∅ (none); "@host" or 32-hex eid2
+	Home      string  `json:"home,omitempty"`     // canonical ledger/.sula-bio path when To != nil
+	Presumed  bool    `json:"presumed"`           // true for seeded OS defaults
+	UpdatedAt string  `json:"updated_at"`         // RFC3339
 }
 
 // HostLinksStore is the on-disk schema of $SULA_BIO_CONFIG/links.json.

@@ -48,14 +48,14 @@ func TestFormatGateParseAndMatrix(t *testing.T) {
 
 	malformed := []string{
 		"",
-		"sula-bio/format read=1 write=1",          // missing LF
-		"sula-bio/format read=1 write=1\r\n",      // CRLF
-		"sula-bio/format read=1 write=1 \n",       // trailing space
-		" sula-bio/format read=1 write=1\n",       // leading space
-		"sula-bio/format read=01 write=1\n",       // leading zero
-		"sula-bio/format read=-1 write=1\n",       // negative
+		"sula-bio/format read=1 write=1",         // missing LF
+		"sula-bio/format read=1 write=1\r\n",     // CRLF
+		"sula-bio/format read=1 write=1 \n",      // trailing space
+		" sula-bio/format read=1 write=1\n",      // leading space
+		"sula-bio/format read=01 write=1\n",      // leading zero
+		"sula-bio/format read=-1 write=1\n",      // negative
 		"sula-bio/format read=1 write=1\nextra\n", // extra line
-		"sula-bio/format write=1 read=1\n",        // swapped order
+		"sula-bio/format write=1 read=1\n",       // swapped order
 	}
 	for _, tc := range malformed {
 		if _, err := ParseFormatGate([]byte(tc)); ErrorPayload(err).Code != ErrFormatInvalid {

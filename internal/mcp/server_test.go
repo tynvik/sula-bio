@@ -420,7 +420,7 @@ func TestMCPSessionsTraceAndThreeProfileIsolation(t *testing.T) {
 		}),
 		call(3, "bio_session_append", map[string]any{
 			"entity": "@here", "session_id": "mcp-sess-01", "role": "assistant",
-			"content":         "建议采用随机抖动 TTL（300~360s）加互斥重建，避免缓存雪崩。",
+			"content": "建议采用随机抖动 TTL（300~360s）加互斥重建，避免缓存雪崩。",
 			"idempotency_key": "mcp-turn-0002",
 		}),
 		call(4, "bio_session_append", map[string]any{

@@ -33,17 +33,17 @@ type WitnessStats struct {
 
 // SpoolStatusReport is returned by `sula-bio spool status`.
 type SpoolStatusReport struct {
-	SpoolRoot  string           `json:"spool_root"`
-	TotalCount int              `json:"total_count"`
-	TotalBytes int64            `json:"total_bytes"`
-	Pending    SpoolBucketStats `json:"pending"`
-	Projected  SpoolBucketStats `json:"projected"`
-	Ownerless  SpoolBucketStats `json:"ownerless"`
-	Unowned    SpoolBucketStats `json:"unowned"`
-	Unresolved SpoolBucketStats `json:"unresolved"`
-	Conflict   SpoolBucketStats `json:"conflict"`
-	Witness    WitnessStats     `json:"witness"`
-	Epoch      string           `json:"epoch,omitempty"`
+	SpoolRoot   string           `json:"spool_root"`
+	TotalCount  int              `json:"total_count"`
+	TotalBytes  int64            `json:"total_bytes"`
+	Pending     SpoolBucketStats `json:"pending"`
+	Projected   SpoolBucketStats `json:"projected"`
+	Ownerless   SpoolBucketStats `json:"ownerless"`
+	Unowned     SpoolBucketStats `json:"unowned"`
+	Unresolved  SpoolBucketStats `json:"unresolved"`
+	Conflict    SpoolBucketStats `json:"conflict"`
+	Witness     WitnessStats     `json:"witness"`
+	Epoch       string           `json:"epoch,omitempty"`
 }
 
 // ComputeSpoolStatus computes counts & byte sizes across spool classes and witness stats strictly read-only.
@@ -377,13 +377,13 @@ func resolveSpoolRefsBySelectors(sp SpoolPaths, cat *EntityCatalog, selectors []
 
 // SpoolAssignResult summarizes `sula-bio spool assign`.
 type SpoolAssignResult struct {
-	Selector     string   `json:"selector"`
-	TargetEntity string   `json:"target_entity"`
-	DryRun       bool     `json:"dry_run"`
-	MatchedTurns int      `json:"matched_turns"`
-	Projected    int      `json:"projected"`
-	Replayed     int      `json:"replayed"`
-	Sessions     []string `json:"sessions,omitempty"`
+	Selector      string   `json:"selector"`
+	TargetEntity  string   `json:"target_entity"`
+	DryRun        bool     `json:"dry_run"`
+	MatchedTurns  int      `json:"matched_turns"`
+	Projected     int      `json:"projected"`
+	Replayed      int      `json:"replayed"`
+	Sessions      []string `json:"sessions,omitempty"`
 }
 
 // AssignSpoolTarget explicitly projects undecided spool records matching selector

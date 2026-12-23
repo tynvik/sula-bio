@@ -42,10 +42,10 @@ const (
 	// so concurrent O_APPEND file descriptors finish flushing safely.
 	WitnessRotatedGracePeriod = 5 * time.Minute
 
-	witnessSkewSeconds       = 120  // +-2m tolerance around [ib, max_t]
-	witnessBranchSkewSeconds = 3600 // +1h tolerance when branch ref matches
-	maxWitnessObsLineBytes   = 512
-	maxWitnessIntervalSKs    = 64
+	witnessSkewSeconds        = 120  // +-2m tolerance around [ib, max_t]
+	witnessBranchSkewSeconds  = 3600 // +1h tolerance when branch ref matches
+	maxWitnessObsLineBytes    = 512
+	maxWitnessIntervalSKs     = 64
 )
 
 // MCPWitnessRecord is a content-free operational call witness line appended to
@@ -65,18 +65,18 @@ type MCPWitnessRecord struct {
 // $SULA_BIO_DATA/spool/mcp/witness.jsonl via lockless O_APPEND (<= 512 B).
 // NEVER stores entity_id conclusions.
 type WitnessObsRecord struct {
-	Format string `json:"format"`        // "sula-bio/mcp-witness@1"
-	Kind   string `json:"kind"`          // "obs"
-	Ev     string `json:"ev"`            // "birth" | "seen" | "death"
-	Src    string `json:"src"`           // "mcp.cwd" | "mcp.root" | "sibling" | "hook" | "cli" | "scan"
-	P      string `json:"p"`             // pathMatchHash(Canon(worktreeRoot))
-	G      string `json:"g"`             // pathMatchHash(Canon(gitCommonDir))
-	IB     int64  `json:"ib"`            // instance birth unix sec (0 = -inf for main checkout)
-	T      int64  `json:"t"`             // observation unix sec
-	BH     string `json:"bh,omitempty"`  // optional 16-hex hash of normalized branch ref
-	SK     string `json:"sk,omitempty"`  // optional 16-hex SHA-256("sula-bio:sk@1:" + client + "\x00" + convID)
-	PID    int    `json:"pid,omitempty"` // optional process PID for birth/death correlation
-	PST    int64  `json:"pst,omitempty"` // optional process start unix sec
+	Format string `json:"format"`          // "sula-bio/mcp-witness@1"
+	Kind   string `json:"kind"`            // "obs"
+	Ev     string `json:"ev"`              // "birth" | "seen" | "death"
+	Src    string `json:"src"`             // "mcp.cwd" | "mcp.root" | "sibling" | "hook" | "cli" | "scan"
+	P      string `json:"p"`               // pathMatchHash(Canon(worktreeRoot))
+	G      string `json:"g"`               // pathMatchHash(Canon(gitCommonDir))
+	IB     int64  `json:"ib"`              // instance birth unix sec (0 = -inf for main checkout)
+	T      int64  `json:"t"`               // observation unix sec
+	BH     string `json:"bh,omitempty"`    // optional 16-hex hash of normalized branch ref
+	SK     string `json:"sk,omitempty"`    // optional 16-hex SHA-256("sula-bio:sk@1:" + client + "\x00" + convID)
+	PID    int    `json:"pid,omitempty"`   // optional process PID for birth/death correlation
+	PST    int64  `json:"pst,omitempty"`   // optional process start unix sec
 }
 
 // WitnessInterval aggregates obs records for one (p, g, ib) checkout instance.

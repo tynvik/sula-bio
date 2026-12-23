@@ -91,11 +91,11 @@ type AutoDiscoverReport struct {
 
 // AdoptReport summarizes one `harvest --adopt` run.
 type AdoptReport struct {
-	Discover     AutoDiscoverReport `json:"discover"`
-	Adopted      []string           `json:"adopted,omitempty"`
-	AdapterFiles []string           `json:"adapter_files,omitempty"`
-	TrustFile    string             `json:"trust_file,omitempty"`
-	Harvest      *HarvestReport     `json:"harvest,omitempty"`
+	Discover       AutoDiscoverReport `json:"discover"`
+	Adopted        []string           `json:"adopted,omitempty"`
+	AdapterFiles   []string           `json:"adapter_files,omitempty"`
+	TrustFile      string             `json:"trust_file,omitempty"`
+	Harvest        *HarvestReport     `json:"harvest,omitempty"`
 }
 
 // DiscoverUnmanagedConversationSources scans common local agent state roots under

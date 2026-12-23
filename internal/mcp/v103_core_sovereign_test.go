@@ -589,11 +589,11 @@ func TestV103OnDemandCrossDirReadOnlyAndWriteHardBlock(t *testing.T) {
 }
 
 // TestV103HiddenEntityAccessMatrix covers the complete hidden-entity access matrix over MCP:
-//   - Self (@here & subdir): full read/write/governance; bio_describe shows hidden status ONLY to self.
-//   - External caller: raw path, path:<dir>, alias, @id:<eid>, cwd switch, and wildcard "*" are
-//     uniformly denied/excluded with zero existence or content leak.
-//   - Explicit peer grant from hidden entity to caller: caller gains access per grant, hidden
-//     status is NOT disclosed to peer, and writes stay blocked on read-only grant.
+// - Self (@here & subdir): full read/write/governance; bio_describe shows hidden status ONLY to self.
+// - External caller: raw path, path:<dir>, alias, @id:<eid>, cwd switch, and wildcard "*" are
+//   uniformly denied/excluded with zero existence or content leak.
+// - Explicit peer grant from hidden entity to caller: caller gains access per grant, hidden
+//   status is NOT disclosed to peer, and writes stay blocked on read-only grant.
 func TestV103HiddenEntityAccessMatrix(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()

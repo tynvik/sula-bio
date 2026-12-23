@@ -12,31 +12,31 @@ import (
 // session turn) produced by anchor + causal + lexical retrieval prior to
 // reranking and SNR thresholding.
 type AssociationCandidate struct {
-	Kind           string     `json:"kind"` // "law" | "entry" | "session"
-	ID             string     `json:"id"`
-	Ref            string     `json:"ref"`
-	Title          string     `json:"title,omitempty"`
-	Topic          string     `json:"topic,omitempty"`
-	Scope          string     `json:"scope,omitempty"`
-	EntryKind      string     `json:"entry_kind,omitempty"`
-	TemporalLaw    string     `json:"temporal_law,omitempty"`
-	SourceType     string     `json:"source_type,omitempty"`
-	Provenance     string     `json:"provenance,omitempty"`
-	ActorRole      string     `json:"actor_role,omitempty"`
-	Model          string     `json:"model,omitempty"`
-	Harness        string     `json:"harness,omitempty"`
-	Machine        string     `json:"machine,omitempty"`
-	Snippet        string     `json:"snippet"`
-	Timestamp      string     `json:"timestamp,omitempty"`
-	Superseded     bool       `json:"superseded,omitempty"`
-	Contested      bool       `json:"contested,omitempty"`
-	Score          float64    `json:"score"`
-	Hop            int        `json:"hop,omitempty"`
-	Channels       int        `json:"channels,omitempty"`
-	ViaPaths       []string   `json:"via_paths,omitempty"`
-	AnchorScore    float64    `json:"-"`
-	GraphScore     float64    `json:"-"`
-	LexicalScore   float64    `json:"-"`
+	Kind           string   `json:"kind"` // "law" | "entry" | "session"
+	ID             string   `json:"id"`
+	Ref            string   `json:"ref"`
+	Title          string   `json:"title,omitempty"`
+	Topic          string   `json:"topic,omitempty"`
+	Scope          string   `json:"scope,omitempty"`
+	EntryKind      string   `json:"entry_kind,omitempty"`
+	TemporalLaw    string   `json:"temporal_law,omitempty"`
+	SourceType     string   `json:"source_type,omitempty"`
+	Provenance     string   `json:"provenance,omitempty"`
+	ActorRole      string   `json:"actor_role,omitempty"`
+	Model          string   `json:"model,omitempty"`
+	Harness        string   `json:"harness,omitempty"`
+	Machine        string   `json:"machine,omitempty"`
+	Snippet        string   `json:"snippet"`
+	Timestamp      string   `json:"timestamp,omitempty"`
+	Superseded     bool     `json:"superseded,omitempty"`
+	Contested      bool     `json:"contested,omitempty"`
+	Score          float64  `json:"score"`
+	Hop            int      `json:"hop,omitempty"`
+	Channels       int      `json:"channels,omitempty"`
+	ViaPaths       []string `json:"via_paths,omitempty"`
+	AnchorScore    float64  `json:"-"`
+	GraphScore     float64  `json:"-"`
+	LexicalScore   float64  `json:"-"`
 	MatchedAnchors []string   `json:"matched_anchors,omitempty"`
 	MatchedCues    []string   `json:"matched_cues,omitempty"`
 	Via            []string   `json:"via,omitempty"`

@@ -32,8 +32,8 @@ type AdapterDescriptor struct {
 	Client                 string            `json:"client"`
 	Description            string            `json:"description,omitempty"`
 	Disabled               bool              `json:"disabled,omitempty"`
-	FileFormat             string            `json:"file_format"`               // "jsonl" | "json"
-	RecordsPointer         string            `json:"records_pointer,omitempty"` // for file_format=="json"
+	FileFormat             string            `json:"file_format"`                         // "jsonl" | "json"
+	RecordsPointer         string            `json:"records_pointer,omitempty"`           // for file_format=="json"
 	Paths                  []string          `json:"paths"`
 	PreferSiblings         map[string]string `json:"prefer_siblings,omitempty"`           // basename -> preferred sibling basename in same dir
 	ConversationIDFromPath string            `json:"conversation_id_from_path,omitempty"` // "parent:<N>" | "basename" | "regex:<re>" | path template with {conversation_id}

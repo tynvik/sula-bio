@@ -581,10 +581,9 @@ func TestWP3LawsV4DualBranchMergeMatrix(t *testing.T) {
 // TestWP3ZeroOracleFourDigitPINBruteForceProof writes an entry@4 and a session-turn@2
 // containing a 4-digit PIN "0429", warms all caches/journal/cursors/spool, runs Purge,
 // and exhaustively tests ALL 10,000 candidate PINs ("0000"-"9999") against:
-//  1. Every remaining byte/file on disk (entries/, erasures/, private/, spool/)
-//  2. Unsalted SHA-256 and domain-tagged hash oracle probes against every remaining hex token
-//  3. Live 4-state idempotent replay (EvaluateReplayV4 + svc.Record + svc.SessionAppend)
-//
+//   1. Every remaining byte/file on disk (entries/, erasures/, private/, spool/)
+//   2. Unsalted SHA-256 and domain-tagged hash oracle probes against every remaining hex token
+//   3. Live 4-state idempotent replay (EvaluateReplayV4 + svc.Record + svc.SessionAppend)
 // proving ZERO distinguishing signal between the true PIN "0429" and all 9,999 decoys.
 func TestWP3ZeroOracleFourDigitPINBruteForceProof(t *testing.T) {
 	base := t.TempDir()

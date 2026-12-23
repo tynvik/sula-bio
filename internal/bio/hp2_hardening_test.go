@@ -1087,7 +1087,7 @@ func TestPhase6B2ControlledSignedTurnPurgeSequentialAndCrashRecovery(t *testing.
 	// --- Part 3: S0 Durable Crash-Recovery Marker + Spool Failure + Refusal to Blindly Clear on Rebuild ---
 	recEnt, err := svc.Record(ctx, hPers, pCfg.EntityID, RecordInput{
 		Kind: "fact", Topic: "security", Title: "PendingCrashSecretTitle",
-		Body:       "PendingCrashSecretBody must stay isolated until purge completes.",
+		Body: "PendingCrashSecretBody must stay isolated until purge completes.",
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "crash-e1",
 	})
 	if err != nil {
@@ -1112,10 +1112,10 @@ func TestPhase6B2ControlledSignedTurnPurgeSequentialAndCrashRecovery(t *testing.
 		}
 	}
 	markerBytes, _ := json.Marshal(purgeInProgressState{
-		EntityID:       pCfg.EntityID,
-		Started:        time.Now().UTC().Format(time.RFC3339),
-		EntryIDs:       []string{recEnt.ID},
-		EntryRelPaths:  []string{targetRel},
+		EntityID:      pCfg.EntityID,
+		Started:       time.Now().UTC().Format(time.RFC3339),
+		EntryIDs:      []string{recEnt.ID},
+		EntryRelPaths: []string{targetRel},
 		SkipSpoolScrub: true,
 	})
 	if err := os.WriteFile(filepath.Join(hPers.PrivatePath(), purgeInProgressFileName), markerBytes, 0o600); err != nil {
@@ -2048,7 +2048,7 @@ func TestPhase7S17StrictAnchorSeedTrustAndReadErrorPropagation(t *testing.T) {
 	// 1. Unsigned turn contains ObsidianCue7 + shared bridge anchor QuartzBridgeToken9.
 	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
 		SessionID: "sess-s17-unsigned", Role: "assistant",
-		Content:    "Unsigned turn linking ObsidianCue7 with QuartzBridgeToken9.",
+		Content: "Unsigned turn linking ObsidianCue7 with QuartzBridgeToken9.",
 		Provenance: "told:agent", IdempotencyKey: "s17-u1",
 	}); err != nil {
 		t.Fatal(err)
@@ -2056,7 +2056,7 @@ func TestPhase7S17StrictAnchorSeedTrustAndReadErrorPropagation(t *testing.T) {
 	// 2. Signed turn contains ONLY QuartzBridgeToken9 (NOT ObsidianCue7).
 	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
 		SessionID: "sess-s17-signed", Role: "user",
-		Content:    "Signed neighbor referencing QuartzBridgeToken9 only.",
+		Content: "Signed neighbor referencing QuartzBridgeToken9 only.",
 		Provenance: "told:human", Signer: fpC, IdempotencyKey: "s17-s1",
 	}); err != nil {
 		t.Fatal(err)
@@ -2284,10 +2284,10 @@ func TestPhase8S15S17AssociateShared512BudgetSIDCacheAndCorruptFallback(t *testi
 // audit finding from astra-p8-go-verdict.md:
 //   - S0-A: Standalone legacy v0/v1 cache marker forbids SkipSpoolScrub=true downgrade
 //   - S0-B: External-by-EID host PrivateRoot, Git common-dir host PrivateRoot, and
-//     fail-closed on corrupt host bio.json / corrupt placement.json
+//           fail-closed on corrupt host bio.json / corrupt placement.json
 //   - B2 S1: Exact target-set equality prevents A -> A+B dual-marker deadlock & rejects v0 empty entity_id
 //   - S1-5: Persisted SBID02 delta + >520 SID multi-cue Associate skips uncached over-budget SIDs
-//     without dropping already-cached trailing SIDs (`continue` instead of `break`)
+//           without dropping already-cached trailing SIDs (`continue` instead of `break`)
 //   - S1-7: parseSessionFileFast rejects fractional/scientific turn_seq and short/non-hex chain_hash
 func TestPhase9S0AS0BB2S1AndS15S17FinalClosure(t *testing.T) {
 	ctx := context.Background()
@@ -2320,8 +2320,8 @@ func TestPhase9S0AS0BB2S1AndS15S17FinalClosure(t *testing.T) {
 				defer h.Close()
 				tr, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
 					SessionID: "sess-s0a", Role: "user",
-					Content:    "S0A_LEGACY_SECRET_TOKEN in active turn T",
-					SpoolRef:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					Content: "S0A_LEGACY_SECRET_TOKEN in active turn T",
+					SpoolRef: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 					Provenance: "told:human", IdempotencyKey: "p9-s0a-t1",
 				})
 				if err != nil {

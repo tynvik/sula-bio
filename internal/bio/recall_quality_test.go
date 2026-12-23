@@ -51,8 +51,8 @@ type corpusLawFixture struct {
 }
 
 type corpusQueryFixture struct {
-	Q               string `json:"q"`
-	ExpectKey       string `json:"expect_key"`
+	Q              string `json:"q"`
+	ExpectKey      string `json:"expect_key"`
 	ExpectLawSubstr string `json:"expect_law_substr"`
 }
 
@@ -793,7 +793,7 @@ func TestRecallQualityPhase3BAuditRegressions(t *testing.T) {
 	relHigh, err := svc.Record(ctx, h, cfg.EntityID, bio.RecordInput{
 		Kind: "decision", Topic: "release", SubjectKey: "relay.release",
 		Title: "Relay v2.5.0 released", Body: "Relay bumped to v2.5.0.",
-		EventTime:  bio.EventTime{Time: curTime.Format(time.RFC3339Nano), Precision: "second", Basis: "told"},
+		EventTime: bio.EventTime{Time: curTime.Format(time.RFC3339Nano), Precision: "second", Basis: "told"},
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "p3b-relay-250",
 	})
 	if err != nil {
@@ -803,7 +803,7 @@ func TestRecallQualityPhase3BAuditRegressions(t *testing.T) {
 	relRollback, err := svc.Record(ctx, h, cfg.EntityID, bio.RecordInput{
 		Kind: "correction", Topic: "release", SubjectKey: "relay.release", Supersedes: relHigh.ID,
 		Title: "Relay rolled back to v2.1.0 from v2.5.0", Body: "Rolled back relay to v2.1.0.",
-		EventTime:  bio.EventTime{Time: curTime.Format(time.RFC3339Nano), Precision: "second", Basis: "told"},
+		EventTime: bio.EventTime{Time: curTime.Format(time.RFC3339Nano), Precision: "second", Basis: "told"},
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "p3b-relay-210",
 	})
 	if err != nil {
@@ -839,7 +839,7 @@ func TestRecallQualityPhase3BAuditRegressions(t *testing.T) {
 			SessionID: sid,
 			Turns: []bio.SessionAppendInput{{
 				SessionID: sid, Role: "user", Title: "Draft release planning",
-				Content:    fmt.Sprintf("Discussing API 表面 notes, active installed released v1.0.0 planned draft not released yet #%03d.", i),
+				Content: fmt.Sprintf("Discussing API 表面 notes, active installed released v1.0.0 planned draft not released yet #%03d.", i),
 				Provenance: "told:agent", IdempotencyKey: fmt.Sprintf("p3b-dist-%03d", i),
 			}},
 		})
@@ -848,7 +848,7 @@ func TestRecallQualityPhase3BAuditRegressions(t *testing.T) {
 		SessionID: "sess-zz-en-install",
 		Turns: []bio.SessionAppendInput{{
 			SessionID: "sess-zz-en-install", Role: "assistant", Title: "Deploy log",
-			Content:    "Production cluster v2.0.0 active and verified.",
+			Content: "Production cluster v2.0.0 active and verified.",
 			Provenance: "told:agent", IdempotencyKey: "p3b-en-install",
 		}},
 	})
@@ -917,7 +917,7 @@ func TestRecallQualityPhase3BAuditRegressions(t *testing.T) {
 	*curMixed = baseNow.Add(-2 * time.Hour)
 	_, err = svcMixed.Record(ctx, hMixed, cfgMixed.EntityID, bio.RecordInput{
 		Kind: "fact", Topic: "ops", Title: "General environment checklist",
-		Body:       "Routine audit notes with no version announcement.",
+		Body: "Routine audit notes with no version announcement.",
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "p6-q1-ent",
 	})
 	if err != nil {
@@ -1158,7 +1158,7 @@ func TestPhase4RecallAccuracyRedTeamCounters(t *testing.T) {
 	auditV900, err := svc.Record(ctx, h, cfg.EntityID, bio.RecordInput{
 		Kind: "decision", Topic: "release", SubjectKey: "release.main",
 		Title: "Version v9.0.0 audit", Body: "Auditing v9.0.0 checklist.",
-		EventTime:  bio.EventTime{Time: curTime.Format(time.RFC3339), Precision: "second", Basis: "told"},
+		EventTime: bio.EventTime{Time: curTime.Format(time.RFC3339), Precision: "second", Basis: "told"},
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "p5-r1-audit",
 	})
 	if err != nil {
@@ -1168,7 +1168,7 @@ func TestPhase4RecallAccuracyRedTeamCounters(t *testing.T) {
 		Kind: "decision", Topic: "release", SubjectKey: "version.planned",
 		Tags:  []string{"v9.0.0"},
 		Title: "Version audit. v9.0.0 planned", Body: "Planned release review.",
-		EventTime:  bio.EventTime{Time: curTime.Format(time.RFC3339), Precision: "second", Basis: "told"},
+		EventTime: bio.EventTime{Time: curTime.Format(time.RFC3339), Precision: "second", Basis: "told"},
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "p5-r1-plantag",
 	})
 	if err != nil {

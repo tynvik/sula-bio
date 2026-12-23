@@ -81,33 +81,33 @@ type TraceLawEvent struct {
 // Direction B (session[#turn] -> turns/derived entries/affected laws),
 // or Direction C (law -> summary/DAG history/related entries/sessions).
 type TraceResult struct {
-	Direction               string                 `json:"direction"` // "entry" | "session" | "law"
-	Target                  string                 `json:"target"`
-	EntityID                string                 `json:"entity_id"`
-	Entry                   *RecallHit             `json:"entry,omitempty"`
-	Law                     *TraceLawSummary       `json:"law,omitempty"`
-	LawEvents               []TraceLawEvent        `json:"law_events,omitempty"`
-	RelatedEntries          []TraceEntrySummary    `json:"related_entries,omitempty"`
-	SourceEntries           []TraceEntrySummary    `json:"source_entries,omitempty"`
-	MentionedBy             []TraceEntrySummary    `json:"mentioned_by,omitempty"`
-	Predecessors            []TraceEntrySummary    `json:"predecessors,omitempty"`
-	Successors              []TraceEntrySummary    `json:"successors,omitempty"`
-	AdditionalParents       []TraceEntrySummary    `json:"additional_parents,omitempty"`
-	ConflictsWith           []TraceEntrySummary    `json:"conflicts_with,omitempty"`
-	Resolves                []TraceEntrySummary    `json:"resolves,omitempty"`
-	ResolvedBy              []TraceEntrySummary    `json:"resolved_by,omitempty"`
-	Annotations             []TraceEntrySummary    `json:"annotations,omitempty"`
-	Annotates               *TraceEntrySummary     `json:"annotates,omitempty"`
-	EvidenceEntries         []TraceEntrySummary    `json:"evidence_entries,omitempty"`
-	ReferencedBy            []TraceEntrySummary    `json:"referenced_by,omitempty"`
+	Direction         string                 `json:"direction"` // "entry" | "session" | "law"
+	Target            string                 `json:"target"`
+	EntityID          string                 `json:"entity_id"`
+	Entry             *RecallHit             `json:"entry,omitempty"`
+	Law               *TraceLawSummary       `json:"law,omitempty"`
+	LawEvents         []TraceLawEvent        `json:"law_events,omitempty"`
+	RelatedEntries    []TraceEntrySummary    `json:"related_entries,omitempty"`
+	SourceEntries     []TraceEntrySummary    `json:"source_entries,omitempty"`
+	MentionedBy       []TraceEntrySummary    `json:"mentioned_by,omitempty"`
+	Predecessors      []TraceEntrySummary    `json:"predecessors,omitempty"`
+	Successors        []TraceEntrySummary    `json:"successors,omitempty"`
+	AdditionalParents []TraceEntrySummary    `json:"additional_parents,omitempty"`
+	ConflictsWith     []TraceEntrySummary    `json:"conflicts_with,omitempty"`
+	Resolves          []TraceEntrySummary    `json:"resolves,omitempty"`
+	ResolvedBy        []TraceEntrySummary    `json:"resolved_by,omitempty"`
+	Annotations       []TraceEntrySummary    `json:"annotations,omitempty"`
+	Annotates         *TraceEntrySummary     `json:"annotates,omitempty"`
+	EvidenceEntries   []TraceEntrySummary    `json:"evidence_entries,omitempty"`
+	ReferencedBy      []TraceEntrySummary    `json:"referenced_by,omitempty"`
 	RelatedLaws             []StandingLaw          `json:"related_laws,omitempty"`
 	SessionEvidence         []TraceSessionEvidence `json:"session_evidence,omitempty"`
 	DirectSessionEvidence   []TraceSessionEvidence `json:"direct_session_evidence,omitempty"`
 	ViaEntrySessionEvidence []TraceSessionEvidence `json:"via_entry_session_evidence,omitempty"`
 	SuggestedSessions       []SessionSearchHit     `json:"suggested_sessions,omitempty"`
-	Session                 *SessionSummary        `json:"session,omitempty"`
-	SessionTurns            []SessionContextTurn   `json:"session_turns,omitempty"`
-	DerivedEntries          []TraceEntrySummary    `json:"derived_entries,omitempty"`
+	Session           *SessionSummary        `json:"session,omitempty"`
+	SessionTurns      []SessionContextTurn   `json:"session_turns,omitempty"`
+	DerivedEntries    []TraceEntrySummary    `json:"derived_entries,omitempty"`
 }
 
 // Trace resolves an entry:<id>/k-<id>, law:<id>/L-<id>, or session:<id>[#turn:<seq>[-<end>]]
@@ -531,14 +531,14 @@ func (s *Service) traceEntry(
 		res.SuggestedSessions = s.suggestSessionsForTrace(
 			h, cfg,
 			traceSuggestTarget{
-				Title:      entry.Title,
-				Topic:      entry.Topic,
-				SubjectKey: entry.SubjectKey,
-				Tags:       entry.Tags,
-				Concepts:   entry.Concepts,
-				Body:       searchText(entry.Body),
-				Scope:      entry.Scope,
-				AnchorTime: anchor,
+				Title:       entry.Title,
+				Topic:       entry.Topic,
+				SubjectKey:  entry.SubjectKey,
+				Tags:        entry.Tags,
+				Concepts:    entry.Concepts,
+				Body:        searchText(entry.Body),
+				Scope:       entry.Scope,
+				AnchorTime:  anchor,
 			},
 			ctxTurns, policy, explicitSessionTurns, allowWriteCache,
 		)

@@ -321,8 +321,8 @@ type POSIXPermPolicyResult struct {
 
 // EvaluatePOSIXPermPolicy implements SPEC-1.0 §3.3 item 4:
 //   - When permClass is "unsupported" (FAT32, exFAT, SMB/FUSE without POSIX ACLs):
-//   - mode == "system"   -> fail closed with E_FS_NO_POSIX_PERMS
-//   - mode == "personal" -> writable with warning W_FS_NO_POSIX_PERMS
+//     - mode == "system"   -> fail closed with E_FS_NO_POSIX_PERMS
+//     - mode == "personal" -> writable with warning W_FS_NO_POSIX_PERMS
 //   - Otherwise -> writable with no warning.
 func EvaluatePOSIXPermPolicy(permClass, mode string) (POSIXPermPolicyResult, error) {
 	if permClass == "unsupported" || permClass == "non-posix" {

@@ -247,8 +247,8 @@ type BuildErasureV1Input struct {
 	Erases      []string
 	ReasonClass string
 	By          string
-	At          string         // SPEC-1.0 §5.5.2 canonical timestamp field ("at")
-	ErasedAt    string         // legacy input alias; emitted as "at" when At is empty
+	At          string // SPEC-1.0 §5.5.2 canonical timestamp field ("at")
+	ErasedAt    string // legacy input alias; emitted as "at" when At is empty
 	NoteText    string         // optional free-text note stored salted via erasure-note@1
 	NoteObj     map[string]any // optional structured note object
 	Sig         string         // optional pre-computed SSHSIG over seal
@@ -478,17 +478,17 @@ func LoadErasuresForEntity(sharedRoot, privateRoot *os.Root, expectedEID string,
 
 // PurgeInput configures a `sula-bio purge` cryptographic erasure operation.
 type PurgeInput struct {
-	EntryIDs       []string                     // logical k-<hk> IDs to purge in shared plane
-	TurnIDs        []string                     // sk-<tk> turn IDs or "session:<sid>#turn:<seq>" refs to purge in private plane
-	ReasonClass    string                       // secret_leak | pii_gdpr | reattribution | policy | user_request
-	By             string                       // actor ID or controller SSH fingerprint
-	Note           string                       // optional free-text explanation (stored salted via erasure-note@1)
-	At             string                       // optional RFC3339 UTC timestamp override for deterministic signing
-	Sig            string                       // optional pre-computed SSHSIG over tombstone seal
+	EntryIDs       []string // logical k-<hk> IDs to purge in shared plane
+	TurnIDs        []string // sk-<tk> turn IDs or "session:<sid>#turn:<seq>" refs to purge in private plane
+	ReasonClass    string   // secret_leak | pii_gdpr | reattribution | policy | user_request
+	By             string   // actor ID or controller SSH fingerprint
+	Note           string                      // optional free-text explanation (stored salted via erasure-note@1)
+	At             string                      // optional RFC3339 UTC timestamp override for deterministic signing
+	Sig            string                      // optional pre-computed SSHSIG over tombstone seal
 	SignFunc       func(string) (string, error) // optional callback to sign tombstone seal with controller key
-	SpoolDir       string                       // optional override for $SULA_BIO_DATA/spool cleanup
-	HostInboxDir   string                       // optional override for @host PrivateRoot/unattributed_inbox cleanup
-	SkipSpoolScrub bool                         // internal: used by reattribute to preserve host spool for newly matched entities
+	SpoolDir       string                      // optional override for $SULA_BIO_DATA/spool cleanup
+	HostInboxDir   string   // optional override for @host PrivateRoot/unattributed_inbox cleanup
+	SkipSpoolScrub bool     // internal: used by reattribute to preserve host spool for newly matched entities
 }
 
 // PurgeResult summarizes a completed cryptographic erasure and cascading cleanup.

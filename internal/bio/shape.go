@@ -448,10 +448,10 @@ type ShapeMirror struct {
 
 // BlindspotLift captures a primitive with lift >= 2.0 and n >= 3 in correction/incident entries.
 type BlindspotLift struct {
-	Primitive string  `json:"primitive"`
-	Lift      float64 `json:"lift"`
-	IncidentN int     `json:"incident_n"`
-	CorpusN   int     `json:"corpus_n"`
+	Primitive  string  `json:"primitive"`
+	Lift       float64 `json:"lift"`
+	IncidentN  int     `json:"incident_n"`
+	CorpusN    int     `json:"corpus_n"`
 }
 
 // BuildShapeIndex builds IDF tables and computes the deterministic Corpus-Adaptive

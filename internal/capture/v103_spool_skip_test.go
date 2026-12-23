@@ -14,13 +14,13 @@ import (
 
 // TestV103HarvestDueSkipsHistoricalUnattributedSpool verifies the supplemental
 // hot-path optimization:
-//  1. After initial evaluation watermarks spool_index.json, subsequent incremental
-//     `Harvest(DueOnly: true)` skips ALL historical unattributed spool records
-//     (RecordsEvaluated == 0, O(new turns)).
-//  2. Appending 1 new pending turn evaluates ONLY that 1 record (RecordsEvaluated == 1).
-//  3. When a previously unattributed directory gains a .sula-bio ledger, `Harvest(DueOnly: true)`
-//     detects the topology change and projects historical turns cleanly.
-//  4. Explicit `Reattribute` always re-evaluates all unattributed records cleanly.
+// 1. After initial evaluation watermarks spool_index.json, subsequent incremental
+//    `Harvest(DueOnly: true)` skips ALL historical unattributed spool records
+//    (RecordsEvaluated == 0, O(new turns)).
+// 2. Appending 1 new pending turn evaluates ONLY that 1 record (RecordsEvaluated == 1).
+// 3. When a previously unattributed directory gains a .sula-bio ledger, `Harvest(DueOnly: true)`
+//    detects the topology change and projects historical turns cleanly.
+// 4. Explicit `Reattribute` always re-evaluates all unattributed records cleanly.
 func TestV103HarvestDueSkipsHistoricalUnattributedSpool(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()

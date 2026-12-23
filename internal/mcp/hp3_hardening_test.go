@@ -394,13 +394,13 @@ func TestHP3CompleteSpotlightingAndDelimiterEscaping(t *testing.T) {
 	}
 	re := recObj.Page.Entries[0]
 	for label, val := range map[string]string{
-		"Title":       re.Title,
-		"Body":        re.Body,
-		"SubjectKey":  re.SubjectKey,
-		"Tags[0]":     re.Tags[0],
+		"Title":      re.Title,
+		"Body":       re.Body,
+		"SubjectKey": re.SubjectKey,
+		"Tags[0]":    re.Tags[0],
 		"Concepts[0]": re.Concepts[0],
-		"Anchors[0]":  re.Anchors[0],
-		"Quotes[0]":   re.Quotes[0],
+		"Anchors[0]": re.Anchors[0],
+		"Quotes[0]":  re.Quotes[0],
 	} {
 		if !strings.HasPrefix(val, "<<<SULA-BIO-DATA nonce=") {
 			t.Fatalf("S1-05 FAILED: bio_recall %s not spotlighted: %q", label, val)

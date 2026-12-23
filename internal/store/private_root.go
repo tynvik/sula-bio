@@ -322,13 +322,13 @@ func isSafeSinglePathSegment(seg string) bool {
 
 // ResolvePrivateRootStrictForPurge resolves PrivateRoot(eid) for cryptographic
 // purge inbox discovery with strict fail-closed guarantees (Phase 10 S0-B):
-//  1. Single-handle pinned read + validation + matching of $SULA_BIO_CONFIG/placement.json
-//     (rejecting symlinks, non-regular/oversized files, null, trailing tokens, or corrupt JSON).
-//  2. If no higher-priority explicit placement rule matched, walks upward from
-//     EntityRoot to CeilingDir checking each directory and .git entry strictly:
-//     distinguishes clean os.ErrNotExist (no Git) from a found/unreadable/symlinked
-//     .git or broken/empty/symlinked gitdir/commondir, failing closed immediately
-//     instead of walking past or falling back to colocated placement.
+//   1. Single-handle pinned read + validation + matching of $SULA_BIO_CONFIG/placement.json
+//      (rejecting symlinks, non-regular/oversized files, null, trailing tokens, or corrupt JSON).
+//   2. If no higher-priority explicit placement rule matched, walks upward from
+//      EntityRoot to CeilingDir checking each directory and .git entry strictly:
+//      distinguishes clean os.ErrNotExist (no Git) from a found/unreadable/symlinked
+//      .git or broken/empty/symlinked gitdir/commondir, failing closed immediately
+//      instead of walking past or falling back to colocated placement.
 func ResolvePrivateRootStrictForPurge(opts PrivateRootOptions) (PrivateRootResolution, error) {
 	if strings.TrimSpace(opts.EntityRoot) == "" {
 		return PrivateRootResolution{}, &Error{Code: "E_INVALID_REQUEST", Message: "entity root required to resolve PrivateRoot"}
