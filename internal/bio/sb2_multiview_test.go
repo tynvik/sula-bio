@@ -459,6 +459,7 @@ func TestR8SkeletonAbortOnConcurrentWriteAndCrossEntitySwap(t *testing.T) {
 
 func TestR12MaxPeers128AndOver64OptIn(t *testing.T) {
 	self := "e2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fakeRoot := t.TempDir()
 	makePeers := func(n int) []Peer {
 		out := make([]Peer, n)
 		const base32 = "abcdefghijklmnopqrstuvwxyz234567"
@@ -467,7 +468,7 @@ func TestR12MaxPeers128AndOver64OptIn(t *testing.T) {
 			out[i] = Peer{
 				Alias:          fmt.Sprintf("peer-%03d", i),
 				EntityID:       id,
-				Path:           fmt.Sprintf("/tmp/fake-peer-%03d/.sula-bio", i),
+				Path:           filepath.Join(fakeRoot, fmt.Sprintf("fake-peer-%03d", i), ".sula-bio"),
 				OutboundAccess: PeerAccessReadOnly,
 				InboundGrant:   PeerAccessReadOnly,
 				UpdatedAt:      "2026-03-10T00:00:00Z",

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -27,11 +28,28 @@ func dirTreeDigest(t *testing.T, root string) string {
 		if err != nil {
 			return err
 		}
-		info, err := d.Info()
+		// Use authoritative os.Lstat rather than cached WalkDir d.Info() (WIN32_FIND_DATA)
+		// and omit directory mtimes so Windows NTFS lazily-flushed directory index timestamps
+		// never cause false diffs while still asserting exact tree membership and file contents.
+		info, err := os.Lstat(p)
 		if err != nil {
 			return err
 		}
-		lines = append(lines, filepath.ToSlash(rel)+"|"+info.Mode().String()+"|"+info.ModTime().UTC().String())
+		normRel := filepath.ToSlash(rel)
+		if info.IsDir() {
+			lines = append(lines, fmt.Sprintf("D|%s|%s", normRel, info.Mode().String()))
+			return nil
+		}
+		if info.Mode().IsRegular() {
+			raw, rErr := os.ReadFile(p)
+			if rErr != nil {
+				return rErr
+			}
+			sum := sha256.Sum256(raw)
+			lines = append(lines, fmt.Sprintf("F|%s|%s|%d|%s", normRel, info.Mode().String(), info.Size(), hex.EncodeToString(sum[:])))
+			return nil
+		}
+		lines = append(lines, fmt.Sprintf("O|%s|%s|%d", normRel, info.Mode().String(), info.Size()))
 		return nil
 	}); err != nil {
 		t.Fatal(err)
