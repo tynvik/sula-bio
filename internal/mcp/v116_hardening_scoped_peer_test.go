@@ -461,7 +461,7 @@ func TestV116DueReviewStrictFoldingPagingAndSpotlightingGovernance(t *testing.T)
 	r1041, err := e.svc.Record(context.Background(), h, cfg.EntityID, bio.RecordInput{
 		Kind: "fact", Topic: "ops", Title: "Renew vendor contract #1041 by 2026-12-23",
 		Body: "Contract 1041 renewal.", ReviewAt: "2026-12-23",
-		EventTime: bio.EventTime{Time: "2026-12-01T00:00:00Z", Basis: "exact"},
+		EventTime:  bio.EventTime{Time: "2026-12-01T00:00:00Z", Basis: "exact"},
 		SourceType: "told:human", IdempotencyKey: "c-1041",
 	})
 	if err != nil {
@@ -470,7 +470,7 @@ func TestV116DueReviewStrictFoldingPagingAndSpotlightingGovernance(t *testing.T)
 	if _, err := e.svc.Record(context.Background(), h, cfg.EntityID, bio.RecordInput{
 		Kind: "fact", Topic: "ops", Title: "Renew vendor contract #2077 by 2026-12-24",
 		Body: "Contract 2077 renewal.", ReviewAt: "2026-12-24",
-		EventTime: bio.EventTime{Time: "2026-12-10T00:00:00Z", Basis: "exact"},
+		EventTime:  bio.EventTime{Time: "2026-12-10T00:00:00Z", Basis: "exact"},
 		SourceType: "told:human", IdempotencyKey: "c-2077",
 	}); err != nil {
 		t.Fatal(err)
@@ -480,7 +480,7 @@ func TestV116DueReviewStrictFoldingPagingAndSpotlightingGovernance(t *testing.T)
 	rCert, err := e.svc.Record(context.Background(), h, cfg.EntityID, bio.RecordInput{
 		Kind: "fact", Topic: "ops", SubjectKey: "cert.expiry",
 		Title: "Root cert expires soon", Body: "Rotate root cert.", ReviewAt: "2026-12-23",
-		EventTime: bio.EventTime{Time: "2026-12-02T00:00:00Z", Basis: "exact"},
+		EventTime:  bio.EventTime{Time: "2026-12-02T00:00:00Z", Basis: "exact"},
 		SourceType: "told:human", IdempotencyKey: "cert-exp",
 	})
 	if err != nil {
@@ -489,7 +489,7 @@ func TestV116DueReviewStrictFoldingPagingAndSpotlightingGovernance(t *testing.T)
 	if _, err := e.svc.Record(context.Background(), h, cfg.EntityID, bio.RecordInput{
 		Kind: "fact", Topic: "ops", SubjectKey: "tls.timeout",
 		Title: "TLS handshake timeout is 15s", Body: "Timeout updated.",
-		EventTime: bio.EventTime{Time: "2026-12-12T00:00:00Z", Basis: "exact"},
+		EventTime:  bio.EventTime{Time: "2026-12-12T00:00:00Z", Basis: "exact"},
 		SourceType: "told:agent", Channel: "mcp", IdempotencyKey: "tls-to",
 	}); err != nil {
 		t.Fatal(err)

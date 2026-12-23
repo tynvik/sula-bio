@@ -18,13 +18,13 @@ type SetupOptions struct {
 
 // HostInitStatus reports optional @host ledger initialization during setup.
 type HostInitStatus struct {
-	Path      string `json:"path"`
-	EntityID  string `json:"entity_id,omitempty"`
-	Created   bool   `json:"created"`
-	Existed   bool   `json:"existed"`
-	DryRun    bool   `json:"dry_run,omitempty"`
-	Skipped   bool   `json:"skipped,omitempty"`
-	Note      string `json:"note,omitempty"`
+	Path     string `json:"path"`
+	EntityID string `json:"entity_id,omitempty"`
+	Created  bool   `json:"created"`
+	Existed  bool   `json:"existed"`
+	DryRun   bool   `json:"dry_run,omitempty"`
+	Skipped  bool   `json:"skipped,omitempty"`
+	Note     string `json:"note,omitempty"`
 }
 
 // SetupItem reports detection and attach/detach status for one harness client.

@@ -743,32 +743,3 @@ jobs:
             dist/latest.json.sig \
             dist/install.sh \
             dist/install.ps1
-
-  verify-release-sync:
-    name: Verify Public Site & GitHub Release Manifest Parity
-    needs: [validate, publish]
-    if: needs.validate.result == 'success' && needs.publish.result == 'success' && needs.validate.outputs.channel == 'stable'
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout pinned SHA (read-only, no persisted credentials)
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.validate.outputs.commit_sha }}
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Assert public site manifest matches published GitHub release byte-for-byte
-        env:
-          META_TAG: ${{ needs.validate.outputs.tag }}
-          META_VERSION: ${{ needs.validate.outputs.version }}
-          META_RELEASE_SEQ: ${{ needs.validate.outputs.release_seq }}
-        run: |
-          ./scripts/verify-release-sync.sh \
-            --site-url "https://bio.sula.page/releases/latest.json" \
-            --tag "$META_TAG" \
-            --expect-version "$META_VERSION" \
-            --expect-seq "$META_RELEASE_SEQ" \
-            --site-sig-url "https://bio.sula.page/releases/MANIFEST.sig" \
-            --github-sig-url "https://github.com/tynvik/sula-bio/releases/download/${META_TAG}/latest.json.sig"

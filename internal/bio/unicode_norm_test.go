@@ -38,11 +38,11 @@ func TestNormalizeNFC(t *testing.T) {
 		want string
 	}{
 		{"plain-ascii", "plain-ascii"},
-		{"cafe\u0301", "caf\u00e9"},                             // Latin-1
-		{"n\u0303 c\u0327 u\u0308", "\u00f1 \u00e7 \u00fc"},     // Latin-1 multiple
-		{"\u1112\u1161\u11AB\u1100\u1173\u11AF", "한글"},          // Hangul Jamo L+V+T
-		{"\u304B\u3099\u306F\u309A", "\u304C\u3071"},            // Hiragana dakuten/handakuten
-		{"\u30AB\u3099\u30CF\u309A", "\u30AC\u30D1"},            // Katakana dakuten/handakuten
+		{"cafe\u0301", "caf\u00e9"},                         // Latin-1
+		{"n\u0303 c\u0327 u\u0308", "\u00f1 \u00e7 \u00fc"}, // Latin-1 multiple
+		{"\u1112\u1161\u11AB\u1100\u1173\u11AF", "한글"},      // Hangul Jamo L+V+T
+		{"\u304B\u3099\u306F\u309A", "\u304C\u3071"},        // Hiragana dakuten/handakuten
+		{"\u30AB\u3099\u30CF\u309A", "\u30AC\u30D1"},        // Katakana dakuten/handakuten
 	}
 	for _, tc := range cases {
 		if got := NormalizeNFC(tc.in); got != tc.want {

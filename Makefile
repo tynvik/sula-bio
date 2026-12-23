@@ -137,12 +137,16 @@ verify-release:
 
 SITE_MANIFEST_URL ?= https://bio.sula.page/releases/latest.json
 GITHUB_MANIFEST_URL ?=
+SITE_SIG_URL ?= https://bio.sula.page/releases/MANIFEST.sig
+GITHUB_SIG_URL ?= $(if $(SYNC_TAG),https://github.com/tynvik/sula-bio/releases/download/$(SYNC_TAG)/latest.json.sig,https://github.com/tynvik/sula-bio/releases/latest/download/latest.json.sig)
 SYNC_TAG ?=
 
 verify-release-sync:
 	./scripts/verify-release-sync.sh \
 		--site-url "$(SITE_MANIFEST_URL)" \
 		$(if $(GITHUB_MANIFEST_URL),--github-url "$(GITHUB_MANIFEST_URL)",) \
+		$(if $(SITE_SIG_URL),--site-sig-url "$(SITE_SIG_URL)",) \
+		$(if $(GITHUB_SIG_URL),--github-sig-url "$(GITHUB_SIG_URL)",) \
 		$(if $(SYNC_TAG),--tag "$(SYNC_TAG)",)
 
 clean:

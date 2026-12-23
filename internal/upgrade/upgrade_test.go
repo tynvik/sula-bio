@@ -110,14 +110,15 @@ func TestValidateURLSecurityGate(t *testing.T) {
 
 // TestWP5UpgradeSignedZeroExecutionAndNegativeSecuritySuite executes Mandatory
 // Verification Gate #3:
-//   (a) unsigned manifest rejected fail-closed (E_BAD_SIGNATURE),
-//   (b) tampered binary rejected (E_CHECKSUM_MISMATCH),
-//   (c) old and equal release_seq rollback attack rejected (E_INVALID_MANIFEST),
-//   (d) expired expires freeze attack rejected (E_INVALID_MANIFEST),
-//   (e) non-HTTPS remote URL rejected (E_INSECURE_UPGRADE_URL),
-//   (f) wrong OS/arch or non-Go canary script rejected (E_VERIFY_BINARY_FAILED)
-//       AND proves via canary sentinel file that candidate payload is NEVER executed!
-//   (g) valid SSHSIG-signed release@1 + real Go binary upgrades atomically with zero execution!
+//
+//	(a) unsigned manifest rejected fail-closed (E_BAD_SIGNATURE),
+//	(b) tampered binary rejected (E_CHECKSUM_MISMATCH),
+//	(c) old and equal release_seq rollback attack rejected (E_INVALID_MANIFEST),
+//	(d) expired expires freeze attack rejected (E_INVALID_MANIFEST),
+//	(e) non-HTTPS remote URL rejected (E_INSECURE_UPGRADE_URL),
+//	(f) wrong OS/arch or non-Go canary script rejected (E_VERIFY_BINARY_FAILED)
+//	    AND proves via canary sentinel file that candidate payload is NEVER executed!
+//	(g) valid SSHSIG-signed release@1 + real Go binary upgrades atomically with zero execution!
 func TestWP5UpgradeSignedZeroExecutionAndNegativeSecuritySuite(t *testing.T) {
 	ctx := context.Background()
 	plat := runtime.GOOS + "/" + runtime.GOARCH

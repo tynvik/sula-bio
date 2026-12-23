@@ -44,12 +44,12 @@ func TestS02SingleSentinelPathRedactionAcrossSpoolCursorTurn(t *testing.T) {
 		t.Fatalf("expected SanitizeTurn to redact sentinel in persisted path fields")
 	}
 	for label, val := range map[string]string{
-		"CWD":            sanitized.CWD,
-		"WorkspaceURI0":  sanitized.WorkspaceURIs[0],
-		"WorkspaceURI1":  sanitized.WorkspaceURIs[1],
-		"PathsTouched0":  sanitized.PathsTouched[0],
-		"PathsTouched1":  sanitized.PathsTouched[1],
-		"ContentPart0":   sanitized.ContentParts[0].Text,
+		"CWD":           sanitized.CWD,
+		"WorkspaceURI0": sanitized.WorkspaceURIs[0],
+		"WorkspaceURI1": sanitized.WorkspaceURIs[1],
+		"PathsTouched0": sanitized.PathsTouched[0],
+		"PathsTouched1": sanitized.PathsTouched[1],
+		"ContentPart0":  sanitized.ContentParts[0].Text,
 	} {
 		if strings.Contains(val, sentinel) {
 			t.Fatalf("S0-2 VIOLATION: %s leaked raw high-entropy sentinel: %q", label, val)

@@ -51,18 +51,18 @@ type AttributionMatch struct {
 
 // AttributionDecision is the deterministic per-turn outcome of sula-bio/attrib@1.
 type AttributionDecision struct {
-	Rule              string
-	Matched           []AttributionMatch
-	NearMiss          []AttributionMatch
-	Status            string // projected | ownerless | unowned | unresolved | unattributed_tenant_conflict
-	Ambiguous         bool
-	ExplicitNullLink  bool
-	PresumedNullLink  bool
-	UnownedGitHash    string
-	TenantConflict    bool
-	ConflictTenants   []string
-	RejectedEnvEID    string
-	Evidence          map[string]any
+	Rule             string
+	Matched          []AttributionMatch
+	NearMiss         []AttributionMatch
+	Status           string // projected | ownerless | unowned | unresolved | unattributed_tenant_conflict
+	Ambiguous        bool
+	ExplicitNullLink bool
+	PresumedNullLink bool
+	UnownedGitHash   string
+	TenantConflict   bool
+	ConflictTenants  []string
+	RejectedEnvEID   string
+	Evidence         map[string]any
 }
 
 // DiscoverOptions controls how attrib@1 discovers candidate entities.
@@ -1590,11 +1590,11 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 }
 
 const (
-	maxDynamicJCSDepth        = 24
-	maxHarvestContentBytes    = 512 << 10 // 512 KiB
-	maxHarvestToolCallsBytes  = 256 << 10 // 256 KiB
-	maxHarvestTotalWireBytes  = 850 << 10 // safely below bio.MaxSessionLineBytes (1 MiB)
-	harvestTruncSuffix        = "\n...[truncated]"
+	maxDynamicJCSDepth       = 24
+	maxHarvestContentBytes   = 512 << 10 // 512 KiB
+	maxHarvestToolCallsBytes = 256 << 10 // 256 KiB
+	maxHarvestTotalWireBytes = 850 << 10 // safely below bio.MaxSessionLineBytes (1 MiB)
+	harvestTruncSuffix       = "\n...[truncated]"
 )
 
 func isPoisonPillProjectionErr(code string) bool {

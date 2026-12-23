@@ -527,11 +527,11 @@ func TestWP4CrossTenantHardBlockSameTenantMultiProjectionAndReattribute(t *testi
 }
 
 // TestWP4FourTiersOTLPTrustGateTraceAndTimers verifies:
-//  - Tier A spool/inbox/ (turn@1 unknown fields + Unicode + redact + OTLP-JSON partial + tmp/dot skip + purge cascade)
-//  - Tier B ingest --hook <adapter> + cursor hygiene (zero content hashes)
-//  - Trust gate (E_TRUST_UNAPPROVED for unapproved external adapter, repo adapters ignored, trust.json approval)
-//  - Tier D lockless O_APPEND trace@1 breadcrumbs + read-only discard counter
-//  - Non-daemon hourly OS timer definitions for darwin/linux/windows
+//   - Tier A spool/inbox/ (turn@1 unknown fields + Unicode + redact + OTLP-JSON partial + tmp/dot skip + purge cascade)
+//   - Tier B ingest --hook <adapter> + cursor hygiene (zero content hashes)
+//   - Trust gate (E_TRUST_UNAPPROVED for unapproved external adapter, repo adapters ignored, trust.json approval)
+//   - Tier D lockless O_APPEND trace@1 breadcrumbs + read-only discard counter
+//   - Non-daemon hourly OS timer definitions for darwin/linux/windows
 func TestWP4FourTiersOTLPTrustGateTraceAndTimers(t *testing.T) {
 	base := t.TempDir()
 	fakeHome := filepath.Join(base, "home")
@@ -1062,15 +1062,15 @@ func TestPhase9S0AReattributeRefusesLegacyPurgeMarker(t *testing.T) {
 			}
 			now := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
 			turn := TurnV1{
-				Format:       TurnV1Format,
-				Client:       "claude",
+				Format:         TurnV1Format,
+				Client:         "claude",
 				ConversationID: "conv-p9-s0a",
-				TurnIndex:    1,
-				Role:         "user",
-				TS:           now.Format(time.RFC3339),
-				Completeness: "complete",
-				ContentParts: []ContentPart{{Type: "text", Text: "P9_REATTRIB_SECRET_SENTINEL moving from A to B"}},
-				CWD:          ws,
+				TurnIndex:      1,
+				Role:           "user",
+				TS:             now.Format(time.RFC3339),
+				Completeness:   "complete",
+				ContentParts:   []ContentPart{{Type: "text", Text: "P9_REATTRIB_SECRET_SENTINEL moving from A to B"}},
+				CWD:            ws,
 			}
 			rawTurn, _ := json.Marshal(turn)
 			ingRep, err := IngestStream(ctx, svc, strings.NewReader(string(rawTurn)+"\n"), HarvestOptions{

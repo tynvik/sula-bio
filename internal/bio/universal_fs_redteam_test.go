@@ -62,18 +62,18 @@ func TestUniversalFS_ParasiteAndSyncConflictBombing(t *testing.T) {
 	entryShard := rec.ID[2:4]
 	month := time.Now().UTC().Format("2006-01")
 	injections := map[string][]byte{
-		filepath.Join(h.Path(), ".DS_Store"):                                                     adMagic,
-		filepath.Join(h.Path(), "Thumbs.db"):                                                     []byte("thumbs"),
-		filepath.Join(h.Path(), "._bio.json"):                                                    adMagic,
-		filepath.Join(h.Path(), "entries", ".DS_Store"):                                          adMagic,
-		filepath.Join(h.Path(), "entries", entryShard, "._"+rec.ID+".md"):                        adMagic,
-		filepath.Join(h.Path(), "entries", entryShard, rec.ID+".sync-conflict-20261208-01.md"):   []byte("conflict copy"),
-		filepath.Join(h.Path(), "entries", entryShard, ".nfs0000000012345678"):                   []byte("sillyrename"),
-		filepath.Join(h.Path(), "proposals", "items", prop.ID[2:4], "._"+prop.ID+".md"):                           adMagic,
-		filepath.Join(h.Path(), "proposals", "items", prop.ID[2:4], prop.ID+" (conflicted copy 2026-12-08).md"):   []byte("dropbox conflict"),
-		filepath.Join(h.PrivatePath(), "sessions", ".DS_Store"):                                         adMagic,
-		filepath.Join(h.PrivatePath(), "sessions", month, "._sess-par-01.jsonl"):                        adMagic,
-		filepath.Join(h.PrivatePath(), "sessions", month, "sess-par-01.sync-conflict-20261208-01.jsonl"): []byte("{broken"),
+		filepath.Join(h.Path(), ".DS_Store"):                                                                    adMagic,
+		filepath.Join(h.Path(), "Thumbs.db"):                                                                    []byte("thumbs"),
+		filepath.Join(h.Path(), "._bio.json"):                                                                   adMagic,
+		filepath.Join(h.Path(), "entries", ".DS_Store"):                                                         adMagic,
+		filepath.Join(h.Path(), "entries", entryShard, "._"+rec.ID+".md"):                                       adMagic,
+		filepath.Join(h.Path(), "entries", entryShard, rec.ID+".sync-conflict-20261208-01.md"):                  []byte("conflict copy"),
+		filepath.Join(h.Path(), "entries", entryShard, ".nfs0000000012345678"):                                  []byte("sillyrename"),
+		filepath.Join(h.Path(), "proposals", "items", prop.ID[2:4], "._"+prop.ID+".md"):                         adMagic,
+		filepath.Join(h.Path(), "proposals", "items", prop.ID[2:4], prop.ID+" (conflicted copy 2026-12-08).md"): []byte("dropbox conflict"),
+		filepath.Join(h.PrivatePath(), "sessions", ".DS_Store"):                                                 adMagic,
+		filepath.Join(h.PrivatePath(), "sessions", month, "._sess-par-01.jsonl"):                                adMagic,
+		filepath.Join(h.PrivatePath(), "sessions", month, "sess-par-01.sync-conflict-20261208-01.jsonl"):        []byte("{broken"),
 	}
 	for p, data := range injections {
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {

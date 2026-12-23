@@ -3,12 +3,12 @@ package bio
 import (
 	"context"
 	"fmt"
+	"github.com/tynvik/sula-bio/internal/redact"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-	"github.com/tynvik/sula-bio/internal/redact"
 )
 
 func writeFastFixtureEntry(t *testing.T, ledgerDir string, e EntryV4, key string) {

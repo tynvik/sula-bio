@@ -14,13 +14,13 @@ import (
 )
 
 // TestTracePrecisionAndFoldingGroup4 verifies Group 4 (Astra §4):
-// - Folding consistency across FoldEntriesV4, SupersededEntries, SupersededEntriesFromMeta
-//   (including grain correction and grain resolution), World slotted priority, 0% stale current-state rate
-// - traceEntry exact-ID full byID map fix (exact ID == prefix expansion even when parent ID sorts later)
-// - BuildLawEventV4 op_id persistence & ApplyLaw idempotency replay / conflict detection
-// - suggest_sessions false / nil / true switches, version-sensitive abstention (0% false suggestion),
-//   and rare-anchor positive precision (100% on fixed set)
-// - Non-blocking write guidance hints
+//   - Folding consistency across FoldEntriesV4, SupersededEntries, SupersededEntriesFromMeta
+//     (including grain correction and grain resolution), World slotted priority, 0% stale current-state rate
+//   - traceEntry exact-ID full byID map fix (exact ID == prefix expansion even when parent ID sorts later)
+//   - BuildLawEventV4 op_id persistence & ApplyLaw idempotency replay / conflict detection
+//   - suggest_sessions false / nil / true switches, version-sensitive abstention (0% false suggestion),
+//     and rare-anchor positive precision (100% on fixed set)
+//   - Non-blocking write guidance hints
 func TestTracePrecisionAndFoldingGroup4(t *testing.T) {
 	baseNow := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
 	svc, h, cfg, curTime := newBenchmarkLedger(t, "group4-trace-fold", baseNow)
@@ -157,7 +157,7 @@ func TestTracePrecisionAndFoldingGroup4(t *testing.T) {
 			AdditionalParents: []string{newState.ID},
 			EvidenceRefs:      []string{"entry:" + evEntry.ID},
 			SourceType:        "told:agent", Actor: "bench",
-			IdempotencyKey:    "tr-child-" + string(rune('a'+i)),
+			IdempotencyKey: "tr-child-" + string(rune('a'+i)),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -223,8 +223,8 @@ func TestTracePrecisionAndFoldingGroup4(t *testing.T) {
 	// Version-sensitive entry (v1.0.1) with NO matching session (sessions only mention v1.0.0, v0.1.0, and "8/8").
 	verEntry, err := svc.Record(context.Background(), h, cfg.EntityID, bio.RecordInput{
 		Kind: "decision", Topic: "release",
-		Title: "Standard Edition v1.0.1 released and rolled out to 8/8 hosts",
-		Body:  "Built 10/10 binaries and signed manifest for v1.0.1.",
+		Title:      "Standard Edition v1.0.1 released and rolled out to 8/8 hosts",
+		Body:       "Built 10/10 binaries and signed manifest for v1.0.1.",
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "tr-ver-101",
 	})
 	if err != nil {
@@ -233,8 +233,8 @@ func TestTracePrecisionAndFoldingGroup4(t *testing.T) {
 	// Rare-anchor entry (ZirconLatchDriver v2.4.1) WITH a matching session!
 	rareEntry, err := svc.Record(context.Background(), h, cfg.EntityID, bio.RecordInput{
 		Kind: "decision", Topic: "architecture",
-		Title: "ZirconLatchDriver v2.4.1 deadlock fix deployed",
-		Body:  "Resolved ZirconLatchDriver contention in internal/latch/zircon.go for v2.4.1.",
+		Title:      "ZirconLatchDriver v2.4.1 deadlock fix deployed",
+		Body:       "Resolved ZirconLatchDriver contention in internal/latch/zircon.go for v2.4.1.",
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "tr-rare-zircon",
 	})
 	if err != nil {
@@ -435,8 +435,8 @@ func TestTracePrecisionPhase3BAuditHardening(t *testing.T) {
 	}
 	rbEnt, err := svc.Record(ctx, h, cfg.EntityID, bio.RecordInput{
 		Kind: "decision", Topic: "release",
-		Title: "QuartzGate rolled back to v1.0.1 from v1.2.1",
-		Body:  "Reverted QuartzGate from v1.2.1 back to v1.0.1.",
+		Title:      "QuartzGate rolled back to v1.0.1 from v1.2.1",
+		Body:       "Reverted QuartzGate from v1.2.1 back to v1.0.1.",
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "t3-rb-ent",
 	})
 	if err != nil {

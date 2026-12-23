@@ -38,23 +38,27 @@ func TestVerifyReleaseSyncScript(t *testing.T) {
 		ghBody     []byte
 		siteSig    []byte
 		ghSig      []byte
+		apiBody    []byte
 		siteStatus int
 		ghStatus   int
+		apiStatus  int
 	)
-	setServed := func(site, gh, sSig, gSig []byte, sCode, gCode int) {
+	setServed := func(site, gh, sSig, gSig, api []byte, sCode, gCode, aCode int) {
 		mu.Lock()
 		siteBody = site
 		ghBody = gh
 		siteSig = sSig
 		ghSig = gSig
+		apiBody = api
 		siteStatus = sCode
 		ghStatus = gCode
+		apiStatus = aCode
 		mu.Unlock()
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.RLock()
-		sb, gb, ss, gs, sc, gc := siteBody, ghBody, siteSig, ghSig, siteStatus, ghStatus
+		sb, gb, ss, gs, ab, sc, gc, ac := siteBody, ghBody, siteSig, ghSig, apiBody, siteStatus, ghStatus, apiStatus
 		mu.RUnlock()
 		switch r.URL.Path {
 		case "/site/latest.json":
@@ -71,6 +75,10 @@ func TestVerifyReleaseSyncScript(t *testing.T) {
 		case "/gh/latest.json.sig":
 			w.WriteHeader(gc)
 			_, _ = w.Write(gs)
+		case "/api/releases/latest":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(ac)
+			_, _ = w.Write(ab)
 		default:
 			http.NotFound(w, r)
 		}
@@ -105,6 +113,17 @@ func TestVerifyReleaseSyncScript(t *testing.T) {
 		return append(raw, '\n')
 	}
 
+	makeReleaseAPI := func(tag string, publishedAt time.Time) []byte {
+		raw, err := json.Marshal(map[string]any{
+			"tag_name":     tag,
+			"published_at": publishedAt.UTC().Format(time.RFC3339),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
 	runner := safeexec.SystemRunner{}
 	runCheck := func(extraArgs ...string) (safeexec.Output, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -118,11 +137,16 @@ func TestVerifyReleaseSyncScript(t *testing.T) {
 		})
 	}
 
-	const validSig = "-----BEGIN SSH SIGNATURE-----\nTESTSIG\n-----END SSH SIGNATURE-----\n"
+	const (
+		validSig    = "-----BEGIN SSH SIGNATURE-----\nTESTSIG_V120\n-----END SSH SIGNATURE-----\n"
+		olderSig    = "-----BEGIN SSH SIGNATURE-----\nTESTSIG_V116\n-----END SSH SIGNATURE-----\n"
+		tamperedSig = "-----BEGIN SSH SIGNATURE-----\nTAMPERED\n-----END SSH SIGNATURE-----\n"
+	)
 	good := makeManifest("1.2.0", "v1.2.0", 13, validSig)
+	older := makeManifest("1.1.6", "v1.1.6", 11, olderSig)
 
 	t.Run("ExactParitySucceeds", func(t *testing.T) {
-		setServed(good, good, []byte(validSig), []byte(validSig), http.StatusOK, http.StatusOK)
+		setServed(good, good, []byte(validSig), []byte(validSig), nil, http.StatusOK, http.StatusOK, http.StatusOK)
 		out, err := runCheck(
 			"--site-url", srv.URL+"/site/latest.json",
 			"--github-url", srv.URL+"/gh/latest.json",
@@ -140,9 +164,135 @@ func TestVerifyReleaseSyncScript(t *testing.T) {
 		}
 	})
 
+	t.Run("StrictModePreviousReleaseSeqFailsClosed", func(t *testing.T) {
+		setServed(older, good, []byte(olderSig), []byte(validSig), makeReleaseAPI("v1.2.0", time.Now().Add(-2*time.Hour)), http.StatusOK, http.StatusOK, http.StatusOK)
+		out, _ := runCheck(
+			"--site-url", srv.URL+"/site/latest.json",
+			"--github-url", srv.URL+"/gh/latest.json",
+			"--site-sig-url", srv.URL+"/site/MANIFEST.sig",
+			"--github-sig-url", srv.URL+"/gh/latest.json.sig",
+		)
+		if out.ExitCode == 0 {
+			t.Fatalf("expected non-zero exit in strict mode for older site release; stdout=%s", string(out.Stdout))
+		}
+		if !strings.Contains(out.Stderr, "release_seq:") {
+			t.Fatalf("expected release_seq mismatch diagnostic, got stderr=%s", out.Stderr)
+		}
+	})
+
+	t.Run("GraceWindowWithin24hAllowsValidOlderReleaseWithWarning", func(t *testing.T) {
+		api := makeReleaseAPI("v1.2.0", time.Now().UTC().Add(-2*time.Hour))
+		setServed(older, good, []byte(olderSig), []byte(validSig), api, http.StatusOK, http.StatusOK, http.StatusOK)
+		out, err := runCheck(
+			"--site-url", srv.URL+"/site/latest.json",
+			"--github-url", srv.URL+"/gh/latest.json",
+			"--site-sig-url", srv.URL+"/site/MANIFEST.sig",
+			"--github-sig-url", srv.URL+"/gh/latest.json.sig",
+			"--github-release-api-url", srv.URL+"/api/releases/latest",
+			"--grace-hours", "24",
+		)
+		if err != nil || out.ExitCode != 0 {
+			t.Fatalf("expected EXIT 0 within 24h grace window, got err=%v exit=%d stdout=%s stderr=%s", err, out.ExitCode, string(out.Stdout), out.Stderr)
+		}
+		stdout := string(out.Stdout)
+		if !strings.Contains(stdout, "::warning ") || !strings.Contains(stdout, "remaining in 24h deployment grace window") {
+			t.Fatalf("expected GitHub Actions ::warning annotation and remaining time, got stdout=%s", stdout)
+		}
+	})
+
+	t.Run("GraceWindowExpiredAt24hFailsClosed", func(t *testing.T) {
+		api := makeReleaseAPI("v1.2.0", time.Now().UTC().Add(-25*time.Hour))
+		setServed(older, good, []byte(olderSig), []byte(validSig), api, http.StatusOK, http.StatusOK, http.StatusOK)
+		out, _ := runCheck(
+			"--site-url", srv.URL+"/site/latest.json",
+			"--github-url", srv.URL+"/gh/latest.json",
+			"--site-sig-url", srv.URL+"/site/MANIFEST.sig",
+			"--github-sig-url", srv.URL+"/gh/latest.json.sig",
+			"--github-release-api-url", srv.URL+"/api/releases/latest",
+			"--grace-hours", "24",
+		)
+		if out.ExitCode == 0 {
+			t.Fatalf("expected non-zero exit when 24h grace window expired; stdout=%s", string(out.Stdout))
+		}
+		if !strings.Contains(out.Stderr, "grace window expired") {
+			t.Fatalf("expected grace window expired diagnostic, got stderr=%s", out.Stderr)
+		}
+	})
+
+	t.Run("GraceWindowSameReleaseSeqTamperedHashFailsClosed", func(t *testing.T) {
+		api := makeReleaseAPI("v1.2.0", time.Now().UTC().Add(-1*time.Hour))
+		drifted := append(append([]byte(nil), good...), '\n')
+		setServed(drifted, good, []byte(validSig), []byte(validSig), api, http.StatusOK, http.StatusOK, http.StatusOK)
+		out, _ := runCheck(
+			"--site-url", srv.URL+"/site/latest.json",
+			"--github-url", srv.URL+"/gh/latest.json",
+			"--github-release-api-url", srv.URL+"/api/releases/latest",
+			"--grace-hours", "24",
+		)
+		if out.ExitCode == 0 {
+			t.Fatalf("expected non-zero exit for same release_seq with tampered hash during grace window; stdout=%s", string(out.Stdout))
+		}
+		if !strings.Contains(out.Stderr, "sha256:") {
+			t.Fatalf("expected sha256 mismatch diagnostic, got stderr=%s", out.Stderr)
+		}
+	})
+
+	t.Run("GraceWindowSameReleaseSeqTamperedSigFailsClosed", func(t *testing.T) {
+		api := makeReleaseAPI("v1.2.0", time.Now().UTC().Add(-1*time.Hour))
+		tampered := makeManifest("1.2.0", "v1.2.0", 13, tamperedSig)
+		setServed(tampered, good, []byte(tamperedSig), []byte(validSig), api, http.StatusOK, http.StatusOK, http.StatusOK)
+		out, _ := runCheck(
+			"--site-url", srv.URL+"/site/latest.json",
+			"--github-url", srv.URL+"/gh/latest.json",
+			"--site-sig-url", srv.URL+"/site/MANIFEST.sig",
+			"--github-sig-url", srv.URL+"/gh/latest.json.sig",
+			"--github-release-api-url", srv.URL+"/api/releases/latest",
+			"--grace-hours", "24",
+		)
+		if out.ExitCode == 0 {
+			t.Fatalf("expected non-zero exit for same release_seq with tampered sig during grace window; stdout=%s", string(out.Stdout))
+		}
+		if !strings.Contains(out.Stderr, "sig:") {
+			t.Fatalf("expected sig mismatch diagnostic, got stderr=%s", out.Stderr)
+		}
+	})
+
+	t.Run("GraceWindowMalformedSiteJSONFailsClosed", func(t *testing.T) {
+		api := makeReleaseAPI("v1.2.0", time.Now().UTC().Add(-1*time.Hour))
+		setServed([]byte("{broken json"), good, []byte(olderSig), []byte(validSig), api, http.StatusOK, http.StatusOK, http.StatusOK)
+		out, _ := runCheck(
+			"--site-url", srv.URL+"/site/latest.json",
+			"--github-url", srv.URL+"/gh/latest.json",
+			"--github-release-api-url", srv.URL+"/api/releases/latest",
+			"--grace-hours", "24",
+		)
+		if out.ExitCode == 0 {
+			t.Fatalf("expected non-zero exit for malformed site JSON during grace window; stdout=%s", string(out.Stdout))
+		}
+		if !strings.Contains(out.Stderr, "valid UTF-8 JSON") {
+			t.Fatalf("expected JSON parse diagnostic, got stderr=%s", out.Stderr)
+		}
+	})
+
+	t.Run("GraceWindowUnreachableAPIFailsClosed", func(t *testing.T) {
+		setServed(older, good, []byte(olderSig), []byte(validSig), []byte("unavailable"), http.StatusOK, http.StatusOK, http.StatusInternalServerError)
+		out, _ := runCheck(
+			"--site-url", srv.URL+"/site/latest.json",
+			"--github-url", srv.URL+"/gh/latest.json",
+			"--github-release-api-url", srv.URL+"/api/releases/latest",
+			"--grace-hours", "24",
+		)
+		if out.ExitCode == 0 {
+			t.Fatalf("expected non-zero exit when GitHub API fails during grace check; stdout=%s", string(out.Stdout))
+		}
+		if !strings.Contains(out.Stderr, "HTTP 500") {
+			t.Fatalf("expected HTTP 500 diagnostic, got stderr=%s", out.Stderr)
+		}
+	})
+
 	t.Run("VersionMismatchFailsClosed", func(t *testing.T) {
 		stale := makeManifest("1.1.6", "v1.1.6", 13, validSig)
-		setServed(stale, good, []byte(validSig), []byte(validSig), http.StatusOK, http.StatusOK)
+		setServed(stale, good, []byte(validSig), []byte(validSig), nil, http.StatusOK, http.StatusOK, http.StatusOK)
 		out, _ := runCheck("--site-url", srv.URL+"/site/latest.json", "--github-url", srv.URL+"/gh/latest.json")
 		if out.ExitCode == 0 {
 			t.Fatalf("expected non-zero exit on version mismatch; stdout=%s", string(out.Stdout))
@@ -154,7 +304,7 @@ func TestVerifyReleaseSyncScript(t *testing.T) {
 
 	t.Run("ReleaseSeqMismatchFailsClosed", func(t *testing.T) {
 		stale := makeManifest("1.2.0", "v1.2.0", 11, validSig)
-		setServed(stale, good, []byte(validSig), []byte(validSig), http.StatusOK, http.StatusOK)
+		setServed(stale, good, []byte(validSig), []byte(validSig), nil, http.StatusOK, http.StatusOK, http.StatusOK)
 		out, _ := runCheck("--site-url", srv.URL+"/site/latest.json", "--github-url", srv.URL+"/gh/latest.json")
 		if out.ExitCode == 0 {
 			t.Fatalf("expected non-zero exit on release_seq mismatch; stdout=%s", string(out.Stdout))
@@ -166,7 +316,7 @@ func TestVerifyReleaseSyncScript(t *testing.T) {
 
 	t.Run("ByteDriftSHA256MismatchFailsClosed", func(t *testing.T) {
 		drifted := append(append([]byte(nil), good...), '\n')
-		setServed(drifted, good, []byte(validSig), []byte(validSig), http.StatusOK, http.StatusOK)
+		setServed(drifted, good, []byte(validSig), []byte(validSig), nil, http.StatusOK, http.StatusOK, http.StatusOK)
 		out, _ := runCheck("--site-url", srv.URL+"/site/latest.json", "--github-url", srv.URL+"/gh/latest.json")
 		if out.ExitCode == 0 {
 			t.Fatalf("expected non-zero exit on byte drift; stdout=%s", string(out.Stdout))
@@ -177,7 +327,7 @@ func TestVerifyReleaseSyncScript(t *testing.T) {
 	})
 
 	t.Run("DetachedSigMismatchFailsClosed", func(t *testing.T) {
-		setServed(good, good, []byte("-----BEGIN SSH SIGNATURE-----\nSTALE\n-----END SSH SIGNATURE-----\n"), []byte(validSig), http.StatusOK, http.StatusOK)
+		setServed(good, good, []byte("-----BEGIN SSH SIGNATURE-----\nSTALE\n-----END SSH SIGNATURE-----\n"), []byte(validSig), nil, http.StatusOK, http.StatusOK, http.StatusOK)
 		out, _ := runCheck(
 			"--site-url", srv.URL+"/site/latest.json",
 			"--github-url", srv.URL+"/gh/latest.json",
@@ -193,7 +343,7 @@ func TestVerifyReleaseSyncScript(t *testing.T) {
 	})
 
 	t.Run("ExpectedSeqMismatchFailsClosed", func(t *testing.T) {
-		setServed(good, good, []byte(validSig), []byte(validSig), http.StatusOK, http.StatusOK)
+		setServed(good, good, []byte(validSig), []byte(validSig), nil, http.StatusOK, http.StatusOK, http.StatusOK)
 		out, _ := runCheck(
 			"--site-url", srv.URL+"/site/latest.json",
 			"--github-url", srv.URL+"/gh/latest.json",
@@ -221,7 +371,7 @@ func TestVerifyReleaseSyncScript(t *testing.T) {
 	})
 
 	t.Run("Site404FailsClosed", func(t *testing.T) {
-		setServed([]byte("not found"), good, nil, nil, http.StatusNotFound, http.StatusOK)
+		setServed([]byte("not found"), good, nil, nil, nil, http.StatusNotFound, http.StatusOK, http.StatusOK)
 		out, _ := runCheck("--site-url", srv.URL+"/site/latest.json", "--github-url", srv.URL+"/gh/latest.json")
 		if out.ExitCode == 0 {
 			t.Fatalf("expected non-zero exit on HTTP 404; stdout=%s", string(out.Stdout))

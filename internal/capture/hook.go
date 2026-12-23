@@ -38,14 +38,14 @@ type HookPayload struct {
 
 // HarvestOptions configures a four-tier capture & attribution pass.
 type HarvestOptions struct {
-	UserHome       string
-	UserConfig     string
-	HostConfigDir  string
-	HostDataDir    string
-	Source         string // "all" or specific adapter/client name
-	DueOnly        bool   // --due: skip files not modified since cursor
-	Backfill       bool   // --backfill: re-scan from byte 0
-	DryRun         bool
+	UserHome         string
+	UserConfig       string
+	HostConfigDir    string
+	HostDataDir      string
+	Source           string // "all" or specific adapter/client name
+	DueOnly          bool   // --due: skip files not modified since cursor
+	Backfill         bool   // --backfill: re-scan from byte 0
+	DryRun           bool
 	ExtraLedgers     []string
 	ExtraWorkspace   []string
 	ExtraTrust       []string
@@ -74,24 +74,24 @@ type AdapterRunReport struct {
 
 // HarvestReport summarizes one complete capture + spool + attrib@1 run.
 type HarvestReport struct {
-	Status          string                      `json:"status"`
-	Source          string                      `json:"source"`
-	DryRun          bool                        `json:"dry_run"`
-	DueOnly         bool                        `json:"due_only,omitempty"`
-	TimedOut        bool                        `json:"timed_out,omitempty"`
-	Inbox           InboxReport                 `json:"inbox"`
-	Adapters        map[string]AdapterRunReport `json:"adapters,omitempty"`
-	Attribution     AttributionReport           `json:"attribution"`
-	Prune           PruneReport                 `json:"prune"`
-	TrustNotices    []TrustDiagnostic           `json:"trust_notices,omitempty"`
-	FilesScanned    int                         `json:"files_scanned"`
-	FilesMatched    int                         `json:"files_matched"`
-	FilesSkipped    int                         `json:"files_skipped"`
-	TurnsSpooled    int                         `json:"turns_spooled"`
-	TurnsAppended   int                         `json:"turns_appended"`
-	TurnsReplayed   int                         `json:"turns_replayed"`
-	Redactions      int                         `json:"redactions"`
-	Sessions        []string                    `json:"sessions,omitempty"`
+	Status        string                      `json:"status"`
+	Source        string                      `json:"source"`
+	DryRun        bool                        `json:"dry_run"`
+	DueOnly       bool                        `json:"due_only,omitempty"`
+	TimedOut      bool                        `json:"timed_out,omitempty"`
+	Inbox         InboxReport                 `json:"inbox"`
+	Adapters      map[string]AdapterRunReport `json:"adapters,omitempty"`
+	Attribution   AttributionReport           `json:"attribution"`
+	Prune         PruneReport                 `json:"prune"`
+	TrustNotices  []TrustDiagnostic           `json:"trust_notices,omitempty"`
+	FilesScanned  int                         `json:"files_scanned"`
+	FilesMatched  int                         `json:"files_matched"`
+	FilesSkipped  int                         `json:"files_skipped"`
+	TurnsSpooled  int                         `json:"turns_spooled"`
+	TurnsAppended int                         `json:"turns_appended"`
+	TurnsReplayed int                         `json:"turns_replayed"`
+	Redactions    int                         `json:"redactions"`
+	Sessions      []string                    `json:"sessions,omitempty"`
 }
 
 // Harvest runs:

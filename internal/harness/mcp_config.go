@@ -337,7 +337,7 @@ func findMultilineEnd(line, delim string) int {
 }
 
 // stripTOMLCommentAndTrackMultiline removes any unquoted trailing `# ...` comment
-// and reports whether an unclosed multi-line string (`"""` or `'''`) remains open.
+// and reports whether an unclosed multi-line string (`"""` or `”'`) remains open.
 func stripTOMLCommentAndTrackMultiline(line string) (string, string) {
 	inBasic := false
 	inLiteral := false

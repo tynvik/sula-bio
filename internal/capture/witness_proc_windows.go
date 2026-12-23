@@ -13,8 +13,8 @@ const (
 )
 
 var (
-	modKernel32Witness       = syscall.NewLazyDLL("kernel32.dll")
-	procGetExitCodeProc      = modKernel32Witness.NewProc("GetExitCodeProcess")
+	modKernel32Witness  = syscall.NewLazyDLL("kernel32.dll")
+	procGetExitCodeProc = modKernel32Witness.NewProc("GetExitCodeProcess")
 )
 
 func isProcessAlive(pid int) bool {

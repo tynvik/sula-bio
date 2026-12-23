@@ -372,9 +372,9 @@ func statfsNamed(name string, flags uint32) *syscall.Statfs_t {
 // Verify Darwin kernel tri-state classification: no writable filesystem is ever blocked.
 func TestDarwinTriStateClassification(t *testing.T) {
 	const (
-		ro     = darwinMntReadOnly
-		local  = darwinMntLocal
-		noOwn  = darwinMntIgnoreOwnership
+		ro    = darwinMntReadOnly
+		local = darwinMntLocal
+		noOwn = darwinMntIgnoreOwnership
 	)
 
 	// Authoritative POSIX: local APFS & HFS+ without MNT_IGNORE_OWNERSHIP.

@@ -15,11 +15,11 @@ const (
 )
 
 var (
-	eid2Pattern          = regexp.MustCompile(`^e2[a-z2-7]{32}$`)
-	sshFingerprintRe     = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/=]{32,64}$`)
-	gitCommitHexPattern  = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
-	rfc3339UTCPattern    = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$`)
-	validEntityKindsV1   = map[string]bool{
+	eid2Pattern         = regexp.MustCompile(`^e2[a-z2-7]{32}$`)
+	sshFingerprintRe    = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/=]{32,64}$`)
+	gitCommitHexPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+	rfc3339UTCPattern   = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$`)
+	validEntityKindsV1  = map[string]bool{
 		"project": true, "directory": true, "machine": true, "server": true,
 		"volume": true, "device": true, "object": true, "person": true,
 		"signal-source": true, "custom": true,

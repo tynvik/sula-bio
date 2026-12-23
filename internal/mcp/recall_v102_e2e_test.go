@@ -391,7 +391,7 @@ func TestV102ForcedPostSpotlightingMultiPageCursorAndClockShift(t *testing.T) {
 	cur2 = t0.Add(-1 * time.Minute)
 	recA, err := svc2.Record(ctx, h2, cfg2.EntityID, bio.RecordInput{
 		Kind: "decision", Topic: "release", Title: "Service v1.0.0 released", Body: "Active release A.",
-		EventTime: bio.EventTime{Time: cur2.Format(time.RFC3339), Precision: "second", Basis: "told"},
+		EventTime:  bio.EventTime{Time: cur2.Format(time.RFC3339), Precision: "second", Basis: "told"},
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "p5-r5-a",
 	})
 	if err != nil {
@@ -400,7 +400,7 @@ func TestV102ForcedPostSpotlightingMultiPageCursorAndClockShift(t *testing.T) {
 	cur2 = t0
 	recB, err := svc2.Record(ctx, h2, cfg2.EntityID, bio.RecordInput{
 		Kind: "decision", Topic: "release", Title: "Service v2.0.0 released", Body: "Scheduled release B at T+5m.",
-		EventTime: bio.EventTime{Time: t0.Add(5 * time.Minute).Format(time.RFC3339), Precision: "second", Basis: "told"},
+		EventTime:  bio.EventTime{Time: t0.Add(5 * time.Minute).Format(time.RFC3339), Precision: "second", Basis: "told"},
 		SourceType: "told:agent", Actor: "bench", IdempotencyKey: "p5-r5-b",
 	})
 	if err != nil {
@@ -512,7 +512,7 @@ func TestPhase5MCPBioTraceSpotlightingIsolation(t *testing.T) {
 	}
 	if _, err := svc.Record(ctx, h, cfg.EntityID, bio.RecordInput{
 		Kind: "fact", Topic: "security", Title: "MENTIONED_BY_AGENT_TITLE",
-		Body: "This entry cites law:" + lawRec.ID + " in reverse.",
+		Body:       "This entry cites law:" + lawRec.ID + " in reverse.",
 		SourceType: "told:agent", Actor: "agent", IdempotencyKey: "p5-sp-e2",
 	}); err != nil {
 		t.Fatal(err)

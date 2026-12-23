@@ -118,18 +118,18 @@ type StandingLaw struct {
 
 // LawOp configures a standing law DAG mutation (add, edit, retract, resolve).
 type LawOp struct {
-	Action     string   `json:"action"` // "add" | "edit" | "retract" | "resolve" (alias "remove" -> "retract")
-	ExpectRev  string   `json:"expect_rev,omitempty"`
-	ExpectHead string   `json:"expect_head,omitempty"` // legacy alias accepted as ExpectRev when lr4:...
-	OpID       string   `json:"op_id,omitempty"`       // optional client idempotency note
-	LawID      string   `json:"law_id,omitempty"`
-	Scope      string   `json:"scope,omitempty"`
-	Text       string   `json:"text,omitempty"`
-	Why        string   `json:"why,omitempty"`
-	Outcome    string   `json:"outcome,omitempty"` // for resolve: "active"|"keep"|"retract"
-	Parents    []string `json:"parents,omitempty"` // optional explicit parents (must cover Fr(L) for resolve)
-	Actor      string   `json:"actor,omitempty"`
-	SourceRefs []string `json:"source_refs,omitempty"`
+	Action               string   `json:"action"` // "add" | "edit" | "retract" | "resolve" (alias "remove" -> "retract")
+	ExpectRev            string   `json:"expect_rev,omitempty"`
+	ExpectHead           string   `json:"expect_head,omitempty"` // legacy alias accepted as ExpectRev when lr4:...
+	OpID                 string   `json:"op_id,omitempty"`       // optional client idempotency note
+	LawID                string   `json:"law_id,omitempty"`
+	Scope                string   `json:"scope,omitempty"`
+	Text                 string   `json:"text,omitempty"`
+	Why                  string   `json:"why,omitempty"`
+	Outcome              string   `json:"outcome,omitempty"` // for resolve: "active"|"keep"|"retract"
+	Parents              []string `json:"parents,omitempty"` // optional explicit parents (must cover Fr(L) for resolve)
+	Actor                string   `json:"actor,omitempty"`
+	SourceRefs           []string `json:"source_refs,omitempty"`
 	Nonce                string   `json:"nonce,omitempty"` // optional 32-hex override for deterministic tests
 	Sig                  string   `json:"sig,omitempty"`   // optional SSHSIG over event_hash
 	ExpectGovDigest      string   `json:"expect_gov_digest,omitempty"`

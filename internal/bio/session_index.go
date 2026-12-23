@@ -35,15 +35,15 @@ const (
 // SessionCatalogEntry holds incremental per-session metadata and packed
 // per-turn anchor references ([turnSeq, count, anchorID...]).
 type SessionCatalogEntry struct {
-	SessionID   string  `json:"id"`
-	Month       string  `json:"m"`
-	RelPath     string  `json:"p"`
-	Size        int64   `json:"sz"`
-	MtimeNano   int64   `json:"mt"`
-	HeadSHA     string  `json:"sha,omitempty"`
-	TurnCount   int     `json:"tc"`
-	Title       string  `json:"t,omitempty"`
-	Topic       string  `json:"tp,omitempty"`
+	SessionID   string   `json:"id"`
+	Month       string   `json:"m"`
+	RelPath     string   `json:"p"`
+	Size        int64    `json:"sz"`
+	MtimeNano   int64    `json:"mt"`
+	HeadSHA     string   `json:"sha,omitempty"`
+	TurnCount   int      `json:"tc"`
+	Title       string   `json:"t,omitempty"`
+	Topic       string   `json:"tp,omitempty"`
 	FirstTS     string   `json:"f,omitempty"`
 	LastTS      string   `json:"l,omitempty"`
 	Scope       string   `json:"sc,omitempty"`

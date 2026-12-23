@@ -1066,38 +1066,38 @@ type StructureState struct {
 }
 
 type Maintenance struct {
-	EntryCount           int      `json:"entry_count"`
-	ObservationEntries   int      `json:"observation_entries"`
-	SessionCount         int      `json:"session_count"`
-	SessionTurnCount     int      `json:"session_turn_count"`
-	GroundedEntriesCount int      `json:"grounded_entries_count"`
-	PendingProposals     int      `json:"pending_proposals"`
-	StaleProposals30d  int      `json:"stale_proposals_30d"`
-	UncataloguedTopics         []string `json:"uncatalogued_topics"`
-	UnsortedEntries            int      `json:"unsorted_entries"`
-	ActiveUnsortedEntries      int      `json:"active_unsorted_entries"`
-	SupersededUnsortedEntries  int      `json:"superseded_unsorted_entries"`
-	ActiveStateWithoutSubject  int      `json:"active_state_without_subject"`
-	ActiveEventsWithoutSubject int      `json:"active_events_without_subject"`
-	SubjectConflicts           []string `json:"subject_conflicts"`
-	ContestedSubjects          []string `json:"contested_subjects"`
-	ContestedEntries           int      `json:"contested_entries"`
-	DanglingSourceRefs         int      `json:"dangling_source_refs"`
-	LawsCitingErased           int      `json:"laws_citing_erased,omitempty"`
-	LawsCitingContested        int      `json:"laws_citing_contested,omitempty"`
-	LawsWithoutSources         int      `json:"laws_without_sources"`
-	LawsCitingReplaced int      `json:"laws_citing_superseded"`
-	LawsUnverified180d int      `json:"laws_unverified_180d"`
-	UnspecifiedRatio   float64  `json:"unspecified_ratio"`
-	ClockRegress       bool     `json:"clock_regress"`
-	IncompleteGroups   []string `json:"incomplete_groups"`
-	OpenArchaeology    []string `json:"open_archaeology_cursors"`
-	FieldFlapping      []string `json:"field_flapping"`
-	TempResidue        int                 `json:"temp_residue"`
-	LegacyReadOnly     bool                `json:"legacy_read_only"`
-	LegacyLawsPending  bool                `json:"legacy_laws_pending,omitempty"`
-	Index              *bio.WorldIndexMeta `json:"index,omitempty"`
-	Warnings           []string            `json:"warnings,omitempty"`
+	EntryCount                 int                 `json:"entry_count"`
+	ObservationEntries         int                 `json:"observation_entries"`
+	SessionCount               int                 `json:"session_count"`
+	SessionTurnCount           int                 `json:"session_turn_count"`
+	GroundedEntriesCount       int                 `json:"grounded_entries_count"`
+	PendingProposals           int                 `json:"pending_proposals"`
+	StaleProposals30d          int                 `json:"stale_proposals_30d"`
+	UncataloguedTopics         []string            `json:"uncatalogued_topics"`
+	UnsortedEntries            int                 `json:"unsorted_entries"`
+	ActiveUnsortedEntries      int                 `json:"active_unsorted_entries"`
+	SupersededUnsortedEntries  int                 `json:"superseded_unsorted_entries"`
+	ActiveStateWithoutSubject  int                 `json:"active_state_without_subject"`
+	ActiveEventsWithoutSubject int                 `json:"active_events_without_subject"`
+	SubjectConflicts           []string            `json:"subject_conflicts"`
+	ContestedSubjects          []string            `json:"contested_subjects"`
+	ContestedEntries           int                 `json:"contested_entries"`
+	DanglingSourceRefs         int                 `json:"dangling_source_refs"`
+	LawsCitingErased           int                 `json:"laws_citing_erased,omitempty"`
+	LawsCitingContested        int                 `json:"laws_citing_contested,omitempty"`
+	LawsWithoutSources         int                 `json:"laws_without_sources"`
+	LawsCitingReplaced         int                 `json:"laws_citing_superseded"`
+	LawsUnverified180d         int                 `json:"laws_unverified_180d"`
+	UnspecifiedRatio           float64             `json:"unspecified_ratio"`
+	ClockRegress               bool                `json:"clock_regress"`
+	IncompleteGroups           []string            `json:"incomplete_groups"`
+	OpenArchaeology            []string            `json:"open_archaeology_cursors"`
+	FieldFlapping              []string            `json:"field_flapping"`
+	TempResidue                int                 `json:"temp_residue"`
+	LegacyReadOnly             bool                `json:"legacy_read_only"`
+	LegacyLawsPending          bool                `json:"legacy_laws_pending,omitempty"`
+	Index                      *bio.WorldIndexMeta `json:"index,omitempty"`
+	Warnings                   []string            `json:"warnings,omitempty"`
 }
 
 type Persistence struct {
@@ -1187,10 +1187,10 @@ func BuildStatus(ctx context.Context, o Options) (Status, error) {
 	permChk := permissionsFast(h, cfg, legacy)
 
 	var (
-		wg       sync.WaitGroup
-		gitInfo  store.GitInfo
-		sessSum  bio.SessionFastSummary
-		sessErr  error
+		wg      sync.WaitGroup
+		gitInfo store.GitInfo
+		sessSum bio.SessionFastSummary
+		sessErr error
 	)
 	wg.Add(2)
 	go func() {

@@ -192,11 +192,11 @@ func TestV103SessionCacheDecoupledFromGovDigest(t *testing.T) {
 }
 
 // TestV103DerivedCacheSelfHealAndTruthPurity verifies:
-// 1. Missing/stale local/ derived cache self-heals atomically on read when allowWriteCache=true
-//    with ZERO mutations to truth-layer files (entries/, laws/, bio.json, FORMAT, sessions/, erasures/).
-// 2. Subsequent read hits warm cache with 0 JSONL opens.
-// 3. SULA_BIO_READONLY_CACHE=1, allowWriteCache=false, and FORMAT write=2 all degrade cleanly
-//    to in-memory with ZERO disk writes.
+//  1. Missing/stale local/ derived cache self-heals atomically on read when allowWriteCache=true
+//     with ZERO mutations to truth-layer files (entries/, laws/, bio.json, FORMAT, sessions/, erasures/).
+//  2. Subsequent read hits warm cache with 0 JSONL opens.
+//  3. SULA_BIO_READONLY_CACHE=1, allowWriteCache=false, and FORMAT write=2 all degrade cleanly
+//     to in-memory with ZERO disk writes.
 func TestV103DerivedCacheSelfHealAndTruthPurity(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()

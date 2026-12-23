@@ -14,13 +14,13 @@ import (
 func FuzzParseEntryV4Frontmatter(f *testing.F) {
 	// Valid constructed entry@4 seed.
 	if _, raw, err := BuildEntryV4(BuildEntryV4Input{
-		EntityID:    "e2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		Kind:        "decision",
-		TemporalLaw: "state",
-		Topic:       "architecture",
-		Title:       "Use immutable files",
-		Body:        "One fact, one immutable file.\n",
-		RecordedAt:  "2026-12-09T00:00:00Z",
+		EntityID:       "e2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Kind:           "decision",
+		TemporalLaw:    "state",
+		Topic:          "architecture",
+		Title:          "Use immutable files",
+		Body:           "One fact, one immutable file.\n",
+		RecordedAt:     "2026-12-09T00:00:00Z",
 		Namespace:      "cli",
 		IdempotencyKey: "fuzz-seed-1",
 		SaltOverride:   bytes.Repeat([]byte{0x42}, 16),

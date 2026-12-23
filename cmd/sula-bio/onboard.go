@@ -30,24 +30,24 @@ type onboardOptions struct {
 }
 
 type onboardReport struct {
-	Home              string                            `json:"home"`
-	EntityID          string                            `json:"entity_id"`
-	EntityKind        string                            `json:"entity_kind"`
-	DisplayName       string                            `json:"display_name"`
-	Created           bool                              `json:"created"`
-	Reused            bool                              `json:"reused"`
-	Setup             *harness.SetupReport              `json:"setup,omitempty"`
-	Archaeology       observe.OnboardArchaeologyReport  `json:"archaeology"`
-	Harvest           capture.HarvestReport             `json:"harvest"`
-	HarvestTimedOut   bool                              `json:"harvest_timed_out,omitempty"`
-	SessionsCount     int                               `json:"sessions_count"`
-	TurnsCount        int                               `json:"turns_count"`
-	OreVeins          int                               `json:"ore_veins"`
-	OreDirectives     int                               `json:"ore_directives"`
-	VisitorTraps      int                               `json:"visitor_traps"`
-	UnmanagedSources  int                               `json:"unmanaged_sources,omitempty"`
-	Portrait          string                            `json:"portrait"`
-	PortraitTokensEst int                               `json:"portrait_tokens_est"`
+	Home              string                           `json:"home"`
+	EntityID          string                           `json:"entity_id"`
+	EntityKind        string                           `json:"entity_kind"`
+	DisplayName       string                           `json:"display_name"`
+	Created           bool                             `json:"created"`
+	Reused            bool                             `json:"reused"`
+	Setup             *harness.SetupReport             `json:"setup,omitempty"`
+	Archaeology       observe.OnboardArchaeologyReport `json:"archaeology"`
+	Harvest           capture.HarvestReport            `json:"harvest"`
+	HarvestTimedOut   bool                             `json:"harvest_timed_out,omitempty"`
+	SessionsCount     int                              `json:"sessions_count"`
+	TurnsCount        int                              `json:"turns_count"`
+	OreVeins          int                              `json:"ore_veins"`
+	OreDirectives     int                              `json:"ore_directives"`
+	VisitorTraps      int                              `json:"visitor_traps"`
+	UnmanagedSources  int                              `json:"unmanaged_sources,omitempty"`
+	Portrait          string                           `json:"portrait"`
+	PortraitTokensEst int                              `json:"portrait_tokens_est"`
 }
 
 func (c *cli) cmdOnboard(args []string) (any, error) {
