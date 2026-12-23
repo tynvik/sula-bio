@@ -308,6 +308,8 @@ func ComputeStateRoot(ctx context.Context, h *store.Home, cfg ConfigV3) (StateRo
 				jobs <- i
 			}
 			close(jobs)
+			var panicMu sync.Mutex
+			var panicErr error
 			var wg sync.WaitGroup
 			for w := 0; w < workers; w++ {
 				wg.Add(1)
@@ -315,7 +317,11 @@ func ComputeStateRoot(ctx context.Context, h *store.Home, cfg ConfigV3) (StateRo
 					defer wg.Done()
 					defer func() {
 						if r := recover(); r != nil {
-							// Defensive recovery so a background worker can never crash the process.
+							panicMu.Lock()
+							if panicErr == nil {
+								panicErr = fail(ErrInternal, fmt.Sprintf("ComputeStateRoot shard worker panicked: %v", r))
+							}
+							panicMu.Unlock()
 						}
 					}()
 					for pos := range jobs {
@@ -324,6 +330,9 @@ func ComputeStateRoot(ctx context.Context, h *store.Home, cfg ConfigV3) (StateRo
 				}()
 			}
 			wg.Wait()
+			if panicErr != nil {
+				return StateRoot{}, nil, false, panicErr
+			}
 			for _, sErr := range shardErrs {
 				if sErr != nil {
 					return StateRoot{}, nil, false, sErr
@@ -377,41 +386,46 @@ func ComputeStateRoot(ctx context.Context, h *store.Home, cfg ConfigV3) (StateRo
 		cacheable = false
 	}
 
-	// Tag 5: journal/ (mode 2: size + head 4 KiB + tail 64 KiB)
+	// Tag 5: journal/ (mode 2: size + head 4 KiB + tail 64 KiB).
+	// Never swallow journal I/O errors into a cacheable root.
 	var tag5 []stateRootRecord
-	if _, err := root.Lstat("journal"); err == nil {
+	if _, jStatErr := root.Lstat("journal"); jStatErr == nil {
 		jf, joErr := root.Open("journal")
-		if joErr == nil {
-			jItems, jrErr := jf.ReadDir(-1)
-			_ = jf.Close()
-			if jrErr == nil {
-				for _, it := range jItems {
-					if err := ctx.Err(); err != nil {
-						return StateRoot{}, nil, false, err
-					}
-					name := it.Name()
-					if store.ClassifyEntryName(name) != store.EntryNormal {
-						continue
-					}
-					rel := path.Join("journal", name)
-					st, sErr := root.Lstat(rel)
-					if sErr != nil {
-						continue
-					}
-					if st.Mode()&os.ModeSymlink != 0 {
-						return StateRoot{}, nil, false, fail(ErrFSUnsafe, "symlink forbidden in journal: "+rel)
-					}
-					if !st.Mode().IsRegular() {
-						continue
-					}
-					sz, dig, hErr := hashFileHeadTail(root, rel)
-					if hErr != nil {
-						return StateRoot{}, nil, false, hErr
-					}
-					tag5 = append(tag5, stateRootRecord{name: rel, mode: 2, size: sz, digest: dig})
-				}
-			}
+		if joErr != nil {
+			return StateRoot{}, nil, false, joErr
 		}
+		jItems, jrErr := jf.ReadDir(-1)
+		_ = jf.Close()
+		if jrErr != nil {
+			return StateRoot{}, nil, false, jrErr
+		}
+		for _, it := range jItems {
+			if err := ctx.Err(); err != nil {
+				return StateRoot{}, nil, false, err
+			}
+			name := it.Name()
+			if store.ClassifyEntryName(name) != store.EntryNormal {
+				continue
+			}
+			rel := path.Join("journal", name)
+			st, sErr := root.Lstat(rel)
+			if sErr != nil {
+				return StateRoot{}, nil, false, sErr
+			}
+			if st.Mode()&os.ModeSymlink != 0 {
+				return StateRoot{}, nil, false, fail(ErrFSUnsafe, "symlink forbidden in journal: "+rel)
+			}
+			if !st.Mode().IsRegular() {
+				continue
+			}
+			sz, dig, hErr := hashFileHeadTail(root, rel)
+			if hErr != nil {
+				return StateRoot{}, nil, false, hErr
+			}
+			tag5 = append(tag5, stateRootRecord{name: rel, mode: 2, size: sz, digest: dig})
+		}
+	} else if !os.IsNotExist(jStatErr) {
+		return StateRoot{}, nil, false, jStatErr
 	}
 
 	// Tag 6: FORMAT, bio.json, entryGovDigest string (mode 1)

@@ -1073,6 +1073,31 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 		rawSessLabels[i] = bio.LimitUTF8(lbl, 64)
 	}
 
+	// Track anchors/concepts/subjects originating from untrusted entries so
+	// own-ledger Focus.HotAnchors never repeats untrusted data unwrapped (P1-12).
+	untrustedAnchorProv := map[string]string{}
+	for _, e := range entries {
+		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+			prov := effectiveEntryProvenance(e, roleKind)
+			for _, c := range e.Concepts {
+				if c != "" {
+					untrustedAnchorProv["concept:"+c] = prov
+				}
+			}
+			for _, a := range e.Anchors {
+				if a != "" {
+					untrustedAnchorProv[a] = prov
+				}
+			}
+			if e.SubjectKey != "" {
+				untrustedAnchorProv["subject:"+e.SubjectKey] = prov
+			}
+			if e.KeyGiven != "" {
+				untrustedAnchorProv["subject:"+e.KeyGiven] = prov
+			}
+		}
+	}
+
 	wrapClaim := func(c *bio.WorldClaim) {
 		prov, bad := entryProvIfUntrusted(c.ID)
 		if !bad {
@@ -1102,6 +1127,17 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 			}
 			c.Concepts = wrapStringSlice(nonce, prov, entityID, c.Concepts)
 			c.Anchors = wrapStringSlice(nonce, prov, entityID, c.Anchors)
+			// P1-12: Wrap EvidenceRefs, Model, Harness, and ActorRole on untrusted/peer claims.
+			c.EvidenceRefs = wrapStringSlice(nonce, prov, entityID, c.EvidenceRefs)
+			if c.Model != "" {
+				c.Model = WrapSpotlighting(nonce, prov, entityID, c.Model)
+			}
+			if c.Harness != "" {
+				c.Harness = WrapSpotlighting(nonce, prov, entityID, c.Harness)
+			}
+			if c.ActorRole != "" {
+				c.ActorRole = WrapSpotlighting(nonce, prov, entityID, c.ActorRole)
+			}
 		}
 	}
 	for i := range snap.Topics {
@@ -1515,6 +1551,31 @@ func spotlightWorldMultiViewEntity(nonce, entityID, roleKind string, cfg bio.Con
 		return "", false
 	}
 
+	// Track anchors/concepts/subjects originating from untrusted entries so
+	// own-ledger Focus.HotAnchors never repeats untrusted data unwrapped (P1-12).
+	untrustedAnchorProv := map[string]string{}
+	for _, e := range entries {
+		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+			prov := effectiveEntryProvenance(e, roleKind)
+			for _, c := range e.Concepts {
+				if c != "" {
+					untrustedAnchorProv["concept:"+c] = prov
+				}
+			}
+			for _, a := range e.Anchors {
+				if a != "" {
+					untrustedAnchorProv[a] = prov
+				}
+			}
+			if e.SubjectKey != "" {
+				untrustedAnchorProv["subject:"+e.SubjectKey] = prov
+			}
+			if e.KeyGiven != "" {
+				untrustedAnchorProv["subject:"+e.KeyGiven] = prov
+			}
+		}
+	}
+
 	wrapClaim := func(c *bio.WorldClaim) {
 		prov, bad := entryProvIfUntrusted(c.ID)
 		if !bad {
@@ -1544,6 +1605,17 @@ func spotlightWorldMultiViewEntity(nonce, entityID, roleKind string, cfg bio.Con
 			}
 			c.Concepts = wrapStringSlice(nonce, prov, entityID, c.Concepts)
 			c.Anchors = wrapStringSlice(nonce, prov, entityID, c.Anchors)
+			// P1-12: Wrap EvidenceRefs, Model, Harness, and ActorRole on untrusted/peer claims.
+			c.EvidenceRefs = wrapStringSlice(nonce, prov, entityID, c.EvidenceRefs)
+			if c.Model != "" {
+				c.Model = WrapSpotlighting(nonce, prov, entityID, c.Model)
+			}
+			if c.Harness != "" {
+				c.Harness = WrapSpotlighting(nonce, prov, entityID, c.Harness)
+			}
+			if c.ActorRole != "" {
+				c.ActorRole = WrapSpotlighting(nonce, prov, entityID, c.ActorRole)
+			}
 		}
 	}
 
@@ -1634,7 +1706,12 @@ func spotlightWorldMultiViewEntity(nonce, entityID, roleKind string, cfg bio.Con
 				}
 			} else {
 				for ai := range vw.Focus.HotAnchors {
-					vw.Focus.HotAnchors[ai].Anchor, _ = bio.NormalizeInvisibleUnicode(vw.Focus.HotAnchors[ai].Anchor)
+					rawAnchor := vw.Focus.HotAnchors[ai].Anchor
+					if prov, untrusted := untrustedAnchorProv[rawAnchor]; untrusted && rawAnchor != "" {
+						vw.Focus.HotAnchors[ai].Anchor = WrapSpotlighting(nonce, prov, entityID, rawAnchor)
+					} else {
+						vw.Focus.HotAnchors[ai].Anchor, _ = bio.NormalizeInvisibleUnicode(rawAnchor)
+					}
 				}
 			}
 		}

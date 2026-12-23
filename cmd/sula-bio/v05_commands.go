@@ -276,6 +276,9 @@ func (c *cli) cmdWorld(args []string) (any, error) {
 			a["deadline_ms"] = 30_000 // defaultWorldWallCLI
 		}
 	} else {
+		if *asOf != "" || *deadlineMS != 0 {
+			return nil, fmt.Errorf("%s: --as-of and --deadline-ms require at least one --view flag", bio.ErrInvalidRequest)
+		}
 		if *topic != "" {
 			a["topic"] = *topic
 		}

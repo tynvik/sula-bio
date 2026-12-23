@@ -10,11 +10,12 @@ import (
 // either a cold-loaded LoadedLedger OR a verified hot SBWS01 SkeletonView
 // (strictly one non-nil).
 type Hydration struct {
-	Ledger    *LoadedLedger // Cold path
-	Skeleton  *SkeletonView // Hot path; strictly one of Ledger/Skeleton is non-nil
-	Listing   *LedgerListing
-	Root      StateRoot
-	Cacheable bool
+	Ledger           *LoadedLedger // Cold path
+	Skeleton         *SkeletonView // Hot path; strictly one of Ledger/Skeleton is non-nil
+	Listing          *LedgerListing
+	Root             StateRoot
+	Cacheable        bool
+	SkeletonWasValid bool // True when an already-valid skeleton matched state_root+scope (avoids redundant rewrite on focus/>2000 cold fallback)
 }
 
 // ConfigHydrator abstracts config hydration during BindVerifiedHydrated so

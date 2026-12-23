@@ -49,6 +49,11 @@ type FoldDiffLedgerReport struct {
 	Samples           []FoldDiffSample     `json:"samples,omitempty"`
 }
 
+// BlindFoldDiffValue returns a deterministic HMAC-blinded label for folddiff reports.
+func BlindFoldDiffValue(salt []byte, raw string) string {
+	return blindFoldDiffID(salt, raw)
+}
+
 func blindFoldDiffID(salt []byte, raw string) string {
 	mac := hmac.New(sha256.New, salt)
 	_, _ = mac.Write([]byte(raw))
@@ -238,9 +243,20 @@ func CompareFoldRev1To2(rootLabel, entityID string, entries []EntryV4, hasContro
 				return true
 			}
 		}
-		// Unkeyed entries reassigned because an explicit group split.
-		if k1 == "" && k2 == "" && (removed.Concept > 0 || removed.Given > 0) {
-			return true
+		// Unkeyed entries are attributed ONLY if their rev1 or rev2 assigned slot
+		// belonged to a tainted key equivalence class (not blanket removed > 0).
+		if k1 == "" && k2 == "" {
+			if s1 := si1.EntrySlotKey[e.ID]; s1 != "" && tainted1[dsu1.Canonical(s1)] {
+				return true
+			}
+			if s2 := si2.EntrySlotKey[e.ID]; s2 != "" {
+				if oldC, ok := newClassToOld[dsu2.Canonical(s2)]; ok && tainted1[oldC] {
+					return true
+				}
+				if tainted1[dsu1.Canonical(s2)] {
+					return true
+				}
+			}
 		}
 		return false
 	}

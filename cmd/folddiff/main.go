@@ -152,26 +152,27 @@ func run(args []string) int {
 	hasRefinementFail := false
 
 	for _, r := range roots {
+		blindedRoot := bio.BlindFoldDiffValue(salt, r)
 		beforeDig, bErr := treeDigest(r)
 		if bErr != nil {
-			out.Unreadable = append(out.Unreadable, r)
+			out.Unreadable = append(out.Unreadable, blindedRoot)
 			continue
 		}
 		h, err := store.OpenHome(r, false, "")
 		if err != nil {
-			out.Unreadable = append(out.Unreadable, r)
+			out.Unreadable = append(out.Unreadable, blindedRoot)
 			continue
 		}
 		cfg, cErr := bio.OpenConfig(h)
 		if cErr != nil {
 			_ = h.Close()
-			out.Unreadable = append(out.Unreadable, r)
+			out.Unreadable = append(out.Unreadable, blindedRoot)
 			continue
 		}
 		entries, eErr := bio.LoadEntriesCataloged(h, cfg, false)
 		_ = h.Close()
 		if eErr != nil {
-			out.Unreadable = append(out.Unreadable, r)
+			out.Unreadable = append(out.Unreadable, blindedRoot)
 			continue
 		}
 		afterDig, aErr := treeDigest(r)

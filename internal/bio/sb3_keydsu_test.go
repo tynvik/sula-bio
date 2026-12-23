@@ -282,6 +282,68 @@ func TestRev2SelfHealAndRollbackMatrix(t *testing.T) {
 	}
 }
 
+func TestP1_13ProtectedKeysRejectedThroughAmendAndMigrate(t *testing.T) {
+	// P1-13: amend.key and amend.alias MUST NEVER target or touch protected
+	// entity.* or concept.alias.* keys, and SuggestKeyMigrations MUST suppress
+	// suggestions aliasing back onto protected keys.
+	normal := sb3StateEntry("k-p13-norm", "app.owner", "given", "", "App owner", "owner", "2026-01-01T00:00:00Z")
+	tenant := sb3StateEntry("k-p13-ten", "entity.tenant", "given", "", "Tenant alpha", "alpha", "2026-01-01T00:00:01Z")
+	polluted := sb3StateEntry("k-p13-pol", "entity.name", "canon", "svc.title", "Service title", "title", "2026-01-01T00:00:02Z")
+
+	amKey := EntryV4{
+		ID: "k-p13-amkey", HK: "p13amkey", Kind: "amend", TemporalLaw: "state",
+		AmendTarget: normal.ID, AmendKey: "entity.tenant",
+		Provenance: "told:human", SourceType: "told",
+		EventTime: EventTime{Time: "2026-01-02T00:00:00Z", Basis: "exact"}, RecordedAt: "2026-01-02T00:00:00Z",
+	}
+	amAlias := EntryV4{
+		ID: "k-p13-amalias", HK: "p13amalias", Kind: "amend", TemporalLaw: "state",
+		AmendAlias: []string{"app.owner", "entity.tenant"},
+		Provenance: "told:human", SourceType: "told",
+		EventTime: EventTime{Time: "2026-01-02T00:00:01Z", Basis: "exact"}, RecordedAt: "2026-01-02T00:00:01Z",
+	}
+	amConceptAlias := EntryV4{
+		ID: "k-p13-amca", HK: "p13amca", Kind: "amend", TemporalLaw: "state",
+		AmendAlias: []string{"app.owner", "concept.alias.owner"},
+		Provenance: "told:human", SourceType: "told",
+		EventTime: EventTime{Time: "2026-01-02T00:00:02Z", Basis: "exact"}, RecordedAt: "2026-01-02T00:00:02Z",
+	}
+
+	entries := []EntryV4{normal, tenant, polluted, amKey, amAlias, amConceptAlias}
+	ov := ApplyAmendmentsWithGovernance(entries, false)
+	if ov.KeyByTarget[normal.ID] == "entity.tenant" {
+		t.Fatalf("P1-13 FAILED: ApplyAmendmentsWithGovernance accepted protected amend.key=entity.tenant")
+	}
+	if len(ov.AliasGroups) != 0 {
+		t.Fatalf("P1-13 FAILED: ApplyAmendmentsWithGovernance accepted protected amend.alias: %+v", ov.AliasGroups)
+	}
+
+	// Defense-in-depth: even a hand-constructed AmendOverlay cannot merge or remap onto protected keys.
+	forged := AmendOverlay{
+		KeyByTarget: map[string]string{normal.ID: "entity.tenant"},
+		AliasGroups: [][]string{{"app.owner", "entity.tenant"}, {"app.owner", "concept.alias.owner"}},
+	}
+	if got := slotKeyOf(normal, forged); got != "app.owner" {
+		t.Fatalf("P1-13 FAILED: slotKeyOf accepted protected amend.key: got %q", got)
+	}
+	dsu := BuildKeyDSU([]EntryV4{normal, tenant}, forged)
+	if dsu.Canonical("app.owner") == dsu.Canonical("entity.tenant") {
+		t.Fatalf("P1-13 FAILED: BuildKeyDSU merged app.owner with entity.tenant")
+	}
+	if dsu.Canonical("app.owner") == dsu.Canonical("concept.alias.owner") {
+		t.Fatalf("P1-13 FAILED: BuildKeyDSU merged app.owner with concept.alias.owner")
+	}
+
+	rep := SuggestKeyMigrations("e2p13test", entries, false)
+	for _, it := range rep.SplitPairs {
+		for _, sg := range it.Suggestions {
+			if strings.HasPrefix(strings.TrimSpace(sg), "sula-bio amend") {
+				t.Fatalf("P1-13 FAILED: SuggestKeyMigrations recommended amend command on protected key: %+v", it)
+			}
+		}
+	}
+}
+
 func TestQuantizeCacheUpDownAndDeleteAllL3(t *testing.T) {
 	ResetRuntimeCaches()
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)

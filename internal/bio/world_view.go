@@ -37,8 +37,9 @@ const (
 )
 
 const (
-	MaxWorldViews     = 8
-	MaxWorldViewLimit = 200
+	MaxWorldViews         = 8
+	MaxWorldViewLimit     = 200
+	DefaultWorldViewLimit = 50
 )
 
 var (
@@ -331,9 +332,15 @@ func ParseWorldAsOf(raw string, now time.Time, local *time.Location) (WorldAsOf,
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		t := now.In(local).Truncate(time.Second)
+		_, off := t.Zone()
+		loc := time.FixedZone("", off)
+		if off == 0 && local == time.UTC {
+			loc = time.UTC
+		}
+		t = t.In(loc)
 		return WorldAsOf{
 			Instant:  t,
-			Zone:     t.Location(),
+			Zone:     loc,
 			Label:    t.Format(time.RFC3339),
 			Explicit: false,
 		}, nil
@@ -649,117 +656,17 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 		return WorldViewResult{}, err
 	}
 
-	// 1. Contested entries
+	// 1. Contested entries (shared projection logic)
 	conflictMap := map[string][]string{}
 	if want[PartContested] || want[PartActive] {
-		for _, grp := range b.scoped.ConflictGroups() {
-			var visIDs []string
-			for _, id := range grp.VisibleEntryIDs {
-				e, ok := b.scoped.EntryByID(id)
-				if !ok || !entryMatchesView(e) {
-					continue
-				}
-				visIDs = append(visIDs, id)
-			}
-			if len(visIDs) == 0 {
-				continue
-			}
-			for _, a := range visIDs {
-				for _, c := range visIDs {
-					if a != c {
-						conflictMap[a] = append(conflictMap[a], c)
-					}
-				}
-			}
-			if !want[PartContested] {
-				continue
-			}
-			ea, _ := b.scoped.EntryByID(visIDs[0])
-			var eb EntryV4
-			if len(visIDs) > 1 {
-				eb, _ = b.scoped.EntryByID(visIDs[1])
-			}
-			subj := EffectiveSubjectKey(ea, amend)
-			if subj == "" {
-				subj = EffectiveSubjectKey(eb, amend)
-			}
-			titleA, _ := NormalizeInvisibleUnicode(b.policy.Redact(ea.Title).Text)
-			titleB, _ := NormalizeInvisibleUnicode(b.policy.Redact(eb.Title).Text)
-			res.Contested = append(res.Contested, WorldConflict{
-				Reason:            string(grp.Reason),
-				Key:               grp.Key,
-				EntryA:            ea.ID,
-				TitleA:            titleA,
-				EntryB:            eb.ID,
-				TitleB:            titleB,
-				Entries:           visIDs,
-				Topic:             ea.Topic,
-				Subject:           subj,
-				CounterpartHidden: grp.CounterpartHidden,
-			})
-		}
-		slices.SortFunc(res.Contested, func(a, b WorldConflict) int {
-			if n := strings.Compare(a.Topic, b.Topic); n != 0 {
-				return n
-			}
-			if n := strings.Compare(a.EntryA, b.EntryA); n != 0 {
-				return n
-			}
-			return strings.Compare(a.Reason, b.Reason)
-		})
+		res.Contested, conflictMap = projectContestedForView(b.scoped.ConflictGroups(), b.scoped.byID, amend, entryMatchesView, want[PartContested], b.policy)
 	}
 
-	// 2. Contested laws
-	if want[PartContestedLaws] || want[PartContested] {
-		if v.SubjectPrefix == "" && v.Subject == "" && v.Layer != "grain" && v.Model == "" && v.Role == "" &&
-			(scope == nil || len(scope.AllowSubjectPrefixes) == 0) {
-			for _, lid := range sortedMapKeys(b.laws.Laws) {
-				el := b.laws.Laws[lid]
-				if el.Status != "contested" {
-					continue
-				}
-				lawScope := "core"
-				if len(el.Variants) > 0 && el.Variants[0].Scope != "" {
-					lawScope = el.Variants[0].Scope
-				}
-				if scope != nil && !scope.AllowsLawScope(lawScope) {
-					continue
-				}
-				if v.Topic != "" && lawScope != "core" && lawScope != v.Topic {
-					continue
-				}
-				redTexts := make([]string, len(el.Texts))
-				for i, t := range el.Texts {
-					redTexts[i], _ = NormalizeInvisibleUnicode(b.policy.Redact(t).Text)
-				}
-				res.ContestedLaws = append(res.ContestedLaws, ContestedLawAlert{
-					LawID:     lid,
-					Variants:  len(el.Texts),
-					ExpectRev: el.ExpectRev,
-					Texts:     redTexts,
-				})
-			}
-		}
-	}
-
-	// 3. Standing laws
-	if want[PartLaws] {
-		lawsByScope := map[string][]StandingLaw{}
-		for _, r := range b.laws.Rules {
-			sc := r.Scope
-			if sc == "" {
-				sc = "core"
-			}
-			if scope != nil && !scope.AllowsLawScope(sc) {
-				continue
-			}
-			if v.Topic != "" && sc != "core" && sc != v.Topic {
-				continue
-			}
-			red := r
-			red.Scope = sc
-			red.Text, _ = NormalizeInvisibleUnicode(b.policy.Redact(r.Text).Text)
-			lawsByScope[sc] = append(lawsByScope[sc], red)
+	// 2 & 3. Contested laws & Standing laws (shared projection logic)
+	if want[PartContestedLaws] || want[PartContested] || want[PartLaws] {
+		lawsByScope, contestedLaws := projectLawsForView(b.laws, v, scope, want[PartLaws], want[PartContestedLaws] || want[PartContested], b.policy)
+		if len(contestedLaws) > 0 {
+			res.ContestedLaws = contestedLaws
 		}
 		if len(lawsByScope) > 0 {
 			res.LawsByScope = lawsByScope
@@ -817,7 +724,9 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 		return WorldViewResult{}, err
 	}
 
-	// 5. Active topics, grain, and focus hot anchors
+	effLimit := effectiveViewLimit(v.Limit)
+
+	// 5. Active topics, grain, and focus hot anchors (shared projection logic)
 	if want[PartActive] || want[PartGrain] || want[PartFocus] {
 		byTopic := map[string][]WorldClaim{}
 		var grainRaw []EntryV4
@@ -835,22 +744,7 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 			}
 			var sigAnchors []string
 			if want[PartFocus] || want[PartActive] {
-				for _, c := range e.Concepts {
-					a := "concept:" + c
-					anchorCounts[a]++
-					if len(sigAnchors) < 6 {
-						sigAnchors = append(sigAnchors, a)
-					}
-				}
-				for _, a := range e.Anchors {
-					anchorCounts[a]++
-					if len(sigAnchors) < 6 {
-						sigAnchors = append(sigAnchors, a)
-					}
-				}
-				if effKey != "" {
-					anchorCounts["subject:"+effKey]++
-				}
+				sigAnchors = collectSigAnchors(e, effKey, anchorCounts)
 			}
 			if law == "grain" {
 				if want[PartGrain] {
@@ -861,33 +755,10 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 			if !want[PartActive] {
 				continue
 			}
-			title, _ := NormalizeInvisibleUnicode(b.policy.Redact(e.Title).Text)
-			summary, _ := NormalizeInvisibleUnicode(b.policy.Redact(firstSummaryLine(e.Body)).Text)
-			confs := unique(conflictMap[e.ID])
-			claim := WorldClaim{
-				ID:           e.ID,
-				Kind:         e.Kind,
-				TemporalLaw:  law,
-				Topic:        e.Topic,
-				SubjectKey:   effKey,
-				Title:        title,
-				Summary:      summary,
-				SourceType:   e.SourceType,
-				Provenance:   e.Provenance,
-				EventTime:    e.EventTime.Time,
-				RecordedAt:   e.RecordedAt,
-				ReviewAt:     e.ReviewAt,
-				ActorRole:    e.ActorRole,
-				Model:        e.Model,
-				Harness:      e.Harness,
-				Scope:        e.Scope,
-				Concepts:     e.Concepts,
-				Revisions:    countRevisions(e.ID, b.scoped.byID),
-				Contested:    fold.ContestedSet[e.ID],
-				Conflicts:    confs,
-				Anchors:      sigAnchors,
-				EvidenceRefs: e.EvidenceRefs,
-			}
+			claim := buildWorldClaimForView(
+				e, amend, conflictMap[e.ID], b.scoped.VisibleRevisions(e.ID),
+				fold.ContestedSet[e.ID], sigAnchors, b.scoped.FilterEvidenceRefs, b.policy,
+			)
 			t := e.Topic
 			if t == "" {
 				t = "unsorted"
@@ -896,87 +767,14 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 		}
 
 		if want[PartActive] {
-			topics := make([]WorldTopicState, 0, len(byTopic))
-			for t, claims := range byTopic {
-				slices.SortFunc(claims, func(a, c WorldClaim) int {
-					aSlotted := a.SubjectKey != "" && uniqueSubjectCount[a.SubjectKey] == 1 && !a.Contested
-					bSlotted := c.SubjectKey != "" && uniqueSubjectCount[c.SubjectKey] == 1 && !c.Contested
-					if aSlotted != bSlotted {
-						if aSlotted {
-							return -1
-						}
-						return 1
-					}
-					ra, rb := worldKindRank(a.Kind), worldKindRank(c.Kind)
-					if ra != rb {
-						return ra - rb
-					}
-					ea, _ := b.scoped.EntryByID(a.ID)
-					eb, _ := b.scoped.EntryByID(c.ID)
-					return CompareEntries(ea, eb, "event")
-				})
-				topics = append(topics, WorldTopicState{
-					Topic:      t,
-					Claims:     claims,
-					TotalCount: len(claims),
-				})
-			}
-			slices.SortFunc(topics, func(a, c WorldTopicState) int {
-				if a.TotalCount != c.TotalCount {
-					return c.TotalCount - a.TotalCount
-				}
-				return strings.Compare(a.Topic, c.Topic)
-			})
-			res.Topics = topics
+			res.Topics = sortWorldTopics(byTopic, b.scoped.byID, uniqueSubjectCount)
 		}
 
 		if want[PartGrain] && len(grainRaw) > 0 {
-			slices.SortFunc(grainRaw, func(a, c EntryV4) int {
-				aEthos := a.Kind == "ethos"
-				bEthos := c.Kind == "ethos"
-				if aEthos != bEthos {
-					if aEthos {
-						return -1
-					}
-					return 1
-				}
-				return fastCompareEntriesEvent(a, c)
-			})
-			lim := len(grainRaw)
-			if v.Limit > 0 && lim > v.Limit {
-				lim = v.Limit
+			var gTrunc bool
+			res.Grain, gTrunc = projectGrainForView(grainRaw, amend, fold.ContestedSet, b.scoped.FilterEvidenceRefs, effLimit, b.policy)
+			if gTrunc {
 				res.Truncated = true
-			} else if lim > MaxWorldViewLimit {
-				lim = MaxWorldViewLimit
-				res.Truncated = true
-			}
-			res.Grain = make([]WorldClaim, 0, lim)
-			for i := 0; i < lim; i++ {
-				e := grainRaw[i]
-				title, _ := NormalizeInvisibleUnicode(b.policy.Redact(e.Title).Text)
-				summary, _ := NormalizeInvisibleUnicode(b.policy.Redact(firstSummaryLine(e.Body)).Text)
-				res.Grain = append(res.Grain, WorldClaim{
-					ID:           e.ID,
-					Kind:         e.Kind,
-					TemporalLaw:  "grain",
-					Topic:        e.Topic,
-					SubjectKey:   EffectiveSubjectKey(e, amend),
-					Title:        title,
-					Summary:      summary,
-					SourceType:   e.SourceType,
-					Provenance:   e.Provenance,
-					EventTime:    e.EventTime.Time,
-					RecordedAt:   e.RecordedAt,
-					ReviewAt:     e.ReviewAt,
-					ActorRole:    e.ActorRole,
-					Model:        e.Model,
-					Harness:      e.Harness,
-					Scope:        e.Scope,
-					Concepts:     e.Concepts,
-					Revisions:    1,
-					Contested:    fold.ContestedSet[e.ID],
-					EvidenceRefs: e.EvidenceRefs,
-				})
 			}
 		}
 
@@ -1005,27 +803,11 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 		if scope == nil || scope.SessionsAllowed() {
 			if !b.sessionsLoaded {
 				ov, all := ListSessionsCached(b.home, b.cfg, fold.Canonical, b.policy, 5, b.allowSessWrite)
-				b.sessionsRecent5 = ov.Recent
-				b.cachedSessions = all
+				b.sessionsRecent5 = slices.Clone(ov.Recent)
+				b.cachedSessions = slices.Clone(all)
 				b.sessionsLoaded = true
 			}
-			var matched []SessionSummary
-			if !hasViewFilter {
-				matched = slices.Clone(b.sessionsRecent5)
-			} else {
-				for _, ss := range b.cachedSessions {
-					if v.Topic != "" && ss.Topic != v.Topic {
-						continue
-					}
-					if !matchesScopeFilter(ss.Scope, v.Scope) {
-						continue
-					}
-					matched = append(matched, ss)
-					if len(matched) >= 5 {
-						break
-					}
-				}
-			}
+			matched := projectSessionsForView(b.cachedSessions, b.sessionsRecent5, v, hasViewFilter)
 			if len(matched) > 0 {
 				if res.Focus == nil {
 					res.Focus = &WorldFocus{}
@@ -1035,36 +817,374 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 		}
 	}
 
-	// Apply per-view limit across slices if explicitly requested.
-	if v.Limit > 0 {
-		if len(res.DueReviews) > v.Limit {
-			res.DueReviews = res.DueReviews[:v.Limit]
-			res.Truncated = true
-		}
-		if len(res.Contested) > v.Limit {
-			res.Contested = res.Contested[:v.Limit]
-			res.Truncated = true
-		}
-		if len(res.Topics) > 0 {
-			rem := v.Limit
-			var capped []WorldTopicState
-			for _, ts := range res.Topics {
-				if rem <= 0 {
-					res.Truncated = true
-					break
-				}
-				if len(ts.Claims) > rem {
-					ts.Claims = ts.Claims[:rem]
-					res.Truncated = true
-				}
-				rem -= len(ts.Claims)
-				capped = append(capped, ts)
-			}
-			res.Topics = capped
-		}
-	}
+	// Apply effective per-view limit (DefaultWorldViewLimit when v.Limit == 0, P1-9).
+	applyViewLimit(&res, effLimit)
 
 	return res, nil
+}
+
+func effectiveViewLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultWorldViewLimit
+	}
+	if limit > MaxWorldViewLimit {
+		return MaxWorldViewLimit
+	}
+	return limit
+}
+
+func collectSigAnchors(e EntryV4, effKey string, anchorCounts map[string]int) []string {
+	var sigAnchors []string
+	for _, c := range e.Concepts {
+		a := "concept:" + c
+		if anchorCounts != nil {
+			anchorCounts[a]++
+		}
+		if len(sigAnchors) < 6 {
+			sigAnchors = append(sigAnchors, a)
+		}
+	}
+	for _, a := range e.Anchors {
+		if anchorCounts != nil {
+			anchorCounts[a]++
+		}
+		if len(sigAnchors) < 6 {
+			sigAnchors = append(sigAnchors, a)
+		}
+	}
+	if effKey != "" && anchorCounts != nil {
+		anchorCounts["subject:"+effKey]++
+	}
+	return sigAnchors
+}
+
+func projectContestedForView(
+	groups []ScopedConflictGroup,
+	byID map[string]EntryV4,
+	amend AmendOverlay,
+	matches func(EntryV4) bool,
+	wantContested bool,
+	policy redact.Policy,
+) ([]WorldConflict, map[string][]string) {
+	conflictMap := map[string][]string{}
+	var out []WorldConflict
+	for _, grp := range groups {
+		var visIDs []string
+		for _, id := range grp.VisibleEntryIDs {
+			e, ok := byID[id]
+			if !ok || !matches(e) {
+				continue
+			}
+			visIDs = append(visIDs, id)
+		}
+		if len(visIDs) == 0 {
+			continue
+		}
+		for _, a := range visIDs {
+			for _, c := range visIDs {
+				if a != c {
+					conflictMap[a] = append(conflictMap[a], c)
+				}
+			}
+		}
+		if !wantContested {
+			continue
+		}
+		ea := byID[visIDs[0]]
+		var eb EntryV4
+		if len(visIDs) > 1 {
+			eb = byID[visIDs[1]]
+		}
+		subj := EffectiveSubjectKey(ea, amend)
+		if subj == "" {
+			subj = EffectiveSubjectKey(eb, amend)
+		}
+		titleA, _ := NormalizeInvisibleUnicode(policy.Redact(ea.Title).Text)
+		titleB, _ := NormalizeInvisibleUnicode(policy.Redact(eb.Title).Text)
+		out = append(out, WorldConflict{
+			Reason:            string(grp.Reason),
+			Key:               grp.Key,
+			EntryA:            ea.ID,
+			TitleA:            titleA,
+			EntryB:            eb.ID,
+			TitleB:            titleB,
+			Entries:           visIDs,
+			Topic:             ea.Topic,
+			Subject:           subj,
+			CounterpartHidden: grp.CounterpartHidden,
+		})
+	}
+	slices.SortFunc(out, func(a, b WorldConflict) int {
+		if n := strings.Compare(a.Topic, b.Topic); n != 0 {
+			return n
+		}
+		if n := strings.Compare(a.EntryA, b.EntryA); n != 0 {
+			return n
+		}
+		if n := strings.Compare(a.Reason, b.Reason); n != 0 {
+			return n
+		}
+		return strings.Compare(a.Key, b.Key)
+	})
+	return out, conflictMap
+}
+
+func projectLawsForView(
+	laws LawLedger,
+	v WorldViewSpec,
+	scope *PeerScope,
+	wantLaws bool,
+	wantContestedLaws bool,
+	policy redact.Policy,
+) (map[string][]StandingLaw, []ContestedLawAlert) {
+	var contestedLaws []ContestedLawAlert
+	if wantContestedLaws {
+		if v.SubjectPrefix == "" && v.Subject == "" && v.Layer != "grain" && v.Model == "" && v.Role == "" &&
+			(scope == nil || len(scope.AllowSubjectPrefixes) == 0) {
+			for _, lid := range sortedMapKeys(laws.Laws) {
+				el := laws.Laws[lid]
+				if el.Status != "contested" {
+					continue
+				}
+				lawScope := "core"
+				if len(el.Variants) > 0 && el.Variants[0].Scope != "" {
+					lawScope = el.Variants[0].Scope
+				}
+				if scope != nil && !scope.AllowsLawScope(lawScope) {
+					continue
+				}
+				if v.Topic != "" && lawScope != "core" && lawScope != v.Topic {
+					continue
+				}
+				redTexts := make([]string, len(el.Texts))
+				for i, t := range el.Texts {
+					redTexts[i], _ = NormalizeInvisibleUnicode(policy.Redact(t).Text)
+				}
+				contestedLaws = append(contestedLaws, ContestedLawAlert{
+					LawID:     lid,
+					Variants:  len(el.Texts),
+					ExpectRev: el.ExpectRev,
+					Texts:     redTexts,
+				})
+			}
+		}
+	}
+	var lawsByScope map[string][]StandingLaw
+	if wantLaws {
+		tmp := map[string][]StandingLaw{}
+		for _, r := range laws.Rules {
+			sc := r.Scope
+			if sc == "" {
+				sc = "core"
+			}
+			if scope != nil && !scope.AllowsLawScope(sc) {
+				continue
+			}
+			if v.Topic != "" && sc != "core" && sc != v.Topic {
+				continue
+			}
+			red := r
+			red.Scope = sc
+			red.Text, _ = NormalizeInvisibleUnicode(policy.Redact(r.Text).Text)
+			tmp[sc] = append(tmp[sc], red)
+		}
+		if len(tmp) > 0 {
+			lawsByScope = tmp
+		}
+	}
+	return lawsByScope, contestedLaws
+}
+
+func buildWorldClaimForView(
+	e EntryV4,
+	amend AmendOverlay,
+	conflictIDs []string,
+	revisions int,
+	contested bool,
+	sigAnchors []string,
+	filterEvidence func([]string) []string,
+	policy redact.Policy,
+) WorldClaim {
+	title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
+	summary, _ := NormalizeInvisibleUnicode(policy.Redact(firstSummaryLine(e.Body)).Text)
+	confs := unique(conflictIDs)
+	evRefs := e.EvidenceRefs
+	if filterEvidence != nil {
+		evRefs = filterEvidence(evRefs)
+	}
+	return WorldClaim{
+		ID:           e.ID,
+		Kind:         e.Kind,
+		TemporalLaw:  e.EffectiveTemporalLaw(),
+		Topic:        e.Topic,
+		SubjectKey:   EffectiveSubjectKey(e, amend),
+		Title:        title,
+		Summary:      summary,
+		SourceType:   e.SourceType,
+		Provenance:   e.Provenance,
+		EventTime:    e.EventTime.Time,
+		RecordedAt:   e.RecordedAt,
+		ReviewAt:     e.ReviewAt,
+		ActorRole:    e.ActorRole,
+		Model:        e.Model,
+		Harness:      e.Harness,
+		Scope:        e.Scope,
+		Concepts:     slices.Clone(e.Concepts),
+		Revisions:    revisions,
+		Contested:    contested,
+		Conflicts:    confs,
+		Anchors:      sigAnchors,
+		EvidenceRefs: slices.Clone(evRefs),
+	}
+}
+
+func sortWorldTopics(byTopic map[string][]WorldClaim, byID map[string]EntryV4, uniqueSubjectCount map[string]int) []WorldTopicState {
+	topics := make([]WorldTopicState, 0, len(byTopic))
+	for t, claims := range byTopic {
+		slices.SortFunc(claims, func(a, c WorldClaim) int {
+			aSlotted := a.SubjectKey != "" && uniqueSubjectCount[a.SubjectKey] == 1 && !a.Contested
+			bSlotted := c.SubjectKey != "" && uniqueSubjectCount[c.SubjectKey] == 1 && !c.Contested
+			if aSlotted != bSlotted {
+				if aSlotted {
+					return -1
+				}
+				return 1
+			}
+			ra, rb := worldKindRank(a.Kind), worldKindRank(c.Kind)
+			if ra != rb {
+				return ra - rb
+			}
+			ea := byID[a.ID]
+			eb := byID[c.ID]
+			return CompareEntries(ea, eb, "event")
+		})
+		topics = append(topics, WorldTopicState{
+			Topic:      t,
+			Claims:     claims,
+			TotalCount: len(claims),
+		})
+	}
+	slices.SortFunc(topics, func(a, c WorldTopicState) int {
+		if a.TotalCount != c.TotalCount {
+			return c.TotalCount - a.TotalCount
+		}
+		return strings.Compare(a.Topic, c.Topic)
+	})
+	return topics
+}
+
+func projectGrainForView(
+	grainRaw []EntryV4,
+	amend AmendOverlay,
+	contestedSet map[string]bool,
+	filterEvidence func([]string) []string,
+	effLimit int,
+	policy redact.Policy,
+) ([]WorldClaim, bool) {
+	slices.SortFunc(grainRaw, func(a, c EntryV4) int {
+		aEthos := a.Kind == "ethos"
+		bEthos := c.Kind == "ethos"
+		if aEthos != bEthos {
+			if aEthos {
+				return -1
+			}
+			return 1
+		}
+		return fastCompareEntriesEvent(a, c)
+	})
+	lim := len(grainRaw)
+	truncated := false
+	if effLimit > 0 && lim > effLimit {
+		lim = effLimit
+		truncated = true
+	} else if lim > MaxWorldViewLimit {
+		lim = MaxWorldViewLimit
+		truncated = true
+	}
+	out := make([]WorldClaim, 0, lim)
+	for i := 0; i < lim; i++ {
+		e := grainRaw[i]
+		title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
+		summary, _ := NormalizeInvisibleUnicode(policy.Redact(firstSummaryLine(e.Body)).Text)
+		evRefs := e.EvidenceRefs
+		if filterEvidence != nil {
+			evRefs = filterEvidence(evRefs)
+		}
+		out = append(out, WorldClaim{
+			ID:           e.ID,
+			Kind:         e.Kind,
+			TemporalLaw:  "grain",
+			Topic:        e.Topic,
+			SubjectKey:   EffectiveSubjectKey(e, amend),
+			Title:        title,
+			Summary:      summary,
+			SourceType:   e.SourceType,
+			Provenance:   e.Provenance,
+			EventTime:    e.EventTime.Time,
+			RecordedAt:   e.RecordedAt,
+			ReviewAt:     e.ReviewAt,
+			ActorRole:    e.ActorRole,
+			Model:        e.Model,
+			Harness:      e.Harness,
+			Scope:        e.Scope,
+			Concepts:     slices.Clone(e.Concepts),
+			Revisions:    1,
+			Contested:    contestedSet[e.ID],
+			EvidenceRefs: slices.Clone(evRefs),
+		})
+	}
+	return out, truncated
+}
+
+func projectSessionsForView(all, recent5 []SessionSummary, v WorldViewSpec, hasViewFilter bool) []SessionSummary {
+	if !hasViewFilter {
+		return slices.Clone(recent5)
+	}
+	var matched []SessionSummary
+	for _, ss := range all {
+		if v.Topic != "" && ss.Topic != v.Topic {
+			continue
+		}
+		if !matchesScopeFilter(ss.Scope, v.Scope) {
+			continue
+		}
+		matched = append(matched, ss)
+		if len(matched) >= 5 {
+			break
+		}
+	}
+	return matched
+}
+
+func applyViewLimit(res *WorldViewResult, effLimit int) {
+	if res == nil || effLimit <= 0 {
+		return
+	}
+	if len(res.DueReviews) > effLimit {
+		res.DueReviews = res.DueReviews[:effLimit]
+		res.Truncated = true
+	}
+	if len(res.Contested) > effLimit {
+		res.Contested = res.Contested[:effLimit]
+		res.Truncated = true
+	}
+	if len(res.Topics) > 0 {
+		rem := effLimit
+		var capped []WorldTopicState
+		for _, ts := range res.Topics {
+			if rem <= 0 {
+				res.Truncated = true
+				break
+			}
+			if len(ts.Claims) > rem {
+				ts.Claims = ts.Claims[:rem]
+				res.Truncated = true
+			}
+			rem -= len(ts.Claims)
+			capped = append(capped, ts)
+		}
+		res.Topics = capped
+	}
 }
 
 // RenderWorldMultiViewText renders a human-readable summary of a WorldMultiViewSnapshot.
@@ -1128,9 +1248,29 @@ func RenderWorldMultiViewText(snap WorldMultiViewSnapshot) string {
 				totalItems++
 				fmt.Fprintf(&b, "- [grain:%s] %s %s\n", g.Topic, g.ID[:min(len(g.ID), 14)], g.Title)
 			}
+			for _, sc := range sortedMapKeys(vw.LawsByScope) {
+				for _, r := range vw.LawsByScope[sc] {
+					totalItems++
+					fmt.Fprintf(&b, "- [law:%s] %s %s\n", sc, r.ID, r.Text)
+				}
+			}
+			if vw.Focus != nil {
+				for _, a := range vw.Focus.HotAnchors {
+					totalItems++
+					fmt.Fprintf(&b, "- [anchor] %s (%d)\n", a.Anchor, a.Count)
+				}
+				for _, ss := range vw.Focus.RecentSessions {
+					totalItems++
+					lbl := ss.Title
+					if lbl == "" {
+						lbl = ss.Topic
+					}
+					fmt.Fprintf(&b, "- [session] %s %s\n", ss.SessionID, lbl)
+				}
+			}
 		}
 	}
-	if totalItems == 0 && snap.Coverage.Complete {
+	if totalItems == 0 && snap.Coverage.Complete && snap.NextCursor == "" {
 		b.WriteString("\nNo matching items.\n")
 	}
 	return b.String()

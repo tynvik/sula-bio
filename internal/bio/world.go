@@ -418,12 +418,8 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 	}
 	hasCtrl := len(cfg.ActiveControllers()) > 0
 	amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
-	byID := make(map[string]EntryV4, len(fold.Canonical))
-	for _, e := range fold.Canonical {
-		if _, exists := byID[e.ID]; !exists {
-			byID[e.ID] = e
-		}
-	}
+	scoped := ScopeFold(fold, amend, opts.PeerScope)
+	byID := scoped.byID
 
 	var warnings []string
 	if opts.PeerScope == nil {
@@ -519,25 +515,18 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 		return true
 	}
 
-	// Build active conflict groups from all 4 automatic FoldEntriesV4 conditions,
-	// applying the full filter set (layer/scope/model/role/topic/subject/PeerScope).
+	// Build active conflict groups from ScopeFold (post-fold PeerScope filtering, R3+R4),
+	// applying the remaining view filter set (layer/scope/model/role/topic/subject).
 	conflictMap := map[string][]string{}
 	var contested []WorldConflict
-	for _, grp := range fold.ConflictGroups {
-		activeIDs := make([]string, 0, len(grp.EntryIDs))
-		counterpartHidden := false
-		for _, id := range grp.EntryIDs {
-			if !fold.ContestedSet[id] {
-				continue
-			}
+	for _, grp := range scoped.ConflictGroups() {
+		activeIDs := make([]string, 0, len(grp.VisibleEntryIDs))
+		for _, id := range grp.VisibleEntryIDs {
 			e, ok := byID[id]
 			if !ok {
 				continue
 			}
 			if !entryMatchesFilters(e) {
-				if opts.PeerScope != nil && !opts.PeerScope.AllowsEntry(e, EffectiveSubjectKey(e, amend)) {
-					counterpartHidden = true
-				}
 				continue
 			}
 			activeIDs = append(activeIDs, id)
@@ -566,7 +555,7 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 			Entries:           activeIDs,
 			Topic:             ea.Topic,
 			Subject:           subj,
-			CounterpartHidden: counterpartHidden,
+			CounterpartHidden: grp.CounterpartHidden,
 		})
 		for _, a := range activeIDs {
 			for _, b := range activeIDs {
@@ -724,11 +713,11 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 			Harness:      e.Harness,
 			Scope:        e.Scope,
 			Concepts:     e.Concepts,
-			Revisions:    countRevisions(e.ID, byID),
+			Revisions:    scoped.VisibleRevisions(e.ID),
 			Contested:    fold.ContestedSet[e.ID],
 			Conflicts:    confs,
 			Anchors:      sigAnchors,
-			EvidenceRefs: e.EvidenceRefs,
+			EvidenceRefs: scoped.FilterEvidenceRefs(e.EvidenceRefs),
 		}
 		t := e.Topic
 		if t == "" {
@@ -780,7 +769,7 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 			Concepts:     e.Concepts,
 			Revisions:    1,
 			Contested:    fold.ContestedSet[e.ID],
-			EvidenceRefs: e.EvidenceRefs,
+			EvidenceRefs: scoped.FilterEvidenceRefs(e.EvidenceRefs),
 		})
 	}
 

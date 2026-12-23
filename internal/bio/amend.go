@@ -135,6 +135,7 @@ type AmendHistoryItem struct {
 // AmendOverlay holds the folded, authority-resolved result of all `kind: "amend"` records.
 type AmendOverlay struct {
 	KeyByTarget          map[string]string       // target entry ID -> effective subject_key
+	KeyAmendIDByTarget   map[string]string       // target entry ID -> winning amend entry ID (P1-2)
 	KeyHumanSet          map[string]bool         // target entry ID -> key set by human/owner
 	ShapeByTarget        map[string]ShapeCode    // target entry ID -> effective ShapeCode
 	ShapeSlugs           map[string][]string     // target entry ID -> effective shape slugs
@@ -204,6 +205,7 @@ func ApplyAmendmentsForConfig(cfg ConfigV3, entries []EntryV4) AmendOverlay {
 func ApplyAmendmentsWithGovernance(entries []EntryV4, hasActiveControllers bool) AmendOverlay {
 	ov := AmendOverlay{
 		KeyByTarget:          make(map[string]string),
+		KeyAmendIDByTarget:   make(map[string]string),
 		KeyHumanSet:          make(map[string]bool),
 		ShapeByTarget:        make(map[string]ShapeCode),
 		ShapeSlugs:           make(map[string][]string),
@@ -295,24 +297,35 @@ func ApplyAmendmentsWithGovernance(entries []EntryV4, hasActiveControllers bool)
 		}
 
 		if a.AmendKey != "" && target != "" {
-			if recordClaim(target, "key", a.AmendKey, isHuman, actor, a.ID, at) {
-				ov.KeyByTarget[target] = a.AmendKey
-				if isHuman {
-					ov.KeyHumanSet[target] = true
+			// P1-13 / R6: Protected keys (entity.* and concept.alias.*) may never be assigned via amend.key.
+			if !isProtectedSlotKey(a.AmendKey) {
+				if recordClaim(target, "key", a.AmendKey, isHuman, actor, a.ID, at) {
+					ov.KeyByTarget[target] = a.AmendKey
+					ov.KeyAmendIDByTarget[target] = a.ID
+					if isHuman {
+						ov.KeyHumanSet[target] = true
+					}
 				}
 			}
 		}
 		if len(a.AmendAlias) > 0 {
 			group := make([]string, 0, len(a.AmendAlias)+1)
+			hasProtected := false
 			if target != "" && !IsEntryID(target) && !IsLawID(target) {
+				if isProtectedSlotKey(target) || isProtectedSlotKey(NormalizeSlotKey(target)) {
+					hasProtected = true
+				}
 				group = append(group, target)
 			}
 			for _, al := range a.AmendAlias {
 				if t := strings.TrimSpace(al); t != "" {
+					if isProtectedSlotKey(t) || isProtectedSlotKey(NormalizeSlotKey(t)) {
+						hasProtected = true
+					}
 					group = append(group, t)
 				}
 			}
-			if len(group) >= 2 {
+			if !hasProtected && len(group) >= 2 {
 				ov.AliasGroups = append(ov.AliasGroups, group)
 			}
 			ov.History = append(ov.History, AmendHistoryItem{
@@ -485,7 +498,7 @@ func (s *Service) RecordAmend(ctx context.Context, h *store.Home, expected strin
 // EVICandidate represents one low-tax hitchhike prompt candidate on an object
 // already present in the current read response.
 type EVICandidate struct {
-	Kind       string  // "unkeyed-slot" | "unshaped-entry" | "fresh-tail" | "ore-vein" | "slot-split"
+	Kind       string // "unkeyed-slot" | "unshaped-entry" | "fresh-tail" | "ore-vein" | "slot-split"
 	ObjectID   string
 	EVI        float64
 	PromptLine string // single-line <= 30 tokens starting with "↳ "

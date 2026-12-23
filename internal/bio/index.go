@@ -944,7 +944,6 @@ func (s *Service) LoadOrBuildWorldIndex(
 		return WorldIndex{}, false, fmt.Errorf("read governance/erasure digest: %w", govErr)
 	}
 
-	wantConcept := BuildConceptGraph(FoldEntriesV4(entries)).Digest()
 	if cached, err := readCachedWorldIndex(h); err == nil {
 		if cached.IndexVersion == WorldIndexVersion &&
 			cached.EntityID == cfg.EntityID &&
@@ -952,8 +951,8 @@ func (s *Service) LoadOrBuildWorldIndex(
 			cached.LawsHead == wantLaws &&
 			cached.SessionsDigest == wantSessions &&
 			cached.GovDigest != "" && cached.GovDigest == wantGov &&
-			cached.ConceptDigest == wantConcept &&
-			worldIndexMatchesMultiSealNodes(cached, entries) {
+			worldIndexMatchesMultiSealNodes(cached, entries) &&
+			cached.ConceptDigest == BuildConceptGraph(FoldEntriesV4(entries)).Digest() {
 			return cached, false, nil
 		}
 	}
@@ -989,7 +988,6 @@ func (s *Service) LoadOrBuildWorldIndexFromCatalog(
 		return WorldIndex{}, false, fmt.Errorf("read governance/erasure digest: %w", govErr)
 	}
 
-	wantConcept := BuildConceptGraph(FoldEntriesV4(entries)).Digest()
 	if cached, err := readCachedWorldIndex(h); err == nil {
 		if cached.IndexVersion == WorldIndexVersion &&
 			cached.EntityID == cfg.EntityID &&
@@ -997,8 +995,8 @@ func (s *Service) LoadOrBuildWorldIndexFromCatalog(
 			cached.LawsHead == wantLaws &&
 			cached.SessionsDigest == wantSessions &&
 			cached.GovDigest != "" && cached.GovDigest == wantGov &&
-			cached.ConceptDigest == wantConcept &&
-			worldIndexMatchesMultiSealNodes(cached, entries) {
+			worldIndexMatchesMultiSealNodes(cached, entries) &&
+			cached.ConceptDigest == BuildConceptGraph(FoldEntriesV4(entries)).Digest() {
 			return cached, false, nil
 		}
 	}
@@ -1034,7 +1032,6 @@ func (s *Service) loadOrBuildWorldIndexFast(
 		return WorldIndex{}, false, nil, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading or re-indexing")
 	}
 
-	wantConcept := BuildConceptGraph(FoldEntriesV4(entries)).Digest()
 	if metaCat, ok := loadSessionMetaIfFresh(h, cfg); ok {
 		// 1. Warm compacted hit (zero JSONL reads, zero catalog parse).
 		if cached, err := readCachedWorldIndex(h); err == nil &&
@@ -1044,8 +1041,8 @@ func (s *Service) loadOrBuildWorldIndexFast(
 			cached.LawsHead == wantLaws &&
 			cached.SessionsDigest == metaCat.SessionsDigest &&
 			cached.GovDigest != "" && cached.GovDigest == wantGov &&
-			cached.ConceptDigest == wantConcept &&
-			worldIndexMatchesMultiSealNodes(cached, entries) {
+			worldIndexMatchesMultiSealNodes(cached, entries) &&
+			cached.ConceptDigest == BuildConceptGraph(FoldEntriesV4(entries)).Digest() {
 			return cached, false, metaCat, nil
 		}
 		// 2. Verified manifest + bounded delta segments covering the exact current heads & GovDigest.

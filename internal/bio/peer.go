@@ -349,14 +349,17 @@ func ScopeFold(fold FoldResult, amend AmendOverlay, scope *PeerScope) ScopedFold
 		return scope.AllowsEntry(e, EffectiveSubjectKey(e, amend))
 	}
 
-	active := make([]EntryV4, 0, len(fold.ActiveEntries))
-	activeSet := make(map[string]bool, len(fold.ActiveEntries))
-	for _, e := range fold.ActiveEntries {
-		if !allows(e) {
-			continue
+	var active []EntryV4
+	if scope == nil {
+		active = fold.ActiveEntries
+	} else {
+		active = make([]EntryV4, 0, len(fold.ActiveEntries))
+		for _, e := range fold.ActiveEntries {
+			if !allows(e) {
+				continue
+			}
+			active = append(active, e)
 		}
-		active = append(active, e)
-		activeSet[e.ID] = true
 	}
 
 	foldedCount := 0
@@ -391,9 +394,22 @@ func ScopeFold(fold FoldResult, amend AmendOverlay, scope *PeerScope) ScopedFold
 		if len(vis) == 0 {
 			continue
 		}
+		key := grp.Key
+		if scope != nil {
+			// R4: Never leak out-of-scope parent IDs, pre-amend subject keys, or hidden counterpart keys.
+			if hidden {
+				key = ""
+			} else if grp.Reason == ConflictSupersedeFork {
+				if parent, ok := byID[grp.Key]; !ok || !allows(parent) {
+					key = ""
+				}
+			} else if grp.Reason == ConflictSubjectKey {
+				key = EffectiveSubjectKey(byID[vis[0]], amend)
+			}
+		}
 		cGroups = append(cGroups, ScopedConflictGroup{
 			Reason:            grp.Reason,
-			Key:               grp.Key,
+			Key:               key,
 			VisibleEntryIDs:   vis,
 			CounterpartHidden: hidden,
 		})
@@ -437,7 +453,6 @@ func ScopeFold(fold FoldResult, amend AmendOverlay, scope *PeerScope) ScopedFold
 		scope:          scope,
 		byID:           byID,
 		active:         active,
-		activeSet:      activeSet,
 		foldedCount:    foldedCount,
 		conflictGroups: cGroups,
 		warnings:       warnings,
@@ -463,6 +478,68 @@ func (sf ScopedFold) Allows(e EntryV4) bool {
 		return true
 	}
 	return sf.scope.AllowsEntry(e, EffectiveSubjectKey(e, sf.amend))
+}
+
+// FilterEvidenceRefs strips out-of-scope entry: references and (when sessions
+// are forbidden, including state-only) session: references (R4).
+func (sf ScopedFold) FilterEvidenceRefs(refs []string) []string {
+	if len(refs) == 0 || sf.scope == nil {
+		return refs
+	}
+	allowSess := sf.scope.SessionsAllowed()
+	var out []string
+	for _, ref := range refs {
+		if strings.HasPrefix(ref, "session:") {
+			if !allowSess {
+				continue
+			}
+			out = append(out, ref)
+			continue
+		}
+		if targetID, ok := strings.CutPrefix(ref, "entry:"); ok {
+			e, exists := sf.byID[targetID]
+			if !exists || !sf.Allows(e) {
+				continue
+			}
+			out = append(out, ref)
+			continue
+		}
+		if e, exists := sf.byID[ref]; exists && !sf.Allows(e) {
+			continue
+		}
+		out = append(out, ref)
+	}
+	return out
+}
+
+// VisibleRevisions counts ancestry revisions strictly within PeerScope so
+// out-of-scope superseded ancestors never leak through revision counts (R4).
+func (sf ScopedFold) VisibleRevisions(id string) int {
+	if sf.scope == nil {
+		return countRevisions(id, sf.byID)
+	}
+	visited := map[string]bool{id: true}
+	queue := []string{id}
+	for len(queue) > 0 && len(visited) < 256 {
+		cur := queue[0]
+		queue = queue[1:]
+		e, ok := sf.byID[cur]
+		if !ok {
+			continue
+		}
+		for _, parent := range e.Parents() {
+			if parent == "" || visited[parent] {
+				continue
+			}
+			pe, pOK := sf.byID[parent]
+			if !pOK || !sf.Allows(pe) {
+				continue
+			}
+			visited[parent] = true
+			queue = append(queue, parent)
+		}
+	}
+	return len(visited)
 }
 
 // FormatScopeSummary returns a concise human-readable summary of a PeerScope.

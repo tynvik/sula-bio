@@ -18,9 +18,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/tynvik/sula-bio/internal/redact"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
@@ -42,12 +42,13 @@ const (
 	sbws01KeyFileBytes   = 36 // 32B key + 4B CRC32C
 	sbws01NoIdx          = ^uint32(0)
 
-	// Header flags
+	// Header flags (bits 0..1 only; bits 2..31 must be zero)
 	sbwsFlagHasControllers uint32 = 1 << 0
 	sbwsFlagRestricted     uint32 = 1 << 1
 	sbwsFlagValidMask      uint32 = sbwsFlagHasControllers | sbwsFlagRestricted
 
-	// Row flags
+	// Row flags (bits 0..10 only; bits 11..31 must be zero).
+	// Rows with RowFlags == 0 are verified winning-amend HMAC rows (ignored by active/superseded scans).
 	sbwsRowActive            uint32 = 1 << 0
 	sbwsRowSuperseded        uint32 = 1 << 1
 	sbwsRowContested         uint32 = 1 << 2
@@ -70,7 +71,12 @@ const (
 
 	// Warning bits
 	sbwsWarnInvisibleUnicode uint32 = 1 << 0
+	sbwsWarnDanglingRef      uint32 = 1 << 1
 )
+
+// SkeletonHotHits counts verified SBWS01 hot-path projections served without
+// cold LoadLedger (used by R11 and parity tests to prove hot-path execution).
+var SkeletonHotHits atomic.Int64
 
 var (
 	crc32Castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -78,6 +84,32 @@ var (
 	skelBypassMu sync.RWMutex
 	skelBypassed = map[string]bool{}
 )
+
+// SkeletonStore carries immutable caller-side storage paths and write policy
+// into SkeletonHydrator, PersistWorldSkeleton, and DeleteWorldSkeleton so
+// workers NEVER share a mutable/closable *store.Home across goroutine lifetimes (P1-8).
+type SkeletonStore struct {
+	CachePath   string
+	PrivatePath string
+	AllowWrite  bool
+}
+
+// SkeletonStoreFromHome snapshots immutable caller-side skeleton paths and write
+// permission from callerHome.
+func SkeletonStoreFromHome(callerHome *store.Home, allowCacheWrite bool) SkeletonStore {
+	if callerHome == nil {
+		return SkeletonStore{}
+	}
+	return SkeletonStore{
+		CachePath:   callerHome.CachePath(),
+		PrivatePath: callerHome.PrivatePath(),
+		AllowWrite:  allowCacheWrite && callerHome.PotentiallyWritable(),
+	}
+}
+
+func (st SkeletonStore) configured() bool {
+	return st.CachePath != "" && st.PrivatePath != ""
+}
 
 // SkeletonState describes the verification state machine outcome for SBWS01 (§2.5.4).
 type SkeletonState string
@@ -247,58 +279,126 @@ func skeletonDisabledByEnv() bool {
 	return strings.TrimSpace(os.Getenv("MEMLEDGER_NO_SKELETON")) == "1"
 }
 
-func loadOrCreateSBWSKeys(callerHome *store.Home, allowCreate bool) (sbwsKeys, bool, error) {
-	if callerHome == nil || callerHome.PrivatePath() == "" || callerHome.CachePath() == "" {
+func openPinnedDirEnsure(dir string, allowCreate bool) (*os.Root, error) {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return nil, errors.New("absolute directory required")
+	}
+	if root, err := store.OpenDirPinned(dir); err == nil {
+		return root, nil
+	} else if !allowCreate {
+		return nil, err
+	}
+	// Ensure parent exists before pinned open; reject if target itself is a symlink.
+	if st, err := os.Lstat(dir); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return nil, errors.New("unsafe skeleton directory")
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+	} else {
+		return nil, err
+	}
+	return store.OpenDirPinned(dir)
+}
+
+func openPinnedSkelDir(cachePath string, allowCreate bool) (*os.Root, error) {
+	cacheRoot, err := openPinnedDirEnsure(cachePath, allowCreate)
+	if err != nil {
+		return nil, err
+	}
+	defer cacheRoot.Close()
+	if skelRoot, err := cacheRoot.OpenRoot(sbws01DirName); err == nil {
+		// Verify world_skel itself is not a symlink.
+		if st, lErr := cacheRoot.Lstat(sbws01DirName); lErr != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			skelRoot.Close()
+			return nil, errors.New("unsafe world_skel directory")
+		}
+		return skelRoot, nil
+	}
+	if !allowCreate {
+		return nil, os.ErrNotExist
+	}
+	if err := cacheRoot.Mkdir(sbws01DirName, 0o700); err != nil && !os.IsExist(err) {
+		return nil, err
+	}
+	if st, lErr := cacheRoot.Lstat(sbws01DirName); lErr != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return nil, errors.New("unsafe world_skel directory")
+	}
+	return cacheRoot.OpenRoot(sbws01DirName)
+}
+
+func loadOrCreateSBWSKeys(st SkeletonStore, allowCreate bool) (sbwsKeys, bool, error) {
+	if !st.configured() {
 		return sbwsKeys{}, false, nil
 	}
-	keyPath := filepath.Join(callerHome.PrivatePath(), sbws01KeyFileName)
-	readKey := func() (sbwsKeys, bool, error) {
-		raw, err := os.ReadFile(keyPath)
+	canWrite := allowCreate && st.AllowWrite
+	privRoot, err := openPinnedDirEnsure(st.PrivatePath, canWrite)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return sbwsKeys{}, false, nil
+		}
+		return sbwsKeys{}, false, nil
+	}
+	defer privRoot.Close()
+
+	readKey := func() (sbwsKeys, bool, bool, error) {
+		raw, err := store.ReadRegularBounded(privRoot, sbws01KeyFileName, sbws01KeyFileBytes)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return sbwsKeys{}, false, nil
+				return sbwsKeys{}, false, false, nil
 			}
-			return sbwsKeys{}, false, err
+			// Size-exceeded or corrupt regular file can be self-healed when allowed.
+			if strings.Contains(err.Error(), "E_BUDGET") {
+				return sbwsKeys{}, false, true, err
+			}
+			return sbwsKeys{}, false, false, err
 		}
 		if len(raw) != sbws01KeyFileBytes {
-			return sbwsKeys{}, false, errors.New("corrupt world_skel.key length")
+			return sbwsKeys{}, false, true, errors.New("corrupt world_skel.key length")
 		}
 		wantCRC := binary.LittleEndian.Uint32(raw[32:36])
 		if crc32.Checksum(raw[:32], crc32Castagnoli) != wantCRC {
-			return sbwsKeys{}, false, errors.New("corrupt world_skel.key CRC32C")
+			return sbwsKeys{}, false, true, errors.New("corrupt world_skel.key CRC32C")
 		}
 		var master [32]byte
 		copy(master[:], raw[:32])
-		return deriveSBWSKeys(master), true, nil
+		return deriveSBWSKeys(master), true, false, nil
 	}
-	if k, ok, err := readKey(); ok || err != nil {
-		return k, ok, err
+
+	k, ok, corrupt, rErr := readKey()
+	if ok {
+		return k, true, nil
 	}
-	if !allowCreate || !callerHome.PotentiallyWritable() {
-		return sbwsKeys{}, false, nil
+	if rErr != nil && !corrupt {
+		return sbwsKeys{}, false, rErr
 	}
-	// Create atomically with O_CREATE|O_EXCL, 0600.
-	if err := os.MkdirAll(callerHome.PrivatePath(), 0o700); err != nil {
-		return sbwsKeys{}, false, nil
+	if !canWrite {
+		return sbwsKeys{}, false, rErr
+	}
+	// Self-heal truncated/corrupt world_skel.key by replacing it atomically (P2).
+	if corrupt {
+		_ = privRoot.Remove(sbws01KeyFileName)
 	}
 	var buf [sbws01KeyFileBytes]byte
 	if _, err := rand.Read(buf[:32]); err != nil {
 		return sbwsKeys{}, false, err
 	}
 	binary.LittleEndian.PutUint32(buf[32:36], crc32.Checksum(buf[:32], crc32Castagnoli))
-	f, err := os.OpenFile(keyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := privRoot.OpenFile(sbws01KeyFileName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		if os.IsExist(err) {
-			return readKey()
+			k2, ok2, _, err2 := readKey()
+			return k2, ok2, err2
 		}
-		// Read-only caller directory: gracefully skip skeleton.
 		return sbwsKeys{}, false, nil
 	}
 	_, wErr := f.Write(buf[:])
 	sErr := f.Sync()
 	cErr := f.Close()
 	if wErr != nil || sErr != nil || cErr != nil {
-		_ = os.Remove(keyPath)
+		_ = privRoot.Remove(sbws01KeyFileName)
 		return sbwsKeys{}, false, nil
 	}
 	var master [32]byte
@@ -306,22 +406,46 @@ func loadOrCreateSBWSKeys(callerHome *store.Home, allowCreate bool) (sbwsKeys, b
 	return deriveSBWSKeys(master), true, nil
 }
 
-func skeletonFilePath(callerHome *store.Home, keys sbwsKeys, entityID string) string {
-	return filepath.Join(callerHome.CachePath(), sbws01DirName, keys.eid2(entityID)+".bin")
+func skeletonFileName(keys sbwsKeys, entityID string) string {
+	return keys.eid2(entityID) + ".bin"
 }
 
-// DeleteWorldSkeleton removes any reader-side SBWS01 skeleton for entityID.
-// Called immediately whenever a peer is Denied or Hidden so revoked metadata
-// never lingers on the reader side (§2.5.1).
-func DeleteWorldSkeleton(callerHome *store.Home, entityID string) {
-	if callerHome == nil || entityID == "" || callerHome.CachePath() == "" {
+func skeletonBypassKey(cachePath, baseName string) string {
+	return filepath.Join(cachePath, sbws01DirName, baseName)
+}
+
+// DeleteWorldSkeleton removes any reader-side SBWS01 skeleton AND any
+// quarantined .bad-* copies for entityID inside pinned world_skel/ (P1-6).
+// Called immediately whenever a peer is Denied, Revoked, or Hidden (§2.5.1).
+func DeleteWorldSkeleton(st SkeletonStore, entityID string) {
+	if !st.configured() || entityID == "" {
 		return
 	}
-	keys, ok, err := loadOrCreateSBWSKeys(callerHome, false)
+	keys, ok, err := loadOrCreateSBWSKeys(st, false)
 	if err != nil || !ok {
 		return
 	}
-	_ = os.Remove(skeletonFilePath(callerHome, keys, entityID))
+	skelRoot, err := openPinnedSkelDir(st.CachePath, false)
+	if err != nil {
+		return
+	}
+	defer skelRoot.Close()
+	base := skeletonFileName(keys, entityID)
+	_ = skelRoot.Remove(base)
+	// Also purge any quarantined <eid2>.bin.bad-* copies so zero metadata lingers (P1-6).
+	badPrefix := base + ".bad-"
+	if dirF, err := skelRoot.Open("."); err == nil {
+		names, _ := dirF.Readdirnames(-1)
+		_ = dirF.Close()
+		for _, name := range names {
+			if strings.HasPrefix(name, badPrefix) {
+				_ = skelRoot.Remove(name)
+			}
+		}
+	}
+	skelBypassMu.Lock()
+	delete(skelBypassed, skeletonBypassKey(st.CachePath, base))
+	skelBypassMu.Unlock()
 }
 
 type sbwsHeader struct {
@@ -366,7 +490,8 @@ type SkeletonView struct {
 	ConfigRefs []sbwsConfigRef
 	Rows       []sbwsRow
 	keys       sbwsKeys
-	path       string
+	cachePath  string
+	baseName   string
 }
 
 func encodeSkeleton(hdr sbwsHeader, cfgRefs []sbwsConfigRef, rows []sbwsRow, keys sbwsKeys) ([]byte, error) {
@@ -382,7 +507,6 @@ func encodeSkeleton(hdr sbwsHeader, cfgRefs []sbwsConfigRef, rows []sbwsRow, key
 	}
 	buf := make([]byte, totalLen)
 
-	// Encode ConfigRefs and Rows first so we can compute body_crc32c.
 	pos := sbws01HeaderLen
 	for _, cr := range cfgRefs {
 		binary.LittleEndian.PutUint32(buf[pos:pos+4], cr.FileIdx)
@@ -412,7 +536,6 @@ func encodeSkeleton(hdr sbwsHeader, cfgRefs []sbwsConfigRef, rows []sbwsRow, key
 	}
 	bodyCRC := crc32.Checksum(buf[sbws01HeaderLen:pos], crc32Castagnoli)
 
-	// Encode 256-byte Header.
 	copy(buf[0:8], sbws01Magic)
 	binary.LittleEndian.PutUint16(buf[8:10], sbws01HeaderLen)
 	binary.LittleEndian.PutUint16(buf[10:12], sbws01RowLen)
@@ -435,7 +558,6 @@ func encodeSkeleton(hdr sbwsHeader, cfgRefs []sbwsConfigRef, rows []sbwsRow, key
 	hdrCRC := crc32.Checksum(buf[0:252], crc32Castagnoli)
 	binary.LittleEndian.PutUint32(buf[252:256], hdrCRC)
 
-	// Trailing 32-byte MAC over Header || ConfigRefs || Rows.
 	mac := hmac32(keys.kMAC, buf[:pos])
 	copy(buf[pos:pos+sbws01MACLen], mac[:])
 	return buf, nil
@@ -469,7 +591,6 @@ func decodeSkeletonRaw(data []byte, keys *sbwsKeys) (*SkeletonView, error) {
 	if int64(len(data)) != expectedSize {
 		return nil, errors.New("sbws01: size mismatch")
 	}
-	// Reserved header bytes 216..248 must be zero.
 	if !isAllZero(data[216:248]) {
 		return nil, errors.New("sbws01: non-zero reserved header bytes")
 	}
@@ -590,66 +711,98 @@ func DecodeSkeletonForFuzz(data []byte) error {
 	return err
 }
 
-func quarantineSkeletonFile(p string) {
-	if p == "" {
+func quarantineSkeletonInPinnedDir(cachePath, baseName string) {
+	if cachePath == "" || baseName == "" {
 		return
 	}
-	dir := filepath.Dir(p)
-	base := filepath.Base(p)
+	bKey := skeletonBypassKey(cachePath, baseName)
+	skelRoot, err := openPinnedSkelDir(cachePath, false)
+	if err != nil {
+		skelBypassMu.Lock()
+		skelBypassed[bKey] = true
+		skelBypassMu.Unlock()
+		return
+	}
+	defer skelRoot.Close()
+
 	// Keep at most 2 quarantined copies per eid2.
-	if matches, err := filepath.Glob(filepath.Join(dir, base+".bad-*")); err == nil && len(matches) >= 2 {
-		slices.Sort(matches)
-		for _, old := range matches[:len(matches)-1] {
-			_ = os.Remove(old)
+	badPrefix := baseName + ".bad-"
+	if dirF, err := skelRoot.Open("."); err == nil {
+		names, _ := dirF.Readdirnames(-1)
+		_ = dirF.Close()
+		var bads []string
+		for _, n := range names {
+			if strings.HasPrefix(n, badPrefix) {
+				bads = append(bads, n)
+			}
+		}
+		if len(bads) >= 2 {
+			slices.Sort(bads)
+			for _, old := range bads[:len(bads)-1] {
+				_ = skelRoot.Remove(old)
+			}
 		}
 	}
-	dst := fmt.Sprintf("%s.bad-%d", p, time.Now().UnixNano())
-	if err := os.Rename(p, dst); err != nil {
-		if rErr := os.Remove(p); rErr != nil {
+	dst := fmt.Sprintf("%s.bad-%d", baseName, time.Now().UnixNano())
+	if err := skelRoot.Rename(baseName, dst); err != nil {
+		if rErr := skelRoot.Remove(baseName); rErr != nil {
 			skelBypassMu.Lock()
-			skelBypassed[p] = true
+			skelBypassed[bKey] = true
 			skelBypassMu.Unlock()
 		}
 	}
 }
 
 func loadAndVerifySkeleton(
-	callerHome *store.Home,
+	st SkeletonStore,
 	entityID string,
 	stateRoot StateRoot,
 	listing *LedgerListing,
 	now time.Time,
 ) (*SkeletonView, SkeletonState) {
-	if skeletonDisabledByEnv() || callerHome == nil || entityID == "" || listing == nil {
+	if skeletonDisabledByEnv() || !st.configured() || entityID == "" || listing == nil {
 		return nil, SkelAbsent
 	}
-	keys, ok, err := loadOrCreateSBWSKeys(callerHome, false)
+	keys, ok, err := loadOrCreateSBWSKeys(st, false)
 	if err != nil || !ok {
 		return nil, SkelAbsent
 	}
-	p := skeletonFilePath(callerHome, keys, entityID)
+	base := skeletonFileName(keys, entityID)
+	bKey := skeletonBypassKey(st.CachePath, base)
 	skelBypassMu.RLock()
-	bypassed := skelBypassed[p]
+	bypassed := skelBypassed[bKey]
 	skelBypassMu.RUnlock()
 	if bypassed {
 		return nil, SkelQuarantined
 	}
-	raw, err := os.ReadFile(p)
+	skelRoot, err := openPinnedSkelDir(st.CachePath, false)
+	if err != nil {
+		return nil, SkelAbsent
+	}
+	defer skelRoot.Close()
+
+	// P1-8: Size-bounded pinned read (caps at 64 MiB BEFORE reading; rejects symlinks).
+	raw, err := store.ReadRegularBounded(skelRoot, base, sbws01MaxFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, SkelAbsent
+		}
+		if strings.Contains(err.Error(), "E_BUDGET") {
+			quarantineSkeletonInPinnedDir(st.CachePath, base)
+			return nil, SkelQuarantined
 		}
 		return nil, SkelAbsent
 	}
 	sv, err := decodeSkeletonRaw(raw, &keys)
 	if err != nil {
-		quarantineSkeletonFile(p)
+		quarantineSkeletonInPinnedDir(st.CachePath, base)
 		return nil, SkelQuarantined
 	}
-	sv.path = p
+	sv.cachePath = st.CachePath
+	sv.baseName = base
 	wantEID := keys.eidHMAC(entityID)
 	if !hmac.Equal(sv.Header.EIDHMAC[:], wantEID[:]) {
-		quarantineSkeletonFile(p)
+		quarantineSkeletonInPinnedDir(st.CachePath, base)
 		return nil, SkelQuarantined
 	}
 	if sv.Header.KeyID != keys.keyID ||
@@ -678,12 +831,30 @@ func (sv *SkeletonView) CheckScope(scope *PeerScope) bool {
 	return hmac.Equal(sv.Header.ScopeHMAC[:], want[:])
 }
 
+// HotWarnings reconstructs entity-level Warnings from a verified SkeletonView
+// and live LawLedger matching WorldBase.Warnings() identically (P1-1).
+func (sv *SkeletonView) HotWarnings(laws LawLedger, scope *PeerScope) []string {
+	var out []string
+	if sv != nil {
+		if scope == nil && sv.Header.WarnBits&sbwsWarnDanglingRef != 0 {
+			out = append(out, WarnDanglingRef)
+		}
+		if sv.Header.WarnBits&sbwsWarnInvisibleUnicode != 0 {
+			out = append(out, WarnInvisibleUnicode)
+		}
+	}
+	if scope == nil {
+		out = append(out, laws.Warnings...)
+	}
+	return unique(out)
+}
+
 // SkeletonHydrator implements ConfigHydrator using reader-side SBWS01 skeletons
 // so BindVerifiedHydrated can verify real Tenant/DisplayName/Lifecycle/Anchors
 // via O(1) ConfigRef preads without full ledger scans when state_root matches.
 type SkeletonHydrator struct {
-	CallerHome *store.Home
-	Now        time.Time
+	Store SkeletonStore
+	Now   time.Time
 }
 
 func (sh SkeletonHydrator) Hydrate(ctx context.Context, h *store.Home, cfg *ConfigV3) (*Hydration, error) {
@@ -693,26 +864,30 @@ func (sh SkeletonHydrator) Hydrate(ctx context.Context, h *store.Home, cfg *Conf
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if skeletonDisabledByEnv() || sh.CallerHome == nil {
+	if skeletonDisabledByEnv() || !sh.Store.configured() {
 		return LedgerHydrator{}.Hydrate(ctx, h, cfg)
 	}
 	root, listing, cacheable, err := ComputeStateRoot(ctx, h, *cfg)
 	if err != nil {
-		return nil, err
+		// Propagate context cancellation/deadline; fall back cold on non-fatal state_root errors (P2).
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return LedgerHydrator{}.Hydrate(ctx, h, cfg)
 	}
 	if cacheable {
-		sv, st := loadAndVerifySkeleton(sh.CallerHome, cfg.EntityID, root, listing, sh.Now)
+		sv, st := loadAndVerifySkeleton(sh.Store, cfg.EntityID, root, listing, sh.Now)
 		if st == SkelValid && sv != nil {
 			if err := hydrateConfigFromSkeletonRefs(ctx, h, cfg, sv, listing); err == nil {
 				return &Hydration{
-					Skeleton:  sv,
-					Listing:   listing,
-					Root:      root,
-					Cacheable: true,
+					Skeleton:         sv,
+					Listing:          listing,
+					Root:             root,
+					Cacheable:        true,
+					SkeletonWasValid: true,
 				}, nil
 			}
-			// ConfigRef pread mismatch or verification failure -> quarantine and cold fallback!
-			quarantineSkeletonFile(sv.path)
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
 		}
 	}
 	// Cold fallback: load full ledger once and retain StateRoot/Listing for S1==S2 persist.
@@ -801,15 +976,17 @@ func hydrateConfigFromSkeletonRefs(ctx context.Context, h *store.Home, cfg *Conf
 }
 
 // PersistWorldSkeleton builds and atomically persists a zero-plaintext SBWS01
-// skeleton under callerHome.CachePath()/world_skel/<eid2>.bin strictly when:
-//   - callerHome is writable and MEMLEDGER_NO_SKELETON != 1
+// skeleton under st.CachePath/world_skel/<eid2>.bin strictly when:
+//   - st.AllowWrite is true and MEMLEDGER_NO_SKELETON != 1 (P1-8)
 //   - ctx.Err() == nil
 //   - S1 == S2 (double-sampled state_root before and after scan, closing R8!)
+//   - ALL active governance ConfigRefs fit in <= 16 refs (entity.tenant FIRST) and read cleanly (P0-2)
+//   - ALL visible rows and referenced winning amends map and hash cleanly (P1-2, P1-3)
 //
 // NEVER writes anything into the target/peer home directory (R11).
 func PersistWorldSkeleton(
 	ctx context.Context,
-	callerHome *store.Home,
+	st SkeletonStore,
 	targetHome *store.Home,
 	cfg ConfigV3,
 	base *WorldBase,
@@ -822,7 +999,7 @@ func PersistWorldSkeleton(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if skeletonDisabledByEnv() || !cacheable || callerHome == nil || targetHome == nil || base == nil || listing == nil {
+	if skeletonDisabledByEnv() || !cacheable || !st.configured() || !st.AllowWrite || targetHome == nil || base == nil || listing == nil {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -842,12 +1019,11 @@ func PersistWorldSkeleton(
 	if err := ctx.Err(); err != nil {
 		return nil
 	}
-	keys, ok, err := loadOrCreateSBWSKeys(callerHome, true)
+	keys, ok, err := loadOrCreateSBWSKeys(st, true)
 	if err != nil || !ok {
 		return nil
 	}
 
-	// Map relative path "hex2/name" -> file_idx.
 	fileIdxByRel := make(map[string]uint32, len(listing.Files))
 	for i, f := range listing.Files {
 		fileIdxByRel[f] = uint32(i)
@@ -883,9 +1059,15 @@ func PersistWorldSkeleton(
 		return nil
 	}
 
-	// Build ConfigRefs for reserved entity.* active entries (up to 16).
-	var cfgRefs []sbwsConfigRef
-	seenCfgIdx := map[uint32]bool{}
+	// P0-2: Build ConfigRefs for ALL active human-governed entity.* entries,
+	// writing entity.tenant FIRST and ABORTING persistence if ANY governance
+	// entry exceeds the 16-ref cap, lacks a file_idx, or fails content_hmac!
+	type govItem struct {
+		entry EntryV4
+		field uint32
+	}
+	var tenantGov []govItem
+	var otherGov []govItem
 	for _, e := range fold.ActiveEntries {
 		if e.Erased || e.EffectiveTemporalLaw() != "state" {
 			continue
@@ -893,46 +1075,60 @@ func PersistWorldSkeleton(
 		if isReservedEntitySubjectKey(e.SubjectKey) && e.KeyBy != "" && e.KeyBy != "given" {
 			continue
 		}
-		var field uint32
-		switch e.SubjectKey {
-		case "entity.name":
-			field = sbwsCfgName
-		case "entity.lifecycle", "entity.succeeded_by":
-			field = sbwsCfgLifecycle
-		case "entity.tenant":
-			field = sbwsCfgTenant
-		case "entity.anchors":
-			field = sbwsCfgAnchors
-		default:
-			continue
-		}
 		if !isHumanEntityGovernanceProvenance(e.Provenance) {
 			continue
 		}
-		fIdx, ok := entryFileIdx(e)
-		if !ok || seenCfgIdx[fIdx] || len(cfgRefs) >= sbws01MaxConfigRefs {
+		switch e.SubjectKey {
+		case "entity.tenant":
+			tenantGov = append(tenantGov, govItem{entry: e, field: sbwsCfgTenant})
+		case "entity.name":
+			otherGov = append(otherGov, govItem{entry: e, field: sbwsCfgName})
+		case "entity.lifecycle", "entity.succeeded_by":
+			otherGov = append(otherGov, govItem{entry: e, field: sbwsCfgLifecycle})
+		case "entity.anchors":
+			otherGov = append(otherGov, govItem{entry: e, field: sbwsCfgAnchors})
+		}
+	}
+	allGov := make([]govItem, 0, len(tenantGov)+len(otherGov))
+	allGov = append(allGov, tenantGov...)
+	allGov = append(allGov, otherGov...)
+	var cfgRefs []sbwsConfigRef
+	seenCfgIdx := map[uint32]bool{}
+	for _, g := range allGov {
+		fIdx, ok := entryFileIdx(g.entry)
+		if !ok {
+			return nil // P0-2: abort persistence on unrepresentable governance entry
+		}
+		if seenCfgIdx[fIdx] {
 			continue
+		}
+		if len(cfgRefs) >= sbws01MaxConfigRefs {
+			return nil // P0-2: NEVER drop a governance entry (e.g. entity.tenant)
 		}
 		ch, ok := getContentHMAC(fIdx)
 		if !ok {
-			continue
+			return nil // P0-2: abort persistence on read error
 		}
 		seenCfgIdx[fIdx] = true
-		cfgRefs = append(cfgRefs, sbwsConfigRef{FileIdx: fIdx, Field: field, ContentHMAC: ch})
+		cfgRefs = append(cfgRefs, sbwsConfigRef{FileIdx: fIdx, Field: g.field, ContentHMAC: ch})
 	}
 
-	// Track which amend entry determined each target's effective key (latest winning amend file_idx).
-	amendFileByTarget := map[string]uint32{}
-	for _, e := range fold.Canonical {
-		if e.Erased || e.Kind != "amend" || e.AmendTarget == "" || strings.TrimSpace(e.AmendKey) == "" {
-			continue
+	// P1-2: Map each target to its ACTUAL winning amend entry from ApplyAmendmentsWithGovernance
+	// (never hash-order last in fold.Canonical!).
+	byID := sf.byID
+	amendFileByTarget := make(map[string]uint32, len(amend.KeyAmendIDByTarget))
+	for targetID, winAmendID := range amend.KeyAmendIDByTarget {
+		ae, exists := byID[winAmendID]
+		if !exists {
+			return nil // P1-2: abort if winning amend cannot be resolved
 		}
-		if fIdx, ok := entryFileIdx(e); ok {
-			amendFileByTarget[e.AmendTarget] = fIdx
+		fIdx, ok := entryFileIdx(ae)
+		if !ok {
+			return nil
 		}
+		amendFileByTarget[targetID] = fIdx
 	}
 
-	// Conflict group numbering + counterpart hidden map.
 	conflictGroupByID := map[string]uint32{}
 	counterpartHiddenByID := map[string]bool{}
 	for gi, grp := range sf.ConflictGroups() {
@@ -947,8 +1143,6 @@ func PersistWorldSkeleton(
 		}
 	}
 
-	// Reviewed annotation set.
-	byID := sf.byID
 	reviewed := map[string]bool{}
 	for _, e := range fold.Canonical {
 		if e.Erased || fold.SupersededSet[e.ID] {
@@ -991,13 +1185,18 @@ func PersistWorldSkeleton(
 	}
 
 	// Only write rows passing AllowsEntry (zero out-of-scope row count leakage!).
+	// P1-3: ABORT persistence if ANY visible row fails file_idx or content_hmac!
 	type pendingRow struct {
 		entry EntryV4
 		row   sbwsRow
 	}
 	var pending []pendingRow
 	rowIndexByID := map[string]uint32{}
+	referencedAmends := map[uint32]bool{}
 	var warnBits uint32
+	if scope == nil && slices.Contains(fold.Warnings, WarnDanglingRef) {
+		warnBits |= sbwsWarnDanglingRef
+	}
 
 	for _, e := range fold.Canonical {
 		if err := ctx.Err(); err != nil {
@@ -1014,11 +1213,11 @@ func PersistWorldSkeleton(
 		}
 		fIdx, ok := entryFileIdx(e)
 		if !ok {
-			continue
+			return nil // P1-3: NEVER persist an incomplete skeleton
 		}
 		ch, ok := getContentHMAC(fIdx)
 		if !ok {
-			continue
+			return nil // P1-3: NEVER persist an incomplete skeleton
 		}
 		var flags uint32
 		if fold.SupersededSet[e.ID] {
@@ -1061,6 +1260,7 @@ func PersistWorldSkeleton(
 		amIdx := sbws01NoIdx
 		if idx, has := amendFileByTarget[e.ID]; has {
 			amIdx = idx
+			referencedAmends[idx] = true
 		}
 
 		var atMs int64
@@ -1088,8 +1288,8 @@ func PersistWorldSkeleton(
 	}
 
 	// Second pass: link ShadowHeadRow & strict-dismiss flags strictly within visible rows.
-	rows := make([]sbwsRow, len(pending))
-	for i, pr := range pending {
+	rows := make([]sbwsRow, 0, len(pending)+len(referencedAmends))
+	for _, pr := range pending {
 		r := pr.row
 		e := pr.entry
 		if si != nil && si.ShadowFolded != nil {
@@ -1112,7 +1312,27 @@ func PersistWorldSkeleton(
 				}
 			}
 		}
-		rows[i] = r
+		rows = append(rows, r)
+	}
+
+	// P1-2: Append verified amend HMAC rows (RowFlags == 0) for every referenced winning amend.
+	amendIdxs := make([]uint32, 0, len(referencedAmends))
+	for fIdx := range referencedAmends {
+		amendIdxs = append(amendIdxs, fIdx)
+	}
+	slices.Sort(amendIdxs)
+	for _, fIdx := range amendIdxs {
+		ch, ok := getContentHMAC(fIdx)
+		if !ok {
+			return nil // P1-2 / P1-3: abort if winning amend cannot be hashed
+		}
+		rows = append(rows, sbwsRow{
+			FileIdx:       fIdx,
+			RowFlags:      0,
+			ShadowHeadRow: sbws01NoIdx,
+			AmendFileIdx:  sbws01NoIdx,
+			ContentHMAC:   ch,
+		})
 	}
 
 	var hdrFlags uint32
@@ -1144,46 +1364,78 @@ func PersistWorldSkeleton(
 		return nil
 	}
 
-	// Atomic write: temp -> Sync -> Rename in callerHome.CachePath()/world_skel/.
-	dir := filepath.Join(callerHome.CachePath(), sbws01DirName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil
-	}
-	dst := skeletonFilePath(callerHome, keys, cfg.EntityID)
-	tmp, err := os.CreateTemp(dir, ".tmp-sbws-*")
+	// P1-8: Atomic pinned write inside world_skel/ (symlink-safe).
+	skelRoot, err := openPinnedSkelDir(st.CachePath, true)
 	if err != nil {
 		return nil
 	}
-	tmpPath := tmp.Name()
-	_ = tmp.Chmod(0o600)
-	if _, err := tmp.Write(bin); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+	defer skelRoot.Close()
+
+	var randSuffix [8]byte
+	_, _ = rand.Read(randSuffix[:])
+	tmpName := ".tmp-sbws-" + hex.EncodeToString(randSuffix[:])
+	dstName := skeletonFileName(keys, cfg.EntityID)
+	f, err := skelRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
 		return nil
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+	if _, err := f.Write(bin); err != nil {
+		_ = f.Close()
+		_ = skelRoot.Remove(tmpName)
 		return nil
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = skelRoot.Remove(tmpName)
 		return nil
 	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := f.Close(); err != nil {
+		_ = skelRoot.Remove(tmpName)
+		return nil
+	}
+	if err := skelRoot.Rename(tmpName, dstName); err != nil {
+		_ = skelRoot.Remove(tmpName)
 		return nil
 	}
 	return nil
 }
 
-// ProjectFromSkeleton executes the SBWS01 O(k) hot path (§2.5.5):
-// selects candidate rows via HMAC (strict superset of matches), preads & verifies
-// L1 address + content_hmac, loads any referenced amend files, re-runs AllowsEntry
-// and view filters on real EntryV4 records, and reads laws/sessions live.
-// Returns (views, loadedEntries, laws, usedHotPath, error).
-// When usedHotPath == false (e.g. >2000 candidates, focus view requested, or pread
-// integrity failure triggering quarantine), caller falls back to cold LoadLedger.
+func rowMatchesExactFilter(r sbwsRow, sv *SkeletonView, v WorldViewSpec) bool {
+	if v.Topic != "" && r.TopicHMAC != sv.keys.topicHMAC(v.Topic) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v.Layer)) {
+	case "state":
+		if r.RowFlags&sbwsRowState == 0 {
+			return false
+		}
+	case "grain":
+		if r.RowFlags&sbwsRowGrain == 0 {
+			return false
+		}
+	}
+	if sc := strings.TrimSpace(v.Scope); sc != "" && !strings.HasSuffix(sc, ":*") {
+		if r.ScopeHMAC != sv.keys.entryScopeHMAC(sc) {
+			return false
+		}
+	}
+	return true
+}
+
+func canExactCountViewFromRows(v WorldViewSpec) bool {
+	return v.Subject == "" && v.SubjectPrefix == "" && v.Model == "" && v.Role == "" &&
+		!strings.HasSuffix(strings.TrimSpace(v.Scope), ":*")
+}
+
+// ProjectFromSkeleton executes the SBWS01 O(k) hot path (§2.5.5) with strict
+// hot-equals-cold parity (P1-1):
+//   - selects candidate rows via HMAC (strict superset of matches), plus all contested
+//     rows when needed for exact multi-group conflict reconstruction
+//   - preads & verifies L1 address + content_hmac for every entry and winning amend (P1-2)
+//   - uses the exact same shared projection helpers as WorldBase.Project
+//   - returns (views, loadedEntries, laws, usedHotPath, error); falls back transparently
+//     to cold LoadLedger on focus views, >2000 candidates, hidden-counterpart conflicts,
+//     unresolved scoped evidence refs, or pread corruption (quarantining the bad skeleton).
 func (s *Service) ProjectFromSkeleton(
 	ctx context.Context,
 	h *store.Home,
@@ -1203,27 +1455,73 @@ func (s *Service) ProjectFromSkeleton(
 	if sv == nil || listing == nil || !sv.CheckScope(scope) {
 		return nil, nil, LawLedger{}, false, nil
 	}
-	// Any view requesting focus or sessions+all falls back to cold path (§2.5.5).
+	// Any view requesting focus falls back to cold path (§2.5.5).
 	for _, v := range views {
 		if v.hasPart(PartFocus) {
 			return nil, nil, LawLedger{}, false, nil
 		}
 	}
 
-	// Compute candidate row superset across all requested views using HMACs & flags.
+	// Build amend HMAC verification index from RowFlags == 0 rows (P1-2),
+	// track contested rows, and count total active/superseded rows.
+	amendHMACByFileIdx := map[uint32][32]byte{}
+	var contestedRowIdxs []int
+	var supersededRowIdxs []int
+	anyCounterpartHidden := false
+	totalSkelActive := 0
+	totalSkelFolded := 0
+	for ri, r := range sv.Rows {
+		if r.RowFlags == 0 {
+			amendHMACByFileIdx[r.FileIdx] = r.ContentHMAC
+			continue
+		}
+		if r.RowFlags&sbwsRowActive != 0 {
+			totalSkelActive++
+			if r.RowFlags&sbwsRowContested != 0 {
+				contestedRowIdxs = append(contestedRowIdxs, ri)
+				if r.RowFlags&sbwsRowCounterpartHidden != 0 {
+					anyCounterpartHidden = true
+				}
+			}
+		} else if r.RowFlags&sbwsRowSuperseded != 0 {
+			totalSkelFolded++
+			supersededRowIdxs = append(supersededRowIdxs, ri)
+		}
+	}
+
+	needContestedGlobal := false
+	for _, v := range views {
+		if v.hasPart(PartContested) || v.hasPart(PartActive) {
+			needContestedGlobal = true
+			break
+		}
+	}
+	// If any visible contested row has a hidden out-of-scope counterpart, fall back
+	// to cold fold so multi-group Reason/Key/CounterpartHidden match 100% identically.
+	if needContestedGlobal && anyCounterpartHidden {
+		return nil, nil, LawLedger{}, false, nil
+	}
+
 	candRows := map[int]bool{}
+	if needContestedGlobal {
+		for _, ri := range contestedRowIdxs {
+			candRows[ri] = true
+		}
+		if len(candRows) > sbws01MaxHotCands {
+			return nil, nil, LawLedger{}, false, nil
+		}
+	}
+
 	for _, v := range views {
 		wantDue := v.hasPart(PartDue)
 		wantCont := v.hasPart(PartContested)
 		wantAct := v.hasPart(PartActive)
 		wantGrain := v.hasPart(PartGrain)
-		if !wantDue && !wantCont && !wantAct && !wantGrain {
+		exactCount := canExactCountViewFromRows(v)
+		needCountRows := !exactCount // must pread matching active+superseded rows for exact TotalActive/TotalFolded
+
+		if !wantDue && !wantCont && !wantAct && !wantGrain && !needCountRows {
 			continue
-		}
-		var wantTopicH [16]byte
-		hasTopic := v.Topic != ""
-		if hasTopic {
-			wantTopicH = sv.keys.topicHMAC(v.Topic)
 		}
 		var wantPref1H [16]byte
 		seg1, canNarrowPref := hasFullFirstSegment(v.SubjectPrefix)
@@ -1231,16 +1529,28 @@ func (s *Service) ProjectFromSkeleton(
 			wantPref1H = hmac16(sv.keys.kPrefix1, []byte(seg1))
 		}
 		for ri, r := range sv.Rows {
-			if r.RowFlags&sbwsRowActive == 0 {
+			if r.RowFlags == 0 {
 				continue
 			}
-			if hasTopic && r.TopicHMAC != wantTopicH {
+			if !rowMatchesExactFilter(r, sv, v) {
 				continue
 			}
 			if canNarrowPref && r.Prefix1HMAC != wantPref1H && r.GivenPrefix1HMAC != wantPref1H {
 				continue
 			}
-			keep := false
+			if r.RowFlags&sbwsRowSuperseded != 0 {
+				if needCountRows {
+					candRows[ri] = true
+					if len(candRows) > sbws01MaxHotCands {
+						return nil, nil, LawLedger{}, false, nil
+					}
+				}
+				continue
+			}
+			if r.RowFlags&sbwsRowActive == 0 {
+				continue
+			}
+			keep := needCountRows
 			if wantAct && (r.RowFlags&sbwsRowState != 0) {
 				keep = true
 			}
@@ -1264,7 +1574,7 @@ func (s *Service) ProjectFromSkeleton(
 		}
 	}
 
-	// Also include visible shadow heads referenced by candidate due rows.
+	// Include visible shadow heads referenced by candidate due rows.
 	extraRows := map[int]bool{}
 	for ri := range candRows {
 		if sh := sv.Rows[ri].ShadowHeadRow; sh != sbws01NoIdx && int(sh) < len(sv.Rows) {
@@ -1273,6 +1583,9 @@ func (s *Service) ProjectFromSkeleton(
 	}
 	for ri := range extraRows {
 		candRows[ri] = true
+	}
+	if len(candRows) > sbws01MaxHotCands {
+		return nil, nil, LawLedger{}, false, nil
 	}
 
 	policy, err := s.PolicyFor(h)
@@ -1284,7 +1597,6 @@ func (s *Service) ProjectFromSkeleton(
 		return nil, nil, LawLedger{}, false, err
 	}
 
-	// Bounded pread + content_hmac + L1 address verification for candidate entries and amends.
 	rowIndices := make([]int, 0, len(candRows))
 	for ri := range candRows {
 		rowIndices = append(rowIndices, ri)
@@ -1296,19 +1608,22 @@ func (s *Service) ProjectFromSkeleton(
 	entryByID := make(map[string]EntryV4, len(rowIndices))
 	amendFiles := map[uint32]bool{}
 
-	for _, ri := range rowIndices {
+	preadRow := func(ri int) (EntryV4, bool, error) {
+		if e, already := entryByRow[ri]; already {
+			return e, true, nil
+		}
 		if err := ctx.Err(); err != nil {
-			return nil, nil, LawLedger{}, false, err
+			return EntryV4{}, false, err
 		}
 		r := sv.Rows[ri]
 		if int(r.FileIdx) >= len(listing.Files) {
-			quarantineSkeletonFile(sv.path)
-			return nil, nil, LawLedger{}, false, nil
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
+			return EntryV4{}, false, nil
 		}
 		e, rdErr := verifyAndReadSkeletonEntry(h, cfg, listing.Files[r.FileIdx], r.ContentHMAC, sv.keys, vOpts)
 		if rdErr != nil {
-			quarantineSkeletonFile(sv.path)
-			return nil, nil, LawLedger{}, false, nil
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
+			return EntryV4{}, false, nil
 		}
 		entryByRow[ri] = e
 		entryByID[e.ID] = e
@@ -1316,23 +1631,86 @@ func (s *Service) ProjectFromSkeleton(
 		if r.AmendFileIdx != sbws01NoIdx {
 			amendFiles[r.AmendFileIdx] = true
 		}
+		return e, true, nil
 	}
 
-	// Read referenced amend files so EffectiveSubjectKey matches real amend state.
-	var amendEntries []EntryV4
+	for _, ri := range rowIndices {
+		if _, ok, rErr := preadRow(ri); rErr != nil {
+			return nil, nil, LawLedger{}, false, rErr
+		} else if !ok {
+			return nil, nil, LawLedger{}, false, nil
+		}
+	}
+
+	// If any PartActive candidate has parents (revisions > 1) OR scope != nil has
+	// entry: evidence refs not yet in entryByID, pread visible superseded rows
+	// when bounded (<= 256), else cleanly fall back cold for 100% parity (P1-1).
+	needAncestors := false
+	needAllVisibleCheck := false
+	wantAnyActive := false
+	for _, v := range views {
+		if v.hasPart(PartActive) {
+			wantAnyActive = true
+			break
+		}
+	}
+	for _, ri := range rowIndices {
+		r := sv.Rows[ri]
+		if r.RowFlags&sbwsRowActive == 0 {
+			continue
+		}
+		e := entryByRow[ri]
+		if wantAnyActive && e.EffectiveTemporalLaw() == "state" && len(e.Parents()) > 0 {
+			needAncestors = true
+		}
+		if scope != nil && len(e.EvidenceRefs) > 0 {
+			for _, ref := range e.EvidenceRefs {
+				if tid, ok := strings.CutPrefix(ref, "entry:"); ok {
+					if _, seen := entryByID[tid]; !seen {
+						needAllVisibleCheck = true
+					}
+				}
+			}
+		}
+	}
+	if needAncestors {
+		if len(supersededRowIdxs) > 256 || len(entryByRow)+len(supersededRowIdxs) > sbws01MaxHotCands {
+			return nil, nil, LawLedger{}, false, nil
+		}
+		for _, ri := range supersededRowIdxs {
+			if _, ok, rErr := preadRow(ri); rErr != nil {
+				return nil, nil, LawLedger{}, false, rErr
+			} else if !ok {
+				return nil, nil, LawLedger{}, false, nil
+			}
+		}
+	}
+	if needAllVisibleCheck {
+		// Checking whether an arbitrary entry:<id> ref exists in visible entries requires
+		// all visible IDs; fall back cleanly to cold on this rare scoped edge case.
+		return nil, nil, LawLedger{}, false, nil
+	}
+
+	// P1-2: Read & verify referenced winning amend files with full content_hmac + L1 address check!
+	amendFileList := make([]uint32, 0, len(amendFiles))
 	for fIdx := range amendFiles {
+		amendFileList = append(amendFileList, fIdx)
+	}
+	slices.Sort(amendFileList)
+	var amendEntries []EntryV4
+	for _, fIdx := range amendFileList {
 		if int(fIdx) >= len(listing.Files) {
-			quarantineSkeletonFile(sv.path)
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
 			return nil, nil, LawLedger{}, false, nil
 		}
-		raw, rErr := store.ReadRegularBounded(h.Root(), path.Join("entries", listing.Files[fIdx]), maxEntryBytes)
-		if rErr != nil {
-			quarantineSkeletonFile(sv.path)
+		wantHMAC, hasHMAC := amendHMACByFileIdx[fIdx]
+		if !hasHMAC {
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
 			return nil, nil, LawLedger{}, false, nil
 		}
-		ae, pErr := ParseEntryV4(raw, vOpts)
-		if pErr != nil {
-			quarantineSkeletonFile(sv.path)
+		ae, rdErr := verifyAndReadSkeletonEntry(h, cfg, listing.Files[fIdx], wantHMAC, sv.keys, vOpts)
+		if rdErr != nil {
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
 			return nil, nil, LawLedger{}, false, nil
 		}
 		amendEntries = append(amendEntries, ae)
@@ -1340,26 +1718,69 @@ func (s *Service) ProjectFromSkeleton(
 	hasCtrl := len(cfg.ActiveControllers()) > 0
 	amend := ApplyAmendmentsWithGovernance(amendEntries, hasCtrl)
 
+	// Reconstruct exact multi-group ScopedConflictGroups from pread contested rows (P1-1).
+	var scopedConflictGroups []ScopedConflictGroup
+	if needContestedGlobal && len(contestedRowIdxs) > 0 {
+		contestedEntries := make([]EntryV4, 0, len(contestedRowIdxs))
+		for _, ri := range contestedRowIdxs {
+			contestedEntries = append(contestedEntries, entryByRow[ri])
+		}
+		subFold := FoldEntriesV4(contestedEntries)
+		// Under PeerScope, ConflictSupersedeFork requires checking whether parent grp.Key is visible.
+		if scope != nil {
+			for _, g := range subFold.ConflictGroups {
+				if g.Reason == ConflictSupersedeFork {
+					if _, ok := entryByID[g.Key]; !ok {
+						// Parent visibility unknown without full superseded scan -> fall back cold.
+						return nil, nil, LawLedger{}, false, nil
+					}
+				}
+			}
+		}
+		subSF := ScopeFold(subFold, amend, scope)
+		scopedConflictGroups = subSF.ConflictGroups()
+	}
+
+	contestedSet := make(map[string]bool, len(contestedRowIdxs))
+	for _, ri := range contestedRowIdxs {
+		if e, ok := entryByRow[ri]; ok {
+			contestedSet[e.ID] = true
+		}
+	}
+
 	// Read laws live (never cached in skeleton).
 	laws, lErr := ReadLawsTolerant(h, cfg)
 	if lErr != nil && laws.Head == "" {
 		return nil, nil, LawLedger{}, false, lErr
 	}
 
-	// Total active/folded counts across all rows (for unfiltered views).
-	totalSkelActive := 0
-	totalSkelFolded := 0
-	for _, r := range sv.Rows {
-		if r.RowFlags&sbwsRowActive != 0 {
-			totalSkelActive++
-		} else if r.RowFlags&sbwsRowSuperseded != 0 {
-			totalSkelFolded++
-		}
-	}
+	// Live sessions loaded lazily at most once per entity across views (cloned per P2).
+	var sessionsLoaded bool
+	var cachedSessions []SessionSummary
+	var sessionsRecent5 []SessionSummary
 
 	asOfNow := asOf.Instant
 	if asOf.Zone != nil {
 		asOfNow = asOfNow.In(asOf.Zone)
+	}
+
+	filterEvidence := func(refs []string) []string {
+		if len(refs) == 0 || scope == nil {
+			return refs
+		}
+		allowSess := scope.SessionsAllowed()
+		var out []string
+		for _, ref := range refs {
+			if strings.HasPrefix(ref, "session:") {
+				if !allowSess {
+					continue
+				}
+				out = append(out, ref)
+				continue
+			}
+			out = append(out, ref)
+		}
+		return out
 	}
 
 	results := make([]WorldViewResult, 0, len(views))
@@ -1404,30 +1825,69 @@ func (s *Service) ProjectFromSkeleton(
 		}
 
 		res := WorldViewResult{
-			Name:        v.Name,
-			Omitted:     omitted,
-			TotalActive: totalSkelActive,
-			TotalFolded: totalSkelFolded,
+			Name:    v.Name,
+			Omitted: omitted,
 		}
 		hasViewFilter := v.Topic != "" || v.Subject != "" || v.SubjectPrefix != "" ||
 			v.Layer != "" || v.Scope != "" || v.Model != "" || v.Role != ""
-		if hasViewFilter {
-			cnt := 0
-			for _, ri := range rowIndices {
-				if entryMatchesView(entryByRow[ri]) {
-					cnt++
+
+		// P1-1: Exact TotalActive and TotalFolded independent of other requested views!
+		if !hasViewFilter {
+			res.TotalActive = totalSkelActive
+			res.TotalFolded = totalSkelFolded
+		} else if canExactCountViewFromRows(v) {
+			for _, r := range sv.Rows {
+				if r.RowFlags == 0 || !rowMatchesExactFilter(r, sv, v) {
+					continue
+				}
+				if r.RowFlags&sbwsRowActive != 0 {
+					res.TotalActive++
+				} else if r.RowFlags&sbwsRowSuperseded != 0 {
+					res.TotalFolded++
 				}
 			}
-			res.TotalActive = cnt
+		} else {
+			for _, ri := range rowIndices {
+				r := sv.Rows[ri]
+				if r.RowFlags == 0 {
+					continue
+				}
+				e := entryByRow[ri]
+				if !entryMatchesView(e) {
+					continue
+				}
+				if r.RowFlags&sbwsRowActive != 0 {
+					res.TotalActive++
+				} else if r.RowFlags&sbwsRowSuperseded != 0 {
+					res.TotalFolded++
+				}
+			}
 		}
 
-		// Due reviews calibrated against fixed asOf.
+		// 1. Contested entries (shared projection logic)
+		conflictMap := map[string][]string{}
+		if want[PartContested] || want[PartActive] {
+			res.Contested, conflictMap = projectContestedForView(scopedConflictGroups, entryByID, amend, entryMatchesView, want[PartContested], policy)
+		}
+
+		// 2 & 3. Contested laws & Standing laws (shared projection logic)
+		if want[PartContestedLaws] || want[PartContested] || want[PartLaws] {
+			lawsByScope, contestedLaws := projectLawsForView(laws, v, scope, want[PartLaws], want[PartContestedLaws] || want[PartContested], policy)
+			if len(contestedLaws) > 0 {
+				res.ContestedLaws = contestedLaws
+			}
+			if len(lawsByScope) > 0 {
+				res.LawsByScope = lawsByScope
+			}
+		}
+
+		// 4. Due reviews calibrated against fixed asOf
 		if want[PartDue] {
 			win, wErr := newDueReviewWindowInZone(v.DueWithin, v.DueBefore, asOfNow, asOf.Zone)
 			if wErr == nil {
 				for _, ri := range rowIndices {
 					r := sv.Rows[ri]
-					if r.RowFlags&sbwsRowHasReviewAt == 0 || r.RowFlags&sbwsRowReviewed != 0 || r.RowFlags&sbwsRowStrictDismissed != 0 {
+					if r.RowFlags&sbwsRowActive == 0 || r.RowFlags&sbwsRowHasReviewAt == 0 || r.RowFlags&sbwsRowReviewed != 0 || r.RowFlags&sbwsRowStrictDismissed != 0 {
 						continue
 					}
 					e := entryByRow[ri]
@@ -1469,113 +1929,13 @@ func (s *Service) ProjectFromSkeleton(
 			}
 		}
 
-		// Contested groups.
-		if want[PartContested] {
-			byGrp := map[uint32][]int{}
-			for _, ri := range rowIndices {
-				r := sv.Rows[ri]
-				if r.RowFlags&sbwsRowContested == 0 || r.ConflictGroup == 0 {
-					continue
-				}
-				if entryMatchesView(entryByRow[ri]) {
-					byGrp[r.ConflictGroup] = append(byGrp[r.ConflictGroup], ri)
-				}
-			}
-			for _, rList := range byGrp {
-				ids := make([]string, 0, len(rList))
-				cHidden := false
-				for _, ri := range rList {
-					ids = append(ids, entryByRow[ri].ID)
-					if sv.Rows[ri].RowFlags&sbwsRowCounterpartHidden != 0 {
-						cHidden = true
-					}
-				}
-				ea := entryByRow[rList[0]]
-				var eb EntryV4
-				if len(rList) > 1 {
-					eb = entryByRow[rList[1]]
-				}
-				subj := EffectiveSubjectKey(ea, amend)
-				if subj == "" {
-					subj = EffectiveSubjectKey(eb, amend)
-				}
-				titleA, _ := NormalizeInvisibleUnicode(policy.Redact(ea.Title).Text)
-				titleB, _ := NormalizeInvisibleUnicode(policy.Redact(eb.Title).Text)
-				res.Contested = append(res.Contested, WorldConflict{
-					EntryA:            ea.ID,
-					TitleA:            titleA,
-					EntryB:            eb.ID,
-					TitleB:            titleB,
-					Entries:           ids,
-					Topic:             ea.Topic,
-					Subject:           subj,
-					CounterpartHidden: cHidden,
-				})
-			}
-			slices.SortFunc(res.Contested, func(a, b WorldConflict) int {
-				if n := strings.Compare(a.Topic, b.Topic); n != 0 {
-					return n
-				}
-				return strings.Compare(a.EntryA, b.EntryA)
-			})
-		}
+		effLimit := effectiveViewLimit(v.Limit)
 
-		// Contested laws & standing laws (live).
-		if want[PartContestedLaws] || want[PartContested] {
-			if v.SubjectPrefix == "" && v.Subject == "" && v.Layer != "grain" && v.Model == "" && v.Role == "" &&
-				(scope == nil || len(scope.AllowSubjectPrefixes) == 0) {
-				for _, lid := range sortedMapKeys(laws.Laws) {
-					el := laws.Laws[lid]
-					if el.Status != "contested" {
-						continue
-					}
-					lawScope := "core"
-					if len(el.Variants) > 0 && el.Variants[0].Scope != "" {
-						lawScope = el.Variants[0].Scope
-					}
-					if scope != nil && !scope.AllowsLawScope(lawScope) {
-						continue
-					}
-					if v.Topic != "" && lawScope != "core" && lawScope != v.Topic {
-						continue
-					}
-					redTexts := make([]string, len(el.Texts))
-					for i, t := range el.Texts {
-						redTexts[i], _ = NormalizeInvisibleUnicode(policy.Redact(t).Text)
-					}
-					res.ContestedLaws = append(res.ContestedLaws, ContestedLawAlert{
-						LawID: lid, Variants: len(el.Texts), ExpectRev: el.ExpectRev, Texts: redTexts,
-					})
-				}
-			}
-		}
-		if want[PartLaws] {
-			lawsByScope := map[string][]StandingLaw{}
-			for _, r := range laws.Rules {
-				sc := r.Scope
-				if sc == "" {
-					sc = "core"
-				}
-				if scope != nil && !scope.AllowsLawScope(sc) {
-					continue
-				}
-				if v.Topic != "" && sc != "core" && sc != v.Topic {
-					continue
-				}
-				red := r
-				red.Scope = sc
-				red.Text, _ = NormalizeInvisibleUnicode(policy.Redact(r.Text).Text)
-				lawsByScope[sc] = append(lawsByScope[sc], red)
-			}
-			if len(lawsByScope) > 0 {
-				res.LawsByScope = lawsByScope
-			}
-		}
-
-		// Active topics & grain.
+		// 5. Active topics & grain (shared projection logic)
 		if want[PartActive] || want[PartGrain] {
 			byTopic := map[string][]WorldClaim{}
 			var grainRaw []EntryV4
+			uniqueSubjectCount := map[string]int{}
 			for _, ri := range rowIndices {
 				r := sv.Rows[ri]
 				if r.RowFlags&sbwsRowActive == 0 {
@@ -1586,6 +1946,10 @@ func (s *Service) ProjectFromSkeleton(
 					continue
 				}
 				law := e.EffectiveTemporalLaw()
+				effKey := EffectiveSubjectKey(e, amend)
+				if law == "state" && effKey != "" && !contestedSet[e.ID] {
+					uniqueSubjectCount[effKey]++
+				}
 				if law == "grain" {
 					if want[PartGrain] {
 						grainRaw = append(grainRaw, e)
@@ -1595,29 +1959,40 @@ func (s *Service) ProjectFromSkeleton(
 				if !want[PartActive] {
 					continue
 				}
-				title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
-				summary, _ := NormalizeInvisibleUnicode(policy.Redact(firstSummaryLine(e.Body)).Text)
-				claim := WorldClaim{
-					ID:          e.ID,
-					Kind:        e.Kind,
-					TemporalLaw: law,
-					Topic:       e.Topic,
-					SubjectKey:  EffectiveSubjectKey(e, amend),
-					Title:       title,
-					Summary:     summary,
-					SourceType:  e.SourceType,
-					Provenance:  e.Provenance,
-					EventTime:   e.EventTime.Time,
-					RecordedAt:  e.RecordedAt,
-					ReviewAt:    e.ReviewAt,
-					ActorRole:   e.ActorRole,
-					Model:       e.Model,
-					Harness:     e.Harness,
-					Scope:       e.Scope,
-					Concepts:    e.Concepts,
-					Revisions:   1,
-					Contested:   r.RowFlags&sbwsRowContested != 0,
+				sigAnchors := collectSigAnchors(e, effKey, nil)
+				revs := 1
+				if len(e.Parents()) > 0 {
+					if scope == nil {
+						revs = countRevisions(e.ID, entryByID)
+					} else {
+						visited := map[string]bool{e.ID: true}
+						queue := []string{e.ID}
+						for len(queue) > 0 && len(visited) < 256 {
+							cur := queue[0]
+							queue = queue[1:]
+							ce, ok := entryByID[cur]
+							if !ok {
+								continue
+							}
+							for _, parent := range ce.Parents() {
+								if parent == "" || visited[parent] {
+									continue
+								}
+								pe, pOK := entryByID[parent]
+								if !pOK || !scope.AllowsEntry(pe, EffectiveSubjectKey(pe, amend)) {
+									continue
+								}
+								visited[parent] = true
+								queue = append(queue, parent)
+							}
+						}
+						revs = len(visited)
+					}
 				}
+				claim := buildWorldClaimForView(
+					e, amend, conflictMap[e.ID], revs,
+					contestedSet[e.ID], sigAnchors, filterEvidence, policy,
+				)
 				t := e.Topic
 				if t == "" {
 					t = "unsorted"
@@ -1625,95 +2000,35 @@ func (s *Service) ProjectFromSkeleton(
 				byTopic[t] = append(byTopic[t], claim)
 			}
 			if want[PartActive] {
-				topics := make([]WorldTopicState, 0, len(byTopic))
-				for t, claims := range byTopic {
-					slices.SortFunc(claims, func(a, b WorldClaim) int {
-						ra, rb := worldKindRank(a.Kind), worldKindRank(b.Kind)
-						if ra != rb {
-							return ra - rb
-						}
-						return CompareEntries(entryByID[a.ID], entryByID[b.ID], "event")
-					})
-					topics = append(topics, WorldTopicState{Topic: t, Claims: claims, TotalCount: len(claims)})
-				}
-				slices.SortFunc(topics, func(a, b WorldTopicState) int {
-					if a.TotalCount != b.TotalCount {
-						return b.TotalCount - a.TotalCount
-					}
-					return strings.Compare(a.Topic, b.Topic)
-				})
-				res.Topics = topics
+				res.Topics = sortWorldTopics(byTopic, entryByID, uniqueSubjectCount)
 			}
 			if want[PartGrain] && len(grainRaw) > 0 {
-				slices.SortFunc(grainRaw, func(a, b EntryV4) int {
-					aEthos, bEthos := a.Kind == "ethos", b.Kind == "ethos"
-					if aEthos != bEthos {
-						if aEthos {
-							return -1
-						}
-						return 1
-					}
-					return fastCompareEntriesEvent(a, b)
-				})
-				lim := len(grainRaw)
-				if v.Limit > 0 && lim > v.Limit {
-					lim = v.Limit
+				var gTrunc bool
+				res.Grain, gTrunc = projectGrainForView(grainRaw, amend, contestedSet, filterEvidence, effLimit, policy)
+				if gTrunc {
 					res.Truncated = true
-				} else if lim > MaxWorldViewLimit {
-					lim = MaxWorldViewLimit
-					res.Truncated = true
-				}
-				for i := 0; i < lim; i++ {
-					e := grainRaw[i]
-					title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
-					summary, _ := NormalizeInvisibleUnicode(policy.Redact(firstSummaryLine(e.Body)).Text)
-					res.Grain = append(res.Grain, WorldClaim{
-						ID: e.ID, Kind: e.Kind, TemporalLaw: "grain", Topic: e.Topic,
-						SubjectKey: EffectiveSubjectKey(e, amend), Title: title, Summary: summary,
-						SourceType: e.SourceType, Provenance: e.Provenance, EventTime: e.EventTime.Time,
-						RecordedAt: e.RecordedAt, ReviewAt: e.ReviewAt, Scope: e.Scope, Revisions: 1,
-					})
 				}
 			}
 		}
 
-		// Live sessions if requested and allowed.
+		// 6. Live sessions (shared topic/scope filtering & cloning, P1-1 & P2)
 		if want[PartSessions] && (scope == nil || scope.SessionsAllowed()) {
-			if ov, all := ListSessionsCached(h, cfg, nil, policy, 5, false); len(all) > 0 {
-				res.Focus = &WorldFocus{RecentSessions: ov.Recent}
+			if !sessionsLoaded {
+				ov, all := ListSessionsCached(h, cfg, nil, policy, 5, false)
+				sessionsRecent5 = slices.Clone(ov.Recent)
+				cachedSessions = slices.Clone(all)
+				sessionsLoaded = true
+			}
+			matched := projectSessionsForView(cachedSessions, sessionsRecent5, v, hasViewFilter)
+			if len(matched) > 0 {
+				res.Focus = &WorldFocus{RecentSessions: matched}
 			}
 		}
 
-		if v.Limit > 0 {
-			if len(res.DueReviews) > v.Limit {
-				res.DueReviews = res.DueReviews[:v.Limit]
-				res.Truncated = true
-			}
-			if len(res.Contested) > v.Limit {
-				res.Contested = res.Contested[:v.Limit]
-				res.Truncated = true
-			}
-			if len(res.Topics) > 0 {
-				rem := v.Limit
-				var capped []WorldTopicState
-				for _, ts := range res.Topics {
-					if rem <= 0 {
-						res.Truncated = true
-						break
-					}
-					if len(ts.Claims) > rem {
-						ts.Claims = ts.Claims[:rem]
-						res.Truncated = true
-					}
-					rem -= len(ts.Claims)
-					capped = append(capped, ts)
-				}
-				res.Topics = capped
-			}
-		}
+		applyViewLimit(&res, effLimit)
 		results = append(results, res)
 	}
 
-	var _ redact.Policy = policy
+	SkeletonHotHits.Add(1)
 	return results, loadedEntries, laws, true, nil
 }

@@ -23,6 +23,17 @@ const (
 	defaultWorldWallCLI       = 30 * time.Second
 )
 
+var mvPartitionOrder = []bio.WorldPartition{
+	bio.PartDue,
+	bio.PartContested,
+	bio.PartContestedLaws,
+	bio.PartActive,
+	bio.PartGrain,
+	bio.PartLaws,
+	bio.PartSessions,
+	bio.PartFocus,
+}
+
 func worldWorkerCount(targets int) int {
 	return min(worldAllHardWorkers, 2*runtime.NumCPU(), max(1, targets))
 }
@@ -43,17 +54,32 @@ func newWorldGate() *worldGate {
 	}
 }
 
-func (g *worldGate) acquire(ctx context.Context, root string) (release func(), phase string, ok bool) {
-	if root != "" {
-		g.mu.Lock()
-		stuck := g.overdue[root] > 0
-		g.mu.Unlock()
-		if stuck {
-			return nil, "stuck_io", false
-		}
+func (g *worldGate) isOverdue(root string) bool {
+	if root == "" {
+		return false
+	}
+	g.mu.Lock()
+	stuck := g.overdue[root] > 0
+	g.mu.Unlock()
+	return stuck
+}
+
+// acquire reserves a concurrency slot unless bypassSem is true (dedicated @here
+// lane so 16 hung peers can never starve @here, P2). Rechecks overdue AFTER
+// acquiring a slot so concurrent timeouts fail fast cleanly.
+func (g *worldGate) acquire(ctx context.Context, root string, bypassSem bool) (release func(), phase string, ok bool) {
+	if g.isOverdue(root) {
+		return nil, "stuck_io", false
+	}
+	if bypassSem {
+		return func() {}, "", true
 	}
 	select {
 	case g.sem <- struct{}{}:
+		if g.isOverdue(root) {
+			<-g.sem
+			return nil, "stuck_io", false
+		}
 		var once sync.Once
 		return func() {
 			once.Do(func() {
@@ -107,6 +133,34 @@ func hasMultiViewPayload(raw []byte) bool {
 	return trimmed != "" && trimmed != "null"
 }
 
+func hasLegacyWorldFilterPayload(raw []byte) bool {
+	var probe struct {
+		Topic         string `json:"topic"`
+		Subject       string `json:"subject"`
+		SubjectPrefix string `json:"subject_prefix"`
+		Layer         string `json:"layer"`
+		Scope         string `json:"scope"`
+		Model         string `json:"model"`
+		Role          string `json:"role"`
+		DueWithin     *int   `json:"due_within"`
+		DueBefore     string `json:"due_before"`
+		DueOnly       bool   `json:"due_only"`
+	}
+	if json.Unmarshal(raw, &probe) != nil {
+		return false
+	}
+	return strings.TrimSpace(probe.Topic) != "" ||
+		strings.TrimSpace(probe.Subject) != "" ||
+		strings.TrimSpace(probe.SubjectPrefix) != "" ||
+		strings.TrimSpace(probe.Layer) != "" ||
+		strings.TrimSpace(probe.Scope) != "" ||
+		strings.TrimSpace(probe.Model) != "" ||
+		strings.TrimSpace(probe.Role) != "" ||
+		probe.DueWithin != nil ||
+		strings.TrimSpace(probe.DueBefore) != "" ||
+		probe.DueOnly
+}
+
 type mvWorkerResult struct {
 	hasEntity     bool
 	entity        bio.WorldEntityViews
@@ -122,10 +176,11 @@ func (e *Engine) runWorldTargetMV(
 	ctx context.Context,
 	b route.BoundEntity,
 	limit time.Duration,
+	bypassSem bool,
 	fold func(context.Context, route.BoundEntity) mvWorkerResult,
 ) mvWorkerResult {
 	gate := e.getWorldGate()
-	release, phase, ok := gate.acquire(ctx, b.RootPath)
+	release, phase, ok := gate.acquire(ctx, b.RootPath, bypassSem)
 	if !ok {
 		return mvWorkerResult{
 			hasFault: true,
@@ -184,11 +239,15 @@ func (e *Engine) runWorldTargetMV(
 			return r
 		default:
 		}
-		overdueMu.Lock()
-		if !finished {
-			clearOverdue = gate.markOverdue(b.RootPath)
+		// P2: Do not poison a healthy root as stuck_io solely because the caller
+		// canceled ctx early; only mark overdue when a timeout actually expired.
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			overdueMu.Lock()
+			if !finished {
+				clearOverdue = gate.markOverdue(b.RootPath)
+			}
+			overdueMu.Unlock()
 		}
-		overdueMu.Unlock()
 		return mvWorkerResult{
 			hasFault: true,
 			fault: bio.WorldEntityFault{
@@ -203,17 +262,51 @@ func (e *Engine) runWorldTargetMV(
 	}
 }
 
+func validateCursorPositionAgainstViews(cur bio.WorldCursorV2, views []bio.WorldViewSpec) error {
+	if cur.V == "" {
+		if cur.P != "" || cur.O != 0 {
+			return domainError(bio.ErrCursorMismatch, "cursor partition/offset requires a view name")
+		}
+		return nil
+	}
+	var matched *bio.WorldViewSpec
+	for i := range views {
+		if views[i].Name == cur.V {
+			matched = &views[i]
+			break
+		}
+	}
+	if matched == nil {
+		return domainError(bio.ErrCursorMismatch, fmt.Sprintf("cursor view %q is not present in query", cur.V))
+	}
+	if cur.P == "" {
+		if cur.O != 0 {
+			return domainError(bio.ErrCursorMismatch, "cursor offset requires a partition name")
+		}
+		return nil
+	}
+	if !slices.Contains(matched.Partitions, bio.WorldPartition(cur.P)) {
+		return domainError(bio.ErrCursorMismatch, fmt.Sprintf("cursor partition %q is not in view %q", cur.P, cur.V))
+	}
+	return nil
+}
+
 // worldMultiView implements the SB-2 federated multi-view world contract (§2.1–§2.5):
-//   - validates query, views, as_of, and wmc2: cursor before any ledger loads
-//   - preserves as_of across wmc2: pagination (eliminating midnight drift, R7)
-//   - runs bounded concurrency through process-level worldGate with stuck_io fast-fail (R2)
-//   - uses SBWS01 zero-plaintext reader-side skeleton hydration with transparent cold fallback
-//   - never writes to peer directories (R11) and deletes skeletons on Denied/Hidden
-//   - enforces strict WorldCoverage.Finalize() accounting and fail-closed Spotlighting
+//   - validates query, views, mutual exclusion, as_of, and wmc2: cursor before any ledger loads
+//   - preserves as_of across wmc2: pagination (eliminating midnight & DST drift, R7)
+//   - enforces tenant firewall across ALL selectors & cwd switches (P0-1)
+//   - resolves peers metadata-only so all peer I/O runs inside worldGate workers (P1-5)
+//   - denies revoked peers & purges both .bin and .bad-* skeletons by configured entity ID (P1-6)
+//   - uses SBWS01 zero-plaintext reader-side skeleton hydration with immutable SkeletonStore (P1-8)
+//   - enforces budget_bytes (including Text) with real (entity, V, P, O) cursor resume (P1-9)
+//   - enforces strict WorldCoverage.Finalize() accounting and complete Spotlighting (P1-12)
 func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector string, raw []byte) (bio.WorldMultiViewSnapshot, error) {
 	sess := cs.sess
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if hasLegacyWorldFilterPayload(raw) {
+		return bio.WorldMultiViewSnapshot{}, domainError(bio.ErrInvalidRequest, "views cannot be combined with legacy single-view filter fields or due_only")
 	}
 	var q bio.WorldMultiViewQuery
 	if err := json.Unmarshal(raw, &q); err != nil {
@@ -240,6 +333,9 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 		var err error
 		cur, err = bio.DecodeWorldCursorV2(tok)
 		if err != nil {
+			return bio.WorldMultiViewSnapshot{}, err
+		}
+		if err := validateCursorPositionAgainstViews(cur, q.Views); err != nil {
 			return bio.WorldMultiViewSnapshot{}, err
 		}
 		asOf, err = bio.ParseWorldAsOf(cur.D, nowFn(), time.Local)
@@ -285,7 +381,8 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 	wallCtx, wallCancel := context.WithTimeout(ctx, wallBudget)
 	defer wallCancel()
 
-	// Verify base session tenant if cwd/workspace switched.
+	// P0-1: Verify base session tenant whenever cwd/workspace switched so it is
+	// enforced against EVERY target (including explicit non-@here selectors).
 	var baseTenant string
 	if cs.wsSwitched && !cs.baseAmbiguous {
 		var bErr error
@@ -295,31 +392,58 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 		}
 	}
 
-	// Open caller @here Home read-only for reader-side SBWS01 skeleton storage
-	// (strictly stored under callerHome.CachePath()/world_skel/, NEVER in peer dirs).
-	var callerHome *store.Home
+	// P1-8: Snapshot immutable caller-side SkeletonStore (paths + allowCacheWrite)
+	// and close callerHome BEFORE launching workers so overdue workers never touch a closed Home.
+	var callerSkelStore bio.SkeletonStore
 	if hereEnts := sess.ListEntities(); len(hereEnts) > 0 {
 		for _, he := range hereEnts {
 			if isHereBound(he) && he.RootPath != "" && he.Online {
 				if ch, cErr := store.OpenHome(he.RootPath, false, sess.Options().UserHome); cErr == nil {
-					callerHome = ch
-					defer callerHome.Close()
+					callerSkelStore = bio.SkeletonStoreFromHome(ch, e.allowCacheWrite(he))
+					_ = ch.Close()
 				}
 				break
 			}
 		}
 	}
 
-	// Resolve targets for single-entity vs @peers / *.
+	// P1-5 & P1-6: Resolve targets from local metadata ONLY (ZERO peer disk I/O before worldGate).
 	var targets []route.BoundEntity
 	var initialFaults []bio.WorldEntityFault
 	isGroup := selector == "@peers" || selector == "*"
-	if isGroup {
+	if selector == "@peers" {
+		ts, es, rErr := sess.ResolvePeersMetadataOnly(wallCtx)
+		if rErr != nil {
+			return bio.WorldMultiViewSnapshot{}, rErr
+		}
+		targets = ts
+		for _, er := range es {
+			initialFaults = append(initialFaults, bio.WorldEntityFault{
+				Handle: er.Handle, EntityID: er.EntityID, Class: bio.FaultTimedOut, Phase: "bind", Code: er.Code, Message: er.Message,
+			})
+		}
+	} else if selector == "*" {
 		ts, es, rErr := resolveGroupTargetsCtx(wallCtx, sess, selector, "", true)
 		if rErr != nil {
 			return bio.WorldMultiViewSnapshot{}, rErr
 		}
 		targets = ts
+		seenEID := make(map[string]bool, len(targets))
+		for _, t := range targets {
+			if t.EntityID != "" {
+				seenEID[t.EntityID] = true
+			}
+		}
+		// Include any declared outbound peers not in ListEntities (e.g. revoked at open time)
+		// so they are checked inside worldGate, counted as Denied, and skeleton-purged (P1-6).
+		if peerTargets, _, pErr := sess.ResolvePeersMetadataOnly(wallCtx); pErr == nil {
+			for _, pt := range peerTargets {
+				if pt.EntityID != "" && !seenEID[pt.EntityID] {
+					seenEID[pt.EntityID] = true
+					targets = append(targets, pt)
+				}
+			}
+		}
 		for _, er := range es {
 			cls := bio.FaultFailed
 			if er.Code == bio.ErrPeerUnauthorized || er.Code == bio.ErrPeerScopeDenied || er.Code == bio.ErrTenantIsolation {
@@ -346,8 +470,8 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 	}
 
 	hydrator := bio.SkeletonHydrator{
-		CallerHome: callerHome,
-		Now:        nowFn(),
+		Store: callerSkelStore,
+		Now:   nowFn(),
 	}
 
 	foldOne := func(entCtx context.Context, bound route.BoundEntity, verifiedTenant string) mvWorkerResult {
@@ -368,39 +492,49 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 		h, liveBound, hyd, bErr := sess.BindVerifiedHydrated(entCtx, bound, hydrator)
 		if bErr != nil {
 			ep := bio.ErrorPayload(bErr)
+			purgeID := liveBound.EntityID
+			if purgeID == "" {
+				purgeID = bound.EntityID
+			}
 			if errors.Is(bErr, context.DeadlineExceeded) || errors.Is(bErr, context.Canceled) {
 				return mvWorkerResult{
 					hasFault: true,
 					fault: bio.WorldEntityFault{
-						Handle: bound.Handle, EntityID: bound.EntityID,
+						Handle: bound.Handle, EntityID: purgeID,
 						Class: bio.FaultTimedOut, Phase: "bind", Code: bio.ErrEntityOffline, Message: bErr.Error(),
 					},
 				}
 			}
 			if ep.Code == bio.ErrEntityNotFound {
-				// Hidden vault in self-roster: delete reader skeleton, count HiddenDropped only (zero handle/ID leak).
-				bio.DeleteWorldSkeleton(callerHome, bound.EntityID)
+				bio.DeleteWorldSkeleton(callerSkelStore, purgeID)
+				// P1-11: HiddenDropped is strictly for roster/group selectors; explicit single selectors fail with generic E_ENTITY_NOT_FOUND.
+				if !isGroup {
+					return mvWorkerResult{fatalErr: domainError(bio.ErrEntityNotFound, "entity not found or unavailable")}
+				}
 				return mvWorkerResult{hiddenDropped: true}
 			}
 			if ep.Code == bio.ErrPeerUnauthorized || ep.Code == bio.ErrPeerScopeDenied {
-				bio.DeleteWorldSkeleton(callerHome, bound.EntityID)
-				return mvWorkerResult{
-					hasFault: true,
-					fault: bio.WorldEntityFault{
-						Handle: bound.Handle, EntityID: bound.EntityID,
-						Class: bio.FaultDenied, Phase: "bind", Code: ep.Code, Message: ep.Message,
-					},
-				}
-			}
-			if ep.Code == bio.ErrTenantIsolation {
-				bio.DeleteWorldSkeleton(callerHome, bound.EntityID)
-				if selector == "@peers" {
+				bio.DeleteWorldSkeleton(callerSkelStore, purgeID)
+				if !isGroup {
 					return mvWorkerResult{fatalErr: bErr}
 				}
 				return mvWorkerResult{
 					hasFault: true,
 					fault: bio.WorldEntityFault{
-						Handle: bound.Handle, EntityID: bound.EntityID,
+						Handle: bound.Handle, EntityID: purgeID,
+						Class: bio.FaultDenied, Phase: "bind", Code: ep.Code, Message: ep.Message,
+					},
+				}
+			}
+			if ep.Code == bio.ErrTenantIsolation {
+				bio.DeleteWorldSkeleton(callerSkelStore, purgeID)
+				if !isGroup || selector == "@peers" {
+					return mvWorkerResult{fatalErr: bErr}
+				}
+				return mvWorkerResult{
+					hasFault: true,
+					fault: bio.WorldEntityFault{
+						Handle: bound.Handle, EntityID: purgeID,
 						Class: bio.FaultDenied, Phase: "bind", Code: ep.Code, Message: ep.Message,
 					},
 				}
@@ -408,7 +542,7 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			return mvWorkerResult{
 				hasFault: true,
 				fault: bio.WorldEntityFault{
-					Handle: bound.Handle, EntityID: bound.EntityID,
+					Handle: bound.Handle, EntityID: purgeID,
 					Class: bio.FaultFailed, Phase: "bind", Code: ep.Code, Message: ep.Message,
 				},
 			}
@@ -417,7 +551,7 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 
 		// EmptyIntersection peer scope counts as FaultDenied (never OK-empty!) and deletes skeleton (§2.1).
 		if liveBound.PeerScope != nil && liveBound.PeerScope.EmptyIntersection {
-			bio.DeleteWorldSkeleton(callerHome, liveBound.EntityID)
+			bio.DeleteWorldSkeleton(callerSkelStore, liveBound.EntityID)
 			return mvWorkerResult{
 				hasFault: true,
 				fault: bio.WorldEntityFault{
@@ -441,16 +575,26 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 		cfg.DisplayName = liveBound.Name
 		cfg.Tenant = liveBound.Tenant
 
-		if verifiedTenant != "" && cfg.Tenant != "" && cfg.Tenant != verifiedTenant {
-			bio.DeleteWorldSkeleton(callerHome, cfg.EntityID)
-			if selector == "@peers" {
-				return mvWorkerResult{
-					fatalErr: &bio.Error{
-						Code:    bio.ErrTenantIsolation,
-						Message: fmt.Sprintf("cross-tenant @peers access from %q to %q is forbidden", verifiedTenant, cfg.Tenant),
-						Detail:  map[string]any{"caller_tenant": verifiedTenant, "target_tenant": cfg.Tenant},
-					},
+		// P0-1: Enforce BOTH verified caller tenant AND base session tenant (after cwd switch) on EVERY target.
+		targetTenant := strings.TrimSpace(cfg.Tenant)
+		checkTenant := func(expected string, reason string) *bio.Error {
+			if expected != "" && targetTenant != "" && targetTenant != expected {
+				return &bio.Error{
+					Code:    bio.ErrTenantIsolation,
+					Message: fmt.Sprintf("cross-tenant %s from %q to %q is forbidden", reason, expected, targetTenant),
+					Detail:  map[string]any{"caller_tenant": expected, "target_tenant": targetTenant},
 				}
+			}
+			return nil
+		}
+		if tErr := checkTenant(baseTenant, "cwd/workspace switch"); tErr != nil {
+			bio.DeleteWorldSkeleton(callerSkelStore, cfg.EntityID)
+			return mvWorkerResult{fatalErr: tErr}
+		}
+		if tErr := checkTenant(verifiedTenant, selector+" access"); tErr != nil {
+			bio.DeleteWorldSkeleton(callerSkelStore, cfg.EntityID)
+			if !isGroup || selector == "@peers" {
+				return mvWorkerResult{fatalErr: tErr}
 			}
 			return mvWorkerResult{
 				hasFault: true,
@@ -486,16 +630,12 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 				}
 			}
 			if hotOK {
-				var warns []string
-				if hyd.Skeleton.Header.WarnBits&1 != 0 {
-					warns = append(warns, bio.WarnInvisibleUnicode)
-				}
 				ev := bio.WorldEntityViews{
 					Handle:     bound.Handle,
 					EntityID:   cfg.EntityID,
 					RoleKind:   effRole,
 					LedgerHead: hyd.Skeleton.Header.LedgerHead,
-					Warnings:   warns,
+					Warnings:   hyd.Skeleton.HotWarnings(laws, liveBound.PeerScope),
 					Views:      vRes,
 				}
 				spotlightWorldMultiViewEntity(nonce, cfg.EntityID, effRole, cfg, loadedEntries, laws, &ev)
@@ -503,7 +643,7 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 					hasEntity: true,
 					entity:    ev,
 					isHere:    isHere,
-					tenant:    strings.TrimSpace(cfg.Tenant),
+					tenant:    targetTenant,
 				}
 			}
 		}
@@ -568,9 +708,11 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			vResults = append(vResults, vr)
 		}
 
-		// Persist SBWS01 skeleton strictly under callerHome (NEVER into peer dir!) if S1==S2 and ctx healthy.
-		if callerHome != nil && hyd != nil && hyd.Cacheable && hyd.Listing != nil && entCtx.Err() == nil {
-			_ = bio.PersistWorldSkeleton(entCtx, callerHome, h, cfg, base, hyd.Root, hyd.Listing, hyd.Cacheable, scanStarted, e.SkeletonHooks)
+		// Persist SBWS01 skeleton strictly under callerSkelStore (NEVER into peer dir!) if S1==S2,
+		// ctx is healthy, AllowWrite is true, AND we don't already have an up-to-date valid skeleton (P2).
+		alreadyValid := hyd != nil && hyd.SkeletonWasValid && hyd.Skeleton != nil && hyd.Skeleton.CheckScope(liveBound.PeerScope)
+		if callerSkelStore.AllowWrite && !alreadyValid && hyd != nil && hyd.Cacheable && hyd.Listing != nil && entCtx.Err() == nil {
+			_ = bio.PersistWorldSkeleton(entCtx, callerSkelStore, h, cfg, base, hyd.Root, hyd.Listing, hyd.Cacheable, scanStarted, e.SkeletonHooks)
 		}
 
 		ev := bio.WorldEntityViews{
@@ -586,7 +728,7 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			hasEntity: true,
 			entity:    ev,
 			isHere:    isHere,
-			tenant:    strings.TrimSpace(cfg.Tenant),
+			tenant:    targetTenant,
 		}
 	}
 
@@ -600,9 +742,11 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 	}
 
 	callerTenant := ""
+	tenantVerified := false
 	hereFailed := false
 	if hereIdx >= 0 {
-		results[hereIdx] = e.runWorldTargetMV(wallCtx, targets[hereIdx], perEntityTimeout, func(c context.Context, b route.BoundEntity) mvWorkerResult {
+		// P2: @here uses a dedicated semaphore-bypass lane so 16 hung peers can never starve @here.
+		results[hereIdx] = e.runWorldTargetMV(wallCtx, targets[hereIdx], perEntityTimeout, true, func(c context.Context, b route.BoundEntity) mvWorkerResult {
 			return foldOne(c, b, "")
 		})
 		if results[hereIdx].fatalErr != nil {
@@ -612,10 +756,20 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			hereFailed = true
 		} else if results[hereIdx].hasEntity {
 			callerTenant = results[hereIdx].tenant
+			tenantVerified = true
 			if cs.wsSwitched && !cs.baseAmbiguous && baseTenant != "" && callerTenant != "" && callerTenant != baseTenant {
 				return bio.WorldMultiViewSnapshot{}, domainError(bio.ErrTenantIsolation, fmt.Sprintf("cross-tenant cwd/workspace switch from %q to %q is forbidden", baseTenant, callerTenant))
 			}
 		}
+	} else {
+		// P0-1: When @here is NOT among targets (explicit <handle>, @id:..., path:..., or * without @here),
+		// ALWAYS resolve & verify caller tenant BEFORE any fold! Never pass an unverified "" tenant!
+		t, tErr := e.resolveCallTenantBounded(wallCtx, cs)
+		if tErr != nil {
+			return bio.WorldMultiViewSnapshot{}, tErr
+		}
+		callerTenant = t
+		tenantVerified = !cs.ambiguousHere
 	}
 
 	var remaining []int
@@ -655,7 +809,11 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 	}
 
 	if len(remaining) > 0 {
-		peerCtx := route.WithVerifiedCallerTenant(wallCtx, sess, callerTenant)
+		// P0-1: Only attach WithVerifiedCallerTenant when callerTenant was actually verified!
+		peerCtx := wallCtx
+		if tenantVerified {
+			peerCtx = route.WithVerifiedCallerTenant(wallCtx, sess, callerTenant)
+		}
 		workers := worldWorkerCount(len(remaining))
 		jobs := make(chan int, len(remaining))
 		for _, idx := range remaining {
@@ -679,7 +837,7 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 						}
 						continue
 					}
-					results[idx] = e.runWorldTargetMV(peerCtx, targets[idx], perEntityTimeout, func(c context.Context, b route.BoundEntity) mvWorkerResult {
+					results[idx] = e.runWorldTargetMV(peerCtx, targets[idx], perEntityTimeout, false, func(c context.Context, b route.BoundEntity) mvWorkerResult {
 						return foldOne(c, b, callerTenant)
 					})
 				}
@@ -739,7 +897,6 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			cov.OK++
 			healthy = append(healthy, healthyItem{ev: r.entity, isHere: r.isHere})
 		} else {
-			// Should never happen, but maintain strict coverage identity defensively.
 			cov.Failed++
 			faults = append(faults, bio.WorldEntityFault{
 				Class: bio.FaultFailed, Phase: "fold", Code: bio.ErrInternal, Message: "empty worker result",
@@ -764,8 +921,9 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 		return bio.WorldMultiViewSnapshot{}, err
 	}
 
-	// Apply wmc2: cursor resumption & snapshot_drift detection.
+	// P1-9: Apply wmc2: cursor resumption (entity + V/P/O) & snapshot_drift detection.
 	startIdx := 0
+	resumingSameEntity := false
 	snapshotDrift := false
 	if hasCur {
 		startIdx = len(healthy)
@@ -775,6 +933,10 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 				if cur.H != "" && bio.ShortHead16(it.ev.LedgerHead) != cur.H {
 					// Entity ledger head drifted: flag snapshot_drift and restart from this entity's first view (§2.2).
 					snapshotDrift = true
+					startIdx = i
+				} else if cur.V != "" {
+					// Mid-entity continuation: resume inside this entity at (cur.V, cur.P, cur.O).
+					resumingSameEntity = true
 					startIdx = i
 				} else {
 					startIdx = i + 1
@@ -788,37 +950,107 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 		}
 	}
 
-	// Pack healthy[startIdx:] within byte budget, guaranteeing >= 1 entity per non-empty page.
+	// P1-9: Pack healthy[startIdx:] strictly within budget_bytes (counting BOTH JSON AND Text),
+	// paginating within an entity via (V, P, O) whenever a single entity exceeds budget_bytes.
+	baseSnap := bio.WorldMultiViewSnapshot{
+		AsOf:          asOf.Label,
+		FoldRev:       bio.FoldRev,
+		Coverage:      cov,
+		Entities:      []bio.WorldEntityViews{},
+		SnapshotDrift: snapshotDrift,
+	}
+	baseSnap.Text = bio.RenderWorldMultiViewText(baseSnap)
+	baseOverhead := len(encode(baseSnap)) + 160 // reserve cursor framing overhead
+
+	entityTotalCost := func(ev bio.WorldEntityViews) int {
+		probe := bio.WorldMultiViewSnapshot{
+			AsOf:     asOf.Label,
+			FoldRev:  bio.FoldRev,
+			Coverage: cov,
+			Entities: []bio.WorldEntityViews{ev},
+		}
+		txtLen := len(bio.RenderWorldMultiViewText(probe)) - len(baseSnap.Text)
+		if txtLen < 0 {
+			txtLen = 0
+		}
+		return len(encode(ev)) + txtLen + 2
+	}
+
 	var pageEntities []bio.WorldEntityViews
 	var nextCursor string
-	if startIdx < len(healthy) {
-		rem := healthy[startIdx:]
-		used := 512 // base header overhead
-		count := 0
-		for i, it := range rem {
-			cost := len(encode(it.ev)) + 1
-			if i > 0 && used+cost > budget {
-				break
+	used := baseOverhead
+
+	for i := startIdx; i < len(healthy); i++ {
+		it := healthy[i]
+		candEV := it.ev
+		baseV, baseP, baseO := "", "", 0
+		if i == startIdx && resumingSameEntity {
+			// Verify cur.O does not exceed actual partition size on unchanged ledger head (reject tampered O).
+			if cur.P != "" {
+				pLen := entityPartitionItemCount(it.ev, cur.V, bio.WorldPartition(cur.P))
+				if cur.O > pLen {
+					return bio.WorldMultiViewSnapshot{}, domainError(bio.ErrCursorMismatch, "cursor offset exceeds partition length")
+				}
 			}
-			used += cost
-			count++
-			pageEntities = append(pageEntities, it.ev)
+			sliced, hasAny := sliceEntityFromCursor(it.ev, cur.V, cur.P, cur.O)
+			if !hasAny {
+				continue
+			}
+			candEV = sliced
+			baseV, baseP, baseO = cur.V, cur.P, cur.O
 		}
-		if count < len(rem) {
-			last := rem[count-1]
-			if tok, cErr := bio.EncodeWorldCursorV2(bio.WorldCursorV2{
+
+		cost := entityTotalCost(candEV)
+		if len(pageEntities) > 0 && used+cost > budget {
+			// Emit entity-boundary cursor pointing to the last fully emitted entity.
+			last := healthy[i-1]
+			tok, cErr := bio.EncodeWorldCursorV2(bio.WorldCursorV2{
 				Q: queryDigest,
 				D: asOf.Label,
 				T: last.isHere,
 				N: last.ev.Handle,
 				E: last.ev.EntityID,
 				H: bio.ShortHead16(last.ev.LedgerHead),
-				O: startIdx + count,
-			}); cErr == nil {
-				nextCursor = tok
+			})
+			if cErr != nil {
+				return bio.WorldMultiViewSnapshot{}, cErr
 			}
+			nextCursor = tok
+			break
 		}
+
+		if len(pageEntities) == 0 && used+cost > budget {
+			// Single entity exceeds remaining budget: pack as many views/partitions/items as fit
+			// (always >= 1 item for forward progress) and emit a mid-entity (V, P, O) cursor!
+			avail := max(128, budget-used)
+			fitted, nV, nP, nO, moreInEnt := truncateEntityToBudget(candEV, avail, baseV, baseP, baseO, entityTotalCost)
+			pageEntities = append(pageEntities, fitted)
+			if moreInEnt {
+				tok, cErr := bio.EncodeWorldCursorV2(bio.WorldCursorV2{
+					Q: queryDigest,
+					D: asOf.Label,
+					T: it.isHere,
+					N: it.ev.Handle,
+					E: it.ev.EntityID,
+					H: bio.ShortHead16(it.ev.LedgerHead),
+					V: nV,
+					P: nP,
+					O: nO,
+				})
+				if cErr != nil {
+					return bio.WorldMultiViewSnapshot{}, cErr
+				}
+				nextCursor = tok
+				break
+			}
+			used += entityTotalCost(fitted)
+			continue
+		}
+
+		used += cost
+		pageEntities = append(pageEntities, candEV)
 	}
+
 	if pageEntities == nil {
 		pageEntities = []bio.WorldEntityViews{}
 	}
@@ -833,4 +1065,317 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 	}
 	out.Text = bio.RenderWorldMultiViewText(out)
 	return out, nil
+}
+
+// --- Mid-entity (V, P, O) pagination helpers (P1-9) ---
+
+func viewPartitionItemCount(vw bio.WorldViewResult, p bio.WorldPartition) int {
+	switch p {
+	case bio.PartDue:
+		return len(vw.DueReviews)
+	case bio.PartContested:
+		return len(vw.Contested)
+	case bio.PartContestedLaws:
+		return len(vw.ContestedLaws)
+	case bio.PartActive:
+		n := 0
+		for _, ts := range vw.Topics {
+			n += len(ts.Claims)
+		}
+		return n
+	case bio.PartGrain:
+		return len(vw.Grain)
+	case bio.PartLaws:
+		n := 0
+		for _, rules := range vw.LawsByScope {
+			n += len(rules)
+		}
+		return n
+	case bio.PartSessions:
+		if vw.Focus != nil {
+			return len(vw.Focus.RecentSessions)
+		}
+		return 0
+	case bio.PartFocus:
+		if vw.Focus != nil {
+			return len(vw.Focus.HotAnchors)
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+func entityPartitionItemCount(ev bio.WorldEntityViews, viewName string, p bio.WorldPartition) int {
+	for _, vw := range ev.Views {
+		if vw.Name == viewName {
+			return viewPartitionItemCount(vw, p)
+		}
+	}
+	return 0
+}
+
+func sliceTopics(topics []bio.WorldTopicState, start, end int) []bio.WorldTopicState {
+	if start >= end {
+		return nil
+	}
+	var out []bio.WorldTopicState
+	idx := 0
+	for _, ts := range topics {
+		tsEnd := idx + len(ts.Claims)
+		if tsEnd <= start {
+			idx = tsEnd
+			continue
+		}
+		if idx >= end {
+			break
+		}
+		lo := max(0, start-idx)
+		hi := min(len(ts.Claims), end-idx)
+		if lo < hi {
+			cp := ts
+			cp.Claims = slices.Clone(ts.Claims[lo:hi])
+			out = append(out, cp)
+		}
+		idx = tsEnd
+	}
+	return out
+}
+
+func sliceLawsMap(laws map[string][]bio.StandingLaw, start, end int) map[string][]bio.StandingLaw {
+	if start >= end || len(laws) == 0 {
+		return nil
+	}
+	scopes := make([]string, 0, len(laws))
+	for sc := range laws {
+		scopes = append(scopes, sc)
+	}
+	slices.Sort(scopes)
+	out := map[string][]bio.StandingLaw{}
+	idx := 0
+	for _, sc := range scopes {
+		rules := laws[sc]
+		rEnd := idx + len(rules)
+		if rEnd <= start {
+			idx = rEnd
+			continue
+		}
+		if idx >= end {
+			break
+		}
+		lo := max(0, start-idx)
+		hi := min(len(rules), end-idx)
+		if lo < hi {
+			out[sc] = slices.Clone(rules[lo:hi])
+		}
+		idx = rEnd
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sliceViewPartitionRange(dst *bio.WorldViewResult, src bio.WorldViewResult, p bio.WorldPartition, start, end int) {
+	if start >= end {
+		return
+	}
+	switch p {
+	case bio.PartDue:
+		hi := min(end, len(src.DueReviews))
+		if start < hi {
+			dst.DueReviews = slices.Clone(src.DueReviews[start:hi])
+		}
+	case bio.PartContested:
+		hi := min(end, len(src.Contested))
+		if start < hi {
+			dst.Contested = slices.Clone(src.Contested[start:hi])
+		}
+	case bio.PartContestedLaws:
+		hi := min(end, len(src.ContestedLaws))
+		if start < hi {
+			dst.ContestedLaws = slices.Clone(src.ContestedLaws[start:hi])
+		}
+	case bio.PartActive:
+		dst.Topics = sliceTopics(src.Topics, start, end)
+	case bio.PartGrain:
+		hi := min(end, len(src.Grain))
+		if start < hi {
+			dst.Grain = slices.Clone(src.Grain[start:hi])
+		}
+	case bio.PartLaws:
+		dst.LawsByScope = sliceLawsMap(src.LawsByScope, start, end)
+	case bio.PartSessions:
+		if src.Focus != nil {
+			hi := min(end, len(src.Focus.RecentSessions))
+			if start < hi {
+				if dst.Focus == nil {
+					dst.Focus = &bio.WorldFocus{}
+				}
+				dst.Focus.RecentSessions = slices.Clone(src.Focus.RecentSessions[start:hi])
+			}
+		}
+	case bio.PartFocus:
+		if src.Focus != nil {
+			hi := min(end, len(src.Focus.HotAnchors))
+			if start < hi {
+				if dst.Focus == nil {
+					dst.Focus = &bio.WorldFocus{}
+				}
+				dst.Focus.HotAnchors = slices.Clone(src.Focus.HotAnchors[start:hi])
+			}
+		}
+	}
+}
+
+func sliceEntityFromCursor(ev bio.WorldEntityViews, curV, curP string, curO int) (bio.WorldEntityViews, bool) {
+	out := ev
+	out.Views = nil
+	foundView := curV == ""
+	hasAny := false
+	for _, vw := range ev.Views {
+		if !foundView {
+			if vw.Name != curV {
+				continue
+			}
+			foundView = true
+			if curP == "" {
+				out.Views = append(out.Views, vw)
+				hasAny = true
+				continue
+			}
+			trimmed := bio.WorldViewResult{
+				Name:        vw.Name,
+				TotalActive: vw.TotalActive,
+				TotalFolded: vw.TotalFolded,
+				Omitted:     vw.Omitted,
+				Truncated:   vw.Truncated,
+			}
+			foundPart := false
+			viewHasItems := false
+			for _, p := range mvPartitionOrder {
+				cnt := viewPartitionItemCount(vw, p)
+				if !foundPart {
+					if string(p) != curP {
+						continue
+					}
+					foundPart = true
+					if curO < cnt {
+						sliceViewPartitionRange(&trimmed, vw, p, curO, cnt)
+						viewHasItems = true
+					}
+					continue
+				}
+				if cnt > 0 {
+					sliceViewPartitionRange(&trimmed, vw, p, 0, cnt)
+					viewHasItems = true
+				}
+			}
+			if viewHasItems {
+				out.Views = append(out.Views, trimmed)
+				hasAny = true
+			}
+			continue
+		}
+		out.Views = append(out.Views, vw)
+		hasAny = true
+	}
+	return out, hasAny
+}
+
+func truncateEntityToBudget(
+	ev bio.WorldEntityViews,
+	maxBytes int,
+	baseV, baseP string,
+	baseO int,
+	costFn func(bio.WorldEntityViews) int,
+) (fitted bio.WorldEntityViews, nextV, nextP string, nextO int, more bool) {
+	fitted = ev
+	fitted.Views = nil
+	totalKeptItems := 0
+
+	for vi, vw := range ev.Views {
+		partBaseO := func(p bio.WorldPartition) int {
+			if vi == 0 && baseV == vw.Name && baseP == string(p) {
+				return baseO
+			}
+			return 0
+		}
+		built := bio.WorldViewResult{
+			Name:        vw.Name,
+			TotalActive: vw.TotalActive,
+			TotalFolded: vw.TotalFolded,
+			Omitted:     vw.Omitted,
+			Truncated:   vw.Truncated,
+		}
+		viewTouched := false
+		for _, p := range mvPartitionOrder {
+			cnt := viewPartitionItemCount(vw, p)
+			if cnt == 0 {
+				continue
+			}
+			// Try keeping whole partition first; if over budget, binary-search/step items.
+			candView := built
+			sliceViewPartitionRange(&candView, vw, p, 0, cnt)
+			candEV := fitted
+			candEV.Views = append(slices.Clone(fitted.Views), candView)
+			if costFn(candEV) <= maxBytes {
+				built = candView
+				totalKeptItems += cnt
+				viewTouched = true
+				continue
+			}
+			// Fit prefix [0..k) within maxBytes (always >= 1 item if totalKeptItems == 0).
+			lo, hi := 0, cnt
+			if totalKeptItems == 0 {
+				lo = 1
+			}
+			best := lo
+			for lo <= hi {
+				mid := (lo + hi) / 2
+				tryV := built
+				sliceViewPartitionRange(&tryV, vw, p, 0, mid)
+				tryEV := fitted
+				tryEV.Views = append(slices.Clone(fitted.Views), tryV)
+				if costFn(tryEV) <= maxBytes {
+					best = mid
+					lo = mid + 1
+				} else {
+					hi = mid - 1
+				}
+			}
+			if best == cnt {
+				sliceViewPartitionRange(&built, vw, p, 0, cnt)
+				totalKeptItems += cnt
+				viewTouched = true
+				continue
+			}
+			if best > 0 {
+				sliceViewPartitionRange(&built, vw, p, 0, best)
+				built.Truncated = true
+				fitted.Views = append(fitted.Views, built)
+				return fitted, vw.Name, string(p), partBaseO(p) + best, true
+			}
+			// best == 0 (already kept items in an earlier view/partition): stop right before (vw.Name, p, 0).
+			if viewTouched {
+				built.Truncated = true
+				fitted.Views = append(fitted.Views, built)
+			}
+			return fitted, vw.Name, string(p), partBaseO(p), true
+		}
+		if viewTouched {
+			fitted.Views = append(fitted.Views, built)
+		} else {
+			// Empty view (0 items across all partitions): preserve metadata (TotalActive/TotalFolded/Omitted)
+			// unless we already kept earlier views and adding this empty view exceeds maxBytes.
+			candEV := fitted
+			candEV.Views = append(slices.Clone(fitted.Views), built)
+			if len(fitted.Views) == 0 || costFn(candEV) <= maxBytes {
+				fitted.Views = append(fitted.Views, built)
+			} else {
+				return fitted, vw.Name, "", 0, true
+			}
+		}
+	}
+	return fitted, "", "", 0, false
 }

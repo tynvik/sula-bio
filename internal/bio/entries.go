@@ -1304,14 +1304,13 @@ func EnumerateEntriesWithOptions(root *os.Root, opts VerifyEntryV4Options) ([]En
 			if store.ClassifyEntryName(f.Name()) != store.EntryNormal || !strings.HasSuffix(f.Name(), ".md") {
 				continue
 			}
-			m := entryV4FileRe.FindStringSubmatch(f.Name())
-			if m == nil || m[1][:2] != name {
+			if !IsCanonicalEntryFilename(name, f.Name()) {
 				return nil, fail(ErrCorruptEntry, fmt.Sprintf("invalid entry@4 filename %s/%s", name, f.Name()))
 			}
 			jobs = append(jobs, entryJob{
 				rel:  path.Join("entries", name, f.Name()),
-				hk:   m[1],
-				c12:  m[2],
+				hk:   f.Name()[2:66],
+				c12:  f.Name()[67:79],
 				name: f.Name(),
 			})
 		}

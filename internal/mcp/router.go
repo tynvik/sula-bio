@@ -1380,11 +1380,16 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		// even in non-deferred MCP sessions), then bind once via BindReadLedger.
 		var args struct {
 			bio.WorldOptions
-			Format string `json:"format"`
-			Limit  int    `json:"limit"`
+			Format     string `json:"format"`
+			Limit      int    `json:"limit"`
+			AsOf       string `json:"as_of"`
+			DeadlineMS int    `json:"deadline_ms"`
 		}
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(args.AsOf) != "" || args.DeadlineMS != 0 {
+			return nil, domainError(bio.ErrInvalidRequest, "as_of and deadline_ms require multi-view mode (pass views)")
 		}
 		format := strings.TrimSpace(args.Format)
 		if format == "" {
@@ -2740,11 +2745,16 @@ func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, 
 	}
 	var args struct {
 		bio.WorldOptions
-		Format string `json:"format"`
-		Limit  int    `json:"limit"`
+		Format     string `json:"format"`
+		Limit      int    `json:"limit"`
+		AsOf       string `json:"as_of"`
+		DeadlineMS int    `json:"deadline_ms"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(args.AsOf) != "" || args.DeadlineMS != 0 {
+		return nil, domainError(bio.ErrInvalidRequest, "as_of and deadline_ms require multi-view mode (pass views)")
 	}
 	format := strings.TrimSpace(args.Format)
 	if format == "" {

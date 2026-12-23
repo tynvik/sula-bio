@@ -21,7 +21,7 @@ import (
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
-func sb2InitLedger(t *testing.T, base, name, userHome string, now time.Time) (string, bio.Config, *bio.Service) {
+func sb2InitLedger(t testing.TB, base, name, userHome string, now time.Time) (string, bio.Config, *bio.Service) {
 	t.Helper()
 	dir := filepath.Join(base, name, ".sula-bio")
 	_ = os.MkdirAll(filepath.Dir(dir), 0o700)
@@ -229,11 +229,11 @@ func TestR7MultiViewWMC2MidnightPaginationE2E(t *testing.T) {
 		t.Fatalf("invalid cursor caused %d catalog loads (want 0)", d)
 	}
 
-	// Page 1 at 23:59 with tight budget forcing pagination (1 entity per page).
+	// Page 1 at 23:59 with budget_bytes=1800 forcing 1 whole entity per page across midnight.
 	zero := 0
 	p1, err := sb2CallWorldMV(t, eng, map[string]any{
 		"entity":       "@peers",
-		"budget_bytes": 600,
+		"budget_bytes": 1800,
 		"views": []map[string]any{
 			{"name": "due", "partitions": []string{"due"}, "due_within": zero},
 			{"name": "prog", "partitions": []string{"active"}, "subject_prefix": "progress."},
@@ -246,7 +246,7 @@ func TestR7MultiViewWMC2MidnightPaginationE2E(t *testing.T) {
 		t.Fatalf("expected wmc2: next_cursor on page 1, got %q", p1.NextCursor)
 	}
 
-	// Advance clock past midnight to 2026-03-10 00:01+05:30!
+	// Advance clock past midnight to 2026-03-10 00:01!
 	clockMu.Lock()
 	curTime = time.Date(2026, 3, 10, 0, 1, 0, 0, zone)
 	clockMu.Unlock()
@@ -258,7 +258,7 @@ func TestR7MultiViewWMC2MidnightPaginationE2E(t *testing.T) {
 				t.Fatalf("R7 FAILED: duplicate entity %q across pages", ent.Handle)
 			}
 			seen[ent.Handle] = true
-			if len(ent.Views[0].DueReviews) != 0 {
+			if len(ent.Views) > 0 && len(ent.Views[0].DueReviews) != 0 {
 				t.Fatalf("R7 FAILED: entity %q saw midnight-drifted due review: %+v", ent.Handle, ent.Views[0].DueReviews)
 			}
 		}
@@ -269,7 +269,7 @@ func TestR7MultiViewWMC2MidnightPaginationE2E(t *testing.T) {
 	for cursor != "" {
 		pNext, err := sb2CallWorldMV(t, eng, map[string]any{
 			"entity":       "@peers",
-			"budget_bytes": 600,
+			"budget_bytes": 1800,
 			"cursor":       cursor,
 			"views": []map[string]any{
 				{"name": "due", "partitions": []string{"due"}, "due_within": zero},
@@ -332,7 +332,8 @@ func TestR11MultiViewPeerZeroWriteColdHotAndCorrupt(t *testing.T) {
 	peerDigestBefore := sb2TreeDigest(t, peerDir)
 
 	args := map[string]any{
-		"entity": "@peers",
+		"entity":       "@peers",
+		"budget_bytes": 65536,
 		"views": []map[string]any{
 			{"name": "att", "partitions": []string{"due", "contested"}},
 			{"name": "prog", "partitions": []string{"active"}, "subject_prefix": "progress."},
@@ -356,10 +357,14 @@ func TestR11MultiViewPeerZeroWriteColdHotAndCorrupt(t *testing.T) {
 		t.Fatalf("SB-2 Spotlighting FAILED: peer due title unwrapped: %q", snapCold.Entities[1].Views[0].DueReviews[0].Title)
 	}
 
-	// 2. Warm SBWS01 hot path (must also leave peerDir untouched AND produce matching counts!).
+	// 2. Warm SBWS01 hot path (must assert verified SBWS01 hot hits, leave peerDir untouched, AND match cold!).
+	hotBefore := bio.SkeletonHotHits.Load()
 	snapHot, err := sb2CallWorldMV(t, eng, args)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if gotHits := bio.SkeletonHotHits.Load() - hotBefore; gotHits < 2 {
+		t.Fatalf("R11 FAILED: expected >= 2 verified SBWS01 hot hits (@here + peer), got %d", gotHits)
 	}
 	if len(snapHot.Entities[1].Views[0].DueReviews) != 10 || len(snapHot.Entities[1].Views[1].Topics) != 1 {
 		t.Fatalf("warm SBWS01 hot path diverged from cold: %+v", snapHot.Entities[1].Views)
@@ -369,10 +374,9 @@ func TestR11MultiViewPeerZeroWriteColdHotAndCorrupt(t *testing.T) {
 	}
 
 	// 3. Corrupt reader-side SBWS01 skeleton -> quarantine + cold rebuild -> peerDir STILL untouched!
-	skelMatches, _ := filepath.Glob(filepath.Join(hereDir, "local", "world_skel", "*.bin"))
+	skelMatches := findSkeletonFiles(t, hereDir, userHome)
 	if len(skelMatches) == 0 {
-		// Also check external cache dir under userHome.
-		skelMatches, _ = filepath.Glob(filepath.Join(userHome, "*", "*", "*", "local", "world_skel", "*.bin"))
+		t.Fatal("R11 FAILED: no SBWS01 skeleton .bin files found before corruption step")
 	}
 	for _, sm := range skelMatches {
 		raw, _ := os.ReadFile(sm)
@@ -481,4 +485,663 @@ func TestSB2MultiViewEmptyIntersectionDeniedAndSingleBind(t *testing.T) {
 	if !strings.HasPrefix(snapPeers.Text, "⚠ INCOMPLETE:") {
 		t.Fatalf("expected ⚠ INCOMPLETE banner on denied peer:\n%s", snapPeers.Text)
 	}
+}
+
+func findSkeletonFiles(t testing.TB, roots ...string) []string {
+	t.Helper()
+	var found []string
+	for _, r := range roots {
+		if r == "" {
+			continue
+		}
+		_ = filepath.WalkDir(r, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if filepath.Base(filepath.Dir(p)) == "world_skel" && strings.HasSuffix(d.Name(), ".bin") {
+				found = append(found, p)
+			}
+			return nil
+		})
+	}
+	return found
+}
+
+func TestP0_1MultiViewTenantFirewall(t *testing.T) {
+	bio.ResetRuntimeCaches()
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	userConfig := filepath.Join(base, "config")
+	_ = os.MkdirAll(userHome, 0o700)
+	_ = os.MkdirAll(userConfig, 0o700)
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+
+	dirA, cfgA, svcA := sb2InitLedger(t, base, "tenant-a", userHome, now)
+	dirB, cfgB, svcB := sb2InitLedger(t, base, "tenant-b", userHome, now)
+
+	// Assign distinct tenants via entity.tenant entries (testing real hydration too!).
+	setTenant := func(dir string, cfg bio.Config, svc *bio.Service, tenant string) {
+		h, err := store.OpenHome(dir, true, userHome)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		if _, err := svc.Record(context.Background(), h, cfg.EntityID, bio.RecordInput{
+			Kind: "boundary", TemporalLaw: "state", Topic: "governance", SubjectKey: "entity.tenant",
+			Title: "Tenant " + tenant, Body: tenant, SourceType: "told:human", IdempotencyKey: "ten-" + tenant,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setTenant(dirA, cfgA, svcA, "alpha")
+	setTenant(dirB, cfgB, svcB, "beta")
+
+	// Register tenant-b under userConfig so explicit alias "tenant-b" and @id:<cfgB> resolve!
+	if err := route.UpdateRegistration(userConfig, "tenant-b", &route.Registration{Path: dirB, EntityID: cfgB.EntityID}); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile: route.Full, WorkspaceCWD: filepath.Dir(dirA), UserHome: userHome, UserConfig: userConfig, DeferHydrate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Session: sess, Bio: svcA}
+	views := []map[string]any{{"name": "v1", "partitions": []string{"due", "active"}}}
+
+	// 1. Explicit handle "tenant-b" -> MUST fail closed with E_TENANT_ISOLATION!
+	if _, err := sb2CallWorldMV(t, eng, map[string]any{"entity": "tenant-b", "views": views}); bio.ErrorPayload(err).Code != bio.ErrTenantIsolation {
+		t.Fatalf("P0-1 FAILED (explicit handle): got %v, want %s", err, bio.ErrTenantIsolation)
+	}
+	// 2. Explicit @id:<cfgB.EntityID> -> MUST fail closed with E_TENANT_ISOLATION!
+	if _, err := sb2CallWorldMV(t, eng, map[string]any{"entity": "@id:" + cfgB.EntityID, "views": views}); bio.ErrorPayload(err).Code != bio.ErrTenantIsolation {
+		t.Fatalf("P0-1 FAILED (@id): got %v, want %s", err, bio.ErrTenantIsolation)
+	}
+	// 3. Explicit path:<dirB> -> MUST fail closed with E_TENANT_ISOLATION!
+	if _, err := sb2CallWorldMV(t, eng, map[string]any{"entity": "path:" + dirB, "views": views}); bio.ErrorPayload(err).Code != bio.ErrTenantIsolation {
+		t.Fatalf("P0-1 FAILED (path): got %v, want %s", err, bio.ErrTenantIsolation)
+	}
+	// 4. Switched cwd to tenant-b + explicit handle "tenant-b" -> MUST fail closed with E_TENANT_ISOLATION!
+	if _, err := sb2CallWorldMV(t, eng, map[string]any{"cwd": filepath.Dir(dirB), "entity": "tenant-b", "views": views}); bio.ErrorPayload(err).Code != bio.ErrTenantIsolation {
+		t.Fatalf("P0-1 FAILED (switched cwd + handle): got %v, want %s", err, bio.ErrTenantIsolation)
+	}
+	// 5. Switched cwd to tenant-b + @here -> MUST fail closed with E_TENANT_ISOLATION!
+	if _, err := sb2CallWorldMV(t, eng, map[string]any{"cwd": filepath.Dir(dirB), "entity": "@here", "views": views}); bio.ErrorPayload(err).Code != bio.ErrTenantIsolation {
+		t.Fatalf("P0-1 FAILED (switched cwd + @here): got %v, want %s", err, bio.ErrTenantIsolation)
+	}
+	// 6. Control: tenant-a reading itself (@here) succeeds!
+	if snap, err := sb2CallWorldMV(t, eng, map[string]any{"entity": "@here", "views": views}); err != nil || !snap.Coverage.Complete {
+		t.Fatalf("P0-1 control (@here) failed: snap=%+v err=%v", snap, err)
+	}
+}
+
+func TestP1_5ResolutionStageHangAndHereDedicatedLane(t *testing.T) {
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	_ = os.MkdirAll(userHome, 0o700)
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+
+	hereDir, _, svc := sb2InitLedger(t, base, "p15-here", userHome, now)
+	hungDir, _, _ := sb2InitLedger(t, base, "p15-hung", userHome, now)
+	okDir, _, _ := sb2InitLedger(t, base, "p15-ok", userHome, now)
+
+	for _, pair := range [][2]string{{"hung-open", hungDir}, {"ok-open", okDir}} {
+		if _, err := svc.LinkPeers(context.Background(), bio.PeerLinkOptions{
+			FromPath: hereDir, AsAlias: pair[0], ToPath: pair[1], Access: bio.PeerAccessReadOnly, UserHome: userHome,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile: route.Full, WorkspaceCWD: filepath.Dir(hereDir), UserHome: userHome, DeferHydrate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unblock := make(chan struct{})
+	prevHook := route.TestBindVerifiedOpenHook
+	route.TestBindVerifiedOpenHook = func(ctx context.Context, bound route.BoundEntity) {
+		if bound.Handle == "hung-open" {
+			// Blocks BEFORE store.OpenHome (resolution/open stage!), NOT in testWorldFoldHook!
+			<-unblock
+		}
+	}
+	defer func() {
+		route.TestBindVerifiedOpenHook = prevHook
+		close(unblock)
+	}()
+
+	eng := &Engine{
+		Session:            sess,
+		Bio:                svc,
+		WorldEntityTimeout: 250 * time.Millisecond,
+		WorldWallTimeout:   3 * time.Second,
+	}
+
+	baseG := runtime.NumGoroutine()
+	args := map[string]any{
+		"entity": "@peers",
+		"views":  []map[string]any{{"name": "v1", "partitions": []string{"due"}}},
+	}
+	sawStuck := false
+	for i := 0; i < 10; i++ {
+		start := time.Now()
+		snap, err := sb2CallWorldMV(t, eng, args)
+		if err != nil {
+			t.Fatalf("iter %d: %v", i, err)
+		}
+		if snap.Coverage.Complete || snap.Coverage.TimedOut != 1 || snap.Coverage.OK != 2 {
+			t.Fatalf("P1-5 iter %d unexpected coverage: %+v", i, snap.Coverage)
+		}
+		if i > 0 && time.Since(start) > 200*time.Millisecond {
+			t.Fatalf("P1-5 iter %d did not fast-fail stuck_io (took %v)", i, time.Since(start))
+		}
+		for _, f := range snap.Coverage.Faults {
+			if f.Phase == "stuck_io" {
+				sawStuck = true
+			}
+		}
+	}
+	if !sawStuck {
+		t.Fatal("P1-5 FAILED: resolution-stage hang never transitioned to stuck_io")
+	}
+	if d := runtime.NumGoroutine() - baseG; d > worldAllHardWorkers+4 {
+		t.Fatalf("P1-5 FAILED: goroutines grew by %d", d)
+	}
+
+	// P2 dedicated @here lane: saturate ALL remaining semaphore slots with hung workers
+	// (remember hung-open is already occupying 1 slot), then verify @here still completes immediately!
+	gate := eng.getWorldGate()
+	var held []func()
+	for i := 0; i < worldAllHardWorkers; i++ {
+		acqCtx, acqCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		rel, _, ok := gate.acquire(acqCtx, fmt.Sprintf("/fake-busy-%d", i), false)
+		acqCancel()
+		if !ok {
+			break
+		}
+		held = append(held, rel)
+	}
+	if len(held) == 0 {
+		t.Fatal("failed to saturate gate slots")
+	}
+	defer func() {
+		for _, rel := range held {
+			rel()
+		}
+	}()
+	snapHere, err := sb2CallWorldMV(t, eng, map[string]any{
+		"entity": "@here",
+		"views":  []map[string]any{{"name": "v1", "partitions": []string{"due"}}},
+	})
+	if err != nil || !snapHere.Coverage.Complete || snapHere.Coverage.OK != 1 {
+		t.Fatalf("P2 dedicated @here lane FAILED under full semaphore saturation: snap=%+v err=%v", snapHere, err)
+	}
+}
+
+func TestP1_6RevokedPeerDeniedAndSkeletonPurged(t *testing.T) {
+	bio.ResetRuntimeCaches()
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	_ = os.MkdirAll(userHome, 0o700)
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+
+	hereDir, _, svc := sb2InitLedger(t, base, "p16-here", userHome, now)
+	peerDir, _, _ := sb2InitLedger(t, base, "p16-peer", userHome, now)
+
+	if _, err := svc.LinkPeers(context.Background(), bio.PeerLinkOptions{
+		FromPath: hereDir, AsAlias: "rev-peer", ToPath: peerDir, Access: bio.PeerAccessReadOnly, UserHome: userHome,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile: route.Full, WorkspaceCWD: filepath.Dir(hereDir), UserHome: userHome, DeferHydrate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Session: sess, Bio: svc}
+	args := map[string]any{
+		"entity": "@peers",
+		"views":  []map[string]any{{"name": "v1", "partitions": []string{"due"}}},
+	}
+
+	// 1. Warm skeletons so both @here and rev-peer have .bin skeletons, and plant a .bad-* sibling!
+	if snap, err := sb2CallWorldMV(t, eng, args); err != nil || !snap.Coverage.Complete {
+		t.Fatalf("warm step failed: snap=%+v err=%v", snap, err)
+	}
+	binsBefore := findSkeletonFiles(t, hereDir, userHome)
+	if len(binsBefore) < 2 {
+		t.Fatalf("expected >= 2 skeleton .bin files before revocation, got %v", binsBefore)
+	}
+	for _, b := range binsBefore {
+		if err := os.WriteFile(b+".bad-999", []byte("stale-bad"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. Revoke rev-peer's inbound grant on peerDir!
+	ph, err := store.OpenHome(peerDir, true, userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pCfg, err := bio.OpenConfig(ph)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range pCfg.Peers {
+		pCfg.Peers[i].InboundGrant = bio.PeerAccessNone
+	}
+	rawPeers, _ := json.Marshal(map[string]any{"format": "sula-bio/peers@1", "peers": pCfg.Peers})
+	if err := os.WriteFile(filepath.Join(ph.PrivatePath(), "peers.json"), rawPeers, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ph.Close()
+
+	// 3. Re-query @peers -> revoked peer MUST be FaultDenied (Complete=false, Denied=1) AND purge .bin + .bad-*!
+	snapRev, err := sb2CallWorldMV(t, eng, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapRev.Coverage.Complete || snapRev.Coverage.Denied != 1 || snapRev.Coverage.OK != 1 || snapRev.Coverage.Targets != 2 {
+		t.Fatalf("P1-6 FAILED: revoked peer not reported as Denied: %+v", snapRev.Coverage)
+	}
+	binsAfter := findSkeletonFiles(t, hereDir, userHome)
+	if len(binsAfter) != 1 {
+		t.Fatalf("P1-6 FAILED: expected only @here skeleton to remain (1), got %d: %v", len(binsAfter), binsAfter)
+	}
+	// Check that revoked peer's .bad-999 was also purged (only 1 .bad-999 for @here should remain).
+	badCount := 0
+	for _, root := range []string{hereDir, userHome} {
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && strings.Contains(d.Name(), ".bin.bad-") {
+				badCount++
+			}
+			return nil
+		})
+	}
+	if badCount != 1 {
+		t.Fatalf("P1-6 FAILED: expected revoked peer .bad-* purged (leaving 1 for @here), got %d", badCount)
+	}
+}
+
+func TestP1_9BudgetAndVPOCursorPagination(t *testing.T) {
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	_ = os.MkdirAll(userHome, 0o700)
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+
+	hereDir, cfg, svc := sb2InitLedger(t, base, "p19-here", userHome, now)
+	h, err := store.OpenHome(hereDir, true, userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nItems = 24
+	for i := 0; i < nItems; i++ {
+		if _, err := svc.Record(context.Background(), h, cfg.EntityID, bio.RecordInput{
+			Kind: "decision", TemporalLaw: "state", Topic: "infra",
+			SubjectKey: fmt.Sprintf("item.k%02d", i),
+			Title:      fmt.Sprintf("Budgeted item %02d with descriptive text for sizing", i),
+			Body:       "Detailed summary line for item.",
+			ReviewAt:   "2026-03-11",
+			SourceType: "told:human", IdempotencyKey: fmt.Sprintf("p19-%02d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.Close()
+
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile: route.Full, WorkspaceCWD: filepath.Dir(hereDir), UserHome: userHome, DeferHydrate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Session: sess, Bio: svc}
+
+	views := []map[string]any{
+		{"name": "due", "partitions": []string{"due"}},
+		{"name": "act", "partitions": []string{"active"}},
+	}
+
+	seenDue := map[string]bool{}
+	seenAct := map[string]bool{}
+	cursor := ""
+	pages := 0
+	var sampleCur bio.WorldCursorV2
+	gotMidEntityCur := false
+
+	for {
+		args := map[string]any{
+			"entity":       "@here",
+			"budget_bytes": 2400,
+			"views":        views,
+		}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		snap, err := sb2CallWorldMV(t, eng, args)
+		if err != nil {
+			t.Fatalf("page %d failed: %v", pages, err)
+		}
+		pages++
+		if pages > 60 {
+			t.Fatal("P1-9 FAILED: pagination did not terminate")
+		}
+		for _, ent := range snap.Entities {
+			for _, vw := range ent.Views {
+				for _, d := range vw.DueReviews {
+					if seenDue[d.ID] {
+						t.Fatalf("P1-9 FAILED: duplicate due review %s across pages", d.ID)
+					}
+					seenDue[d.ID] = true
+				}
+				for _, ts := range vw.Topics {
+					for _, c := range ts.Claims {
+						if seenAct[c.ID] {
+							t.Fatalf("P1-9 FAILED: duplicate active claim %s across pages", c.ID)
+						}
+						seenAct[c.ID] = true
+					}
+				}
+			}
+		}
+		if snap.NextCursor == "" {
+			break
+		}
+		dec, err := bio.DecodeWorldCursorV2(snap.NextCursor)
+		if err != nil {
+			t.Fatalf("invalid next_cursor %q: %v", snap.NextCursor, err)
+		}
+		if dec.V != "" {
+			gotMidEntityCur = true
+			sampleCur = dec
+		}
+		cursor = snap.NextCursor
+	}
+	if !gotMidEntityCur || pages < 3 {
+		t.Fatalf("P1-9 FAILED: expected mid-entity V/P/O pagination (>= 3 pages), got pages=%d mid=%v", pages, gotMidEntityCur)
+	}
+	if len(seenDue) != nItems || len(seenAct) != nItems {
+		t.Fatalf("P1-9 FAILED: incomplete V/P/O pagination: due=%d/%d act=%d/%d", len(seenDue), nItems, len(seenAct), nItems)
+	}
+
+	// Tampered V, P, O cursors MUST be rejected with E_CURSOR_MISMATCH!
+	badCases := []bio.WorldCursorV2{
+		{Q: sampleCur.Q, D: sampleCur.D, T: sampleCur.T, N: sampleCur.N, E: sampleCur.E, H: sampleCur.H, V: "no_such_view", P: "due", O: 0},
+		{Q: sampleCur.Q, D: sampleCur.D, T: sampleCur.T, N: sampleCur.N, E: sampleCur.E, H: sampleCur.H, V: "due", P: "grain", O: 0},
+		{Q: sampleCur.Q, D: sampleCur.D, T: sampleCur.T, N: sampleCur.N, E: sampleCur.E, H: sampleCur.H, V: "due", P: "due", O: nItems + 50},
+	}
+	for i, bc := range badCases {
+		tok, err := bio.EncodeWorldCursorV2(bc)
+		if err != nil {
+			t.Fatalf("encode badCase %d: %v", i, err)
+		}
+		if _, err := sb2CallWorldMV(t, eng, map[string]any{"entity": "@here", "views": views, "cursor": tok}); bio.ErrorPayload(err).Code != bio.ErrCursorMismatch {
+			t.Fatalf("P1-9 FAILED: tampered cursor case %d accepted (err=%v)", i, err)
+		}
+	}
+}
+
+func TestP1_11HiddenLedgerExplicitSelectorNoOracle(t *testing.T) {
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	_ = os.MkdirAll(userHome, 0o700)
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+
+	hereDir, _, svc := sb2InitLedger(t, base, "p111-here", userHome, now)
+	hiddenDir, _, _ := sb2InitLedger(t, base, "p111-hidden", userHome, now)
+	// Mark hiddenDir as hidden via sovereign PrivateRoot/visibility.json!
+	hh, err := store.OpenHome(hiddenDir, true, userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bio.SetVisibility(hh, true, now); err != nil {
+		hh.Close()
+		t.Fatal(err)
+	}
+	hh.Close()
+
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile: route.Full, WorkspaceCWD: filepath.Dir(hereDir), UserHome: userHome, DeferHydrate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Session: sess, Bio: svc}
+	views := []map[string]any{{"name": "v1", "partitions": []string{"due"}}}
+
+	_, errHidden := sb2CallWorldMV(t, eng, map[string]any{"entity": "path:" + hiddenDir, "views": views})
+	_, errMissing := sb2CallWorldMV(t, eng, map[string]any{"entity": "path:" + filepath.Join(base, "does-not-exist"), "views": views})
+	if bio.ErrorPayload(errHidden).Code != bio.ErrEntityNotFound || bio.ErrorPayload(errMissing).Code != bio.ErrEntityNotFound {
+		t.Fatalf("P1-11 FAILED: hidden oracle leak: hidden=%v missing=%v", errHidden, errMissing)
+	}
+}
+
+func TestP1_12MultiViewCompleteSpotlighting(t *testing.T) {
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	_ = os.MkdirAll(userHome, 0o700)
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+
+	hereDir, cfg, svc := sb2InitLedger(t, base, "p112-here", userHome, now)
+	h, err := store.OpenHome(hereDir, true, userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Record(context.Background(), h, cfg.EntityID, bio.RecordInput{
+		Kind: "decision", TemporalLaw: "state", Topic: "infra", SubjectKey: "untrusted.slot",
+		Title: "Untrusted agent claim", Body: "Claim body",
+		SourceType: "told:agent", ActorRole: "executor", Model: "agent-x", Harness: "cli",
+		Concepts: []string{"poison-concept"}, Anchors: []string{"symbol:PoisonAnchor"},
+		EvidenceRefs:   []string{"git-commit:0123456789abcdef0123456789abcdef01234567"},
+		IdempotencyKey: "p112-agent",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.Close()
+
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile: route.Full, WorkspaceCWD: filepath.Dir(hereDir), UserHome: userHome, DeferHydrate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Session: sess, Bio: svc}
+	snap, err := sb2CallWorldMV(t, eng, map[string]any{
+		"entity": "@here",
+		"views":  []map[string]any{{"name": "full", "partitions": []string{"active", "focus"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vw := snap.Entities[0].Views[0]
+	claim := vw.Topics[0].Claims[0]
+	for name, val := range map[string]string{
+		"Model":       claim.Model,
+		"Harness":     claim.Harness,
+		"ActorRole":   claim.ActorRole,
+		"EvidenceRef": claim.EvidenceRefs[0],
+	} {
+		if !strings.Contains(val, "<<<SULA-BIO-DATA ") {
+			t.Fatalf("P1-12 FAILED: untrusted %s unwrapped: %q", name, val)
+		}
+	}
+	if vw.Focus == nil || len(vw.Focus.HotAnchors) == 0 {
+		t.Fatalf("expected Focus.HotAnchors populated: %+v", vw.Focus)
+	}
+	for _, ha := range vw.Focus.HotAnchors {
+		if !strings.Contains(ha.Anchor, "<<<SULA-BIO-DATA ") {
+			t.Fatalf("P1-12 FAILED: own-ledger untrusted HotAnchor unwrapped: %q", ha.Anchor)
+		}
+	}
+}
+
+func TestP2MultiViewMutualExclusionMCP(t *testing.T) {
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	_ = os.MkdirAll(userHome, 0o700)
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	hereDir, _, svc := sb2InitLedger(t, base, "p2-mutex", userHome, now)
+
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile: route.Full, WorkspaceCWD: filepath.Dir(hereDir), UserHome: userHome, DeferHydrate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Session: sess, Bio: svc}
+
+	loadsBefore := bio.EntryCatalogLoads.Load()
+	// 1. views + legacy filter -> E_INVALID_REQUEST
+	if _, err := sb2CallWorldMV(t, eng, map[string]any{
+		"entity": "@here",
+		"topic":  "infra",
+		"views":  []map[string]any{{"name": "v1", "partitions": []string{"due"}}},
+	}); bio.ErrorPayload(err).Code != bio.ErrInvalidRequest {
+		t.Fatalf("P2 FAILED: views+topic not rejected: %v", err)
+	}
+	// 2. as_of without views -> E_INVALID_REQUEST
+	raw, _ := json.Marshal(map[string]any{"entity": "@here", "as_of": "2026-03-10"})
+	if _, err := eng.Call(context.Background(), "bio_world", raw); bio.ErrorPayload(err).Code != bio.ErrInvalidRequest {
+		t.Fatalf("P2 FAILED: as_of without views not rejected: %v", err)
+	}
+	// 3. deadline_ms without views on @peers -> E_INVALID_REQUEST
+	raw2, _ := json.Marshal(map[string]any{"entity": "@peers", "deadline_ms": 1000})
+	if _, err := eng.Call(context.Background(), "bio_world", raw2); bio.ErrorPayload(err).Code != bio.ErrInvalidRequest {
+		t.Fatalf("P2 FAILED: deadline_ms without views on @peers not rejected: %v", err)
+	}
+	if d := bio.EntryCatalogLoads.Load() - loadsBefore; d != 0 {
+		t.Fatalf("P2 FAILED: invalid mutual-exclusion calls triggered %d catalog loads (want 0)", d)
+	}
+}
+
+// BenchmarkWorldAll128 benchmarks 128-peer multi-view federation across /hot, /cold, and /one_hung (§2.5.6).
+func BenchmarkWorldAll128(b *testing.B) {
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	base := b.TempDir()
+	userHome := filepath.Join(base, "home")
+	_ = os.MkdirAll(userHome, 0o700)
+
+	hereDir, _, svc := sb2InitLedger(b, base, "b128-here", userHome, now)
+	const nPeers = 128
+	for i := 0; i < nPeers; i++ {
+		alias := fmt.Sprintf("peer-%03d", i)
+		pDir, pCfg, pSvc := sb2InitLedger(b, base, alias, userHome, now)
+		ph, err := store.OpenHome(pDir, true, userHome)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for eIdx := 0; eIdx < 20; eIdx++ {
+			if eIdx == 0 {
+				if _, err := pSvc.Record(context.Background(), ph, pCfg.EntityID, bio.RecordInput{
+					Kind: "decision", TemporalLaw: "state", Topic: "infra",
+					SubjectKey: "progress.status", Title: fmt.Sprintf("Peer %03d ok", i), Body: "ok",
+					ReviewAt: "2026-03-11", SourceType: "told:human", IdempotencyKey: fmt.Sprintf("b128-%03d-state", i),
+				}); err != nil {
+					b.Fatal(err)
+				}
+			} else {
+				if _, err := pSvc.Record(context.Background(), ph, pCfg.EntityID, bio.RecordInput{
+					Kind: "impression", TemporalLaw: "grain", Topic: "journal",
+					Title: fmt.Sprintf("Peer %03d grain %02d", i, eIdx), Body: "historical grain",
+					SourceType: "told:human", IdempotencyKey: fmt.Sprintf("b128-%03d-g-%02d", i, eIdx),
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+		ph.Close()
+		if _, err := svc.LinkPeers(context.Background(), bio.PeerLinkOptions{
+			FromPath: hereDir, AsAlias: alias, ToPath: pDir, Access: bio.PeerAccessReadOnly,
+			AllowOver64Peers: true, UserHome: userHome,
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile: route.Full, WorkspaceCWD: filepath.Dir(hereDir), UserHome: userHome, DeferHydrate: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	rawArgs, _ := json.Marshal(map[string]any{
+		"entity": "@peers",
+		"views": []map[string]any{
+			{"name": "att", "partitions": []string{"due", "contested"}},
+			{"name": "prog", "partitions": []string{"active"}, "subject_prefix": "progress."},
+		},
+		"as_of": "2026-03-10",
+	})
+
+	b.Run("cold", func(b *testing.B) {
+		b.Setenv("MEMLEDGER_NO_SKELETON", "1")
+		eng := &Engine{Session: sess, Bio: svc, WorldWallTimeout: 30 * time.Second}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := eng.Call(context.Background(), "bio_world", rawArgs)
+			if err != nil {
+				b.Fatal(err)
+			}
+			snap := out.(bio.WorldMultiViewSnapshot)
+			if !snap.Coverage.Complete || snap.Coverage.OK != nPeers+1 {
+				b.Fatalf("cold 128 incomplete: %+v", snap.Coverage)
+			}
+		}
+	})
+
+	b.Run("hot", func(b *testing.B) {
+		eng := &Engine{Session: sess, Bio: svc, WorldWallTimeout: 30 * time.Second}
+		// Warm all 129 skeletons once.
+		if _, err := eng.Call(context.Background(), "bio_world", rawArgs); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := eng.Call(context.Background(), "bio_world", rawArgs)
+			if err != nil {
+				b.Fatal(err)
+			}
+			snap := out.(bio.WorldMultiViewSnapshot)
+			if !snap.Coverage.Complete || snap.Coverage.OK != nPeers+1 {
+				b.Fatalf("hot 128 incomplete: %+v", snap.Coverage)
+			}
+		}
+	})
+
+	b.Run("one_hung", func(b *testing.B) {
+		unblock := make(chan struct{})
+		defer close(unblock)
+		eng := &Engine{
+			Session:            sess,
+			Bio:                svc,
+			WorldEntityTimeout: 2 * time.Second,
+			WorldWallTimeout:   30 * time.Second,
+			testWorldFoldHook: func(ctx context.Context, bnd route.BoundEntity) {
+				if bnd.Handle == "peer-000" {
+					<-unblock
+				}
+			},
+		}
+		// Prime once so peer-000 enters stuck_io and healthy 128 skeletons are warm.
+		if _, err := eng.Call(context.Background(), "bio_world", rawArgs); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := eng.Call(context.Background(), "bio_world", rawArgs)
+			if err != nil {
+				b.Fatal(err)
+			}
+			snap := out.(bio.WorldMultiViewSnapshot)
+			if snap.Coverage.Complete || snap.Coverage.TimedOut != 1 || snap.Coverage.OK != nPeers {
+				b.Fatalf("one_hung 128 unexpected coverage: %+v", snap.Coverage)
+			}
+		}
+	})
 }

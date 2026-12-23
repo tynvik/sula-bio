@@ -608,6 +608,87 @@ func (s *Session) ExtraRootErrors() []SessionRootError {
 	return slices.Clone(s.extraRootErrors)
 }
 
+// TestBindVerifiedOpenHook is an optional test-only hook invoked inside
+// BindVerifiedHydrated before opening the target ledger directory so R2 tests
+// can deterministically simulate resolution/open-stage mount hangs under worldGate.
+var TestBindVerifiedOpenHook func(ctx context.Context, bound BoundEntity)
+
+// ResolvePeersMetadataOnly resolves "@peers" strictly from @here's local config
+// (bio.json / peers.json) with ZERO peer disk I/O (P1-5). All peer opens,
+// bilateral grant checks, and skeleton hydration run later inside worldGate-bounded
+// workers via BindVerifiedHydrated so a hung peer mount can never block resolution
+// and revoked peers are explicitly reported as FaultDenied + skeleton-purged (P1-6).
+func (s *Session) ResolvePeersMetadataOnly(ctx context.Context) ([]BoundEntity, []SessionRootError, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	hereIdx, ok := s.handles["@here"]
+	if !ok || !s.entries[hereIdx].Online {
+		return nil, nil, routeError(bio.ErrEntityNotFound, "@here is required to resolve @peers")
+	}
+	here := s.entries[hereIdx]
+	h, err := store.OpenHome(here.RootPath, false, s.opts.UserHome)
+	if err != nil {
+		return nil, nil, routeError(bio.ErrEntityOffline, "authorized @here entity is offline")
+	}
+	hereCfg, err := bio.OpenConfig(h)
+	h.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	out := []BoundEntity{here.BoundEntity}
+	var rootErrs []SessionRootError
+	seenEID := map[string]bool{hereCfg.EntityID: true}
+
+	for _, p := range hereCfg.Peers {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if p.OutboundAccess == bio.PeerAccessNone || seenEID[p.EntityID] {
+			continue
+		}
+		peerHandle := p.Alias
+		if peerHandle == "" {
+			peerHandle = "@id:" + p.EntityID
+		}
+		absPath, aErr := filepath.Abs(p.Path)
+		if aErr != nil {
+			rootErrs = append(rootErrs, SessionRootError{
+				Handle:   peerHandle,
+				EntityID: p.EntityID,
+				Code:     bio.ErrEntityOffline,
+				Message:  aErr.Error(),
+			})
+			continue
+		}
+		handle := peerHandle
+		for _, ent := range s.entries {
+			if ent.Online && ent.EntityID == p.EntityID && store.SamePath(ent.RootPath, absPath) {
+				handle = ent.Handle
+				break
+			}
+		}
+		seenEID[p.EntityID] = true
+		out = append(out, BoundEntity{
+			Handle:      handle,
+			RootPath:    absPath,
+			EntityID:    p.EntityID,
+			RoleKind:    "peer",
+			Online:      true,
+			Writable:    false,
+			CrossEntity: true,
+			IsPeer:      true,
+			CallerID:    hereCfg.EntityID,
+			CallerPath:  here.RootPath,
+		})
+	}
+	return out, rootErrs, nil
+}
+
 // ResolvePeersGroup resolves the "@peers" group selector strictly to @here plus
 // @here's one-hop bilaterally verified peers from peers.json (excluding @host,
 // global registry entries, and non-peer --root directories).
@@ -1701,6 +1782,12 @@ func (s *Session) BindVerifiedHydrated(ctx context.Context, bound BoundEntity, h
 	if strings.TrimSpace(bound.RootPath) == "" || !bound.Online {
 		return nil, bound, nil, routeError(bio.ErrEntityOffline, "authorized entity is offline")
 	}
+	if hook := TestBindVerifiedOpenHook; hook != nil {
+		hook(ctx, bound)
+		if err := ctx.Err(); err != nil {
+			return nil, bound, nil, err
+		}
+	}
 	h, err := store.OpenHome(bound.RootPath, false, s.opts.UserHome)
 	if err != nil {
 		return nil, bound, nil, routeError(bio.ErrEntityOffline, "authorized entity is offline")
@@ -1721,33 +1808,37 @@ func (s *Session) BindVerifiedHydrated(ctx context.Context, bound BoundEntity, h
 		h.Close()
 		return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity directory or identity changed")
 	}
+	// Populate configured EntityID early so even error paths (e.g. path: targets denied/hidden)
+	// return cfg.EntityID for reader-side skeleton purging (P1-6).
+	out := bound
+	out.EntityID = cfg.EntityID
 	if err := ctx.Err(); err != nil {
 		h.Close()
-		return nil, bound, nil, err
+		return nil, out, nil, err
 	}
 	isSelf := s.isSelfBinding(bound, cfg)
 	isHereTarget := s.isHereTarget(cfg.EntityID, bound.RootPath)
 	hyd, hErr := hy.Hydrate(ctx, h, &cfg)
 	if hErr != nil {
 		h.Close()
-		return nil, bound, nil, hErr
+		return nil, out, nil, hErr
 	}
 	if err := ctx.Err(); err != nil {
 		h.Close()
-		return nil, bound, nil, err
+		return nil, out, nil, err
 	}
 	if !isHereTarget {
 		callerTenant, tErr := s.hereTenantChecked(ctx)
 		if tErr != nil {
 			h.Close()
 			if errors.Is(tErr, context.Canceled) || errors.Is(tErr, context.DeadlineExceeded) {
-				return nil, bound, nil, tErr
+				return nil, out, nil, tErr
 			}
-			return nil, bound, nil, routeError(bio.ErrEntityChanged, "caller entity configuration could not be verified")
+			return nil, out, nil, routeError(bio.ErrEntityChanged, "caller entity configuration could not be verified")
 		}
 		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
 			h.Close()
-			return nil, bound, nil, &bio.Error{
+			return nil, out, nil, &bio.Error{
 				Code:    bio.ErrTenantIsolation,
 				Message: fmt.Sprintf("cross-tenant access from %q to %q is forbidden", callerTenant, cfg.Tenant),
 				Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
@@ -1755,8 +1846,6 @@ func (s *Session) BindVerifiedHydrated(ctx context.Context, bound BoundEntity, h
 		}
 	}
 
-	out := bound
-	out.EntityID = cfg.EntityID
 	out.Name = cfg.DisplayName
 	out.Tenant = cfg.Tenant
 	out.FSType = h.Caps().FSType

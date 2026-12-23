@@ -135,7 +135,7 @@ func canonExactKey(raw string) string {
 //  3. Otherwise returns e.SubjectKey.
 func slotKeyOf(e EntryV4, amend AmendOverlay) string {
 	if amend.KeyByTarget != nil {
-		if ak := strings.TrimSpace(amend.KeyByTarget[e.ID]); ak != "" {
+		if ak := strings.TrimSpace(amend.KeyByTarget[e.ID]); ak != "" && !isProtectedSlotKey(ak) {
 			return ak
 		}
 	}
@@ -310,9 +310,19 @@ func BuildKeyDSU(entries []EntryV4, amend AmendOverlay) *KeyDSU {
 		}
 		// Forbidden: Union(e.KeyGiven, k) — a single record cannot prove global slot equivalence (R5).
 	}
-	// 2. Merge explicit amend.alias groups.
+	// 2. Merge explicit amend.alias groups (P1-13 / R6: skip any group touching a protected key).
 	for _, grp := range amend.AliasGroups {
 		if len(grp) < 2 {
+			continue
+		}
+		hasProtected := false
+		for _, g := range grp {
+			if isProtectedSlotKey(g) || isProtectedSlotKey(NormalizeSlotKey(g)) {
+				hasProtected = true
+				break
+			}
+		}
+		if hasProtected {
 			continue
 		}
 		base := grp[0]

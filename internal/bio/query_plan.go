@@ -508,7 +508,7 @@ func BuildQueryPlanWithConceptGraph(raw string, graph *ConceptGraph) QueryPlan {
 	}
 
 	// Step 3: Build bounded concept groups (original 1.0, S2-2 cross-lingual quota first,
-	// single-hop ConceptGraph entity alias 0.85, remaining synonyms 0.65, weak neighbor 0.35).
+	// single-hop ConceptGraph entity alias 0.6, remaining synonyms 0.65, weak neighbor 0.35).
 	plan.Intent = intent
 	plan.SecondaryRecent = secRecent
 	plan.Groups = buildConceptGroupsWithGraph(conceptOrder, conceptHits, graph)
@@ -1025,7 +1025,7 @@ func buildConceptGroupsWithGraph(order []string, origHits map[string][]string, g
 				if qt.Original {
 					continue
 				}
-				addTerm(qt.Text, 0.85, false, true, false, false)
+				addTerm(qt.Text, qt.Weight, false, true, false, false)
 			}
 		}
 		// 4. Remaining same-script and cross-lingual synonyms (0.65)

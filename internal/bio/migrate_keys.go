@@ -86,10 +86,18 @@ func SuggestKeyMigrations(entityID string, entries []EntryV4, hasControllers boo
 		if len(samples) > 5 {
 			samples = samples[:5]
 		}
-		suggestions := []string{
-			fmt.Sprintf("If %q and %q are the same slot: sula-bio amend --alias %s,%s", pk.raw, pk.target, pk.raw, pk.target),
-			fmt.Sprintf("If only one entry belongs under %q: sula-bio amend --target %s --key %s", pk.target, samples[0], pk.target),
-			fmt.Sprintf("If %q and %q are distinct slots: no action required", pk.raw, pk.target),
+		var suggestions []string
+		if isProtectedSlotKey(pk.raw) || isProtectedSlotKey(pk.target) {
+			// P1-13 / R6: Never suggest aliasing or moving ordinary entries onto reserved entity.* or concept.alias.* keys.
+			suggestions = []string{
+				fmt.Sprintf("Protected key detected (%q / %q): amend --alias and amend --key onto reserved entity.* or concept.alias.* keys are forbidden; leave separated.", pk.raw, pk.target),
+			}
+		} else {
+			suggestions = []string{
+				fmt.Sprintf("If %q and %q are the same slot: sula-bio amend --alias %s,%s", pk.raw, pk.target, pk.raw, pk.target),
+				fmt.Sprintf("If only one entry belongs under %q: sula-bio amend --target %s --key %s", pk.target, samples[0], pk.target),
+				fmt.Sprintf("If %q and %q are distinct slots: no action required", pk.raw, pk.target),
+			}
 		}
 		pairs = append(pairs, KeyMigrationPair{
 			RawKey:         pk.raw,

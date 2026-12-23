@@ -49,8 +49,8 @@ func (c *cli) cmdMigrate(args []string) (any, error) {
 		return nil, err
 	}
 	defer h.Close()
-	if bound.RoleKind == "peer" || bound.PeerScope != nil {
-		return nil, fmt.Errorf("%s: migrate keys is restricted to the local entity ledger (peers are not allowed)", bio.ErrPeerReadOnly)
+	if bound.RoleKind == "peer" || bound.PeerScope != nil || bound.CrossEntity {
+		return nil, fmt.Errorf("%s: migrate keys is restricted to the local entity ledger (cross-entity/peers are not allowed)", bio.ErrPeerReadOnly)
 	}
 	cfg, err := bio.OpenConfig(h)
 	if err != nil {

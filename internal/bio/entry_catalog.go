@@ -432,6 +432,10 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 				if store.ClassifyEntryName(f.Name()) != store.EntryNormal || !strings.HasSuffix(f.Name(), ".md") {
 					continue
 				}
+				if !IsCanonicalEntryFilename(hexName, f.Name()) {
+					shardDirty[pos] = true
+					return
+				}
 				diskNames = append(diskNames, path.Join(shardRel, f.Name()))
 			}
 			slices.Sort(diskNames)
@@ -529,8 +533,7 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 				if store.ClassifyEntryName(f.Name()) != store.EntryNormal || !strings.HasSuffix(f.Name(), ".md") {
 					continue
 				}
-				m := entryV4FileRe.FindStringSubmatch(f.Name())
-				if m == nil || m[1][:2] != hexName {
+				if !IsCanonicalEntryFilename(hexName, f.Name()) {
 					results[pos] = shardResult{idx: idx, err: fail(ErrCorruptEntry, fmt.Sprintf("invalid entry@4 filename %s/%s", hexName, f.Name()))}
 					return
 				}
@@ -566,7 +569,8 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 					results[pos] = shardResult{idx: idx, err: fmt.Errorf("%s: %w", rel, err)}
 					return
 				}
-				if e.HK != m[1] || !strings.HasPrefix(e.ContentHex, m[2]) {
+				fn := f.Name()
+				if e.HK != fn[2:66] || !strings.HasPrefix(e.ContentHex, fn[67:79]) {
 					results[pos] = shardResult{idx: idx, err: fail(ErrCorruptEntry, fmt.Sprintf("%s filename does not match id/content commitment", rel))}
 					return
 				}
