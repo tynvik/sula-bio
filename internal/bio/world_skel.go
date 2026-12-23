@@ -33,7 +33,7 @@ const (
 	sbws01MACLen         = 32
 	sbws01MaxConfigRefs  = 16
 	sbws01MaxFileBytes   = 64 << 20 // 64 MiB hard cap
-	sbws01ProjRev        = 1
+	sbws01ProjRev        = 2        // Bumped to 2 so pre-fix v1 skeletons rebuild cleanly with tenant-first refs & exact TotalFolded/warnings
 	sbws01MaxAge         = 24 * time.Hour
 	sbws01MaxHotCands    = 2000
 	sbws01KeyFileName    = "world_skel.key"
@@ -69,9 +69,10 @@ const (
 	sbwsCfgAnchors   uint32 = 4
 	sbwsCfgTopic     uint32 = 5
 
-	// Warning bits
+	// Warning / feature bits
 	sbwsWarnInvisibleUnicode uint32 = 1 << 0
 	sbwsWarnDanglingRef      uint32 = 1 << 1
+	sbwsWarnHasSessionLinks  uint32 = 1 << 2
 )
 
 // SkeletonHotHits counts verified SBWS01 hot-path projections served without
@@ -377,28 +378,39 @@ func loadOrCreateSBWSKeys(st SkeletonStore, allowCreate bool) (sbwsKeys, bool, e
 	if !canWrite {
 		return sbwsKeys{}, false, rErr
 	}
-	// Self-heal truncated/corrupt world_skel.key by replacing it atomically (P2).
-	if corrupt {
-		_ = privRoot.Remove(sbws01KeyFileName)
-	}
+	// Atomic create / self-heal via temp file + Sync + Close + pinned Rename so concurrent
+	// readers never observe a missing or half-written world_skel.key (P2).
 	var buf [sbws01KeyFileBytes]byte
 	if _, err := rand.Read(buf[:32]); err != nil {
 		return sbwsKeys{}, false, err
 	}
 	binary.LittleEndian.PutUint32(buf[32:36], crc32.Checksum(buf[:32], crc32Castagnoli))
-	f, err := privRoot.OpenFile(sbws01KeyFileName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	var randSuffix [8]byte
+	_, _ = rand.Read(randSuffix[:])
+	tmpName := ".tmp-skelkey-" + hex.EncodeToString(randSuffix[:])
+	f, err := privRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		if os.IsExist(err) {
-			k2, ok2, _, err2 := readKey()
-			return k2, ok2, err2
-		}
 		return sbwsKeys{}, false, nil
 	}
 	_, wErr := f.Write(buf[:])
 	sErr := f.Sync()
 	cErr := f.Close()
 	if wErr != nil || sErr != nil || cErr != nil {
-		_ = privRoot.Remove(sbws01KeyFileName)
+		_ = privRoot.Remove(tmpName)
+		return sbwsKeys{}, false, nil
+	}
+	// If another process raced to create a valid key while we were not self-healing, prefer theirs.
+	if !corrupt {
+		if k2, ok2, _, _ := readKey(); ok2 {
+			_ = privRoot.Remove(tmpName)
+			return k2, true, nil
+		}
+	}
+	if err := privRoot.Rename(tmpName, sbws01KeyFileName); err != nil {
+		_ = privRoot.Remove(tmpName)
+		if k2, ok2, _, err2 := readKey(); ok2 {
+			return k2, true, err2
+		}
 		return sbwsKeys{}, false, nil
 	}
 	var master [32]byte
@@ -460,6 +472,7 @@ type sbwsHeader struct {
 	LedgerHead      string
 	ListingCount    uint32
 	WarnBits        uint32
+	TotalFolded     uint32 // proj_rev>=2: exact unscoped/unfiltered FoldedCount (incl. superseded amends/observations/erased)
 }
 
 type sbwsConfigRef struct {
@@ -492,6 +505,7 @@ type SkeletonView struct {
 	keys       sbwsKeys
 	cachePath  string
 	baseName   string
+	allowWrite bool
 }
 
 func encodeSkeleton(hdr sbwsHeader, cfgRefs []sbwsConfigRef, rows []sbwsRow, keys sbwsKeys) ([]byte, error) {
@@ -553,7 +567,10 @@ func encodeSkeleton(hdr sbwsHeader, cfgRefs []sbwsConfigRef, rows []sbwsRow, key
 	copy(buf[144:144+len(hdr.LedgerHead)], hdr.LedgerHead)
 	binary.LittleEndian.PutUint32(buf[208:212], hdr.ListingCount)
 	binary.LittleEndian.PutUint32(buf[212:216], hdr.WarnBits)
-	// 216..248 reserved 0
+	if hdr.ProjRev >= 2 {
+		binary.LittleEndian.PutUint32(buf[216:220], hdr.TotalFolded)
+		// 220..248 reserved 0
+	}
 	binary.LittleEndian.PutUint32(buf[248:252], bodyCRC)
 	hdrCRC := crc32.Checksum(buf[0:252], crc32Castagnoli)
 	binary.LittleEndian.PutUint32(buf[252:256], hdrCRC)
@@ -591,8 +608,15 @@ func decodeSkeletonRaw(data []byte, keys *sbwsKeys) (*SkeletonView, error) {
 	if int64(len(data)) != expectedSize {
 		return nil, errors.New("sbws01: size mismatch")
 	}
-	if !isAllZero(data[216:248]) {
-		return nil, errors.New("sbws01: non-zero reserved header bytes")
+	projRev := binary.LittleEndian.Uint32(data[24:28])
+	if projRev >= 2 {
+		if !isAllZero(data[220:248]) {
+			return nil, errors.New("sbws01: non-zero reserved header bytes")
+		}
+	} else {
+		if !isAllZero(data[216:248]) {
+			return nil, errors.New("sbws01: non-zero reserved header bytes")
+		}
 	}
 	flags := binary.LittleEndian.Uint32(data[28:32])
 	if flags&^sbwsFlagValidMask != 0 {
@@ -635,6 +659,9 @@ func decodeSkeletonRaw(data []byte, keys *sbwsKeys) (*SkeletonView, error) {
 	}
 	hdr.ListingCount = binary.LittleEndian.Uint32(data[208:212])
 	hdr.WarnBits = binary.LittleEndian.Uint32(data[212:216])
+	if hdr.ProjRev >= 2 {
+		hdr.TotalFolded = binary.LittleEndian.Uint32(data[216:220])
+	}
 
 	pos := sbws01HeaderLen
 	cfgRefs := make([]sbwsConfigRef, int(cCnt))
@@ -711,11 +738,18 @@ func DecodeSkeletonForFuzz(data []byte) error {
 	return err
 }
 
-func quarantineSkeletonInPinnedDir(cachePath, baseName string) {
+func quarantineSkeletonInPinnedDir(cachePath, baseName string, allowWrite bool) {
 	if cachePath == "" || baseName == "" {
 		return
 	}
 	bKey := skeletonBypassKey(cachePath, baseName)
+	if !allowWrite {
+		// Read-only store: never touch disk; bypass in-process only.
+		skelBypassMu.Lock()
+		skelBypassed[bKey] = true
+		skelBypassMu.Unlock()
+		return
+	}
 	skelRoot, err := openPinnedSkelDir(cachePath, false)
 	if err != nil {
 		skelBypassMu.Lock()
@@ -788,21 +822,22 @@ func loadAndVerifySkeleton(
 			return nil, SkelAbsent
 		}
 		if strings.Contains(err.Error(), "E_BUDGET") {
-			quarantineSkeletonInPinnedDir(st.CachePath, base)
+			quarantineSkeletonInPinnedDir(st.CachePath, base, st.AllowWrite)
 			return nil, SkelQuarantined
 		}
 		return nil, SkelAbsent
 	}
 	sv, err := decodeSkeletonRaw(raw, &keys)
 	if err != nil {
-		quarantineSkeletonInPinnedDir(st.CachePath, base)
+		quarantineSkeletonInPinnedDir(st.CachePath, base, st.AllowWrite)
 		return nil, SkelQuarantined
 	}
 	sv.cachePath = st.CachePath
 	sv.baseName = base
+	sv.allowWrite = st.AllowWrite
 	wantEID := keys.eidHMAC(entityID)
 	if !hmac.Equal(sv.Header.EIDHMAC[:], wantEID[:]) {
-		quarantineSkeletonInPinnedDir(st.CachePath, base)
+		quarantineSkeletonInPinnedDir(st.CachePath, base, st.AllowWrite)
 		return nil, SkelQuarantined
 	}
 	if sv.Header.KeyID != keys.keyID ||
@@ -887,7 +922,7 @@ func (sh SkeletonHydrator) Hydrate(ctx context.Context, h *store.Home, cfg *Conf
 					SkeletonWasValid: true,
 				}, nil
 			}
-			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName, sv.allowWrite)
 		}
 	}
 	// Cold fallback: load full ledger once and retain StateRoot/Listing for S1==S2 persist.
@@ -1202,14 +1237,25 @@ func PersistWorldSkeleton(
 		if err := ctx.Err(); err != nil {
 			return nil
 		}
+		// P1-1: Track invisible-Unicode warning across ALL scope-allowed canonical entries
+		// (including amend, observation, and erased entries) matching ScopeFold 100%!
+		if len(e.InvisibleTags) > 0 && sf.Allows(e) {
+			warnBits |= sbwsWarnInvisibleUnicode
+		}
+		// P1-1: Track whether any canonical entry links to a session (LinkedEntries parity).
+		if warnBits&sbwsWarnHasSessionLinks == 0 {
+			for _, ref := range e.EvidenceRefs {
+				if strings.HasPrefix(ref, "session:") {
+					warnBits |= sbwsWarnHasSessionLinks
+					break
+				}
+			}
+		}
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" {
 			continue
 		}
 		if !sf.Allows(e) {
 			continue
-		}
-		if len(e.InvisibleTags) > 0 {
-			warnBits |= sbwsWarnInvisibleUnicode
 		}
 		fIdx, ok := entryFileIdx(e)
 		if !ok {
@@ -1357,6 +1403,7 @@ func PersistWorldSkeleton(
 		LedgerHead:      base.LedgerHead(),
 		ListingCount:    uint32(len(listing.Files)),
 		WarnBits:        warnBits,
+		TotalFolded:     uint32(sf.FoldedCount()),
 	}
 
 	bin, err := encodeSkeleton(hdr, cfgRefs, rows, keys)
@@ -1456,8 +1503,13 @@ func (s *Service) ProjectFromSkeleton(
 		return nil, nil, LawLedger{}, false, nil
 	}
 	// Any view requesting focus falls back to cold path (§2.5.5).
+	// If any view requests sessions AND entries have session: links, fall back cold so
+	// SessionSummary.LinkedEntries matches cold fold.Canonical 100% identically (P1-1).
 	for _, v := range views {
 		if v.hasPart(PartFocus) {
+			return nil, nil, LawLedger{}, false, nil
+		}
+		if v.hasPart(PartSessions) && (scope == nil || scope.SessionsAllowed()) && sv.Header.WarnBits&sbwsWarnHasSessionLinks != 0 {
 			return nil, nil, LawLedger{}, false, nil
 		}
 	}
@@ -1617,16 +1669,19 @@ func (s *Service) ProjectFromSkeleton(
 		}
 		r := sv.Rows[ri]
 		if int(r.FileIdx) >= len(listing.Files) {
-			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName, sv.allowWrite)
 			return EntryV4{}, false, nil
 		}
 		e, rdErr := verifyAndReadSkeletonEntry(h, cfg, listing.Files[r.FileIdx], r.ContentHMAC, sv.keys, vOpts)
 		if rdErr != nil {
-			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName, sv.allowWrite)
 			return EntryV4{}, false, nil
 		}
 		entryByRow[ri] = e
-		entryByID[e.ID] = e
+		// First-wins parity on duplicate entry IDs matching ScopeFold (P1-1).
+		if _, exists := entryByID[e.ID]; !exists {
+			entryByID[e.ID] = e
+		}
 		loadedEntries = append(loadedEntries, e)
 		if r.AmendFileIdx != sbws01NoIdx {
 			amendFiles[r.AmendFileIdx] = true
@@ -1669,6 +1724,10 @@ func (s *Service) ProjectFromSkeleton(
 					if _, seen := entryByID[tid]; !seen {
 						needAllVisibleCheck = true
 					}
+				} else if IsEntryID(ref) {
+					if _, seen := entryByID[ref]; !seen {
+						needAllVisibleCheck = true
+					}
 				}
 			}
 		}
@@ -1700,17 +1759,17 @@ func (s *Service) ProjectFromSkeleton(
 	var amendEntries []EntryV4
 	for _, fIdx := range amendFileList {
 		if int(fIdx) >= len(listing.Files) {
-			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName, sv.allowWrite)
 			return nil, nil, LawLedger{}, false, nil
 		}
 		wantHMAC, hasHMAC := amendHMACByFileIdx[fIdx]
 		if !hasHMAC {
-			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName, sv.allowWrite)
 			return nil, nil, LawLedger{}, false, nil
 		}
 		ae, rdErr := verifyAndReadSkeletonEntry(h, cfg, listing.Files[fIdx], wantHMAC, sv.keys, vOpts)
 		if rdErr != nil {
-			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName)
+			quarantineSkeletonInPinnedDir(sv.cachePath, sv.baseName, sv.allowWrite)
 			return nil, nil, LawLedger{}, false, nil
 		}
 		amendEntries = append(amendEntries, ae)
@@ -1726,19 +1785,53 @@ func (s *Service) ProjectFromSkeleton(
 			contestedEntries = append(contestedEntries, entryByRow[ri])
 		}
 		subFold := FoldEntriesV4(contestedEntries)
-		// Under PeerScope, ConflictSupersedeFork requires checking whether parent grp.Key is visible.
+		// Under PeerScope, ConflictSupersedeFork preserves parent Key iff parent is visible in scope!
+		// Pread visible superseded rows (when bounded) so we know exact parent visibility.
+		hasFork := false
 		if scope != nil {
 			for _, g := range subFold.ConflictGroups {
 				if g.Reason == ConflictSupersedeFork {
-					if _, ok := entryByID[g.Key]; !ok {
-						// Parent visibility unknown without full superseded scan -> fall back cold.
-						return nil, nil, LawLedger{}, false, nil
-					}
+					hasFork = true
+					break
+				}
+			}
+		}
+		if hasFork && !needAncestors {
+			if len(supersededRowIdxs) > 256 || len(entryByRow)+len(supersededRowIdxs) > sbws01MaxHotCands {
+				return nil, nil, LawLedger{}, false, nil
+			}
+			for _, ri := range supersededRowIdxs {
+				if _, ok, rErr := preadRow(ri); rErr != nil {
+					return nil, nil, LawLedger{}, false, rErr
+				} else if !ok {
+					return nil, nil, LawLedger{}, false, nil
 				}
 			}
 		}
 		subSF := ScopeFold(subFold, amend, scope)
-		scopedConflictGroups = subSF.ConflictGroups()
+		scopedConflictGroups = slices.Clone(subSF.ConflictGroups())
+		if hasFork {
+			forkKeys := make([]string, 0)
+			for _, g := range subFold.ConflictGroups {
+				if g.Reason == ConflictSupersedeFork {
+					forkKeys = append(forkKeys, g.Key)
+				}
+			}
+			fi := 0
+			for gi := range scopedConflictGroups {
+				if scopedConflictGroups[gi].Reason == ConflictSupersedeFork {
+					if fi < len(forkKeys) {
+						rawKey := forkKeys[fi]
+						fi++
+						if !scopedConflictGroups[gi].CounterpartHidden {
+							if parent, ok := entryByID[rawKey]; ok && scope.AllowsEntry(parent, EffectiveSubjectKey(parent, amend)) {
+								scopedConflictGroups[gi].Key = rawKey
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
 	contestedSet := make(map[string]bool, len(contestedRowIdxs))
@@ -1764,6 +1857,7 @@ func (s *Service) ProjectFromSkeleton(
 		asOfNow = asOfNow.In(asOf.Zone)
 	}
 
+	// P1-7: Mirror ScopeFold.FilterEvidenceRefs identically, including bare hidden entry IDs!
 	filterEvidence := func(refs []string) []string {
 		if len(refs) == 0 || scope == nil {
 			return refs
@@ -1773,6 +1867,22 @@ func (s *Service) ProjectFromSkeleton(
 		for _, ref := range refs {
 			if strings.HasPrefix(ref, "session:") {
 				if !allowSess {
+					continue
+				}
+				out = append(out, ref)
+				continue
+			}
+			if tid, ok := strings.CutPrefix(ref, "entry:"); ok {
+				e, exists := entryByID[tid]
+				if !exists || !scope.AllowsEntry(e, EffectiveSubjectKey(e, amend)) {
+					continue
+				}
+				out = append(out, ref)
+				continue
+			}
+			if IsEntryID(ref) {
+				e, exists := entryByID[ref]
+				if !exists || !scope.AllowsEntry(e, EffectiveSubjectKey(e, amend)) {
 					continue
 				}
 				out = append(out, ref)
@@ -1834,7 +1944,11 @@ func (s *Service) ProjectFromSkeleton(
 		// P1-1: Exact TotalActive and TotalFolded independent of other requested views!
 		if !hasViewFilter {
 			res.TotalActive = totalSkelActive
-			res.TotalFolded = totalSkelFolded
+			if scope == nil && sv.Header.ProjRev >= 2 {
+				res.TotalFolded = int(sv.Header.TotalFolded)
+			} else {
+				res.TotalFolded = totalSkelFolded
+			}
 		} else if canExactCountViewFromRows(v) {
 			for _, r := range sv.Rows {
 				if r.RowFlags == 0 || !rowMatchesExactFilter(r, sv, v) {

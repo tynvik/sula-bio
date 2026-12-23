@@ -334,14 +334,75 @@ func TestP1_13ProtectedKeysRejectedThroughAmendAndMigrate(t *testing.T) {
 		t.Fatalf("P1-13 FAILED: BuildKeyDSU merged app.owner with concept.alias.owner")
 	}
 
-	rep := SuggestKeyMigrations("e2p13test", entries, false)
+	normalSplit := sb3StateEntry("k-p13-normsplit", "service.primary", "canon", "svc.pri", "Service primary", "pri", "2026-01-01T00:00:03Z")
+	rep := SuggestKeyMigrations("e2p13test", append(slices.Clone(entries), normalSplit), false)
+	sawNormalAmend := false
+	sawProtectedPair := false
 	for _, it := range rep.SplitPairs {
-		for _, sg := range it.Suggestions {
-			if strings.HasPrefix(strings.TrimSpace(sg), "sula-bio amend") {
-				t.Fatalf("P1-13 FAILED: SuggestKeyMigrations recommended amend command on protected key: %+v", it)
+		if it.OldTargetKey == "service.primary" {
+			for _, sg := range it.Suggestions {
+				if strings.Contains(sg, "sula-bio amend --alias") {
+					sawNormalAmend = true
+				}
+			}
+		}
+		if it.OldTargetKey == "entity.name" {
+			sawProtectedPair = true
+			for _, sg := range it.Suggestions {
+				if strings.Contains(sg, "sula-bio amend") {
+					t.Fatalf("P1-13 FAILED: SuggestKeyMigrations recommended amend command on protected key: %+v", it)
+				}
 			}
 		}
 	}
+	if !sawNormalAmend {
+		t.Fatalf("P1-13 control FAILED: normal split pair did not emit expected sula-bio amend --alias suggestion: %+v", rep.SplitPairs)
+	}
+	if !sawProtectedPair {
+		t.Fatalf("P1-13 control FAILED: protected split pair missing from report: %+v", rep.SplitPairs)
+	}
+}
+
+func TestSB3SharedSlotIndexConcurrentCanonicalRace(t *testing.T) {
+	// Builds ONE shared *SlotIndex containing deep multi-hop alias chains and hammers
+	// si.DSU.Canonical concurrently from 16 goroutines under -race (verifies zero map
+	// mutation on read via Freeze + findReadOnly).
+	var entries []EntryV4
+	var groups [][]string
+	for g := 0; g < 16; g++ {
+		chain := make([]string, 8)
+		for k := 0; k < 8; k++ {
+			key := fmt.Sprintf("grp%02d.hop%02d.key", g, k)
+			chain[k] = key
+			entries = append(entries, sb3StateEntry(
+				fmt.Sprintf("k-shared-%02d-%02d", g, k), key, "given", "",
+				fmt.Sprintf("Title %d-%d", g, k), "body", fmt.Sprintf("2026-01-%02dT00:00:00Z", (k%28)+1),
+			))
+		}
+		groups = append(groups, chain)
+	}
+	si := BuildSlotIndex(entries, AmendOverlay{AliasGroups: groups})
+	if si == nil || si.DSU == nil {
+		t.Fatal("expected non-nil shared SlotIndex and DSU")
+	}
+	var wg sync.WaitGroup
+	for w := 0; w < 16; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 500; iter++ {
+				g := (id + iter) % 16
+				k := (id*3 + iter) % 8
+				got := si.DSU.Canonical(fmt.Sprintf("grp%02d.hop%02d.key", g, k))
+				want := si.DSU.Canonical(fmt.Sprintf("grp%02d.hop00.key", g))
+				if got != want {
+					t.Errorf("concurrent Canonical mismatch: got %q want %q", got, want)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
 }
 
 func TestQuantizeCacheUpDownAndDeleteAllL3(t *testing.T) {

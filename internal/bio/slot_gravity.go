@@ -238,6 +238,30 @@ func (d *KeyDSU) findRaw(k string) string {
 	return root
 }
 
+// findReadOnly traverses parent pointers without mutating d.parent so
+// Canonical is 100% race-free when a SlotIndex is shared across goroutines.
+func (d *KeyDSU) findReadOnly(k string) string {
+	if _, ok := d.parent[k]; !ok {
+		return k
+	}
+	root := k
+	for p, ok := d.parent[root]; ok && p != root; p, ok = d.parent[root] {
+		root = p
+	}
+	return root
+}
+
+// Freeze flattens all parent pointers to their roots so subsequent read-only
+// Canonical lookups are O(1) without mutating internal maps.
+func (d *KeyDSU) Freeze() {
+	if d == nil {
+		return
+	}
+	for k := range d.parent {
+		d.parent[k] = d.findRaw(k)
+	}
+}
+
 // Union merges two keys into the same equivalence class.
 func (d *KeyDSU) Union(a, b string) {
 	a = strings.TrimSpace(a)
@@ -274,6 +298,7 @@ func preferCanonKey(a, b string) bool {
 }
 
 // Canonical returns the canonical slot key for raw (preserving equivalence classes).
+// Pure read-only (never mutates internal maps), safe for concurrent readers on shared SlotIndex.
 func (d *KeyDSU) Canonical(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -283,12 +308,12 @@ func (d *KeyDSU) Canonical(raw string) string {
 		return NormalizeSlotKey(raw)
 	}
 	if _, ok := d.parent[raw]; ok {
-		return d.canon[d.findRaw(raw)]
+		return d.canon[d.findReadOnly(raw)]
 	}
 	norm := NormalizeSlotKey(raw)
 	if norm != "" {
 		if _, ok := d.parent[norm]; ok {
-			return d.canon[d.findRaw(norm)]
+			return d.canon[d.findReadOnly(norm)]
 		}
 	}
 	return norm
@@ -332,6 +357,7 @@ func BuildKeyDSU(entries []EntryV4, amend AmendOverlay) *KeyDSU {
 			dsu.Union(base, NormalizeSlotKey(other))
 		}
 	}
+	dsu.Freeze()
 	return dsu
 }
 

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/tynvik/sula-bio/internal/bio"
 	"github.com/tynvik/sula-bio/internal/store"
@@ -608,10 +609,26 @@ func (s *Session) ExtraRootErrors() []SessionRootError {
 	return slices.Clone(s.extraRootErrors)
 }
 
-// TestBindVerifiedOpenHook is an optional test-only hook invoked inside
+// testBindVerifiedOpenHook is a race-free atomic test hook invoked inside
 // BindVerifiedHydrated before opening the target ledger directory so R2 tests
 // can deterministically simulate resolution/open-stage mount hangs under worldGate.
-var TestBindVerifiedOpenHook func(ctx context.Context, bound BoundEntity)
+var testBindVerifiedOpenHook atomic.Pointer[func(ctx context.Context, bound BoundEntity)]
+
+// SetTestBindVerifiedOpenHook installs (or clears when fn == nil) a test hook
+// invoked before store.OpenHome inside BindVerifiedHydrated, returning the
+// previous hook for deferred restoration.
+func SetTestBindVerifiedOpenHook(fn func(ctx context.Context, bound BoundEntity)) func(ctx context.Context, bound BoundEntity) {
+	var ptr *func(ctx context.Context, bound BoundEntity)
+	if fn != nil {
+		f := fn
+		ptr = &f
+	}
+	prev := testBindVerifiedOpenHook.Swap(ptr)
+	if prev == nil {
+		return nil
+	}
+	return *prev
+}
 
 // ResolvePeersMetadataOnly resolves "@peers" strictly from @here's local config
 // (bio.json / peers.json) with ZERO peer disk I/O (P1-5). All peer opens,
@@ -1782,8 +1799,8 @@ func (s *Session) BindVerifiedHydrated(ctx context.Context, bound BoundEntity, h
 	if strings.TrimSpace(bound.RootPath) == "" || !bound.Online {
 		return nil, bound, nil, routeError(bio.ErrEntityOffline, "authorized entity is offline")
 	}
-	if hook := TestBindVerifiedOpenHook; hook != nil {
-		hook(ctx, bound)
+	if hp := testBindVerifiedOpenHook.Load(); hp != nil && *hp != nil {
+		(*hp)(ctx, bound)
 		if err := ctx.Err(); err != nil {
 			return nil, bound, nil, err
 		}
@@ -1798,6 +1815,11 @@ func (s *Session) BindVerifiedHydrated(ctx context.Context, bound BoundEntity, h
 	}
 	cfg, err := bio.OpenConfig(h)
 	if err != nil {
+		// P1-11: Never leak existence/format errors of hidden ledgers on external access.
+		if !bound.IsPeer && bio.IsHidden(h) {
+			h.Close()
+			return nil, bound, nil, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
+		}
 		h.Close()
 		if strings.HasPrefix(bio.ErrorPayload(err).Code, "E_FORMAT_") {
 			return nil, bound, nil, err
@@ -1808,16 +1830,40 @@ func (s *Session) BindVerifiedHydrated(ctx context.Context, bound BoundEntity, h
 		h.Close()
 		return nil, bound, nil, routeError(bio.ErrEntityChanged, "entity directory or identity changed")
 	}
-	// Populate configured EntityID early so even error paths (e.g. path: targets denied/hidden)
-	// return cfg.EntityID for reader-side skeleton purging (P1-6).
-	out := bound
-	out.EntityID = cfg.EntityID
 	if err := ctx.Err(); err != nil {
 		h.Close()
-		return nil, out, nil, err
+		return nil, bound, nil, err
 	}
 	isSelf := s.isSelfBinding(bound, cfg)
 	isHereTarget := s.isHereTarget(cfg.EntityID, bound.RootPath)
+
+	// P1-11: Decide visibility & peer authorization BEFORE config hydration, before
+	// exposing cfg.EntityID in faults, and BEFORE cross-tenant checks so a hidden
+	// ledger in another tenant returns generic E_ENTITY_NOT_FOUND (zero oracle leak).
+	var precheckedPeerScope *bio.PeerScope
+	if bound.IsPeer {
+		liveEff, liveScope, pErr := s.livePeerCheck(bound.CallerPath, bound.CallerID, h, cfg)
+		if pErr != nil || liveEff == bio.PeerAccessNone {
+			h.Close()
+			outErr := bound
+			outErr.EntityID = cfg.EntityID // for internal reader-side skeleton purge only
+			return nil, outErr, nil, routeError(bio.ErrPeerUnauthorized, "peer access is no longer authorized")
+		}
+		precheckedPeerScope = liveScope
+	} else if !isSelf {
+		liveEff, liveScope, hasBilateral := s.liveBilateralPeerForTarget(h, cfg)
+		if hasBilateral && liveEff != bio.PeerAccessNone {
+			precheckedPeerScope = liveScope
+		} else if bio.IsHidden(h) {
+			h.Close()
+			outErr := bound
+			outErr.EntityID = cfg.EntityID // for internal reader-side skeleton purge only; caller emits generic E_ENTITY_NOT_FOUND
+			return nil, outErr, nil, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
+		}
+	}
+
+	out := bound
+	out.EntityID = cfg.EntityID
 	hyd, hErr := hy.Hydrate(ctx, h, &cfg)
 	if hErr != nil {
 		h.Close()
@@ -1851,17 +1897,8 @@ func (s *Session) BindVerifiedHydrated(ctx context.Context, bound BoundEntity, h
 	out.FSType = h.Caps().FSType
 	out.LockMode = h.Caps().LockMode()
 
-	if err := ctx.Err(); err != nil {
-		h.Close()
-		return nil, out, nil, err
-	}
 	if out.IsPeer {
-		liveEff, liveScope, pErr := s.livePeerCheck(out.CallerPath, out.CallerID, h, cfg)
-		if pErr != nil || liveEff == bio.PeerAccessNone {
-			h.Close()
-			return nil, out, nil, routeError(bio.ErrPeerUnauthorized, "peer access is no longer authorized")
-		}
-		out.PeerScope = liveScope
+		out.PeerScope = precheckedPeerScope
 		out.RoleKind = "peer"
 		out.CrossEntity = true
 		out.Writable = false
@@ -1869,12 +1906,8 @@ func (s *Session) BindVerifiedHydrated(ctx context.Context, bound BoundEntity, h
 	}
 
 	if !isSelf {
-		liveEff, liveScope, hasBilateral := s.liveBilateralPeerForTarget(h, cfg)
-		if hasBilateral && liveEff != bio.PeerAccessNone {
-			out.PeerScope = liveScope
-		} else if bio.IsHidden(h) {
-			h.Close()
-			return nil, out, nil, routeError(bio.ErrEntityNotFound, "entity not found or unavailable")
+		if precheckedPeerScope != nil {
+			out.PeerScope = precheckedPeerScope
 		}
 		out.CrossEntity = true
 		out.Writable = false

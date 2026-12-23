@@ -57,6 +57,17 @@ func ShortHead16(head string) string {
 	return h
 }
 
+// CanonicalCursorHandle returns handle unchanged when <= 128 bytes, or a
+// deterministic 25-byte "pathhash:<16hex>" token when longer (e.g. long path:
+// selectors) so wmc2: cursors never fail validation or exceed 512 bytes.
+func CanonicalCursorHandle(handle string) string {
+	if len(handle) <= 128 {
+		return handle
+	}
+	sum := sha256.Sum256([]byte(handle))
+	return "pathhash:" + hex.EncodeToString(sum[:8])
+}
+
 func isLowerHexLen(s string, minLen, maxLen int) bool {
 	if len(s) < minLen || len(s) > maxLen {
 		return false

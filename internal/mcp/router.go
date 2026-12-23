@@ -44,32 +44,34 @@ type Engine struct {
 	TraceWriter        *capture.TraceWriter
 	WitnessEnabled     bool
 
-	sessionMu          sync.RWMutex
-	multiRootAmbiguous bool
-	rootCandidates     []RootCandidate
-	hitchhikeCount     int // v1.1 Module 0: in-memory per-session cap of 3 EVI hitchhike prompts
-	healthCacheMu      sync.Mutex
-	healthCacheKey     string
-	healthCacheAt      time.Time
-	healthCache        capture.CaptureHealthReport
-	hostNoteCacheMu    sync.Mutex
-	hostNoteKey        string
-	hostNoteAt         time.Time
-	hostNoteVal        string
-	witnessMu          sync.Mutex
-	witnessSID         string
-	witnessClient      string
-	witnessCalls       map[string]int
-	witnessEmitted     map[string]int
-	witnessAttrib      map[string]bool
-	witnessProcStart   int64
-	witnessBirths      map[string]witnessBirthEntry // key: p|g|ib
-	witnessedRootDirs  map[string]bool
-	worldGateOnce      sync.Once
-	worldGate          *worldGate
-	WorldWallTimeout   time.Duration                                      // optional override for multi-view wall budget (default 8s MCP / 30s CLI)
-	SkeletonHooks      *bio.SkeletonTestHooks                             // test-only hook (nil in production)
-	testWorldFoldHook  func(ctx context.Context, bound route.BoundEntity) // test-only hook (nil in production)
+	sessionMu              sync.RWMutex
+	multiRootAmbiguous     bool
+	rootCandidates         []RootCandidate
+	hitchhikeCount         int // v1.1 Module 0: in-memory per-session cap of 3 EVI hitchhike prompts
+	healthCacheMu          sync.Mutex
+	healthCacheKey         string
+	healthCacheAt          time.Time
+	healthCache            capture.CaptureHealthReport
+	hostNoteCacheMu        sync.Mutex
+	hostNoteKey            string
+	hostNoteAt             time.Time
+	hostNoteVal            string
+	witnessMu              sync.Mutex
+	witnessSID             string
+	witnessClient          string
+	witnessCalls           map[string]int
+	witnessEmitted         map[string]int
+	witnessAttrib          map[string]bool
+	witnessProcStart       int64
+	witnessBirths          map[string]witnessBirthEntry // key: p|g|ib
+	witnessedRootDirs      map[string]bool
+	worldGateOnce          sync.Once
+	worldGate              *worldGate
+	WorldWallTimeout       time.Duration                                      // optional override for multi-view wall budget (default 8s MCP / 30s CLI)
+	SkeletonHooks          *bio.SkeletonTestHooks                             // test-only hook (nil in production)
+	testWorldFoldHook      func(ctx context.Context, bound route.BoundEntity) // test-only hook (nil in production)
+	testCallerHomeOpenHook func(ctx context.Context, rootPath string)         // test-only hook (nil in production)
+	testResolveTargetHook  func(ctx context.Context, selector string)         // test-only hook (nil in production)
 }
 
 type witnessBirthEntry struct {

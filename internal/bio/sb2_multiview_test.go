@@ -430,6 +430,22 @@ func TestR8SkeletonAbortOnConcurrentWriteAndCrossEntitySwap(t *testing.T) {
 		t.Fatalf("TestSkeletonFoldRevMismatch FAILED: expected SkelStale for fold_rev=1, got %s", st)
 	}
 
+	// ProjRev=1 (pre-fix v1 skeleton) with valid CRCs + MAC -> STALE!
+	tamperedProj := slices.Clone(rawBin)
+	binary.LittleEndian.PutUint32(tamperedProj[24:28], 1)
+	// Clear proj_rev=2 TotalFolded bytes 216..220 so proj_rev=1 reserved check passes.
+	binary.LittleEndian.PutUint32(tamperedProj[216:220], 0)
+	hdrCRC2 := crc32.Checksum(tamperedProj[0:252], crc32Castagnoli)
+	binary.LittleEndian.PutUint32(tamperedProj[252:256], hdrCRC2)
+	mac2 := hmac32(keys.kMAC, tamperedProj[:bodyEnd])
+	copy(tamperedProj[bodyEnd:], mac2[:])
+	if err := os.WriteFile(skelPath, tamperedProj, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, st := loadAndVerifySkeleton(callerStore, peerCfg.EntityID, s2, listing2, now); st != SkelStale {
+		t.Fatalf("TestSkeletonProjRevMismatch FAILED: expected SkelStale for proj_rev=1, got %s", st)
+	}
+
 	// Bit-flip corruption -> QUARANTINED!
 	corrupt := slices.Clone(rawBin)
 	corrupt[100] ^= 0xff
@@ -814,6 +830,39 @@ func TestP1_1HotEqualsColdDifferentialAndAmendWinner(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// P1-1: Add an observation + superseded observation carrying invisible Unicode directly
+			// as valid L1 files (tests TotalFolded & WarnInvisibleUnicode parity!).
+			writeObs := func(ikey, supersedes, title, body string) EntryV4 {
+				rec, raw, err := BuildEntryV4(BuildEntryV4Input{
+					EntityID: cfg.EntityID, Namespace: "observer", IdempotencyKey: ikey,
+					Kind: "observation", TemporalLaw: "state", Topic: "infra",
+					Supersedes: supersedes, Title: title, Body: body,
+					EventTime:  EventTime{Time: "2026-03-05T10:00:00Z", Basis: "exact"},
+					RecordedAt: "2026-03-05T10:00:00Z", SourceType: "observed", Provenance: "observed:local",
+					Confidence: "reported",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				dst := filepath.Join(h.Path(), filepath.FromSlash(rec.RelPath))
+				_ = os.MkdirAll(filepath.Dir(dst), 0o700)
+				if err := os.WriteFile(dst, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return rec
+			}
+			obs1 := writeObs(sc.name+"-obs1", "", "Obs one", "obs\u200bcarrier")
+			_ = writeObs(sc.name+"-obs2", obs1.ID, "Obs two", "obs updated")
+
+			// Add a real session (without session: entry links) so PartSessions runs on hot path & matches cold!
+			if _, err := svc.SessionAppend(context.Background(), h, cfg.EntityID, SessionAppendInput{
+				SessionID: "sess-diff-01", TurnIndex: 1, Role: "user", Topic: "infra",
+				Title: "Session parity check", Content: "Testing session projection parity.",
+				IdempotencyKey: sc.name + "-sess-1",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
 			// P1-2: Add competing agent amend.key AND human amend.key on recordedIDs[2]!
 			// Human amend MUST win regardless of hash order in fold.Canonical!
 			if _, err := svc.RecordAmend(context.Background(), h, cfg.EntityID,
@@ -838,7 +887,7 @@ func TestP1_1HotEqualsColdDifferentialAndAmendWinner(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Add multi-group overlapping conflicts if requested!
+			// Add multi-group overlapping conflicts + BOTH visible-parent and hidden-parent supersede forks!
 			if sc.conflicts {
 				cA, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
 					Kind: "decision", TemporalLaw: "state", Topic: "infra", SubjectKey: "conflict.slot",
@@ -847,15 +896,47 @@ func TestP1_1HotEqualsColdDifferentialAndAmendWinner(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				cB, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+				if _, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
 					Kind: "decision", TemporalLaw: "state", Topic: "infra", SubjectKey: "conflict.slot",
 					Title: "Conflict B", Body: "B", ConflictsWith: []string{cA.ID},
 					SourceType: "told:human", IdempotencyKey: sc.name + "-cb",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				// Supersede fork with VISIBLE parent (topic=infra -> Key MUST equal parent ID even when scoped!)
+				visParent, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+					Kind: "decision", TemporalLaw: "state", Topic: "infra", SubjectKey: "fork.vis",
+					Title: "Visible fork parent", Body: "vp", SourceType: "told:human", IdempotencyKey: sc.name + "-vp",
 				})
 				if err != nil {
 					t.Fatal(err)
 				}
-				_ = cB
+				for _, suffix := range []string{"a", "b"} {
+					if _, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+						Kind: "correction", TemporalLaw: "state", Topic: "infra", SubjectKey: "fork.vis." + suffix,
+						Supersedes: visParent.ID, Title: "Vis child " + suffix, Body: "vc",
+						SourceType: "told:human", IdempotencyKey: sc.name + "-vc-" + suffix,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Supersede fork with HIDDEN parent (topic=architecture -> Key MUST be "" when scoped to infra!)
+				hidParent, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+					Kind: "decision", TemporalLaw: "state", Topic: "architecture", SubjectKey: "fork.hid",
+					Title: "Hidden fork parent", Body: "hp", SourceType: "told:human", IdempotencyKey: sc.name + "-hp",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, suffix := range []string{"a", "b"} {
+					if _, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+						Kind: "correction", TemporalLaw: "state", Topic: "infra", SubjectKey: "fork.hid." + suffix,
+						Supersedes: hidParent.ID, Title: "Hid child " + suffix, Body: "hc",
+						SourceType: "told:human", IdempotencyKey: sc.name + "-hc-" + suffix,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 
 			views := []WorldViewSpec{
@@ -1004,12 +1085,95 @@ func TestP1_6DeletePurgesBinAndBadAndKeySelfHeal(t *testing.T) {
 	if err := os.WriteFile(badFile, []byte("quarantined"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// P2 read-only quarantine: corrupting .bin and reading with AllowWrite=false must NOT rename/remove .bin on disk!
+	corruptPath := filepath.Join(skelDir, base)
+	if err := os.WriteFile(corruptPath, []byte("corrupt-ro-check"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, st := loadAndVerifySkeleton(roStore, targetCfg.EntityID, s1, lst1, now); st != SkelQuarantined {
+		t.Fatalf("P2 RO quarantine FAILED: got %s, want SkelQuarantined", st)
+	}
+	if _, err := os.Stat(corruptPath); err != nil {
+		t.Fatalf("P2 RO quarantine FAILED: AllowWrite=false renamed/removed .bin on disk: %v", err)
+	}
+
 	DeleteWorldSkeleton(rwStore, targetCfg.EntityID)
 	if _, err := os.Stat(filepath.Join(skelDir, base)); !os.IsNotExist(err) {
 		t.Fatal("P1-6 FAILED: .bin skeleton not deleted")
 	}
 	if _, err := os.Stat(badFile); !os.IsNotExist(err) {
 		t.Fatal("P1-6 FAILED: .bad-* quarantine file not deleted")
+	}
+}
+
+func TestP1_7HotPathEvidenceRefBareAndPrefixedHiddenIDs(t *testing.T) {
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	callerHome, _, _, _ := sb1NewLedger(t, "p17-caller", now)
+	h, cfg, svc, _ := sb1NewLedger(t, "p17-target", now)
+	callerStore := SkeletonStoreFromHome(callerHome, true)
+
+	hidden, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+		Kind: "decision", TemporalLaw: "state", Topic: "private", SubjectKey: "secret.key",
+		Title: "Secret", Body: "secret", SourceType: "told:human", IdempotencyKey: "p17-secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SessionAppend(context.Background(), h, cfg.EntityID, SessionAppendInput{
+		SessionID: "s-p17", TurnIndex: 1, Role: "user", Topic: "public",
+		Title: "Secret session turn", Content: "Session content", IdempotencyKey: "p17-sess-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+		Kind: "decision", TemporalLaw: "state", Topic: "public", SubjectKey: "pub.key",
+		Title: "Public with hidden ref", Body: "body", SourceType: "told:human",
+		EvidenceRefs:   []string{"entry:" + hidden.ID, "session:s-p17#turn:1", "git-commit:0123456789abcdef0123456789abcdef01234567"},
+		IdempotencyKey: "p17-pub",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	scope := &PeerScope{ScopeMode: PeerScopeStateOnly, AllowTopics: []string{"public"}, AllowSessions: true, Restricted: true}
+	views := []WorldViewSpec{{Name: "act", Partitions: []WorldPartition{PartActive}}}
+	asOf, _ := ParseWorldAsOf("2026-03-10", now, time.UTC)
+
+	s1, lst1, c1, err := ComputeStateRoot(context.Background(), h, cfg)
+	if err != nil || !c1 {
+		t.Fatal(err)
+	}
+	led, err := LoadLedger(context.Background(), h, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wb, err := svc.BuildWorldBase(context.Background(), h, cfg, led, scope, views)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coldRes, err := wb.Project(context.Background(), views[0], asOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PersistWorldSkeleton(context.Background(), callerStore, h, cfg, wb, s1, lst1, c1, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	sv, st := loadAndVerifySkeleton(callerStore, cfg.EntityID, s1, lst1, now)
+	if st != SkelValid || sv == nil {
+		t.Fatalf("expected SkelValid, got %s", st)
+	}
+	// On hot path, unresolved hidden entry: ref triggers safe cold fallback (hotOK==false) OR strips hidden ref.
+	hotRes, _, _, hotOK, err := svc.ProjectFromSkeleton(context.Background(), h, cfg, sv, lst1, scope, views, asOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hotOK {
+		if !reflect.DeepEqual(hotRes[0], coldRes) {
+			t.Fatalf("P1-7 hot != cold: hot=%+v cold=%+v", hotRes[0], coldRes)
+		}
+	}
+	// Also verify cold result strictly stripped BOTH entry:<hidden> AND session: refs!
+	if len(coldRes.Topics) != 1 || !slices.Equal(coldRes.Topics[0].Claims[0].EvidenceRefs, []string{"git-commit:0123456789abcdef0123456789abcdef01234567"}) {
+		t.Fatalf("P1-7 FAILED: unexpected scoped EvidenceRefs: %+v", coldRes.Topics)
 	}
 }
 

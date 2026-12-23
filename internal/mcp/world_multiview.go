@@ -18,6 +18,7 @@ import (
 
 const (
 	worldAllHardWorkers       = 16
+	worldHereHardWorkers      = 4 // dedicated capped @here lane (N-P1-1: never starves @here AND never spawns unbounded @here goroutines)
 	defaultWorldEntityTimeout = 5 * time.Second
 	defaultWorldWallMCP       = 8 * time.Second
 	defaultWorldWallCLI       = 30 * time.Second
@@ -38,11 +39,13 @@ func worldWorkerCount(targets int) int {
 	return min(worldAllHardWorkers, 2*runtime.NumCPU(), max(1, targets))
 }
 
-// worldGate enforces process-wide concurrency <= worldAllHardWorkers (16) and
-// tracks per-root overdue goroutines so hung NFS/SMB mounts fail fast with
-// phase="stuck_io" without spawning unbounded goroutines (R2).
+// worldGate enforces process-wide concurrency <= worldAllHardWorkers (16) for
+// peers, a separate capped concurrency <= worldHereHardWorkers (4) for @here
+// (N-P1-1), and tracks per-root overdue goroutines so hung NFS/SMB mounts fail
+// fast with phase="stuck_io" without spawning unbounded goroutines (R2).
 type worldGate struct {
 	sem     chan struct{}
+	hereSem chan struct{}
 	mu      sync.Mutex
 	overdue map[string]int
 }
@@ -50,6 +53,7 @@ type worldGate struct {
 func newWorldGate() *worldGate {
 	return &worldGate{
 		sem:     make(chan struct{}, worldAllHardWorkers),
+		hereSem: make(chan struct{}, worldHereHardWorkers),
 		overdue: make(map[string]int),
 	}
 }
@@ -64,30 +68,71 @@ func (g *worldGate) isOverdue(root string) bool {
 	return stuck
 }
 
-// acquire reserves a concurrency slot unless bypassSem is true (dedicated @here
-// lane so 16 hung peers can never starve @here, P2). Rechecks overdue AFTER
-// acquiring a slot so concurrent timeouts fail fast cleanly.
-func (g *worldGate) acquire(ctx context.Context, root string, bypassSem bool) (release func(), phase string, ok bool) {
+// acquire reserves a concurrency slot in either the dedicated @here lane
+// (isHereLane=true, capped at worldHereHardWorkers=4 so 16 hung peers cannot
+// starve @here AND hung @here cannot spawn unbounded goroutines, N-P1-1) or the
+// shared peer lane (worldAllHardWorkers=16). Rechecks overdue AFTER acquiring.
+func (g *worldGate) acquire(ctx context.Context, root string, isHereLane bool) (release func(), phase string, ok bool) {
 	if g.isOverdue(root) {
 		return nil, "stuck_io", false
 	}
-	if bypassSem {
-		return func() {}, "", true
+	sem := g.sem
+	if isHereLane {
+		sem = g.hereSem
 	}
 	select {
-	case g.sem <- struct{}{}:
+	case sem <- struct{}{}:
 		if g.isOverdue(root) {
-			<-g.sem
+			<-sem
 			return nil, "stuck_io", false
 		}
 		var once sync.Once
 		return func() {
 			once.Do(func() {
-				<-g.sem
+				<-sem
 			})
 		}, "", true
 	case <-ctx.Done():
 		return nil, "queued", false
+	}
+}
+
+// runBoundedIO executes a short pre-worker disk/metadata open under a bounded
+// timeout and panic recovery so no ungated I/O ever blocks the request goroutine (P1-5).
+func runBoundedIO[T any](ctx context.Context, limit time.Duration, fn func(context.Context) (T, error)) (T, error) {
+	var zero T
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	ioCtx, cancel := context.WithTimeout(ctx, limit)
+	type res struct {
+		val T
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		defer cancel()
+		defer func() {
+			if r := recover(); r != nil {
+				ch <- res{err: domainError(bio.ErrInternal, fmt.Sprintf("internal bounded I/O panic: %v", r))}
+			}
+		}()
+		v, err := fn(ioCtx)
+		ch <- res{val: v, err: err}
+	}()
+	select {
+	case out := <-ch:
+		return out.val, out.err
+	case <-ioCtx.Done():
+		select {
+		case out := <-ch:
+			return out.val, out.err
+		default:
+		}
+		return zero, domainError(bio.ErrEntityOffline, "entity open timed out: "+ioCtx.Err().Error())
 	}
 }
 
@@ -194,8 +239,10 @@ func (e *Engine) runWorldTargetMV(
 			},
 		}
 	}
+	startedAt := time.Now()
 	entCtx, cancel := context.WithTimeout(ctx, limit)
 	done := make(chan mvWorkerResult, 1)
+	workerDone := make(chan struct{})
 	var overdueMu sync.Mutex
 	var clearOverdue func()
 	var finished bool
@@ -206,6 +253,7 @@ func (e *Engine) runWorldTargetMV(
 			finished = true
 			cl := clearOverdue
 			overdueMu.Unlock()
+			close(workerDone)
 			if cl != nil {
 				cl()
 			}
@@ -239,14 +287,41 @@ func (e *Engine) runWorldTargetMV(
 			return r
 		default:
 		}
-		// P2: Do not poison a healthy root as stuck_io solely because the caller
-		// canceled ctx early; only mark overdue when a timeout actually expired.
+		// N-P1-1: On genuine timeout, mark overdue immediately. On early client
+		// cancellation before perEntityTimeout, attach a bounded watcher until the
+		// remaining entity timeout elapses so healthy roots are not falsely poisoned
+		// while truly hung workers still transition to stuck_io (preventing slot starvation).
 		if !errors.Is(ctx.Err(), context.Canceled) {
 			overdueMu.Lock()
 			if !finished {
 				clearOverdue = gate.markOverdue(b.RootPath)
 			}
 			overdueMu.Unlock()
+		} else {
+			rem := limit - time.Since(startedAt)
+			if rem <= 0 {
+				overdueMu.Lock()
+				if !finished {
+					clearOverdue = gate.markOverdue(b.RootPath)
+				}
+				overdueMu.Unlock()
+			} else {
+				go func() {
+					defer func() { _ = recover() }()
+					timer := time.NewTimer(rem)
+					defer timer.Stop()
+					select {
+					case <-workerDone:
+						return
+					case <-timer.C:
+						overdueMu.Lock()
+						if !finished {
+							clearOverdue = gate.markOverdue(b.RootPath)
+						}
+						overdueMu.Unlock()
+					}
+				}()
+			}
 		}
 		return mvWorkerResult{
 			hasFault: true,
@@ -392,32 +467,65 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 		}
 	}
 
-	// P1-8: Snapshot immutable caller-side SkeletonStore (paths + allowCacheWrite)
-	// and close callerHome BEFORE launching workers so overdue workers never touch a closed Home.
+	// P1-8 & P1-5: Snapshot immutable caller-side SkeletonStore (paths + allowCacheWrite)
+	// inside bounded I/O and close callerHome BEFORE launching workers so no ungated
+	// disk I/O runs on the request goroutine and overdue workers never touch a closed Home.
 	var callerSkelStore bio.SkeletonStore
 	if hereEnts := sess.ListEntities(); len(hereEnts) > 0 {
 		for _, he := range hereEnts {
 			if isHereBound(he) && he.RootPath != "" && he.Online {
-				if ch, cErr := store.OpenHome(he.RootPath, false, sess.Options().UserHome); cErr == nil {
-					callerSkelStore = bio.SkeletonStoreFromHome(ch, e.allowCacheWrite(he))
+				hereCopy := he
+				if st, sErr := runBoundedIO(wallCtx, perEntityTimeout, func(ioCtx context.Context) (bio.SkeletonStore, error) {
+					if e.testCallerHomeOpenHook != nil {
+						e.testCallerHomeOpenHook(ioCtx, hereCopy.RootPath)
+						if err := ioCtx.Err(); err != nil {
+							return bio.SkeletonStore{}, err
+						}
+					}
+					ch, cErr := store.OpenHome(hereCopy.RootPath, false, sess.Options().UserHome)
+					if cErr != nil {
+						return bio.SkeletonStore{}, cErr
+					}
+					ss := bio.SkeletonStoreFromHome(ch, e.allowCacheWrite(hereCopy))
 					_ = ch.Close()
+					return ss, nil
+				}); sErr == nil {
+					callerSkelStore = st
+				} else if e.testCallerHomeOpenHook != nil && (errors.Is(sErr, context.DeadlineExceeded) || bio.ErrorPayload(sErr).Code == bio.ErrEntityOffline) {
+					// If caller @here home itself timed out on open, surface timeout cleanly when @here is targeted.
+					if selector == "@here" || selector == "@peers" {
+						return bio.WorldMultiViewSnapshot{}, sErr
+					}
 				}
 				break
 			}
 		}
 	}
 
-	// P1-5 & P1-6: Resolve targets from local metadata ONLY (ZERO peer disk I/O before worldGate).
+	// P1-5 & P1-6: Resolve targets inside bounded I/O with ZERO peer disk I/O before worldGate.
 	var targets []route.BoundEntity
 	var initialFaults []bio.WorldEntityFault
 	isGroup := selector == "@peers" || selector == "*"
+	type peerMetaRes struct {
+		ts []route.BoundEntity
+		es []route.SessionRootError
+	}
 	if selector == "@peers" {
-		ts, es, rErr := sess.ResolvePeersMetadataOnly(wallCtx)
+		pm, rErr := runBoundedIO(wallCtx, perEntityTimeout, func(ioCtx context.Context) (peerMetaRes, error) {
+			if e.testResolveTargetHook != nil {
+				e.testResolveTargetHook(ioCtx, selector)
+				if err := ioCtx.Err(); err != nil {
+					return peerMetaRes{}, err
+				}
+			}
+			ts, es, err := sess.ResolvePeersMetadataOnly(ioCtx)
+			return peerMetaRes{ts: ts, es: es}, err
+		})
 		if rErr != nil {
 			return bio.WorldMultiViewSnapshot{}, rErr
 		}
-		targets = ts
-		for _, er := range es {
+		targets = pm.ts
+		for _, er := range pm.es {
 			initialFaults = append(initialFaults, bio.WorldEntityFault{
 				Handle: er.Handle, EntityID: er.EntityID, Class: bio.FaultTimedOut, Phase: "bind", Code: er.Code, Message: er.Message,
 			})
@@ -435,9 +543,12 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			}
 		}
 		// Include any declared outbound peers not in ListEntities (e.g. revoked at open time)
-		// so they are checked inside worldGate, counted as Denied, and skeleton-purged (P1-6).
-		if peerTargets, _, pErr := sess.ResolvePeersMetadataOnly(wallCtx); pErr == nil {
-			for _, pt := range peerTargets {
+		// inside bounded I/O so they are checked inside worldGate, counted as Denied, and skeleton-purged (P1-6).
+		if pm, pErr := runBoundedIO(wallCtx, perEntityTimeout, func(ioCtx context.Context) (peerMetaRes, error) {
+			pts, pes, err := sess.ResolvePeersMetadataOnly(ioCtx)
+			return peerMetaRes{ts: pts, es: pes}, err
+		}); pErr == nil {
+			for _, pt := range pm.ts {
 				if pt.EntityID != "" && !seenEID[pt.EntityID] {
 					seenEID[pt.EntityID] = true
 					targets = append(targets, pt)
@@ -456,8 +567,16 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			})
 		}
 	} else {
-		// Single-entity selector: resolve metadata ONLY (0 catalog loads before BindVerifiedHydrated).
-		b, rErr := sess.ResolveReadTarget(selector)
+		// P1-5: Single-entity selector (including path: via ResolvePathLedger) runs inside bounded I/O!
+		b, rErr := runBoundedIO(wallCtx, perEntityTimeout, func(ioCtx context.Context) (route.BoundEntity, error) {
+			if e.testResolveTargetHook != nil {
+				e.testResolveTargetHook(ioCtx, selector)
+				if err := ioCtx.Err(); err != nil {
+					return route.BoundEntity{}, err
+				}
+			}
+			return sess.ResolveReadTarget(selector)
+		})
 		if rErr != nil {
 			return bio.WorldMultiViewSnapshot{}, rErr
 		}
@@ -496,11 +615,14 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			if purgeID == "" {
 				purgeID = bound.EntityID
 			}
+			// P1-11: Do not expose newly discovered cfg.EntityID in faults if caller did
+			// not already know it (e.g. path: target failing before visibility was proven).
+			faultEID := bound.EntityID
 			if errors.Is(bErr, context.DeadlineExceeded) || errors.Is(bErr, context.Canceled) {
 				return mvWorkerResult{
 					hasFault: true,
 					fault: bio.WorldEntityFault{
-						Handle: bound.Handle, EntityID: purgeID,
+						Handle: bound.Handle, EntityID: faultEID,
 						Class: bio.FaultTimedOut, Phase: "bind", Code: bio.ErrEntityOffline, Message: bErr.Error(),
 					},
 				}
@@ -542,7 +664,7 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			return mvWorkerResult{
 				hasFault: true,
 				fault: bio.WorldEntityFault{
-					Handle: bound.Handle, EntityID: purgeID,
+					Handle: bound.Handle, EntityID: faultEID,
 					Class: bio.FaultFailed, Phase: "bind", Code: ep.Code, Message: ep.Message,
 				},
 			}
@@ -905,7 +1027,7 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 	}
 
 	slices.SortFunc(healthy, func(a, b healthyItem) int {
-		return compareMultiWorldSortKey(a.isHere, a.ev.Handle, a.ev.EntityID, b.isHere, b.ev.Handle, b.ev.EntityID)
+		return compareMultiWorldSortKey(a.isHere, bio.CanonicalCursorHandle(a.ev.Handle), a.ev.EntityID, b.isHere, bio.CanonicalCursorHandle(b.ev.Handle), b.ev.EntityID)
 	})
 	slices.SortFunc(faults, func(a, b bio.WorldEntityFault) int {
 		if n := strings.Compare(a.Handle, b.Handle); n != 0 {
@@ -928,7 +1050,7 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 	if hasCur {
 		startIdx = len(healthy)
 		for i, it := range healthy {
-			cmp := compareMultiWorldSortKey(it.isHere, it.ev.Handle, it.ev.EntityID, cur.T, cur.N, cur.E)
+			cmp := compareMultiWorldSortKey(it.isHere, bio.CanonicalCursorHandle(it.ev.Handle), it.ev.EntityID, cur.T, cur.N, cur.E)
 			if cmp == 0 {
 				if cur.H != "" && bio.ShortHead16(it.ev.LedgerHead) != cur.H {
 					// Entity ledger head drifted: flag snapshot_drift and restart from this entity's first view (§2.2).
@@ -1008,7 +1130,7 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 				Q: queryDigest,
 				D: asOf.Label,
 				T: last.isHere,
-				N: last.ev.Handle,
+				N: bio.CanonicalCursorHandle(last.ev.Handle),
 				E: last.ev.EntityID,
 				H: bio.ShortHead16(last.ev.LedgerHead),
 			})
@@ -1030,7 +1152,7 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 					Q: queryDigest,
 					D: asOf.Label,
 					T: it.isHere,
-					N: it.ev.Handle,
+					N: bio.CanonicalCursorHandle(it.ev.Handle),
 					E: it.ev.EntityID,
 					H: bio.ShortHead16(it.ev.LedgerHead),
 					V: nV,
