@@ -53,7 +53,8 @@ const (
 	OpSSHKeygenSign      // ssh-keygen -Y sign -f <key> -n <namespace> (reads payload from stdin, writes SSHSIG to stdout)
 	OpSSHKeygenVerify    // ssh-keygen -Y verify -f <allowed_signers> -I <principal> -n <namespace> -s <sig_file> (payload on stdin)
 	OpSSHKeygenGenKey    // ssh-keygen -t ed25519 -N "" -C <comment> -f <out_path> (for test/key generation without touching private key bytes)
-	OpInstallScript      // sh <repo>/scripts/install.sh <safe installer flags...> (for end-to-end installer verification tests)
+	OpInstallScript           // sh <repo>/scripts/install.sh <safe installer flags...> (for end-to-end installer verification tests)
+	OpVerifyReleaseSyncScript // sh <repo>/scripts/verify-release-sync.sh <safe verification flags...> (for release-sync parity gate tests)
 )
 
 type Request struct {
@@ -172,6 +173,10 @@ func operation(req Request) (string, []string, error) {
 		}
 	case OpInstallScript:
 		if args, ok := buildInstallScriptArgs(req.Args); ok {
+			return "sh", args, nil
+		}
+	case OpVerifyReleaseSyncScript:
+		if args, ok := buildVerifyReleaseSyncScriptArgs(req.Args); ok {
 			return "sh", args, nil
 		}
 	default:
@@ -370,6 +375,43 @@ func buildInstallScriptArgs(args []string) ([]string, bool) {
 			out = append(out, flag, args[i+1])
 			i++
 		case "--insecure-skip-signature", "--help", "-h":
+			out = append(out, flag)
+		default:
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// buildVerifyReleaseSyncScriptArgs validates Args = [scriptPath, flags...] for invoking
+// the repository's scripts/verify-release-sync.sh during verification tests.
+func buildVerifyReleaseSyncScriptArgs(args []string) ([]string, bool) {
+	if len(args) < 1 || len(args) > 18 {
+		return nil, false
+	}
+	script := args[0]
+	if !validAbsNoNull(script) || filepath.Base(script) != "verify-release-sync.sh" {
+		return nil, false
+	}
+	st, err := os.Lstat(script)
+	if err != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
+		return nil, false
+	}
+	out := make([]string, 0, len(args))
+	out = append(out, script)
+	for i := 1; i < len(args); i++ {
+		flag := args[i]
+		if strings.ContainsRune(flag, 0) {
+			return nil, false
+		}
+		switch flag {
+		case "--site-url", "--github-url", "--tag", "--expect-version", "--expect-seq", "--site-sig-url", "--github-sig-url", "--timeout":
+			if i+1 >= len(args) || strings.ContainsRune(args[i+1], 0) {
+				return nil, false
+			}
+			out = append(out, flag, args[i+1])
+			i++
+		case "--help", "-h":
 			out = append(out, flag)
 		default:
 			return nil, false
