@@ -142,6 +142,11 @@ func CheckFormatRoot(root *os.Root) (FormatAccess, error) {
 	raw, err := store.ReadRegularBounded(root, FormatFileName, maxFormatBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if raw, bErr := store.ReadRegularBounded(root, "bio.json", 1<<20); bErr == nil {
+				if _, pErr := ParseEntityV1(raw); pErr == nil {
+					return FormatAccess{}, fail(ErrFormatTooOld, ".sula-bio/FORMAT is missing, but bio.json is a valid Standard 1.0 identity; run `sula-bio --home <ledger> recover` to restore FORMAT")
+				}
+			}
 			return FormatAccess{}, fail(ErrFormatTooOld, ".sula-bio/FORMAT is missing (pre-1.0 legacy ledger); fail closed")
 		}
 		return FormatAccess{}, err

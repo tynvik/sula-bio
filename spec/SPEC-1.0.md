@@ -1,6 +1,7 @@
 # Sula Bio Standard 1.0 — Normative Format, Cryptography, Storage, and Protocol Specification
 
-- **Status**: Standard 1.0 (1.0.0)
+- **Status**: Standard 1.0 (1.0.1)
+- **Revision 1.0.1**: adds damage isolation (§5.8), journal mirrors, volumes and torn-tail repair (§3.4), identity copies (§4.2), clock-independent lease reclaim (§3.5). No wire format, hash equation, or folding rule changes; `FORMAT` stays `read=1 write=1`.
 - **Identifier**: `sula-bio/standard@1`
 - **Normative Language**: RFC 2119 / RFC 8174 (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, `MAY`)
 - **Encoding**: UTF-8 (NFC normalized for identifiers and canonical text), LF (`0x0A`) line endings
@@ -147,7 +148,7 @@ Every cryptographic hash and signature namespace in Standard 1.0 **MUST** use th
 | `sula-bio/next-keys@1` | `(JCS(next_keys_obj))` | Pre-rotation `next_digest` commitment (§8.2) |
 | `sula-bio/honored-set@1` | `(raw_honored_txt_bytes)` | Revocation `honor_root` commitment (§8.3) |
 | `sula-bio/bundle@1` | `(JCS(bundle_manifest_env))` | Offline bundle manifest digest (§8.5) |
-| `sula-bio/release@1` | `(JCS(release_manifest_env))` | Release manifest digest (§9.6) |
+| `sula-bio/release@1` | `(JCS(release_manifest_env))` | Release manifest digest (§9.5) |
 | `sula-bio/trust-item@1` | `(UTF8(kind), raw_artifact_bytes)` | Workspace trust approval hash (§8.4) |
 
 **SSHSIG Signature Namespaces** (passed to `SSHSIG` `namespace` field; payload is always the ASCII `"sha256:<64hex>"` digest):
@@ -260,6 +261,13 @@ This single WAL solves three failure modes:
    - Any shared-plane record claiming local `sula-bio` authorship (matching local host/actor fingerprint) that is absent from `PrivateRoot/journal/` (in Mode iii sandbox isolation) is flagged `W_FORGED_OR_FOREIGN`.
    - Note: Same-UID unsandboxed processes can also write `journal/`; cryptographic authorship proof requires a verified `SSHSIG` signature (`✓`, §8).
 
+4. **Damage Repair (Mirrors)**: A journal record **MAY** carry `"mirror": true` to mark a redundant copy of an already-published record (for example one that arrived through Git and was never written locally). Writers **SHOULD** ensure every healthy `entries/` and `laws/events/` file has at least one journal copy. A mirror **MUST NOT** be treated as an unpublished write (item 1) or as evidence of local authorship (item 3), and `purge` **MUST** scrub it like any other payload.
+
+**Journal Integrity**:
+- A final line without its terminating LF is a torn append that was never acknowledged. Before appending, a writer **MUST** remove it. Appending after it would corrupt the next record.
+- Readers **MUST** skip an unreadable line, report it, and keep using every other line. `purge` remains fail-closed on unreadable lines, because it cannot prove they hold no purged content.
+- When a monthly file would outgrow the implementation's read limit, writers continue in `<YYYY-MM>.r<NNNN>.jsonl`. Volume names sort in write order.
+
 ### 3.5 Hybrid Lock v2 (`PrivateRoot/locks/`)
 
 A single lock directory `PrivateRoot/locks/` serializes both Shared-Plane and Private-Plane writes for an entity:
@@ -269,6 +277,7 @@ A single lock directory `PrivateRoot/locks/` serializes both Shared-Plane and Pr
   `{"acquired_utc":"...","format":"sula-bio/lock-lease@1","heartbeat_utc":"...","host_id":"...","pid":1234,"seq":42,"token":"<32hex>","ttl_sec":60}`
 - **Heartbeat & Fence**: Active holders refresh `heartbeat_utc` every 10 s via atomic temp-file rename. Before every atomic publish to the Shared Plane, the writer **MUST** invoke `CheckFence()` verifying its `(token, seq)` still owns `write.lease` and remaining TTL ≥ 20 s; otherwise it **MUST** abort with `E_LOCK_LOST`.
 - **Stale Reclaim**: Expired leases (`now > heartbeat_utc + ttl_sec`) are reclaimed atomically under `.reclaim.lock` with strictly incremented `seq`.
+- **Untrustworthy Clocks**: When `heartbeat_utc` lies in the future, cannot be parsed, or disagrees with filesystem time, timestamps **MUST NOT** decide liveness. A contender instead watches `(token, seq)` on its own monotonic clock. A live holder advances `seq` every heartbeat, so a lease unchanged for at least 2.5 heartbeat intervals is dead and **MUST** be reclaimable.
 
 ---
 
@@ -361,6 +370,15 @@ eid2 = "e2" || base32_lower_nopad(SHA-256(F("sula-bio/genesis@1", JCS(genesis)))
   1. `raw_bytes == JCS(bio) + "\n"` (byte-exact canonical immutability), and
   2. `bio.entity_id == derive_eid2(bio.genesis)` (mismatch → `E_ENTITY_IDENTITY_INVALID`).
 - **Legacy 32-hex IDs**: Standard 1.0 native ledgers **MUST** mint `eid2`. Offline migrations from pre-1.0 formats **SHOULD** re-mint a fresh `eid2` and record original lineage in `genesis.migrated_from` and entry `imported_from`. Legacy 32-hex IDs (`^[0-9a-f]{32}$`) are **NOT** valid in `sula-bio/entity@1` unless an implementation explicitly opts into a read-only external migration tool outside the Standard 1.0 runtime.
+
+#### Identity Copies
+
+`genesis.nonce` is random, so a lost `bio.json` cannot be rebuilt from the records. Writers **SHOULD** keep byte-exact copies of `FORMAT` and `bio.json` in `PrivateRoot/identity/`. Restoring them is an explicit operation (`sula-bio recover`) that **MUST**:
+- leave any file that still verifies untouched, and refuse when `FORMAT` states a newer `read` version;
+- accept a `bio.json` copy only if it verifies and names the same `entity_id` as the surviving records;
+- when no `FORMAT` copy exists, write `read=1 write=1` only after every entry and law event verifies under Standard 1.0.
+
+`doctor --fix` still **MUST NOT** create or change `FORMAT` (§4.1).
 
 #### Copy-Inheritance Detection
 
@@ -545,6 +563,19 @@ Folding is a pure, deterministic function over the set of valid entries:
 High-frequency telemetry (`signal ingest`) **MUST NOT** create one `entry@4` file per sample.
 - Raw signals are appended to `.sula-bio/signals/<source>/<YYYY-MM>.jsonl` (`sula-bio/signal@1`: `{source, key, value, unit?, observed_at, seq, is_measured?}`).
 - Only debounced, significant state transitions promote into canonical `entry@4` records (`source_type: "signal"`, `provenance: "signal:transition"`).
+
+### 5.8 Damage Isolation
+
+Storage decays. One unreadable file **MUST NOT** make the rest of a ledger unreadable, and **MUST NOT** disappear without notice.
+
+1. **Reads**: When an `entries/` or `laws/events/` file fails verification, a reader **MUST** leave out that file, serve every healthy record, and report `W_RECORD_DAMAGED` with the file path and error code in the same response, in both text and structured output. When the damaged file still shows `supersedes`, `additional_parents`, or `resolves`, the report **SHOULD** name those records, because older versions may appear as current again.
+2. **Fatal cases**: `E_UNSUPPORTED_CRIT` and `FORMAT` errors still refuse the read. The file is intact there, and says this implementation must not interpret it. Resource and lifecycle errors (cancellation, too many open files) **MUST NOT** be reported as damage.
+3. **Writes**: Law events and writes with preconditions **MUST** refuse while the state they depend on is damaged.
+4. **Caches**: An implementation **MUST NOT** persist a derived cache that would let a later read miss the damage.
+5. **File names**: A non-canonical `.md` file inside `entries/` is not a record and is ignored. If its name still carries a record ID that has no canonical file, it is a renamed record and is reported as damage.
+6. **Sessions**: A damaged turn **MUST** stay visible in place as damaged. Later turns are still verified and returned. If only the content fails, `env` and the chain remain verifiable. If the line itself is lost, verification resumes from the next line's own `chain_hash`, and the link across the gap is unproven.
+7. **Repair**: `recover` replaces a damaged file only with bytes that verify as the exact record for that path. It **MUST NOT** bring back a purged record, and it leaves a file it cannot repair as found.
+8. **Verification**: `doctor` and independent verifiers still fail on any damage.
 
 ---
 
@@ -938,6 +969,8 @@ All error responses serialize as `{"ok": false, "code": "E_...", "message": "...
 
 Warnings are reported in `doctor`, `status`, or response banners without aborting valid reads:
 - `W_INVISIBLE_UNICODE`: Unescaped hazardous Unicode code points detected in ledger text.
+- `W_RECORD_DAMAGED`: One or more ledger files failed verification and were left out of this read (§5.8).
+- `W_STRAY_FILE`: Non-record `.md` file found inside `entries/`; ignored.
 - `W_DANGLING_REF`: Entry `parents` or `evidence_refs` points to an absent ID (e.g., after `git revert`).
 - `W_LAWS_DANGLING_PARENT`: Law event references an absent parent hash.
 - `W_JOURNAL_UNPUBLISHED`: `PrivateRoot/journal/` contains entries absent from working tree and `HEAD`.

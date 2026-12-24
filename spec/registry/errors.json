@@ -69,6 +69,8 @@
   ],
   "warnings": [
     {"code": "W_INVISIBLE_UNICODE", "section": "B.5", "meaning": "Unescaped hazardous Unicode code points detected in ledger text."},
+    {"code": "W_RECORD_DAMAGED", "section": "B.5", "meaning": "One or more ledger files failed verification and were left out of this read (§5.8)."},
+    {"code": "W_STRAY_FILE", "section": "B.5", "meaning": "Non-record .md file found inside entries/; ignored."},
     {"code": "W_DANGLING_REF", "section": "B.5", "meaning": "Entry parents or evidence_refs points to an absent ID (e.g., after git revert)."},
     {"code": "W_LAWS_DANGLING_PARENT", "section": "B.5", "meaning": "Law event references an absent parent hash."},
     {"code": "W_JOURNAL_UNPUBLISHED", "section": "B.5", "meaning": "PrivateRoot/journal/ contains entries absent from working tree and HEAD."},

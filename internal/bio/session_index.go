@@ -35,15 +35,15 @@ const (
 // SessionCatalogEntry holds incremental per-session metadata and packed
 // per-turn anchor references ([turnSeq, count, anchorID...]).
 type SessionCatalogEntry struct {
-	SessionID   string  `json:"id"`
-	Month       string  `json:"m"`
-	RelPath     string  `json:"p"`
-	Size        int64   `json:"sz"`
-	MtimeNano   int64   `json:"mt"`
-	HeadSHA     string  `json:"sha,omitempty"`
-	TurnCount   int     `json:"tc"`
-	Title       string  `json:"t,omitempty"`
-	Topic       string  `json:"tp,omitempty"`
+	SessionID   string   `json:"id"`
+	Month       string   `json:"m"`
+	RelPath     string   `json:"p"`
+	Size        int64    `json:"sz"`
+	MtimeNano   int64    `json:"mt"`
+	HeadSHA     string   `json:"sha,omitempty"`
+	TurnCount   int      `json:"tc"`
+	Title       string   `json:"t,omitempty"`
+	Topic       string   `json:"tp,omitempty"`
 	FirstTS     string   `json:"f,omitempty"`
 	LastTS      string   `json:"l,omitempty"`
 	Scope       string   `json:"sc,omitempty"`
@@ -52,6 +52,7 @@ type SessionCatalogEntry struct {
 	Models      []string `json:"md,omitempty"`
 	ErasedSeqs  []int    `json:"es,omitempty"`
 	TurnAnchors []int32  `json:"ta,omitempty"`
+	Damaged     int      `json:"dmg,omitempty"` // turns that failed verification and are not indexed
 }
 
 // SessionCatalog is a disposable, incrementally maintained derived index of
@@ -763,7 +764,11 @@ func writeCachedSessionCatalogWithWriter(cachePath string, cat *SessionCatalog, 
 // by comparing each session file's (rel_path, size, mtime_nano). Only added or
 // modified files are parsed. When allowWriteCache is false, zero disk writes occur.
 func (s *Service) LoadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, allowWriteCache bool) (*SessionCatalog, error) {
-	return loadOrBuildSessionCatalog(h, cfg, s.now(), allowWriteCache)
+	cat, err := loadOrBuildSessionCatalog(h, cfg, s.now(), allowWriteCache)
+	if err == nil {
+		noteSessionDamage(h, cat, nil)
+	}
+	return cat, err
 }
 
 func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allowWriteCache bool) (*SessionCatalog, error) {
@@ -898,20 +903,18 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 			return nil, fmt.Errorf("read session %s: %w", df.RelPath, rErr)
 		}
 		var ps ParsedSession
+		var pErr error
+		var vOpts VerifySessionV2Options
 		if len(cfg.ActiveControllers()) > 0 {
-			vOpts, voErr := sessionVerifyOptsForConfigStrict(h, cfg)
-			if voErr != nil {
-				return nil, fmt.Errorf("load session verification policy: %w", voErr)
+			if vOpts, pErr = sessionVerifyOptsForConfigStrict(h, cfg); pErr != nil {
+				return nil, fmt.Errorf("load session verification policy: %w", pErr)
 			}
-			var pErr error
 			ps, pErr = ParseSessionFileWithOptions(raw, cfg.EntityID, df.SessionID, vOpts)
-			if pErr != nil {
-				return nil, fmt.Errorf("verify session %s: %w", df.RelPath, pErr)
-			}
 		} else {
-			var pErr error
 			ps, pErr = parseSessionFileFast(raw, cfg.EntityID, df.SessionID)
-			if pErr != nil {
+		}
+		if pErr != nil {
+			if ps, se.Damaged, pErr = parseAroundDamage(raw, cfg.EntityID, df.SessionID, vOpts, pErr); pErr != nil {
 				return nil, fmt.Errorf("parse session %s: %w", df.RelPath, pErr)
 			}
 		}
@@ -1463,6 +1466,56 @@ func LoadCandidateRecordsWithOptions(root *os.Root, cfg ConfigV3, entries []Sess
 	return records
 }
 
+// parseAroundDamage reparses a session that failed with cause, blanking the
+// damaged turns so indexes cover every healthy one. It returns cause unchanged
+// when the failure is not a damaged file.
+func parseAroundDamage(raw []byte, entityID, sessionID string, opts VerifySessionV2Options, cause error) (ParsedSession, int, error) {
+	if !isolatableErr(cause) {
+		return ParsedSession{}, 0, cause
+	}
+	ps, damage, err := ParseSessionFileTolerant(raw, entityID, sessionID, opts)
+	if err != nil {
+		return ParsedSession{}, 0, err
+	}
+	for i := range ps.Turns {
+		if ps.Turns[i].Damaged {
+			ps.Turns[i].Content = ""
+		}
+	}
+	return ps, len(damage), nil
+}
+
+// loadCandidateRecordsIsolated loads candidates like LoadCandidateRecordsStrict
+// but leaves out sessions that fail verification and reports them.
+func loadCandidateRecordsIsolated(h *store.Home, cfg ConfigV3, entries []SessionCatalogEntry, verifyOpts VerifySessionV2Options) ([]SessionFileRecord, []DamagedRecord, error) {
+	recs, err := LoadCandidateRecordsStrict(h.SessionsRoot(), cfg, entries, verifyOpts)
+	if err == nil || !isolatableErr(err) {
+		return recs, nil, err
+	}
+	var out []SessionFileRecord
+	var damage []DamagedRecord
+	for _, se := range entries {
+		one, oErr := LoadCandidateRecordsStrict(h.SessionsRoot(), cfg, []SessionCatalogEntry{se}, verifyOpts)
+		if oErr == nil {
+			out = append(out, one...)
+			continue
+		}
+		if !isolatableErr(oErr) {
+			return nil, nil, oErr
+		}
+		p := ErrorPayload(oErr)
+		damage = append(damage, DamagedRecord{Plane: "sessions", RelPath: se.RelPath, ID: se.SessionID, Code: p.Code, Reason: p.Message})
+		if raw, rErr := store.ReadRegularBounded(h.SessionsRoot(), se.RelPath, MaxSessionFileBytes+1); rErr == nil {
+			if ps, _, pErr := parseAroundDamage(raw, cfg.EntityID, se.SessionID, verifyOpts, oErr); pErr == nil {
+				ps.Month, ps.RelPath = se.Month, se.RelPath
+				ps.Turns = slices.DeleteFunc(ps.Turns, func(t SessionTurn) bool { return t.Damaged })
+				out = append(out, SessionFileRecord{SessionID: se.SessionID, Month: se.Month, RelPath: se.RelPath, Parsed: ps})
+			}
+		}
+	}
+	return out, damage, nil
+}
+
 // LoadCandidateRecordsStrict reads and cryptographically verifies each candidate
 // session file, returning the first read/parse/signature error explicitly (I3).
 func LoadCandidateRecordsStrict(root *os.Root, cfg ConfigV3, entries []SessionCatalogEntry, verifyOpts VerifySessionV2Options) ([]SessionFileRecord, error) {
@@ -1711,9 +1764,11 @@ func (s *Service) searchSessionsFast(
 	// O(k) Turn-Level Block-Max WAND + exact pread path (independent of total turn count N).
 	// Used whenever active controllers do not require full per-file hash-chain re-verification on every read.
 	if len(cfg.ActiveControllers()) == 0 && opts.SessionID == "" {
-		if tiPage, used, tiErr := s.searchSessionsViaTurnIndex(h, cfg, opts, since, until, limit, ctxTurns, policy, anchorTime, allowWriteCache); used {
+		if tiPage, used, tiErr := s.searchSessionsViaTurnIndex(h, cfg, opts, since, until, limit, ctxTurns, policy, anchorTime, allowWriteCache); used && ErrorPayload(tiErr).Code != ErrSessionCorrupt {
 			return tiPage, tiErr
 		}
+		// A damaged session poisons the turn index path as a whole; the
+		// per-session path below isolates it.
 	}
 	if maxCandidateSessions <= 0 {
 		maxCandidateSessions = 96
@@ -1728,7 +1783,7 @@ func (s *Service) searchSessionsFast(
 	if len(cands) == 0 {
 		return page, nil
 	}
-	records, rErr := LoadCandidateRecordsStrict(h.SessionsRoot(), cfg, cands, verifyOpts)
+	records, damage, rErr := loadCandidateRecordsIsolated(h, cfg, cands, verifyOpts)
 	if rErr != nil {
 		return page, rErr
 	}
@@ -1760,10 +1815,11 @@ func (s *Service) searchSessionsFast(
 				}
 			}
 			if len(deltaCands) > 0 {
-				extraRecs, erErr := LoadCandidateRecordsStrict(h.SessionsRoot(), cfg, deltaCands, verifyOpts)
+				extraRecs, extraDamage, erErr := loadCandidateRecordsIsolated(h, cfg, deltaCands, verifyOpts)
 				if erErr != nil {
 					return page, erErr
 				}
+				damage = append(damage, extraDamage...)
 				if len(extraRecs) > 0 {
 					allRecs := append(records, extraRecs...)
 					res = searchSessionRecords(cfg.EntityID, allRecs, opts, since, until, limit, ctxTurns, policy, anchorTime)
@@ -1771,6 +1827,8 @@ func (s *Service) searchSessionsFast(
 			}
 		}
 	}
+	metaCat, _ := loadSessionMetaIfFresh(h, cfg)
+	noteSessionDamage(h, metaCat, damage)
 	return res, nil
 }
 

@@ -207,6 +207,7 @@ type SessionTurn struct {
 	ConversationID  string         `json:"conversation_id"`
 	Client          string         `json:"client"`
 	TurnSeq         int            `json:"turn_seq"`
+	Damaged         bool           `json:"damaged,omitempty"`
 	TurnIndex       int            `json:"turn_index"`
 	TurnID          string         `json:"turn_id"`
 	IdempotencyHash string         `json:"op_key_hash,omitempty"`
@@ -299,6 +300,71 @@ func VerifySessionLinesV2(lines [][]byte, entityID, sid string, opts VerifySessi
 		ps.HeadSHA = hHex
 	}
 	return ps, nil
+}
+
+// unanchoredChain stands in for a previous chain hash lost to damage. The line's
+// own content and identity are still verified; its link to earlier turns is not.
+const unanchoredChain = ""
+
+// DamagedTurn describes one session line that failed verification.
+type DamagedTurn struct {
+	TurnSeq int    `json:"turn_seq"`
+	Code    string `json:"code"`
+	Reason  string `json:"reason"`
+}
+
+// ParseSessionFileTolerant reads past damaged lines so one bad turn never hides
+// the turns after it. A damaged turn stays in place, marked Damaged, with no
+// content. The file is trustworthy as a whole only when no damage is returned.
+func ParseSessionFileTolerant(data []byte, entityID, sessionID string, opts VerifySessionV2Options) (ParsedSession, []DamagedTurn, error) {
+	ps, err := ParseSessionFileWithOptions(data, entityID, sessionID, opts)
+	if err == nil {
+		return ps, nil, nil
+	}
+	if !isolatableErr(err) || len(data) > MaxSessionFileBytes {
+		return ps, nil, err
+	}
+	if HasCRLF(data) {
+		data = NormalizeCRLF(data)
+	}
+	hHex := SessionGenesisHashV2(entityID, sessionID)
+	ps = ParsedSession{SessionID: sessionID, Turns: []SessionTurn{}, Head: "sha256:" + hHex, HeadSHA: hHex}
+	var damage []DamagedTurn
+	for line := range bytes.SplitSeq(bytes.TrimSuffix(data, []byte{'\n'}), []byte{'\n'}) {
+		seq := len(ps.Turns) + 1
+		turn, next, err := verifyOneSessionLineV2(line, entityID, sessionID, seq, hHex, opts)
+		if err != nil {
+			if !isolatableErr(err) {
+				return ps, damage, err
+			}
+			p := ErrorPayload(err)
+			damage = append(damage, DamagedTurn{TurnSeq: seq, Code: p.Code, Reason: p.Message})
+			turn, next = recoverTurnHeader(line, entityID, sessionID, seq, hHex)
+		}
+		ps.Turns = append(ps.Turns, turn)
+		hHex = next
+	}
+	return ps, damage, nil
+}
+
+// recoverTurnHeader keeps a damaged turn's verified envelope (who, when, role)
+// when only its content is broken, and otherwise returns a bare placeholder.
+func recoverTurnHeader(line []byte, entityID, sid string, seq int, prevHex string) (SessionTurn, string) {
+	const body = "[DAMAGED: this turn failed verification]"
+	if val, err := ParseStrictJCS(line, false); err == nil {
+		if rec, ok := val.(map[string]any); ok {
+			delete(rec, "content_obj")
+			delete(rec, "salt")
+			rec["erased"] = true
+			if hdr, err := MarshalJCS(rec, false); err == nil {
+				if turn, next, err := verifyOneSessionLineV2(hdr, entityID, sid, seq, prevHex, VerifySessionV2Options{}); err == nil {
+					turn.Erased, turn.Damaged, turn.Content = false, true, body
+					return turn, next
+				}
+			}
+		}
+	}
+	return SessionTurn{EntityID: entityID, SessionID: sid, TurnSeq: seq, Damaged: true, Content: body}, unanchoredChain
 }
 
 func verifyOneSessionLineV2(line []byte, entityID, sid string, expectedSeq int, prevHashHex string, opts VerifySessionV2Options) (SessionTurn, string, error) {
@@ -413,6 +479,9 @@ func verifyOneSessionLineV2(line []byte, entityID, sid string, expectedSeq int, 
 	}
 	wantChain := "sha256:" + nextHex
 	gotChain := stringField(rec, "chain_hash")
+	if prevHashHex == unanchoredChain && IsSHA256Digest(gotChain) {
+		wantChain, nextHex = gotChain, strings.TrimPrefix(gotChain, "sha256:")
+	}
 	if gotChain != wantChain {
 		return SessionTurn{}, "", fail(ErrSessionCorrupt, "session chain_hash mismatch")
 	}
@@ -1585,6 +1654,7 @@ type SessionShowResult struct {
 	TotalTurns int              `json:"total_turns,omitempty"`
 	Sessions   []SessionSummary `json:"sessions,omitempty"`
 	TotalCount int              `json:"total_sessions,omitempty"`
+	Damage     []DamagedTurn    `json:"damage,omitempty"`
 }
 
 func (s *Service) SessionShow(h *store.Home, cfg Config, opts SessionShowOptions) (SessionShowResult, error) {
@@ -1616,13 +1686,26 @@ func (s *Service) SessionShowCached(h *store.Home, cfg Config, opts SessionShowO
 			TotalTurns: overview.TotalTurns,
 		}, nil
 	}
-	ps, err := ReadSession(h.SessionsRoot(), cfg, opts.SessionID)
-	if errors.Is(err, os.ErrNotExist) {
-		return SessionShowResult{}, fail(ErrEntityNotFound, "session not found")
+	if !IsSessionID(opts.SessionID) {
+		return SessionShowResult{}, fail(ErrInvalidRequest, "invalid session_id")
 	}
-	if err != nil && len(ps.Turns) == 0 {
+	month, relPath, raw, found, err := findSessionFile(h.SessionsRoot(), opts.SessionID)
+	if err != nil {
 		return SessionShowResult{}, err
 	}
+	if !found {
+		return SessionShowResult{}, fail(ErrEntityNotFound, "session not found")
+	}
+	ps, damage, err := ParseSessionFileTolerant(raw, cfg.EntityID, opts.SessionID, VerifySessionV2Options{})
+	if err != nil {
+		return SessionShowResult{}, err
+	}
+	ps.Month, ps.RelPath = month, relPath
+	var findings []DamagedRecord
+	for _, d := range damage {
+		findings = append(findings, DamagedRecord{Plane: "sessions", RelPath: relPath, ID: fmt.Sprintf("turn:%d", d.TurnSeq), Code: d.Code, Reason: fmt.Sprintf("turn %d: %s", d.TurnSeq, d.Reason)})
+	}
+	noteDamage(h, "sessions", findings)
 	linked := linkedEntryCountsBySession(entries)
 	sum := summarizeSession(ps, linked, policy)
 	start := opts.FromTurn
@@ -1658,6 +1741,7 @@ func (s *Service) SessionShowCached(h *store.Home, cfg Config, opts SessionShowO
 		Session:    &sum,
 		Turns:      out,
 		TotalTurns: len(ps.Turns),
+		Damage:     damage,
 	}, nil
 }
 

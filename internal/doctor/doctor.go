@@ -19,6 +19,7 @@ import (
 	"github.com/tynvik/sula-bio/internal/bio"
 	"github.com/tynvik/sula-bio/internal/harness"
 	"github.com/tynvik/sula-bio/internal/route"
+	"github.com/tynvik/sula-bio/internal/safeexec"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
@@ -124,6 +125,17 @@ func Run(ctx context.Context, o Options) Report {
 		} else {
 			defer w.Close()
 			rep.FSCaps = w.Caps()
+			// A dead lease would block every repair below.
+			_, _ = store.CleanHomeDeadLease(w)
+			svc := o.Service
+			if svc == nil {
+				svc = &bio.Service{}
+			}
+			if n, pErr := svc.ProtectRecords(ctx, w, cfg); pErr != nil {
+				rep.Advisory = append(rep.Advisory, "private record copies unavailable: "+pErr.Error())
+			} else if n > 0 {
+				rep.Advisory = append(rep.Advisory, fmt.Sprintf("added a private copy of %d record(s), so sula-bio recover can repair them if a file is damaged", n))
+			}
 		}
 	}
 	add(storeCheck(h, cfg, legacy))
@@ -168,6 +180,11 @@ func storeCheck(h *store.Home, cfg bio.ConfigV3, legacy bool) Check {
 	}
 	if warn := caps.PermWarning(cfg.Mode); warn != "" {
 		c.Details = append(c.Details, warn+": personal mode operating without POSIX permissions on "+caps.FSType)
+	}
+	if _, nested := h.Root().Lstat(".git"); nested == nil && h.EntityRoot() != h.Path() {
+		if _, outer := safeexec.FindParentGitRoot(h.EntityRoot()); outer {
+			c.Details = append(c.Details, "the ledger has its own nested .git, so the surrounding repository does not track its records")
+		}
 	}
 	st, err := h.Root().Stat(".")
 	if err != nil || !st.IsDir() {
@@ -730,7 +747,7 @@ func entriesCheck(h *store.Home, cfg bio.ConfigV3, tombstones []bio.ErasureV1, a
 	if tombstones == nil {
 		tombstones = []bio.ErasureV1{}
 	}
-	entries, err := bio.EnumerateEntriesWithOptions(h.Root(), bio.VerifyEntryV4Options{
+	entries, damage, err := bio.EnumerateEntriesReport(h.Root(), bio.VerifyEntryV4Options{
 		ExpectedEID:  cfg.EntityID,
 		Tombstones:   tombstones,
 		Controllers:  cfg.ActiveControllers(),
@@ -743,6 +760,18 @@ func entriesCheck(h *store.Home, cfg bio.ConfigV3, tombstones []bio.ErasureV1, a
 	}
 	if err != nil {
 		return nil, Check{Name: c.Name, Status: "error", Summary: "entry validation failed", Details: []string{err.Error()}}
+	}
+	serious := 0
+	for _, d := range damage {
+		c.Details = append(c.Details, d.String())
+		if d.Serious() {
+			serious++
+		}
+	}
+	if serious > 0 {
+		c.Status = "error"
+		c.Summary = fmt.Sprintf("entry validation failed: %d damaged file(s), %d healthy; run sula-bio recover", serious, len(entries))
+		return entries, c
 	}
 	fold := bio.FoldEntriesV4(entries)
 	erasedCount := 0
@@ -783,7 +812,14 @@ func lawsCheckWithLedger(ctx context.Context, o Options, h, w *store.Home, cfg b
 	}
 	ledger, err := bio.ReadLawLedger(h, cfg)
 	if err != nil {
-		return bio.LawLedger{}, Check{Name: c.Name, Status: "error", Summary: err.Error()}
+		lc := Check{Name: c.Name, Status: "error", Summary: err.Error()}
+		if _, damage, sErr := bio.ScanLawEvents(h.Root(), cfg.EntityID); sErr == nil && len(damage) > 0 {
+			lc.Summary = fmt.Sprintf("%d damaged law event file(s); run sula-bio recover", len(damage))
+			for _, d := range damage {
+				lc.Details = append(lc.Details, d.String())
+			}
+		}
+		return bio.LawLedger{}, lc
 	}
 	for _, warn := range ledger.Warnings {
 		if advisory != nil {
@@ -1510,6 +1546,9 @@ func corruptEvidenceHome(h *store.Home) []string {
 }
 
 func journalCheck(h *store.Home, cfg bio.ConfigV3, checkProvenance bool, advisory *[]string) *Check {
+	if _, skipped, err := store.ReadJournalReport(h.PrivateRoot()); err == nil && len(skipped) > 0 {
+		*advisory = append(*advisory, fmt.Sprintf("%d unreadable journal line(s) skipped: %s", len(skipped), strings.Join(skipped[:min(len(skipped), 3)], "; ")))
+	}
 	unpub, uErr := store.FindUnpublishedJournal(h.Root(), h.PrivateRoot(), cfg.EntityID, store.ScopeForHome(h))
 	pending, pErr := store.FindPendingJournal(h.PrivateRoot(), cfg.EntityID)
 	var provFindings []store.ProvenanceFinding

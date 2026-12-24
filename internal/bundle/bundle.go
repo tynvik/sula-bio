@@ -781,7 +781,7 @@ func Import(ctx context.Context, h *store.Home, cfg bio.ConfigV3, opts ImportOpt
 	}
 
 	if len(incomingLawWrappers) > 0 {
-		existingLaws, err := bio.ReadLawsTolerant(h, cfg)
+		existingLaws, err := bio.ReadLawsForWrite(h, cfg)
 		if err != nil {
 			return ImportResult{}, err
 		}

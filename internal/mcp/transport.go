@@ -554,7 +554,11 @@ func (e *Engine) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 		default:
 			text = string(bytes.TrimSpace(encode(v)))
 		}
-		return ok(map[string]any{"content": []map[string]any{{"type": "text", "text": text}}, "isError": false})
+		content := []map[string]any{{"type": "text", "text": text}}
+		if notice := e.damageNotice(params.Arguments); notice != "" {
+			content = append(content, map[string]any{"type": "text", "text": notice})
+		}
+		return ok(map[string]any{"content": content, "isError": false})
 	case "resources/list":
 		if guard {
 			return fail(-32002, "E_GUARD_FORBIDDEN", map[string]string{"code": "E_GUARD_FORBIDDEN"})

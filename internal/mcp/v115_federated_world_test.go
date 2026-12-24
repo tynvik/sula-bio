@@ -635,8 +635,9 @@ func TestV115FederatedWorld75ScaleRevokeTenantErrorsPaginationAndSpotlighting(t 
 	if !wErrSnap.Incomplete || len(wErrSnap.Errors) != 1 || wErrSnap.Errors[0].Code != bio.ErrCorruptEntry {
 		t.Fatalf("expected incomplete=true with 1 E_CORRUPT_ENTRY error, got incomplete=%v errors=%+v", wErrSnap.Incomplete, wErrSnap.Errors)
 	}
-	if wErrSnap.ReturnedEntities != 73 {
-		t.Fatalf("expected 73 healthy entities returned alongside 1 error, got %d", wErrSnap.ReturnedEntities)
+	// The damaged ledger still contributes its healthy records.
+	if wErrSnap.ReturnedEntities != 74 {
+		t.Fatalf("expected all 74 entities returned alongside 1 error, got %d", wErrSnap.ReturnedEntities)
 	}
 	if !strings.HasPrefix(wErrSnap.Text, "⚠ INCOMPLETE: errors=1") || !strings.Contains(wErrSnap.Text, "## Errors (1)") {
 		t.Fatalf("expected leading INCOMPLETE alert and Errors section in text:\n%s", wErrSnap.Text[:min(len(wErrSnap.Text), 400)])

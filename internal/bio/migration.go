@@ -229,7 +229,9 @@ func (s *Service) InitializeV3WithOptions(ctx context.Context, path string, cfg 
 	}
 
 	runGitInit := !opts.NoGit
-	if runGitInit && cfg.LocalAttachment && !opts.OwnGit {
+	// A nested repository makes the parent refuse or skip the whole ledger, so its
+	// records would silently miss every commit. Only --own-git asks for one.
+	if runGitInit && !opts.OwnGit {
 		if _, inGit := safeexec.FindParentGitRoot(filepath.Dir(abs)); inGit {
 			runGitInit = false
 		}
@@ -295,6 +297,11 @@ func (s *Service) InitializeV3WithOptions(ctx context.Context, path string, cfg 
 			_ = SaveLocalConfig(hw, cfg)
 			_ = hw.Close()
 		}
+	}
+
+	if hw, wErr := store.OpenHome(abs, true, ""); wErr == nil {
+		_ = SaveIdentityCopy(ctx, hw)
+		_ = hw.Close()
 	}
 
 	// If initial tenant was requested, record it as a Standard 1.0 state entry (never in bio.json).

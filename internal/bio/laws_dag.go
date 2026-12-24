@@ -118,18 +118,18 @@ type StandingLaw struct {
 
 // LawOp configures a standing law DAG mutation (add, edit, retract, resolve).
 type LawOp struct {
-	Action     string   `json:"action"` // "add" | "edit" | "retract" | "resolve" (alias "remove" -> "retract")
-	ExpectRev  string   `json:"expect_rev,omitempty"`
-	ExpectHead string   `json:"expect_head,omitempty"` // legacy alias accepted as ExpectRev when lr4:...
-	OpID       string   `json:"op_id,omitempty"`       // optional client idempotency note
-	LawID      string   `json:"law_id,omitempty"`
-	Scope      string   `json:"scope,omitempty"`
-	Text       string   `json:"text,omitempty"`
-	Why        string   `json:"why,omitempty"`
-	Outcome    string   `json:"outcome,omitempty"` // for resolve: "active"|"keep"|"retract"
-	Parents    []string `json:"parents,omitempty"` // optional explicit parents (must cover Fr(L) for resolve)
-	Actor      string   `json:"actor,omitempty"`
-	SourceRefs []string `json:"source_refs,omitempty"`
+	Action               string   `json:"action"` // "add" | "edit" | "retract" | "resolve" (alias "remove" -> "retract")
+	ExpectRev            string   `json:"expect_rev,omitempty"`
+	ExpectHead           string   `json:"expect_head,omitempty"` // legacy alias accepted as ExpectRev when lr4:...
+	OpID                 string   `json:"op_id,omitempty"`       // optional client idempotency note
+	LawID                string   `json:"law_id,omitempty"`
+	Scope                string   `json:"scope,omitempty"`
+	Text                 string   `json:"text,omitempty"`
+	Why                  string   `json:"why,omitempty"`
+	Outcome              string   `json:"outcome,omitempty"` // for resolve: "active"|"keep"|"retract"
+	Parents              []string `json:"parents,omitempty"` // optional explicit parents (must cover Fr(L) for resolve)
+	Actor                string   `json:"actor,omitempty"`
+	SourceRefs           []string `json:"source_refs,omitempty"`
 	Nonce                string   `json:"nonce,omitempty"` // optional 32-hex override for deterministic tests
 	Sig                  string   `json:"sig,omitempty"`   // optional SSHSIG over event_hash
 	ExpectGovDigest      string   `json:"expect_gov_digest,omitempty"`
@@ -556,6 +556,10 @@ func ReadLawLedger(h *store.Home, cfg Config) (LawLedger, error) {
 	if err != nil {
 		return LawLedger{}, err
 	}
+	return evaluateLawWrappers(h, cfg, wrappers)
+}
+
+func evaluateLawWrappers(h *store.Home, cfg Config, wrappers []LawEventWrapper) (LawLedger, error) {
 	pubkeys := mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(h.Root()))
 	opts := LawsVerifyOptions{
 		ExpectedEID:  cfg.EntityID,
@@ -607,9 +611,10 @@ func loadControllerPubKeys(root *os.Root) map[string]string {
 	return out
 }
 
-// ReadLawsTolerant loads the standing-laws DAG, returning an empty LawLedger if
-// laws/events does not yet exist.
-func ReadLawsTolerant(h *store.Home, cfg Config) (LawLedger, error) {
+// ReadLawsForWrite loads the standing-laws DAG, returning an empty LawLedger if
+// laws/events does not yet exist. It fails on any damaged event, because a new
+// event must name every current head as its parent.
+func ReadLawsForWrite(h *store.Home, cfg Config) (LawLedger, error) {
 	ledger, err := ReadLawLedger(h, cfg)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -617,10 +622,93 @@ func ReadLawsTolerant(h *store.Home, cfg Config) (LawLedger, error) {
 		}
 		return LawLedger{}, err
 	}
+	noteDamage(h, "laws", nil)
 	return ledger, nil
 }
 
+// ReadLawsTolerant is the read-side loader: a damaged event file is left out
+// and reported through SeriousDamage while every healthy law stays in force.
+func ReadLawsTolerant(h *store.Home, cfg Config) (LawLedger, error) {
+	ledger, err := ReadLawsForWrite(h, cfg)
+	if err == nil || !isolatableErr(err) || (cfg.GovernanceErr != nil && !cfg.GovernanceUnapprovedBoot) {
+		return ledger, err
+	}
+	healthy, damage, sErr := ScanLawEvents(h.Root(), cfg.EntityID)
+	if sErr != nil || len(damage) == 0 {
+		return LawLedger{}, err
+	}
+	ledger, err = evaluateLawWrappers(h, cfg, healthy)
+	if err != nil {
+		return LawLedger{}, err
+	}
+	noteDamage(h, "laws", damage)
+	return ledger, nil
+}
+
+// ScanLawEvents checks every law event file on its own and separates healthy
+// events from damaged files.
+func ScanLawEvents(root *os.Root, entityID string) ([]LawEventWrapper, []DamagedRecord, error) {
+	rels, err := lawEventFiles(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	var healthy []LawEventWrapper
+	var damage []DamagedRecord
+	for _, rel := range rels {
+		raw, err := store.ReadRegularBounded(root, rel, maxLawEvent)
+		if err == nil {
+			var w LawEventWrapper
+			if w, err = verifyLawEventFile(rel, raw, entityID); err == nil {
+				healthy = append(healthy, w)
+				continue
+			}
+		}
+		if !isolatableErr(err) {
+			return nil, nil, withRecordPath(err, rel)
+		}
+		p := ErrorPayload(err)
+		damage = append(damage, DamagedRecord{Plane: "laws", RelPath: rel, Code: p.Code, Reason: p.Message})
+	}
+	return healthy, damage, nil
+}
+
+func verifyLawEventFile(rel string, raw []byte, entityID string) (LawEventWrapper, error) {
+	w, err := ParseLawEventWrapper(raw)
+	if err != nil {
+		return LawEventWrapper{}, err
+	}
+	if _, err := EvaluateLawsDAG([]LawEventWrapper{w}, LawsVerifyOptions{ExpectedEID: entityID}); err != nil {
+		return LawEventWrapper{}, err
+	}
+	if LawEventRelPath(w.EventHash) != rel {
+		return LawEventWrapper{}, fail(ErrLawsCorrupt, "filename does not match law event hash")
+	}
+	w.RelPath = rel
+	return w, nil
+}
+
 func loadLawEventWrappers(root *os.Root) ([]LawEventWrapper, error) {
+	rels, err := lawEventFiles(root)
+	if err != nil {
+		return nil, err
+	}
+	var out []LawEventWrapper
+	for _, rel := range rels {
+		raw, err := store.ReadRegularBounded(root, rel, maxLawEvent)
+		if err != nil {
+			return nil, err
+		}
+		w, err := ParseLawEventWrapper(raw)
+		if err != nil {
+			return nil, withRecordPath(err, rel)
+		}
+		w.RelPath = rel
+		out = append(out, w)
+	}
+	return out, nil
+}
+
+func lawEventFiles(root *os.Root) ([]string, error) {
 	evRoot, err := root.Open("laws/events")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -641,7 +729,7 @@ func loadLawEventWrappers(root *os.Root) ([]LawEventWrapper, error) {
 	}
 	slices.Sort(shardNames)
 
-	var out []LawEventWrapper
+	var out []string
 	for _, sh := range shardNames {
 		files, err := readShard(root, path.Join("laws", "events", sh))
 		if err != nil {
@@ -650,23 +738,11 @@ func loadLawEventWrappers(root *os.Root) ([]LawEventWrapper, error) {
 		var names []string
 		for _, f := range files {
 			if !f.IsDir() && strings.HasSuffix(f.Name(), ".json") && store.ClassifyEntryName(f.Name()) == store.EntryNormal {
-				names = append(names, f.Name())
+				names = append(names, path.Join("laws", "events", sh, f.Name()))
 			}
 		}
 		slices.Sort(names)
-		for _, name := range names {
-			rel := path.Join("laws", "events", sh, name)
-			raw, err := store.ReadRegularBounded(root, rel, maxLawEvent)
-			if err != nil {
-				return nil, err
-			}
-			w, err := ParseLawEventWrapper(raw)
-			if err != nil {
-				return nil, err
-			}
-			w.RelPath = rel
-			out = append(out, w)
-		}
+		out = append(out, names...)
 	}
 	return out, nil
 }
@@ -902,7 +978,7 @@ func (s *Service) ApplyLaw(ctx context.Context, h *store.Home, expected string, 
 		if err != nil {
 			return err
 		}
-		ledger, err := ReadLawsTolerant(h, cfg)
+		ledger, err := ReadLawsForWrite(h, cfg)
 		if err != nil {
 			return err
 		}

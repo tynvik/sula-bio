@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/safeexec"
+	"github.com/tynvik/sula-bio/internal/redact"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
@@ -854,8 +855,8 @@ func TestHP2_SBEC01AndSBWI04BoundsAndInPlaceEditInvalidation(t *testing.T) {
 	}
 	future := time.Now().Add(5 * time.Second)
 	_ = os.Chtimes(entryAbs, future, future)
-	if _, err := LoadEntriesCataloged(h, cfg, true); err == nil {
-		t.Fatalf("expected tampered entry file to invalidate SBEC01 and fail verification")
+	if got, err := LoadEntriesCataloged(h, cfg, true); err != nil || len(got) != 0 || len(SeriousDamage(h.Path())) != 1 {
+		t.Fatalf("expected tampered entry file to invalidate SBEC01 and be reported as damaged: entries=%d damage=%v err=%v", len(got), SeriousDamage(h.Path()), err)
 	}
 
 	// SBWI04 malicious pre-allocation & delta bounds tests.
@@ -2112,14 +2113,15 @@ func TestPhase7S17StrictAnchorSeedTrustAndReadErrorPropagation(t *testing.T) {
 		t.Fatalf("S1-7 VIOLATION: unsigned anchor bridged signed neighbor under ExcludeLowTrust=true! items=%+v", ar.Items)
 	}
 
-	// Corrupt candidate session file on disk -> Associate MUST propagate an explicit error (not quiet empty)!
+	// Corrupt candidate session file on disk -> Associate MUST report it (not quiet empty)!
 	if err := os.WriteFile(filepath.Join(h.PrivatePath(), filepath.FromSlash(unsignedRel)), []byte("{corrupt-jsonl\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, cErr := svc.Associate(ctx, h, cfg, AssociateOptions{
+	arBad, cErr := svc.Associate(ctx, h, cfg, AssociateOptions{
 		Cues: []string{"ObsidianCue7"}, ExcludeLowTrust: true, Limit: 5,
-	}, false); cErr == nil {
-		t.Fatalf("S1-7 VIOLATION: corrupt candidate session file was swallowed instead of returning an error!")
+	}, false)
+	if cErr == nil && (len(arBad.Items) != 0 || len(SeriousDamage(h.Path())) == 0) {
+		t.Fatalf("S1-7 VIOLATION: corrupt candidate session file was swallowed without being reported! items=%+v", arBad.Items)
 	}
 }
 
@@ -2271,12 +2273,13 @@ func TestPhase8S15S17AssociateShared512BudgetSIDCacheAndCorruptFallback(t *testi
 	if _, sErr := SummarizeSessionsFast(h3, cfg3, time.Now(), false); sErr == nil {
 		t.Fatalf("S1-7 VIOLATION: SummarizeSessionsFast silently cached partial prefix on corrupt line 2!")
 	}
-	// 3. Remove cached postings/catalog so candidateSessionsWithCatalog takes fallback path -> MUST propagate error!
+	// 3. Remove cached postings/catalog so candidateSessionsWithCatalog takes fallback path -> search MUST report the damage!
 	_ = os.Remove(filepath.Join(h3.CachePath(), sessionPostingsBinFileName))
 	_ = os.Remove(filepath.Join(h3.CachePath(), sessionCatalogFileName))
 	_ = os.Remove(filepath.Join(h3.CachePath(), sessionMetaFileName))
-	if _, _, cErr := candidateSessionsWithCatalog(svc, h3, cfg3, nil, ParseSearchQuery("QuartzNeedle"), SessionSearchOptions{Query: "QuartzNeedle"}, time.Time{}, time.Time{}, nil, 24, false); cErr == nil {
-		t.Fatalf("S1-7 VIOLATION: fallback candidateSessionsWithCatalog swallowed corrupt line 2 as 0 hits!")
+	res3, cErr := svc.searchSessionsFast(h3, cfg3, SessionSearchOptions{Query: "QuartzNeedle"}, time.Time{}, time.Time{}, 5, 0, redact.Policy{}, nil, 24, false)
+	if cErr == nil && len(SeriousDamage(h3.Path())) != 1 {
+		t.Fatalf("S1-7 VIOLATION: search swallowed corrupt line 2 without reporting it! hits=%d damage=%v", len(res3.Hits), SeriousDamage(h3.Path()))
 	}
 }
 

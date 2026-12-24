@@ -2,6 +2,20 @@
 
 All notable changes to **Sula Bio** (`sula-bio`) are documented in this file.
 
+## [v1.2.2] (Standard Edition 1.0, unreleased)
+
+One damaged file no longer takes a whole ledger offline. The data format is unchanged.
+
+- **Damage isolation**: `world`, `describe`, `recall`, `associate`, `trace`, `topics`, `status` and `laws show` leave out a damaged record or law event, show everything else, and say so in text, JSON (`damaged`) and MCP output. Group queries mark the ledger incomplete. Law writes, conditional writes and `doctor` stay strict.
+- **Extra files are ignored**: `… 2.md` copies, stray notes and CRLF line endings inside `entries/` no longer block reads. A record renamed by a sync tool is reported and can be repaired.
+- **`recover` repairs damage**: restores damaged records and law events byte for byte from verified private copies, and restores a lost `FORMAT` or `bio.json`. It never writes unverified bytes and never brings back purged content.
+- **Private copies for every record**: `recover` and `doctor --fix` add a journal copy for records that have none, such as migrated records or records that arrived through Git.
+- **Sessions**: `session show` marks a damaged turn and shows the turns after it, instead of silently ending early with a success status. Search leaves out only the damaged turns and names the session.
+- **Journal**: a line cut off by power loss no longer disables recovery or corrupts the next write. Large months continue in further volumes instead of failing at 32 MiB.
+- **Locks**: a crashed writer whose clock was ahead no longer blocks a ledger forever. `doctor --fix` clears it after watching one heartbeat window.
+- **`init --home` inside a Git repository** no longer creates a nested repository, which made the outer `git add` fail and left records out of every commit. `doctor` points out existing ones.
+- **Docs**: corrected the vector count and the verifier size limit in CONTRIBUTING.md.
+
 ## [v1.2.0] (Standard Edition 1.0, `release_seq=13`) — 2026-12-22
 
 - **SB-3: Decoupled `KeyDSU`, retrieval-only `ConceptGraph`, `fold_rev=2` & migration tooling (`internal/bio/fold_rev.go`, `concept_graph.go`, `slot_gravity.go`, `quantize_cache.go`, `index.go`, `binary_cache.go`, `migrate_keys.go`, `fold_rev1_folddiff.go`, `cmd/sula-bio/migrate_cmd.go`, `cmd/folddiff/main.go`, `cmd/sula-bio/arch_test.go`)**: Advances L2 slot-folding semantics to `FoldRev=2` (locked by a golden synonym-table SHA-256 digest test), decoupling `KeyDSU` from `concept.alias.*` entries and removing transitive `KeyGiven<->SubjectKey` global bridging while preserving historical `key_by="canon"` resolution via `slotKeyOf`; moves bidirectional single-hop `concept.alias.*` expansion into a strictly retrieval-only, scope-filtered `ConceptGraph` (enforced by static architecture test `TestArchConceptGraphIsolatedFromFold`); bumps derived index/cache schemas to `sula-bio/world-index@5` (`SBWI08`) and `sula-bio/quantize-cache@3`; adds read-only `sula-bio migrate keys --suggest` to surface historical `key_by="canon"` splits; and ships build-tagged `cmd/folddiff` (`-tags=folddiff`) for deterministic read-only `FoldRev=1` vs `FoldRev=2` ledger comparison.

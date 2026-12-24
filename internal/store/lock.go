@@ -31,6 +31,7 @@ var (
 	leaseInitGrace              = 3 * time.Second
 	leaseFenceWindow            = 20 * time.Second
 	leaseMonotonicObserveWindow = 25 * time.Second
+	leaseClockSlack             = 5 * time.Second
 )
 
 // LeaseRecord is stored in locks/write.lease via sequential write + atomic rename/link.
@@ -592,39 +593,38 @@ func isLeaseStale(
 			staleThreshold = candidate
 		}
 	}
+	hbAge := nowUTC.Sub(hbUTC)
+	futureHB := hbErr == nil && hbAge < -leaseClockSlack
 
 	// Tier 2: Normal cross-host clock (same-FS clock probe cancels host skew).
 	fsNow, hasFSNow := probeFSNow(locks)
 	if hasFSNow && st != nil {
 		mtimeAge := fsNow.Sub(st.ModTime())
-		futureMtime := mtimeAge < -5*time.Second
-		if !futureMtime && hbErr == nil {
-			if mtimeAge > staleThreshold && nowUTC.Sub(hbUTC) > staleThreshold {
-				return true
-			}
+		futureMtime := mtimeAge < -leaseClockSlack
+		if !futureMtime && !futureHB && hbErr == nil && mtimeAge > staleThreshold && hbAge > staleThreshold {
+			return true
 		}
-		// Tier 3: FAT32 cross-timezone future mtime or severe clock divergence:
-		// observe (token, seq) unchanged over monotonic window (2.5 heartbeat cycles).
-		if (futureMtime || (hbErr == nil && absDur(mtimeAge-nowUTC.Sub(hbUTC)) > 5*time.Minute)) &&
-			(hbErr != nil || nowUTC.Sub(hbUTC) > staleThreshold) {
-			if obs.token != cur.Token || obs.seq != cur.Seq {
-				obs.token = cur.Token
-				obs.seq = cur.Seq
-				obs.firstMono = time.Now()
-				return false
-			}
-			return time.Since(obs.firstMono) >= leaseMonotonicObserveWindow
+		// Tier 3: the timestamps cannot be compared (FAT32 cross-timezone mtime,
+		// a holder or this host with a wrong clock, severe divergence). A live
+		// holder advances seq every heartbeat, so a (token, seq) that stays put
+		// for the whole monotonic window is dead no matter what any clock says.
+		if futureMtime || futureHB || hbErr != nil || absDur(mtimeAge-hbAge) > 5*time.Minute {
+			return observeUnchangedLease(cur, obs)
 		}
-	} else if hbErr == nil && nowUTC.Sub(hbUTC) > staleThreshold {
-		if obs.token != cur.Token || obs.seq != cur.Seq {
-			obs.token = cur.Token
-			obs.seq = cur.Seq
-			obs.firstMono = time.Now()
-			return false
-		}
-		return time.Since(obs.firstMono) >= leaseMonotonicObserveWindow
+	} else if futureHB || hbErr != nil || hbAge > staleThreshold {
+		return observeUnchangedLease(cur, obs)
 	}
 	return false
+}
+
+func observeUnchangedLease(cur LeaseRecord, obs *leaseObservation) bool {
+	if obs.token != cur.Token || obs.seq != cur.Seq {
+		obs.token = cur.Token
+		obs.seq = cur.Seq
+		obs.firstMono = time.Now()
+		return false
+	}
+	return time.Since(obs.firstMono) >= leaseMonotonicObserveWindow
 }
 
 func absDur(d time.Duration) time.Duration {
@@ -710,7 +710,7 @@ func InspectLease(root *os.Root) (LeaseRecord, bool, bool, error) {
 	if rec.HostID == localHostID() && !isLocalProcessAlive(rec.PID) {
 		dead = true
 	} else if hb, pErr := time.Parse(time.RFC3339Nano, rec.HeartbeatUTC); pErr == nil {
-		if time.Now().UTC().Sub(hb) > leaseStaleThreshold {
+		if age := time.Now().UTC().Sub(hb); age > leaseStaleThreshold || age < -leaseClockSlack {
 			dead = true
 		}
 	}
@@ -763,11 +763,24 @@ func CleanDeadLease(root *os.Root) (bool, error) {
 		ok, _ := reclaimStaleLease(locks, rec.Token)
 		return ok, nil
 	}
-	if hb, pErr := time.Parse(time.RFC3339Nano, rec.HeartbeatUTC); pErr == nil && time.Now().UTC().Sub(hb) > leaseStaleThreshold {
+	hb, pErr := time.Parse(time.RFC3339Nano, rec.HeartbeatUTC)
+	age := time.Now().UTC().Sub(hb)
+	if pErr == nil && age > leaseStaleThreshold {
 		ok, _ := reclaimStaleLease(locks, rec.Token)
 		return ok, nil
 	}
-	return false, nil
+	if pErr == nil && age >= -leaseClockSlack {
+		return false, nil
+	}
+	// Future-dated or unparsable heartbeat: watch it for one full window instead
+	// of trusting either clock.
+	time.Sleep(leaseMonotonicObserveWindow)
+	again, _, err := readLeaseFile(locks, leaseFileName)
+	if err != nil || again.Token != rec.Token || again.Seq != rec.Seq {
+		return false, nil
+	}
+	ok, _ := reclaimStaleLease(locks, rec.Token)
+	return ok, nil
 }
 
 // CleanHomeDeadLease cleans any provably dead write.lease in PrivateRoot/locks

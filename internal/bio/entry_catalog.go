@@ -33,6 +33,7 @@ type LoadedLedger struct {
 	cfg        Config
 	entries    []EntryV4
 	catalogHit bool
+	damage     []DamagedRecord
 	dirty      *entryCatalog // non-nil when SBEC01 catalog needs writing
 	foldOnce   sync.Once
 	fold       FoldResult
@@ -78,6 +79,22 @@ func (l *LoadedLedger) Config() Config {
 		return Config{}
 	}
 	return l.cfg
+}
+
+// AccessError reports why this ledger's access rules cannot be trusted, or nil.
+// entity.tenant is itself a record, so when records are missing the tenant may
+// be wrong. Reads across ledgers must then fail closed; reading the ledger
+// itself is unaffected.
+func (l *LoadedLedger) AccessError() error {
+	if l == nil {
+		return nil
+	}
+	for _, d := range l.damage {
+		if d.Serious() || d.ID == "" {
+			return detail(ErrCorruptEntry, "damaged or unidentified files in entries/ leave the tenant unverified; run sula-bio recover", "rel_path", d.RelPath)
+		}
+	}
+	return nil
 }
 
 func (l *LoadedLedger) setConfig(cfg Config) {
@@ -167,6 +184,7 @@ func LoadLedger(ctx context.Context, h *store.Home, cfg Config) (*LoadedLedger, 
 		cfg:        cfg,
 		entries:    entries,
 		catalogHit: hit,
+		damage:     currentDamage(h, "entries"),
 		dirty:      dirtyCat,
 	}, nil
 }
@@ -321,6 +339,7 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 		if gErr != nil {
 			return nil, nil, "", false, false, gErr
 		}
+		noteDamage(h, "entries", nil)
 		return []EntryV4{}, nil, govDigest, false, false, nil
 	}
 	if err != nil {
@@ -365,6 +384,7 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 		return nil, nil, "", false, false, err
 	}
 
+	var damage []DamagedRecord
 	var diskShards [256]bool
 	var diskMtime [256]int64
 	for _, item := range topItems {
@@ -374,7 +394,7 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 		}
 		if !shardName.MatchString(name) || !item.IsDir() {
 			if strings.HasSuffix(name, ".md") {
-				return nil, nil, "", false, false, fail(ErrCorruptEntry, fmt.Sprintf("unsharded entry file %q forbidden in Standard 1.0", name))
+				damage = append(damage, strayEntryFile(path.Join("entries", name), nil))
 			}
 			continue
 		}
@@ -497,6 +517,7 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 		type shardResult struct {
 			idx     int
 			shard   catalogShard
+			damage  []DamagedRecord
 			changed bool
 			err     error
 		}
@@ -522,6 +543,8 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 			}
 
 			var recs []catalogEntryRecord
+			var bad []DamagedRecord
+			canonicalIDs := canonicalShardIDs(hexName, files)
 			changed := !loaded || !cat.Shards[idx].Present || cat.Shards[idx].MtimeNano != diskMtime[idx]
 			for fi, f := range files {
 				if fi&63 == 0 {
@@ -534,8 +557,8 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 					continue
 				}
 				if !IsCanonicalEntryFilename(hexName, f.Name()) {
-					results[pos] = shardResult{idx: idx, err: fail(ErrCorruptEntry, fmt.Sprintf("invalid entry@4 filename %s/%s", hexName, f.Name()))}
-					return
+					bad = append(bad, strayEntryFile(path.Join(shardRel, f.Name()), canonicalIDs))
+					continue
 				}
 				info, err := f.Info()
 				if err != nil {
@@ -553,25 +576,26 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 					}
 				}
 				raw, err := store.ReadRegularBounded(root, rel, maxEntryBytes)
-				if err != nil {
-					results[pos] = shardResult{idx: idx, err: err}
-					return
+				var e EntryV4
+				if err == nil {
+					e, err = parseEntryV4TolerantCRLF(raw, VerifyEntryV4Options{
+						ExpectedEID:  cfg.EntityID,
+						Tombstones:   tombstones,
+						Controllers:  ctrls,
+						PubKeys:      pubkeys,
+						Revoked:      revoked,
+						Endorsements: endorsements,
+					})
 				}
-				e, err := ParseEntryV4(raw, VerifyEntryV4Options{
-					ExpectedEID:  cfg.EntityID,
-					Tombstones:   tombstones,
-					Controllers:  ctrls,
-					PubKeys:      pubkeys,
-					Revoked:      revoked,
-					Endorsements: endorsements,
-				})
-				if err != nil {
-					results[pos] = shardResult{idx: idx, err: fmt.Errorf("%s: %w", rel, err)}
-					return
+				if fn := f.Name(); err == nil && (e.HK != fn[2:66] || !strings.HasPrefix(e.ContentHex, fn[67:79])) {
+					err = fail(ErrCorruptEntry, "filename does not match id/content commitment")
 				}
-				fn := f.Name()
-				if e.HK != fn[2:66] || !strings.HasPrefix(e.ContentHex, fn[67:79]) {
-					results[pos] = shardResult{idx: idx, err: fail(ErrCorruptEntry, fmt.Sprintf("%s filename does not match id/content commitment", rel))}
+				if err != nil {
+					if isolatableErr(err) {
+						bad = append(bad, damagedEntry(rel, raw, err))
+						continue
+					}
+					results[pos] = shardResult{idx: idx, err: withRecordPath(err, rel)}
 					return
 				}
 				e.RelPath = rel
@@ -595,6 +619,7 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 					MtimeNano: diskMtime[idx],
 					Records:   recs,
 				},
+				damage:  bad,
 				changed: changed,
 			}
 		}
@@ -627,12 +652,20 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 				return nil, nil, "", false, false, r.err
 			}
 			cat.Shards[r.idx] = r.shard
+			damage = append(damage, r.damage...)
 			if r.changed {
 				dirty = true
 			}
 		}
 	}
 
+	noteDamage(h, "entries", damage)
+	if len(damage) > 0 {
+		// Never persist a catalog built around damage: a later clean-looking hit
+		// would hide it.
+		dirty = false
+		loaded = false
+	}
 	if dirty {
 		cat.BuiltAtNano = scanStartNano
 		cat.EntityID = cfg.EntityID

@@ -629,6 +629,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	// S1-5/S1-7: Request-scoped SID parser/verifier cache with shared 512 unique SID cap
 	// across anchor seed pre-verification, plan-gated scoring & backfill, non-plan lexical
 	// scoring, and post-diffusion materialization. Caches BOTH accepted AND rejected SIDs!
+	var sessionDamage []DamagedRecord
+	defer func() { noteSessionDamage(h, cat, sessionDamage) }()
 	loadSessionSIDCached := func(se SessionCatalogEntry) (cachedSIDResult, bool, error) {
 		if res, ok := sidCache[se.SessionID]; ok {
 			return res, true, res.err
@@ -643,7 +645,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			sidCache[se.SessionID] = res
 			return res, true, voErr
 		}
-		recs, rErr := LoadCandidateRecordsStrict(h.SessionsRoot(), cfg, []SessionCatalogEntry{se}, vOpts)
+		recs, found, rErr := loadCandidateRecordsIsolated(h, cfg, []SessionCatalogEntry{se}, vOpts)
+		sessionDamage = append(sessionDamage, found...)
 		if rErr != nil {
 			res := cachedSIDResult{err: rErr}
 			sidCache[se.SessionID] = res

@@ -527,7 +527,7 @@ func (s *Session) captureExtraRoot(raw string) {
 		return
 	}
 	if !s.opts.DeferHydrate {
-		if hErr := bio.HydrateConfigChecked(h, &cfg); hErr != nil {
+		if hErr := bio.HydrateConfigChecked(h, &cfg); hErr != nil && len(bio.SeriousDamage(h.Path())) == 0 {
 			if bio.IsHidden(h) {
 				return
 			}
@@ -1499,6 +1499,7 @@ func (s *Session) bindPathCore(ctx context.Context, raw string, write, needLedge
 			h.Close()
 			return nil, BoundEntity{}, nil, hErr
 		}
+		hErr = led.AccessError()
 	} else {
 		hErr = bio.HydrateConfigCheckedCtx(ctx, h, &cfg)
 	}
@@ -1945,6 +1946,7 @@ func (s *Session) bindVerified(ctx context.Context, bound BoundEntity, needLedge
 			h.Close()
 			return nil, bound, nil, hErr
 		}
+		hErr = led.AccessError()
 	} else {
 		hErr = bio.HydrateConfigCheckedCtx(ctx, h, &cfg)
 	}
@@ -2058,6 +2060,10 @@ func (s *Session) bindLedger(ctx context.Context, handle string) (*store.Home, B
 				return nil, bound.BoundEntity, nil, tErr
 			}
 			return nil, bound.BoundEntity, nil, routeError(bio.ErrEntityChanged, "caller entity configuration could not be verified")
+		}
+		if aErr := led.AccessError(); aErr != nil && callerTenant != "" {
+			h.Close()
+			return nil, bound.BoundEntity, nil, routeError(bio.ErrEntityChanged, "entity configuration could not be verified")
 		}
 		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
 			h.Close()

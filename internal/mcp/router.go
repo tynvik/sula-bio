@@ -1569,7 +1569,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return nil, err
 		}
-		laws, err := bio.ReadLawLedger(h, cfg)
+		laws, err := bio.ReadLawsTolerant(h, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -2545,7 +2545,11 @@ func (e *Engine) recallAll(ctx context.Context, cs callSession, selector string,
 		fetchFilter.Budget = 0
 		fetchFilter.PeerScope = liveBound.PeerScope
 		page, rErr := e.Bio.RecallV3Cached(h, cfg, fetchFilter, allowCache)
+		entDamage, damaged := damageError(bound.Handle, cfg.EntityID, h.Path())
 		h.Close()
+		if rErr == nil && damaged {
+			errs = append(errs, entDamage)
+		}
 		if rErr != nil {
 			ep := bio.ErrorPayload(rErr)
 			if ep.Code == bio.ErrPeerScopeDenied {
@@ -2868,14 +2872,16 @@ func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, 
 	perEntityOpts.BudgetBytes = min(4096, max(512, budget))
 
 	type workerResult struct {
-		hasEntry bool
-		entry    bio.WorldEntityEntry
-		text     string
-		isHere   bool
-		tenant   string
-		hasErr   bool
-		entErr   bio.WorldEntityError
-		fatalErr error
+		hasEntry  bool
+		entry     bio.WorldEntityEntry
+		text      string
+		isHere    bool
+		tenant    string
+		damaged   bool
+		entDamage bio.WorldEntityError
+		hasErr    bool
+		entErr    bio.WorldEntityError
+		fatalErr  error
 	}
 
 	callerTenant := ""
@@ -2944,6 +2950,7 @@ func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, 
 		entOpts.PeerScope = liveBound.PeerScope
 		entOpts.AllowSessionCacheWrite = allowCache
 		snap, entries, laws, wErr := e.Bio.WorldFromLedger(entCtx, h, cfg, led, entOpts)
+		entDamage, damaged := damageError(bound.Handle, cfg.EntityID, h.Path())
 		h.Close()
 		if wErr != nil {
 			ep := bio.ErrorPayload(wErr)
@@ -2967,7 +2974,9 @@ func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, 
 		entTrunc := len(snap.Truncated) > 0
 
 		return workerResult{
-			hasEntry: true,
+			hasEntry:  true,
+			damaged:   damaged,
+			entDamage: entDamage,
 			entry: bio.WorldEntityEntry{
 				Handle:    bound.Handle,
 				EntityID:  cfg.EntityID,
@@ -3106,6 +3115,9 @@ func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, 
 		if r.hasErr {
 			errs = append(errs, r.entErr)
 			continue
+		}
+		if r.damaged {
+			errs = append(errs, r.entDamage)
 		}
 		if r.hasEntry {
 			if callerTenant == "" && r.tenant != "" {
