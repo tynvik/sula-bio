@@ -9,7 +9,7 @@ One damaged file no longer takes a whole ledger offline. The data format is unch
 - **Damage isolation**: `world`, `describe`, `recall`, `associate`, `trace`, `topics`, `status` and `laws show` leave out a damaged record or law event, show everything else, and say so in text, JSON (`damaged`) and MCP output. Group queries mark the ledger incomplete. Law writes, conditional writes and `doctor` stay strict.
 - **Extra files are ignored**: `… 2.md` copies, stray notes and CRLF line endings inside `entries/` no longer block reads. A record renamed by a sync tool is reported and can be repaired.
 - **`recover` repairs damage**: restores damaged records and law events byte for byte from verified private copies, and restores a lost `FORMAT` or `bio.json`. It never writes unverified bytes and never brings back purged content.
-- **Private copies for every record**: `recover` and `doctor --fix` add a journal copy for records that have none, such as migrated records or records that arrived through Git.
+- **Private copies for every record**: `recover` and `doctor --fix` add a journal copy for records that have none, such as migrated records or records that arrived through Git. `recover --copies-only` does just that and changes nothing else.
 - **Sessions**: `session show` marks a damaged turn and shows the turns after it, instead of silently ending early with a success status. Search leaves out only the damaged turns and names the session.
 - **Journal**: a line cut off by power loss no longer disables recovery or corrupts the next write. Large months continue in further volumes instead of failing at 32 MiB.
 - **Locks**: a crashed writer whose clock was ahead no longer blocks a ledger forever. `doctor --fix` clears it after watching one heartbeat window.

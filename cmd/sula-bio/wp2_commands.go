@@ -13,8 +13,12 @@ import (
 
 func (c *cli) cmdRecover(args []string) (any, error) {
 	fs := c.flags("recover")
+	copiesOnly := fs.Bool("copies-only", false, "only add missing private copies; restore and change nothing else")
 	if err := c.parse(fs, args); err != nil {
 		return nil, err
+	}
+	if *copiesOnly {
+		return c.protectRecords()
 	}
 	var b strings.Builder
 	identity, err := bio.RecoverIdentity(c.recoverTarget())
@@ -61,6 +65,25 @@ func (c *cli) cmdRecover(args []string) (any, error) {
 		return exitResult{out, 5}, nil
 	}
 	return out, nil
+}
+
+func (c *cli) protectRecords() (any, error) {
+	h, _, err := c.bindWrite()
+	if err != nil {
+		return nil, err
+	}
+	defer h.Close()
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := c.timeoutCtx()
+	defer cancel()
+	n, err := c.svc.ProtectRecords(ctx, h, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return humanText{fmt.Sprintf("recover: added a private copy of %d record(s)\n", n), map[string]int{"mirrored": n}}, nil
 }
 
 // recoverTarget locates the ledger without parsing it, because recover must
