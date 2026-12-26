@@ -88,7 +88,8 @@ type NearCrossCandidate struct {
 
 var (
 	nearCrossHandlePattern = regexp.MustCompile(`\[X-nc-([0-9a-f]{6})\]`)
-	xmlTagBlockRe          = regexp.MustCompile(`(?s)<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?</(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>`)
+	xmlTagBlockRe          = regexp.MustCompile(`(?s)<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|identity|guidelines|user_rules)>.*?</(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|identity|guidelines|user_rules)>`)
+	userReqExtractRe       = regexp.MustCompile(`(?is)<USER_REQUEST>(.*?)</USER_REQUEST>`)
 	userReqOpenCloseRe     = regexp.MustCompile(`(?i)</?USER_REQUEST>`)
 )
 
@@ -99,36 +100,46 @@ func IsOpsScope(scope string) bool {
 }
 
 // CleanHumanUtterance extracts genuine human-authored text from a user turn,
-// rejecting automated background worker prompts, title-generation prompts, and system notices.
+// stripping harness context preambles and rejecting automated background prompts.
 func CleanHumanUtterance(raw string) (string, bool) {
 	if strings.TrimSpace(raw) == "" {
 		return "", false
 	}
-	s := xmlTagBlockRe.ReplaceAllString(raw, " ")
+	s := raw
+	if matches := userReqExtractRe.FindAllStringSubmatch(s, -1); len(matches) > 0 {
+		s = matches[len(matches)-1][1]
+	}
+	s = xmlTagBlockRe.ReplaceAllString(s, " ")
 	s = userReqOpenCloseRe.ReplaceAllString(s, " ")
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", false
 	}
 
-	// Strip leading bracketed client context injection blocks (e.g. "[Client: ...]\n<<<\n...\n>>>").
+	// Strip prepended saved-chat-history or persona-reload blocks fenced by ">>>" or Spotlight-escaped "\u003e\u003e\u003e".
+	if strings.HasPrefix(s, "The saved chat history below provides context") ||
+		strings.HasPrefix(s, "[Your SOUL.md was updated;") {
+		s = stripPastClosingTripleAngle(s)
+	}
+
+	// Iteratively strip leading bracketed client instruction blocks (e.g. "[Client: ...]")
+	// and any immediately following fenced context payload ("<<< ... >>>" or "\u003c\u003c\u003c ... \u003e\u003e\u003e").
 	for strings.HasPrefix(s, "[") {
-		if endBracket := strings.Index(s, "]"); endBracket > 0 && endBracket < 400 {
-			rest := strings.TrimSpace(s[endBracket+1:])
-			if strings.HasPrefix(rest, "<<<") {
-				if closeIdx := strings.Index(rest, ">>>"); closeIdx >= 0 {
-					s = strings.TrimSpace(rest[closeIdx+3:])
-					continue
-				}
-			}
-			// Pure bracketed notice with nothing after it -> automated system injection.
+		endBracket := findMatchingBracket(s, 4000)
+		if endBracket <= 0 {
+			break
+		}
+		rest := strings.TrimSpace(s[endBracket+1:])
+		if rest == "" {
+			return "", false
+		}
+		if strings.HasPrefix(rest, "<<<") || strings.HasPrefix(rest, `\u003c\u003c\u003c`) {
+			rest = stripPastClosingTripleAngle(rest)
 			if rest == "" {
 				return "", false
 			}
-			s = rest
-			break
 		}
-		break
+		s = rest
 	}
 
 	low := strings.ToLower(s)
@@ -155,6 +166,39 @@ func CleanHumanUtterance(raw string) (string, bool) {
 		return "", false
 	}
 	return collapsed, true
+}
+
+func stripPastClosingTripleAngle(s string) string {
+	lastEsc := strings.LastIndex(s, `\u003e\u003e\u003e`)
+	lastLit := strings.LastIndex(s, ">>>")
+	cut := -1
+	if lastEsc >= 0 {
+		cut = lastEsc + len(`\u003e\u003e\u003e`)
+	}
+	if lastLit >= 0 && lastLit+3 > cut {
+		cut = lastLit + 3
+	}
+	if cut > 0 && cut <= len(s) {
+		return strings.TrimSpace(s[cut:])
+	}
+	return s
+}
+
+func findMatchingBracket(s string, maxScan int) int {
+	limit := min(len(s), maxScan)
+	depth := 0
+	for i := 0; i < limit; i++ {
+		switch s[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func isGenericAnchorForNearCross(a string) bool {
