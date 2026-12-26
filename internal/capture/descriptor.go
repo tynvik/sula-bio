@@ -841,7 +841,11 @@ func shouldPruneDoubleStarDir(parentDir, childName string, rests [][]string) boo
 	}
 
 	// 4. Prune known non-transcript bulk directories unless explicitly named in a suffix.
-	if isKnownNonTranscriptDir(childName) && !anySuffixMentionsLiteral(rests, childName) {
+	// Only transcript-shaped suffixes qualify: broad patterns such as
+	// ~/.claude/projects/**/*.jsonl or ~/.gemini/tmp/**/chats/*.json have user-named
+	// project directories under "**", and a project called "tasks" or "media" must
+	// never be skipped by harvest.
+	if allTranscriptTargetSuffixes(rests) && isKnownNonTranscriptDir(childName) && !anySuffixMentionsLiteral(rests, childName) {
 		return true
 	}
 	return false

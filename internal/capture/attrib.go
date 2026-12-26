@@ -90,6 +90,26 @@ type lazyRegEntry struct {
 	verifyTargetID string
 	isHostTarget   bool
 	loaded         bool
+
+	spatialResolved bool
+	canonRoot       string // canonical entityRoot, resolved on first use
+	gitHash         string // pathMatchHash of entityRoot's git common dir, "" outside Git
+}
+
+// resolveSpatial computes the deferred ledger's canonical root and git common
+// dir hash (pure filesystem, no ledger open) exactly as loadCandidate would.
+func (e *lazyRegEntry) resolveSpatial() {
+	if e.spatialResolved {
+		return
+	}
+	e.spatialResolved = true
+	if e.entityRoot == "" {
+		return
+	}
+	e.canonRoot = store.CanonicalPath(e.entityRoot)
+	if gs := store.InspectGitWorktreeState(e.entityRoot); gs.IsGit && gs.GitCommonDir != "" {
+		e.gitHash = pathMatchHash(store.CanonicalPath(gs.GitCommonDir))
+	}
 }
 
 type cachedCandidateLoad struct {
@@ -501,13 +521,16 @@ func (c *EntityCatalog) rebuildListAndFingerprint() {
 // materializeLazyRegistryForTurn loads only the deferred registry.json and
 // links.json target ledgers whose root prefix, link anchor/hash, linked entity
 // ID, or env_entity can participate in scoring this turn (or all remaining
-// entries when needAll is true for redacted/deleted/witness paths).
+// entries when needAll is true for redacted/deleted/witness paths). Ledgers that
+// share a git common dir with any turn path (sibling worktree or repo subdirectory)
+// are matched through turnGitHashes; missing one would hide a tenant conflict.
 func (c *EntityCatalog) materializeLazyRegistryForTurn(
 	resolvedCWD string,
 	resolvedWS, resolvedTouched []string,
 	linkedByEID map[string][]string,
 	ambiguousEIDs map[string]bool,
 	cwdAncHashes, wsAncHashes, ptAncHashes []string,
+	turnGitHashes map[string]bool,
 	envEntity string,
 	needAll bool,
 ) {
@@ -565,6 +588,10 @@ func (c *EntityCatalog) materializeLazyRegistryForTurn(
 		}
 		if !match && (matchesPath(entry.anchorPath) || matchesPath(entry.entityRoot)) {
 			match = true
+		}
+		if !match && !entry.isHostTarget {
+			entry.resolveSpatial()
+			match = (entry.gitHash != "" && turnGitHashes[entry.gitHash]) || matchesPath(entry.canonRoot)
 		}
 		if match {
 			entry.loaded = true
@@ -999,11 +1026,36 @@ func (c *EntityCatalog) ScoreTurnWithContext(t TurnV1, proof *SpoolPathProof, sp
 			(proof != nil && ((len(proof.CWDHashes) > 0 && resolvedCWD == "") ||
 				(len(proof.WorkspaceHashes) > 0 && len(resolvedWS) == 0) ||
 				(len(proof.PathsTouchedHashes) > 0 && len(resolvedTouched) == 0)))
+		turnGitHashes := make(map[string]bool, 4)
+		addGitHash := func(gh string) {
+			if gh != "" {
+				turnGitHashes[gh] = true
+			}
+		}
+		addGitHash(liveCWDProbe.gitHash)
+		for _, wp := range resolvedWS {
+			addGitHash(getCommonDir(wp).gitHash)
+		}
+		for _, tp := range resolvedTouched {
+			addGitHash(getCommonDir(tp).gitHash)
+		}
+		if proof != nil {
+			addGitHash(proof.CWDGitCommonHash)
+			for _, gh := range proof.WorkspaceGitCommonHashes {
+				addGitHash(gh)
+			}
+			for _, gh := range proof.PathsTouchedGitCommonHashes {
+				addGitHash(gh)
+			}
+		}
+		for gh := range ambiguousGitHashes {
+			addGitHash(gh)
+		}
 		c.materializeLazyRegistryForTurn(
 			resolvedCWD, resolvedWS, resolvedTouched,
 			linkedByEID, ambiguousEIDs,
 			cwdAncHashes, wsAncHashes, ptAncHashes,
-			t.EnvEntity, needAll,
+			turnGitHashes, t.EnvEntity, needAll,
 		)
 	}
 
