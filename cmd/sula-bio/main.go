@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -2428,7 +2429,18 @@ func (c *cli) attachDetach(args []string, attach bool) (any, error) {
 func (c *cli) cmdAttach(args []string) (any, error) { return c.attachDetach(args, true) }
 func (c *cli) cmdDetach(args []string) (any, error) { return c.attachDetach(args, false) }
 
+const defaultMCPMemoryLimitBytes int64 = 512 << 20 // 512 MiB soft ceiling for long-lived MCP servers
+
+func applyDefaultMCPMemoryLimit() int64 {
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != "" {
+		return -1
+	}
+	debug.SetMemoryLimit(defaultMCPMemoryLimitBytes)
+	return defaultMCPMemoryLimitBytes
+}
+
 func (c *cli) cmdMCP(args []string) error {
+	applyDefaultMCPMemoryLimit()
 	fs := c.flags("mcp")
 	profile := fs.String("profile", "core", "core|full|readonly|guard")
 	workspace := fs.String("workspace", "", "workspace directory bound at startup")

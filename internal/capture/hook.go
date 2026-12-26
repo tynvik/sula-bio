@@ -390,6 +390,31 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		if hsDirty {
 			_ = SaveHealthState(sp, hs)
 		}
+		// Refresh stale turn_index.bin in this short-lived harvest process so
+		// long-lived `sula-bio mcp` servers never need to rebuild across thousands of sessions.
+		if cat != nil && attrCtx.Err() == nil {
+			for _, ent := range cat.List {
+				if !ent.Writable || ent.LedgerPath == "" {
+					continue
+				}
+				if opts.ScopeEntityID != "" && ent.EntityID != opts.ScopeEntityID {
+					continue
+				}
+				h, oErr := store.OpenHomeWithOptions(ent.LedgerPath, store.OpenHomeOptions{
+					ForWrite:      true,
+					UserHome:      cat.opts.UserHome,
+					HostConfigDir: cat.opts.HostConfigDir,
+					HostDataDir:   cat.opts.HostDataDir,
+				})
+				if oErr != nil {
+					continue
+				}
+				if cfg, cErr := bio.OpenConfig(h); cErr == nil && cfg.EntityID == ent.EntityID {
+					_, _ = svc.EnsureTurnIndexFresh(attrCtx, h, cfg)
+				}
+				h.Close()
+			}
+		}
 	}
 
 	rep.TurnsAppended = rep.Attribution.ProjectedTurns

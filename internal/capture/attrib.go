@@ -1575,6 +1575,7 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 			}
 			if cfg, cErr := bio.OpenConfig(h); cErr == nil && cfg.EntityID == ent.EntityID {
 				_ = svc.CompactOrRefreshIndex(ctx, h, cfg)
+				_, _ = svc.EnsureTurnIndexFresh(ctx, h, cfg)
 				// v1.1.1: O(Δ new turns) incremental ore prospecting + Portrait v2 cache refresh.
 				ents, _ := bio.LoadEntriesCataloged(h, cfg, true)
 				lws, _ := bio.ReadLawsTolerant(h, cfg)
