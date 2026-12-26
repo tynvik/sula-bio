@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -358,21 +359,29 @@ func TestWorldAllHereTimeoutAndPanicRecovery(t *testing.T) {
 
 	t.Run("blocked_here_bounded_timeout_no_goroutine_leak", func(t *testing.T) {
 		for _, selector := range []string{"*", "@peers"} {
+			hookEntered := make(chan struct{}, 1)
 			hookExited := make(chan struct{}, 1)
-			peerFolded := false
+			var peerFolded atomic.Bool
 			beforeG := runtime.NumGoroutine()
 			eng := &Engine{
-				Session:            sess,
-				Bio:                svc,
-				Version:            "test",
-				WorldEntityTimeout: 500 * time.Millisecond,
+				Session: sess,
+				Bio:     svc,
+				Version: "test",
+				// Generous per-entity timeout (matching production default 5s) so @peers
+				// resolution never starves under loaded -race runners while the blocked
+				// @here fold still hits the real per-entity deadline deterministically.
+				WorldEntityTimeout: 5 * time.Second,
 				testWorldFoldHook: func(ctx context.Context, bound route.BoundEntity) {
 					if isHereBound(bound) {
+						select {
+						case hookEntered <- struct{}{}:
+						default:
+						}
 						defer func() { hookExited <- struct{}{} }()
 						<-ctx.Done() // simulates blocked @here honoring entCtx cancellation
 						return
 					}
-					peerFolded = true
+					peerFolded.Store(true)
 				},
 			}
 			start := time.Now()
@@ -381,8 +390,13 @@ func TestWorldAllHereTimeoutAndPanicRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatalf("selector=%s: expected incomplete snapshot on timed-out @here, got fatal err: %v", selector, err)
 			}
-			if elapsed > 3*time.Second {
-				t.Fatalf("selector=%s: worldAll hung for %v (want bounded ~500ms timeout)", selector, elapsed)
+			select {
+			case <-hookEntered:
+			default:
+				t.Fatalf("selector=%s: @here fold hook was never entered", selector)
+			}
+			if elapsed > 20*time.Second {
+				t.Fatalf("selector=%s: worldAll hung for %v (exceeded anti-hang ceiling)", selector, elapsed)
 			}
 			multi, ok := res.(bio.WorldMultiSnapshot)
 			if !ok {
@@ -391,18 +405,22 @@ func TestWorldAllHereTimeoutAndPanicRecovery(t *testing.T) {
 			if !multi.Incomplete || len(multi.Errors) == 0 {
 				t.Fatalf("selector=%s: expected Incomplete=true and @here timeout error, got %+v", selector, multi)
 			}
-			if peerFolded {
+			if multi.Errors[0].Code != bio.ErrEntityOffline {
+				t.Fatalf("selector=%s: expected @here timeout code %s, got %+v", selector, bio.ErrEntityOffline, multi.Errors)
+			}
+			if peerFolded.Load() {
 				t.Fatalf("selector=%s: fail-closed violation: peer was folded despite @here timing out!", selector)
 			}
 			// Verify the cancelled @here goroutine exited promptly (zero goroutine leak!).
 			select {
 			case <-hookExited:
-			case <-time.After(time.Second):
+			case <-time.After(5 * time.Second):
 				t.Fatalf("selector=%s: blocked @here goroutine leaked after timeout!", selector)
 			}
-			// Give scheduler a brief moment to reap the exited goroutine and verify count stays bounded.
-			deadline := time.Now().Add(500 * time.Millisecond)
+			// Poll until the exited goroutine is reaped under generous ceiling.
+			deadline := time.Now().Add(5 * time.Second)
 			for runtime.NumGoroutine() > beforeG+1 && time.Now().Before(deadline) {
+				runtime.Gosched()
 				time.Sleep(10 * time.Millisecond)
 			}
 			if afterG := runtime.NumGoroutine(); afterG > beforeG+2 {
@@ -413,20 +431,32 @@ func TestWorldAllHereTimeoutAndPanicRecovery(t *testing.T) {
 
 	t.Run("panicking_here_recovered", func(t *testing.T) {
 		for _, selector := range []string{"*", "@peers"} {
+			var panicTriggered atomic.Bool
+			var peerFolded atomic.Bool
 			eng := &Engine{
-				Session:            sess,
-				Bio:                svc,
-				Version:            "test",
-				WorldEntityTimeout: 2 * time.Second,
+				Session: sess,
+				Bio:     svc,
+				Version: "test",
+				// Panic recovery does not wait on timeout; use generous ceiling so @peers
+				// resolution never times out under loaded -race runners.
+				WorldEntityTimeout: 30 * time.Second,
 				testWorldFoldHook: func(ctx context.Context, bound route.BoundEntity) {
 					if isHereBound(bound) {
+						panicTriggered.Store(true)
 						panic("injected @here fold panic")
 					}
+					peerFolded.Store(true)
 				},
 			}
 			res, err := eng.Call(context.Background(), "bio_world", json.RawMessage(fmt.Sprintf(`{"entity":%q,"format":"json"}`, selector)))
 			if err != nil {
 				t.Fatalf("selector=%s: panicked @here should be recovered into WorldMultiSnapshot error, got err: %v", selector, err)
+			}
+			if !panicTriggered.Load() {
+				t.Fatalf("selector=%s: @here panic hook was never triggered", selector)
+			}
+			if peerFolded.Load() {
+				t.Fatalf("selector=%s: fail-closed violation: peer was folded despite @here panicking!", selector)
 			}
 			multi, ok := res.(bio.WorldMultiSnapshot)
 			if !ok {

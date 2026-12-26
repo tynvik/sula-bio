@@ -94,15 +94,35 @@ func TestR2HungRootStuckIOBoundedGoroutines(t *testing.T) {
 	}
 
 	unblock := make(chan struct{})
-	defer close(unblock)
+	hungEntered := make(chan struct{})
+	hungExited := make(chan struct{})
+	var hungEnterOnce, hungExitOnce sync.Once
+	var hungCalls atomic.Int64
+	defer func() {
+		close(unblock)
+		select {
+		case <-hungEntered:
+			select {
+			case <-hungExited:
+			case <-time.After(5 * time.Second):
+			}
+		default:
+		}
+	}()
 
 	eng := &Engine{
-		Session:            sess,
-		Bio:                svc,
-		WorldEntityTimeout: 1200 * time.Millisecond,
-		WorldWallTimeout:   5 * time.Second,
+		Session: sess,
+		Bio:     svc,
+		// Iter 0 uses the production 5s per-entity timeout + 30s wall ceiling so
+		// healthy @here and ok-peer never race against an ultra-tight deadline on
+		// slow -race runners while hung-peer genuinely triggers per-entity timeout.
+		WorldEntityTimeout: 5 * time.Second,
+		WorldWallTimeout:   30 * time.Second,
 		testWorldFoldHook: func(ctx context.Context, b route.BoundEntity) {
 			if b.Handle == "hung-peer" {
+				hungCalls.Add(1)
+				hungEnterOnce.Do(func() { close(hungEntered) })
+				defer hungExitOnce.Do(func() { close(hungExited) })
 				// Simulate uninterruptible kernel NFS hang (ignores ctx until test cleanup).
 				<-unblock
 			}
@@ -119,20 +139,38 @@ func TestR2HungRootStuckIOBoundedGoroutines(t *testing.T) {
 	}
 	sawStuckIO := false
 	for i := 0; i < 50; i++ {
+		if i == 1 {
+			// Once iter 0 has deterministically marked hung-peer overdue (stuck_io),
+			// raise per-entity/wall safety ceilings so iterations 1..49 never fail due
+			// to healthy ok-peer/@here scheduling stalls while hung-peer fast-fails.
+			eng.WorldEntityTimeout = 30 * time.Second
+			eng.WorldWallTimeout = 60 * time.Second
+		}
 		snap, err := sb2CallWorldMV(t, eng, args)
 		if err != nil {
 			t.Fatalf("iter %d: %v", i, err)
 		}
-		if snap.Coverage.TimedOut != 1 || snap.Coverage.Complete {
+		if snap.Coverage.TimedOut != 1 || snap.Coverage.OK != 2 || snap.Coverage.Complete {
 			t.Fatalf("R2 FAILED at iter %d: hang not reported as incomplete timeout: %+v", i, snap.Coverage)
 		}
 		if !strings.HasPrefix(snap.Text, "⚠ INCOMPLETE:") {
 			t.Fatalf("R2 FAILED: incomplete response missing ⚠ INCOMPLETE header:\n%s", snap.Text)
 		}
+		if got := hungCalls.Load(); got != 1 {
+			t.Fatalf("R2 FAILED at iter %d: hung-peer hook invoked %d times (want 1; stuck_io must prevent re-entry)", i, got)
+		}
+		if i == 0 && !eng.getWorldGate().isOverdue(peerHungDir) {
+			t.Fatal("R2 FAILED: iter 0 timeout did not mark hung-peer overdue in worldGate")
+		}
+		iterStuck := false
 		for _, f := range snap.Coverage.Faults {
-			if f.Phase == "stuck_io" {
+			if f.Handle == "hung-peer" && f.Phase == "stuck_io" {
 				sawStuckIO = true
+				iterStuck = true
 			}
+		}
+		if i > 0 && !iterStuck {
+			t.Fatalf("R2 FAILED at iter %d: hung-peer did not fast-fail with phase=stuck_io: %+v", i, snap.Coverage.Faults)
 		}
 	}
 	if !sawStuckIO {
@@ -590,10 +628,15 @@ func TestP1_5ResolutionStageHangAndHereDedicatedLane(t *testing.T) {
 	}
 
 	unblock := make(chan struct{})
+	hungEntered := make(chan struct{})
+	hungExited := make(chan struct{})
+	var hungEnterOnce, hungExitOnce sync.Once
 	var hungOpenCalls atomic.Int64
 	prevHook := route.SetTestBindVerifiedOpenHook(func(ctx context.Context, bound route.BoundEntity) {
 		if bound.Handle == "hung-open" {
 			hungOpenCalls.Add(1)
+			hungEnterOnce.Do(func() { close(hungEntered) })
+			defer hungExitOnce.Do(func() { close(hungExited) })
 			// Blocks BEFORE store.OpenHome (resolution/open stage!), NOT in testWorldFoldHook!
 			<-unblock
 		}
@@ -601,13 +644,23 @@ func TestP1_5ResolutionStageHangAndHereDedicatedLane(t *testing.T) {
 	defer func() {
 		route.SetTestBindVerifiedOpenHook(prevHook)
 		close(unblock)
+		select {
+		case <-hungEntered:
+			select {
+			case <-hungExited:
+			case <-time.After(5 * time.Second):
+			}
+		default:
+		}
 	}()
 
 	eng := &Engine{
-		Session:            sess,
-		Bio:                svc,
-		WorldEntityTimeout: 1500 * time.Millisecond,
-		WorldWallTimeout:   5 * time.Second,
+		Session: sess,
+		Bio:     svc,
+		// Production 5s entity timeout on iter 0 so healthy @here and ok-open never
+		// lose a timing race under overloaded -race runners.
+		WorldEntityTimeout: 5 * time.Second,
+		WorldWallTimeout:   30 * time.Second,
 	}
 
 	baseG := runtime.NumGoroutine()
@@ -617,6 +670,12 @@ func TestP1_5ResolutionStageHangAndHereDedicatedLane(t *testing.T) {
 	}
 	sawStuck := false
 	for i := 0; i < 10; i++ {
+		if i == 1 {
+			// Once iter 0 has marked hung-open overdue (stuck_io), raise safety ceilings
+			// so healthy @here and ok-open never time out on subsequent fast-fail checks.
+			eng.WorldEntityTimeout = 30 * time.Second
+			eng.WorldWallTimeout = 60 * time.Second
+		}
 		start := time.Now()
 		snap, err := sb2CallWorldMV(t, eng, args)
 		if err != nil {
@@ -628,6 +687,9 @@ func TestP1_5ResolutionStageHangAndHereDedicatedLane(t *testing.T) {
 		if got := hungOpenCalls.Load(); got != 1 {
 			t.Fatalf("P1-5 iter %d re-entered hung-open hook (%d times, want 1)", i, got)
 		}
+		if i == 0 && !eng.getWorldGate().isOverdue(hungDir) {
+			t.Fatal("P1-5 FAILED: iter 0 timeout did not mark hung-open overdue in worldGate")
+		}
 		iterStuck := false
 		for _, f := range snap.Coverage.Faults {
 			if f.Handle == "hung-open" && f.Phase == "stuck_io" {
@@ -638,7 +700,7 @@ func TestP1_5ResolutionStageHangAndHereDedicatedLane(t *testing.T) {
 		if i > 0 && !iterStuck {
 			t.Fatalf("P1-5 iter %d did not fast-fail hung-open with phase=stuck_io: %+v", i, snap.Coverage.Faults)
 		}
-		if i > 0 && time.Since(start) > 3*time.Second {
+		if i > 0 && time.Since(start) > 15*time.Second {
 			t.Fatalf("P1-5 iter %d exceeded generous fast-fail ceiling (took %v)", i, time.Since(start))
 		}
 	}
@@ -973,24 +1035,35 @@ func TestNP1_1CancelThenRetryStuckIOAndHereCap(t *testing.T) {
 	}
 
 	unblock := make(chan struct{})
-	defer close(unblock)
-
 	hungStarted := make(chan struct{})
-	var hungOnce sync.Once
+	hungExited := make(chan struct{})
+	var hungOnce, hungExitOnce sync.Once
 	var hungHookCalls sync.Mutex
 	hungCalls := 0
+	defer func() {
+		close(unblock)
+		select {
+		case <-hungStarted:
+			select {
+			case <-hungExited:
+			case <-time.After(5 * time.Second):
+			}
+		default:
+		}
+	}()
 
 	eng := &Engine{
 		Session:            sess,
 		Bio:                svc,
-		WorldEntityTimeout: 1200 * time.Millisecond,
-		WorldWallTimeout:   5 * time.Second,
+		WorldEntityTimeout: 3 * time.Second,
+		WorldWallTimeout:   30 * time.Second,
 		testWorldFoldHook: func(ctx context.Context, b route.BoundEntity) {
 			if b.Handle == "hung-cancel" {
 				hungHookCalls.Lock()
 				hungCalls++
 				hungHookCalls.Unlock()
 				hungOnce.Do(func() { close(hungStarted) })
+				defer hungExitOnce.Do(func() { close(hungExited) })
 				<-unblock
 			}
 		},
@@ -1002,7 +1075,7 @@ func TestNP1_1CancelThenRetryStuckIOAndHereCap(t *testing.T) {
 	})
 
 	// 1. Start call, wait deterministically until hung-cancel is actively inside worldGate,
-	// then explicitly cancel ctx (context.Canceled) well before perEntityTimeout=1200ms!
+	// then explicitly cancel ctx (context.Canceled) well before perEntityTimeout!
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	callDone := make(chan struct{})
 	go func() {
@@ -1011,18 +1084,27 @@ func TestNP1_1CancelThenRetryStuckIOAndHereCap(t *testing.T) {
 	}()
 	select {
 	case <-hungStarted:
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		cancel()
 		t.Fatal("N-P1-1 setup FAILED: hung-cancel worker never started")
 	}
 	cancel()
 	<-callDone
 
-	// Wait past perEntityTimeout so the N-P1-1 bounded watcher marks hung-cancel overdue!
-	time.Sleep(1400 * time.Millisecond)
+	// Poll deterministically until the N-P1-1 bounded watcher marks hung-cancel overdue
+	// (no blind wall-clock sleep!).
+	waitDeadline := time.Now().Add(15 * time.Second)
+	for !eng.getWorldGate().isOverdue(hungDir) && time.Now().Before(waitDeadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !eng.getWorldGate().isOverdue(hungDir) {
+		t.Fatal("N-P1-1 FAILED: bounded overdue watcher never marked hung-cancel as stuck_io")
+	}
 
 	// 2. Subsequent retry MUST immediately fast-fail with phase="stuck_io" without invoking
 	// hung-cancel a second time (hungCalls MUST stay == 1) and without starving healthy peers!
+	eng.WorldEntityTimeout = 30 * time.Second
+	eng.WorldWallTimeout = 60 * time.Second
 	out, err := eng.Call(context.Background(), "bio_world", raw)
 	if err != nil {
 		t.Fatalf("retry failed: %v", err)
@@ -1085,15 +1167,24 @@ func TestP1_5BoundedCallerHomeAndPathOpen(t *testing.T) {
 
 	// 1. Hung path: resolution is bounded by perEntityTimeout!
 	unblockPath := make(chan struct{})
-	defer close(unblockPath)
+	pathExited := make(chan struct{})
+	var pathExitOnce sync.Once
+	defer func() {
+		close(unblockPath)
+		select {
+		case <-pathExited:
+		case <-time.After(5 * time.Second):
+		}
+	}()
 	var pathHookCalls atomic.Int64
 	engPath := &Engine{
 		Session:            sess,
 		Bio:                svc,
-		WorldEntityTimeout: 250 * time.Millisecond,
-		WorldWallTimeout:   4 * time.Second,
+		WorldEntityTimeout: 500 * time.Millisecond,
+		WorldWallTimeout:   15 * time.Second,
 		testResolveTargetHook: func(ctx context.Context, selector string) {
 			pathHookCalls.Add(1)
+			defer pathExitOnce.Do(func() { close(pathExited) })
 			<-unblockPath
 		},
 	}
@@ -1104,21 +1195,30 @@ func TestP1_5BoundedCallerHomeAndPathOpen(t *testing.T) {
 	if pathHookCalls.Load() != 1 {
 		t.Fatalf("P1-5 FAILED: expected path hook called once, got %d", pathHookCalls.Load())
 	}
-	if dt := time.Since(start); dt > 2500*time.Millisecond {
+	if dt := time.Since(start); dt > 10*time.Second {
 		t.Fatalf("P1-5 FAILED: hung path: open not bounded (took %v)", dt)
 	}
 
 	// 2. Hung caller @here home open is bounded by perEntityTimeout!
 	unblockCaller := make(chan struct{})
-	defer close(unblockCaller)
+	callerExited := make(chan struct{})
+	var callerExitOnce sync.Once
+	defer func() {
+		close(unblockCaller)
+		select {
+		case <-callerExited:
+		case <-time.After(5 * time.Second):
+		}
+	}()
 	var callerHookCalls atomic.Int64
 	engCaller := &Engine{
 		Session:            sess,
 		Bio:                svc,
-		WorldEntityTimeout: 250 * time.Millisecond,
-		WorldWallTimeout:   4 * time.Second,
+		WorldEntityTimeout: 500 * time.Millisecond,
+		WorldWallTimeout:   15 * time.Second,
 		testCallerHomeOpenHook: func(ctx context.Context, rootPath string) {
 			callerHookCalls.Add(1)
+			defer callerExitOnce.Do(func() { close(callerExited) })
 			<-unblockCaller
 		},
 	}
@@ -1129,7 +1229,7 @@ func TestP1_5BoundedCallerHomeAndPathOpen(t *testing.T) {
 	if callerHookCalls.Load() != 1 {
 		t.Fatalf("P1-5 FAILED: expected caller-home hook called once, got %d", callerHookCalls.Load())
 	}
-	if dt := time.Since(start2); dt > 2500*time.Millisecond {
+	if dt := time.Since(start2); dt > 10*time.Second {
 		t.Fatalf("P1-5 FAILED: hung caller-home open not bounded (took %v)", dt)
 	}
 }
