@@ -823,3 +823,228 @@ func TestV13CaptureHealthAvoidsHugeSpoolRecordsAndLargeSpoolIndex(t *testing.T) 
 		t.Fatalf("capture health unexpectedly slow (likely scanned spool/records or spool_index.json): entity=%v host=%v", entDur, hostDur)
 	}
 }
+
+func TestV13NearProbeLazyHostLinksPerformanceAndTenantIsolation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 15, 50, 0, 0, time.UTC)
+	svc := &bio.Service{Clock: func() time.Time { return now }}
+
+	base := t.TempDir()
+	fakeHome := filepath.Join(base, "home")
+	cfgDir := filepath.Join(base, "config", "sula-bio")
+	dataDir := filepath.Join(base, "data")
+	for _, d := range []string{fakeHome, cfgDir, dataDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create 24 real ledgers (acme, globex, and 22 unrelated ledgers with diverse tenants).
+	acmeRoot := filepath.Join(base, "ledgers", "acme")
+	globexRoot := filepath.Join(base, "ledgers", "globex")
+	acmeEID, acmeLedger := initTestEntity(t, svc, acmeRoot, "acme-linked", "acme", true)
+	globexEID, globexLedger := initTestEntity(t, svc, globexRoot, "globex-linked", "globex", true)
+
+	type peerSpec struct {
+		eid    string
+		ledger string
+	}
+	peers := make([]peerSpec, 0, 22)
+	for i := 0; i < 22; i++ {
+		name := fmt.Sprintf("peer-%02d", i)
+		pRoot := filepath.Join(base, "ledgers", name)
+		tenant := ""
+		if i%2 == 0 {
+			tenant = fmt.Sprintf("tenant-%02d", i)
+		}
+		pEID, pLedger := initTestEntity(t, svc, pRoot, name, tenant, true)
+		peers = append(peers, peerSpec{eid: pEID, ledger: pLedger})
+	}
+
+	// Build 60 host links in links.json anchored at external workspaces (no embedded .sula-bio).
+	mkAnchor := func(rel string) string {
+		dir := filepath.Join(base, "anchors", rel)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return store.CanonicalPath(dir)
+	}
+	var links []route.HostLink
+	addLink := func(anchorDir, targetEID, ledgerPath string) {
+		to := targetEID
+		links = append(links, route.HostLink{
+			At:        anchorDir,
+			Hash:      store.PathMatchHashFromCanon(anchorDir),
+			Scope:     route.LinkScopeTree,
+			To:        &to,
+			Home:      ledgerPath,
+			UpdatedAt: now.Format(time.RFC3339),
+		})
+	}
+
+	acmeAnchor1 := mkAnchor("acme-ws-1")
+	acmeAnchor2 := mkAnchor("acme-ws-2")
+	globexAnchor1 := mkAnchor("globex-ws-1")
+	globexAnchor2 := mkAnchor("globex-ws-2")
+	addLink(acmeAnchor1, acmeEID, acmeLedger)
+	addLink(acmeAnchor2, acmeEID, acmeLedger)
+	addLink(globexAnchor1, globexEID, globexLedger)
+	addLink(globexAnchor2, globexEID, globexLedger)
+	for i := 0; i < 56; i++ {
+		p := peers[i%len(peers)]
+		addLink(mkAnchor(fmt.Sprintf("peer-ws-%02d", i)), p.eid, p.ledger)
+	}
+
+	linksDoc := route.HostLinksStore{
+		Format:         route.HostLinksFormat,
+		DefaultsSeeded: true,
+		Links:          links,
+	}
+	rawLinks, err := json.MarshalIndent(linksDoc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, route.HostLinksFile), append(rawLinks, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify DiscoverEntities with LazyRegistry=true does NOT eagerly hydrate the 23 unrelated links.json ledgers.
+	tDisc0 := time.Now()
+	cat := DiscoverEntities(DiscoverOptions{
+		UserHome:      fakeHome,
+		HostConfigDir: cfgDir,
+		HostDataDir:   dataDir,
+		ExtraLedgers:  []string{acmeLedger},
+		LazyRegistry:  true,
+	})
+	discDur := time.Since(tDisc0)
+	if len(cat.ByID) != 1 {
+		t.Fatalf("LazyRegistry eagerly hydrated unrelated links.json ledgers: want 1 in ByID, got %d", len(cat.ByID))
+	}
+	if len(cat.lazyRegistry) != len(links) {
+		t.Fatalf("expected %d deferred links.json entries, got %d", len(links), len(cat.lazyRegistry))
+	}
+
+	// 2. Single-side turn hitting acmeAnchor1 (ONLY connected via links.json) must appear in near-field
+	// without hydrating any of the 22 unrelated peer ledgers.
+	cleanFile := filepath.Join(fakeHome, ".claude", "projects", "linked", "acme-clean.jsonl")
+	writeClaudeTranscript(t, cleanFile, now.Add(-2*time.Minute), []map[string]any{
+		{
+			"type":      "user",
+			"sessionId": "acme-linked-clean",
+			"uuid":      "alc-1",
+			"timestamp": now.Add(-2 * time.Minute).Format(time.RFC3339),
+			"cwd":       acmeAnchor1,
+			"title":     "Acme Linked Anchor Work",
+			"message":   map[string]any{"role": "user", "content": "Acme linked-anchor sprint update"},
+		},
+	})
+
+	writesBefore := store.WriteCount()
+	tProbeClean0 := time.Now()
+	cleanSnap := ProbeNearFieldReadOnly(ctx, NearProbeOptions{
+		EntityID:      acmeEID,
+		EntityRoot:    acmeRoot,
+		LedgerDir:     acmeLedger,
+		UserHome:      fakeHome,
+		HostConfigDir: cfgDir,
+		HostDataDir:   dataDir,
+		Now:           now,
+	})
+	probeCleanDur := time.Since(tProbeClean0)
+	if store.WriteCount() != writesBefore {
+		t.Fatalf("READ-PURITY VIOLATION: ProbeNearFieldReadOnly wrote %d times", store.WriteCount()-writesBefore)
+	}
+	if len(cleanSnap.Sessions) != 1 || !strings.Contains(cleanSnap.Sessions[0].LastHumanQuote, "Acme linked-anchor sprint update") {
+		t.Fatalf("expected clean links.json anchor session in near-field, got %+v", cleanSnap.Sessions)
+	}
+
+	// Confirm scoring the clean turn keeps unrelated peer ledgers unhydrated.
+	cleanDec := cat.ScoreTurnWithContext(TurnV1{
+		Client:         "claude",
+		ConversationID: "acme-linked-clean",
+		CWD:            acmeAnchor1,
+		TS:             now.Add(-2 * time.Minute).Format(time.RFC3339),
+	}, nil, now, now)
+	if cleanDec.TenantConflict || cleanDec.Status != SpoolStatusProjected || len(cleanDec.Matched) != 1 || cleanDec.Matched[0].Entity.EntityID != acmeEID {
+		t.Fatalf("unexpected clean links.json decision: %+v", cleanDec)
+	}
+	if len(cat.ByID) != 1 {
+		t.Fatalf("scoring clean acme turn unexpectedly hydrated unrelated ledgers: len(ByID)=%d", len(cat.ByID))
+	}
+
+	// 3. Cross-tenant turns hitting BOTH acme and globex via links.json anchors (both workspaces & paths_touched)
+	// MUST hydrate globex on demand, trigger TenantConflict, and leak NOTHING to either side!
+	conflictWSFile := filepath.Join(fakeHome, ".claude", "projects", "linked", "cross-ws.jsonl")
+	writeClaudeTranscript(t, conflictWSFile, now.Add(-1*time.Minute), []map[string]any{
+		{
+			"type":       "user",
+			"sessionId":  "cross-links-ws",
+			"uuid":       "clw-1",
+			"timestamp":  now.Add(-1 * time.Minute).Format(time.RFC3339),
+			"cwd":        acmeAnchor1,
+			"workspaces": []string{acmeAnchor1, globexAnchor1},
+			"title":      "Linked Cross-Tenant Secret",
+			"message":    map[string]any{"role": "user", "content": "ACME_LINKED_SECRET vs GLOBEX_LINKED_SECRET"},
+		},
+	})
+	conflictTouchFile := filepath.Join(fakeHome, ".claude", "projects", "linked", "cross-touch.jsonl")
+	writeClaudeTranscript(t, conflictTouchFile, now.Add(-30*time.Second), []map[string]any{
+		{
+			"type":          "user",
+			"sessionId":     "cross-links-touch",
+			"uuid":          "clt-1",
+			"timestamp":     now.Add(-30 * time.Second).Format(time.RFC3339),
+			"cwd":           acmeAnchor2,
+			"paths_touched": []string{filepath.Join(globexAnchor2, "pricing.md")},
+			"title":         "Linked Cross-Tenant Path Touch",
+			"message":       map[string]any{"role": "user", "content": "Reading GLOBEX_TOUCH_SECRET from acme anchor"},
+		},
+	})
+
+	tProbeConflict0 := time.Now()
+	acmeSnap := ProbeNearFieldReadOnly(ctx, NearProbeOptions{
+		EntityID:      acmeEID,
+		EntityRoot:    acmeRoot,
+		LedgerDir:     acmeLedger,
+		UserHome:      fakeHome,
+		HostConfigDir: cfgDir,
+		HostDataDir:   dataDir,
+		Now:           now,
+	})
+	probeConflictDur := time.Since(tProbeConflict0)
+	if len(acmeSnap.Sessions) != 1 || acmeSnap.Sessions[0].SessionID != "claude-acme-linked-clean" {
+		t.Fatalf("TENANT LEAK via lazy links.json to acme: expected only acme-linked-clean, got %+v", acmeSnap.Sessions)
+	}
+
+	globexSnap := ProbeNearFieldReadOnly(ctx, NearProbeOptions{
+		EntityID:      globexEID,
+		EntityRoot:    globexRoot,
+		LedgerDir:     globexLedger,
+		UserHome:      fakeHome,
+		HostConfigDir: cfgDir,
+		HostDataDir:   dataDir,
+		Now:           now,
+	})
+	if len(globexSnap.Sessions) != 0 {
+		t.Fatalf("TENANT LEAK via lazy links.json to globex: expected 0 sessions, got %+v", globexSnap.Sessions)
+	}
+
+	// Confirm lazy catalog materialized ONLY acme + globex (2 ledgers total, NOT the 22 unrelated peers!).
+	conflictDec := cat.ScoreTurnWithContext(TurnV1{
+		Client:         "claude",
+		ConversationID: "cross-links-ws",
+		CWD:            acmeAnchor1,
+		WorkspaceURIs:  []string{acmeAnchor1, globexAnchor1},
+		TS:             now.Add(-1 * time.Minute).Format(time.RFC3339),
+	}, nil, now, now)
+	if !conflictDec.TenantConflict || conflictDec.Status != SpoolStatusUnattributedTenantConflict {
+		t.Fatalf("expected TenantConflict on cross-tenant links.json anchors, got %+v", conflictDec)
+	}
+	if len(cat.ByID) != 2 {
+		t.Fatalf("expected exactly 2 materialized ledgers (acme + globex, 22 peers untouched), got %d", len(cat.ByID))
+	}
+
+	t.Logf("LAZY LINKS.JSON (60 links -> 24 ledgers): discover=%v | probe_clean=%v | probe_with_conflicts=%v | materialized=%d/24",
+		discDur, probeCleanDur, probeConflictDur, len(cat.ByID))
+}
