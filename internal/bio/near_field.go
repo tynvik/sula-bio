@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tynvik/sula-bio/internal/redact"
 	"github.com/tynvik/sula-bio/internal/store"
@@ -123,10 +124,12 @@ type NearCrossCandidate struct {
 }
 
 var (
-	nearCrossHandlePattern = regexp.MustCompile(`\[X-nc-([0-9a-f]{6})\]`)
-	xmlTagBlockRe          = regexp.MustCompile(`(?s)<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|identity|guidelines|user_rules)>.*?</(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|identity|guidelines|user_rules)>`)
-	userReqExtractRe       = regexp.MustCompile(`(?is)<USER_REQUEST>(.*?)</USER_REQUEST>`)
-	userReqOpenCloseRe     = regexp.MustCompile(`(?i)</?USER_REQUEST>`)
+	nearCrossHandlePattern   = regexp.MustCompile(`\[X-nc-([0-9a-f]{6})\]`)
+	xmlTagBlockRe            = regexp.MustCompile(`(?s)<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|identity|guidelines|user_rules)>.*?</(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY|identity|guidelines|user_rules)>`)
+	userReqExtractRe         = regexp.MustCompile(`(?is)<USER_REQUEST>(.*?)</USER_REQUEST>`)
+	userReqOpenCloseRe       = regexp.MustCompile(`(?i)</?USER_REQUEST>`)
+	standaloneClosingFenceRe = regexp.MustCompile(`(?:\r?\n)[ \t]*(?:>>>|\\u003e\\u003e\\u003e)[ \t]*(?:\r?\n|$)`)
+	clientHeaderBracketRe    = regexp.MustCompile(`^\[([A-Za-z][A-Za-z0-9_-]{1,19}:\s|Your SOUL\.md\b|Notice\b|System\b)`)
 )
 
 // IsOpsScope reports whether a scope string denotes operational/engineering dispatch turns.
@@ -152,15 +155,21 @@ func CleanHumanUtterance(raw string) (string, bool) {
 		return "", false
 	}
 
-	// Strip prepended saved-chat-history or persona-reload blocks fenced by ">>>" or Spotlight-escaped "\u003e\u003e\u003e".
+	// Strip prepended saved-chat-history or persona-reload blocks up to the FIRST standalone
+	// closing fence line ("\n>>>" or "\n\u003e\u003e\u003e"), preserving any ">>>" inside user text.
 	if strings.HasPrefix(s, "The saved chat history below provides context") ||
 		strings.HasPrefix(s, "[Your SOUL.md was updated;") {
-		s = stripPastClosingTripleAngle(s)
+		if stripped, ok := stripPastFirstStandaloneClosingFence(s); ok {
+			s = stripped
+		}
 	}
 
-	// Iteratively strip leading bracketed client instruction blocks (e.g. "[Client: ...]")
-	// and any immediately following fenced context payload ("<<< ... >>>" or "\u003c\u003c\u003c ... \u003e\u003e\u003e").
+	// Iteratively strip leading bracketed client system header blocks ONLY when matching
+	// the explicit system header whitelist (preserving user "[TODO] ..." and Markdown "[link](...)").
 	for strings.HasPrefix(s, "[") {
+		if !clientHeaderBracketRe.MatchString(s) {
+			break
+		}
 		endBracket := findMatchingBracket(s, 4000)
 		if endBracket <= 0 {
 			break
@@ -170,7 +179,9 @@ func CleanHumanUtterance(raw string) (string, bool) {
 			return "", false
 		}
 		if strings.HasPrefix(rest, "<<<") || strings.HasPrefix(rest, `\u003c\u003c\u003c`) {
-			rest = stripPastClosingTripleAngle(rest)
+			if stripped, ok := stripPastFirstStandaloneClosingFence(rest); ok {
+				rest = stripped
+			}
 			if rest == "" {
 				return "", false
 			}
@@ -204,20 +215,12 @@ func CleanHumanUtterance(raw string) (string, bool) {
 	return collapsed, true
 }
 
-func stripPastClosingTripleAngle(s string) string {
-	lastEsc := strings.LastIndex(s, `\u003e\u003e\u003e`)
-	lastLit := strings.LastIndex(s, ">>>")
-	cut := -1
-	if lastEsc >= 0 {
-		cut = lastEsc + len(`\u003e\u003e\u003e`)
+func stripPastFirstStandaloneClosingFence(s string) (string, bool) {
+	loc := standaloneClosingFenceRe.FindStringIndex(s)
+	if loc == nil {
+		return s, false
 	}
-	if lastLit >= 0 && lastLit+3 > cut {
-		cut = lastLit + 3
-	}
-	if cut > 0 && cut <= len(s) {
-		return strings.TrimSpace(s[cut:])
-	}
-	return s
+	return strings.TrimSpace(s[loc[1]:]), true
 }
 
 func findMatchingBracket(s string, maxScan int) int {
@@ -303,6 +306,9 @@ func ScanCommittedNearSessions(
 	}
 
 	slices.SortFunc(recentFiles, func(a, b diskSessionFile) int {
+		if a.Month != b.Month {
+			return strings.Compare(b.Month, a.Month)
+		}
 		if a.MtimeNano != b.MtimeNano {
 			if a.MtimeNano > b.MtimeNano {
 				return -1
@@ -311,12 +317,22 @@ func ScanCommittedNearSessions(
 		}
 		return strings.Compare(a.SessionID, b.SessionID)
 	})
-	if len(recentFiles) > 32 {
-		recentFiles = recentFiles[:32]
-	}
+
+	const (
+		maxNonOpsNearQuota = 32
+		maxOpsNearQuota    = 8
+		maxNearRawScan     = 128
+	)
 
 	fpHasher := sha256.New()
+	nonOpsKept := 0
+	opsKept := 0
+	rawScanned := 0
 	for _, df := range recentFiles {
+		if rawScanned >= maxNearRawScan || (nonOpsKept >= maxNonOpsNearQuota && opsKept >= maxOpsNearQuota) {
+			break
+		}
+		rawScanned++
 		_, _ = fmt.Fprintf(fpHasher, "%s:%d:%d\n", df.SessionID, df.Size, df.MtimeNano)
 		raw, rErr := store.ReadRegularBounded(sroot, df.RelPath, MaxSessionFileBytes)
 		if rErr != nil || len(raw) == 0 {
@@ -331,9 +347,22 @@ func ScanCommittedNearSessions(
 		if !ok || cand.HumanTurns == 0 {
 			continue
 		}
-		if !cand.LastTurnAt.Before(cutoff14d) {
-			detour14d = append(detour14d, cand)
+		if cand.LastTurnAt.Before(cutoff14d) {
+			continue
 		}
+		if IsOpsScope(cand.Scope) {
+			if opsKept >= maxOpsNearQuota {
+				continue
+			}
+			opsKept++
+		} else {
+			if nonOpsKept >= maxNonOpsNearQuota {
+				continue
+			}
+			nonOpsKept++
+		}
+
+		detour14d = append(detour14d, cand)
 		if df.SessionID == excludeSessionID || linkedSessions[df.SessionID] {
 			continue
 		}
@@ -581,10 +610,24 @@ func MergeAndRankNearSessions(
 		return strings.Compare(a.SessionID, b.SessionID)
 	})
 
+	usedIDs := map[string]bool{}
+	// Row 0 guarantee: if any non-ops session exists, reserve the first slot for the most recent
+	// non-ops session by LastTurnAt so a fresh short turn never loses to an older long thread.
+	for _, c := range allMerged {
+		if !IsOpsScope(c.Scope) {
+			rankedTop = append(rankedTop, c)
+			usedIDs[c.SessionID] = true
+			break
+		}
+	}
+
 	opsUsed := 0
 	for _, s := range scored {
 		if len(rankedTop) >= 3 {
 			break
+		}
+		if usedIDs[s.cand.SessionID] {
+			continue
 		}
 		if IsOpsScope(s.cand.Scope) {
 			if opsUsed >= 1 {
@@ -593,6 +636,7 @@ func MergeAndRankNearSessions(
 			opsUsed++
 		}
 		rankedTop = append(rankedTop, s.cand)
+		usedIDs[s.cand.SessionID] = true
 	}
 	return rankedTop, allMerged
 }
@@ -879,14 +923,15 @@ func ComputeNearCrossCollisions(
 				}
 			}
 		}
-		// Dictionary match ledger anchors directly against recent human quote/title text.
+		// Dictionary match ledger anchors directly against recent human quote/title text,
+		// enforcing ASCII word boundaries on pure-ASCII surfaces.
 		rawText := strings.ToLower(ns.Title + " " + ns.LastHumanQuote)
 		if strings.TrimSpace(rawText) != "" {
 			for a, surf := range anchorSurface {
 				if nearWeights[a] >= effDecay {
 					continue
 				}
-				if strings.Contains(rawText, surf) {
+				if matchAnchorSurface(rawText, surf) {
 					nearWeights[a] = effDecay
 					nearOriginSID[a] = ns.SessionID
 				}
@@ -901,8 +946,8 @@ func ComputeNearCrossCollisions(
 		if len(anchors) < 2 || len(nearWeights) == 0 || seenTargets[targetRef] {
 			return
 		}
-		maxCommonDF := max(4, totalDocs/10)
-		var totalW, hitW, specificHitW float64
+		maxCommonDF := min(30, max(4, totalDocs/20))
+		var totalW, rawHitW, weightedHitW, specificHitW float64
 		var shared, missing []string
 		bestSID := ""
 		bestAnchorScore := -1.0
@@ -916,13 +961,14 @@ func ComputeNearCrossCollisions(
 			}
 			totalW += idf
 			if nw, ok := nearWeights[a]; ok && nw > 0 {
-				hitW += idf * nw
+				rawHitW += idf
+				weightedHitW += idf * nw
 				shared = append(shared, a)
 				if df[a] <= maxCommonDF {
 					specificSharedCount++
-					specificHitW += idf * nw
+					specificHitW += idf
 				}
-				if df[a] <= 3 && anchorIDF(a) >= 2.8 {
+				if df[a] <= 3 && anchorIDF(a) >= 2.8 && meetsRareSurfaceLen(a) {
 					hasRareHit = true
 				}
 				if idf*nw > bestAnchorScore {
@@ -933,24 +979,25 @@ func ComputeNearCrossCollisions(
 				missing = append(missing, a)
 			}
 		}
-		if totalW <= 0 || len(missing) == 0 {
+		if totalW <= 0 || rawHitW <= 0 || len(missing) == 0 {
 			return
 		}
 		if specificSharedCount < 2 && !hasRareHit {
 			return
 		}
-		c := hitW / totalW
+		c := rawHitW / totalW
 		if c < 0.15 || c > 0.85 {
 			return
 		}
 
-		ncID := "X-nc-" + digest([]byte(targetRef + "|" + strings.Join(shared, ",")))[:6]
+		ncID := "X-nc-" + digest([]byte(targetRef))[:6]
 		antiNag := 1.0
 		if presentedCounts[ncID] >= 3 {
 			antiNag = 0.15
 		}
+		freshEchoFactor := weightedHitW / rawHitW
 		specificityBoost := math.Log2(1.0 + specificHitW)
-		score := 4.0 * c * (1.0 - c) * specificityBoost * stake * trust * antiNag
+		score := 4.0 * c * (1.0 - c) * specificityBoost * freshEchoFactor * stake * trust * antiNag
 		if score < 0.55 {
 			return
 		}
@@ -1166,4 +1213,64 @@ func cleanAnchorDisplay(a string) string {
 		}
 	}
 	return a
+}
+
+func isPureASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func isNearASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func matchAnchorSurface(text, surf string) bool {
+	if surf == "" {
+		return false
+	}
+	if !isPureASCIIString(surf) {
+		return strings.Contains(text, surf)
+	}
+	pos := 0
+	for pos <= len(text)-len(surf) {
+		idx := strings.Index(text[pos:], surf)
+		if idx < 0 {
+			return false
+		}
+		start := pos + idx
+		end := start + len(surf)
+		leftOK := start == 0 || !isNearASCIIWordByte(text[start-1])
+		rightOK := end == len(text) || !isNearASCIIWordByte(text[end])
+		if leftOK && rightOK {
+			return true
+		}
+		pos = start + 1
+	}
+	return false
+}
+
+func containsCJKRunes(s string) bool {
+	for _, r := range s {
+		if (r >= 0x4E00 && r <= 0x9FFF) ||
+			(r >= 0x3400 && r <= 0x4DBF) ||
+			(r >= 0xF900 && r <= 0xFAFF) ||
+			(r >= 0x3040 && r <= 0x30FF) ||
+			(r >= 0xAC00 && r <= 0xD7AF) {
+			return true
+		}
+	}
+	return false
+}
+
+func meetsRareSurfaceLen(a string) bool {
+	surf := strings.TrimSpace(cleanAnchorDisplay(a))
+	n := utf8.RuneCountInString(surf)
+	if containsCJKRunes(surf) {
+		return n >= 3
+	}
+	return n >= 4
 }

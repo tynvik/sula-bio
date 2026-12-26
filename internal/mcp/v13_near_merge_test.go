@@ -121,8 +121,8 @@ func TestV13ReadTimeSpoolMergeZeroDiskMutation(t *testing.T) {
 	if !strings.Contains(outStr, "single autofocus AFS") {
 		t.Fatalf("expected unharvested Window A utterance in bio_describe output, got:\n%s", outStr)
 	}
-	if !strings.Contains(outStr, "lag claude-jsonl 4m") {
-		t.Fatalf("expected honest 4m lag watermark in bio_describe output, got:\n%s", outStr)
+	if strings.Contains(outStr, "lag claude-jsonl") {
+		t.Fatalf("fully read in-memory tail must stay synced (no false lag watermark), got:\n%s", outStr)
 	}
 	if !strings.Contains(outStr, "<<<SULA-BIO-DATA") {
 		t.Fatalf("expected untrusted near-field session quote to be wrapped in Spotlighting envelope:\n%s", outStr)

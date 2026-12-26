@@ -1,12 +1,16 @@
 package bio
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/redact"
+	"github.com/tynvik/sula-bio/internal/store"
 )
 
 func TestV13NearFieldRankingWatermarksAndOpsCap(t *testing.T) {
@@ -277,4 +281,353 @@ func TestV13HistoricalReplayEnvGate(t *testing.T) {
 		t.Fatalf("historical replay gate failed: near-cross (%d) did not outperform recency baseline (%d)", res.NearCrossHits, res.BaselineHits)
 	}
 }
+
+func TestA5LatestNonOpsRow0Guarantee(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	committed := []NearSessionCandidate{
+		{
+			SessionID:      "long-yesterday",
+			Client:         "agy",
+			Scope:          "self",
+			HumanTurns:     60,
+			LastTurnAt:     now.Add(-12 * time.Hour),
+			LastHumanQuote: "Yesterday long thread",
+		},
+		{
+			SessionID:      "ops-heavy",
+			Client:         "agy",
+			Scope:          "ops:build",
+			HumanTurns:     50,
+			LastTurnAt:     now.Add(-5 * time.Minute),
+			LastHumanQuote: "Heavy ops run",
+		},
+		{
+			SessionID:      "fresh-short-self",
+			Client:         "agy",
+			Scope:          "self",
+			HumanTurns:     2,
+			LastTurnAt:     now.Add(-2 * time.Minute),
+			LastHumanQuote: "Just mentioned two minutes ago",
+		},
+		{
+			SessionID:      "ops-heavy-2",
+			Client:         "agy",
+			Scope:          "ops:deploy",
+			HumanTurns:     45,
+			LastTurnAt:     now.Add(-6 * time.Minute),
+			LastHumanQuote: "Second ops run",
+		},
+	}
+
+	top, _ := MergeAndRankNearSessions(committed, nil, "", now)
+	if len(top) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(top))
+	}
+	if top[0].SessionID != "fresh-short-self" {
+		t.Fatalf("row 0 must be guaranteed to latest non-ops session, got %s (%+v)", top[0].SessionID, top)
+	}
+	opsCount := 0
+	for _, c := range top {
+		if IsOpsScope(c.Scope) {
+			opsCount++
+		}
+	}
+	if opsCount > 1 {
+		t.Fatalf("ops rows must remain <= 1, got %d", opsCount)
+	}
+}
+
+func TestA5ScanCommittedMonthOrderAndOpsQuota(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, ".sula-bio")
+	svc := &Service{}
+	cfg, err := svc.InitializeV3WithOptions(context.Background(), dir, ConfigV3{
+		EntityKind:  "project",
+		DisplayName: "near-quota-test",
+		AttachedTo:  Attachment{Type: "path", Path: ".."},
+		Policy:      DefaultPolicy(),
+	}, InitV3Options{NoGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := store.OpenHome(dir, true, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	svc.Clock = func() time.Time { return now }
+
+	var batch []SessionAppendInput
+	// 36 ops sessions in 2026-12 with newest mtimes (more than the old 32-file cap!).
+	for i := 0; i < 36; i++ {
+		ts := now.Add(-time.Duration(i+1) * time.Minute)
+		batch = append(batch, SessionAppendInput{
+			SessionID: fmt.Sprintf("ops-peak-%02d", i),
+			Role:      "user",
+			Scope:     "ops:worker",
+			Timestamp: ts.Format(time.RFC3339),
+			Content:   fmt.Sprintf("Build job %d", i),
+		})
+	}
+	// 1 non-ops session in 2026-12 with slightly older mtime -> must NOT be starved by 36 ops sessions!
+	decSelfTS := now.Add(-2 * time.Hour)
+	batch = append(batch, SessionAppendInput{
+		SessionID: "dec-self-chat",
+		Role:      "user",
+		Scope:     "self",
+		Timestamp: decSelfTS.Format(time.RFC3339),
+		Content:   "Quiet evening tea notes",
+	})
+	if _, _, err := svc.SessionAppendBatch(context.Background(), h, cfg.EntityID, batch, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write 40 older-month (2026-11) sessions whose file mtimes will be distorted by migration to look brand new.
+	novTS := now.Add(-30 * 24 * time.Hour)
+	svc.Clock = func() time.Time { return novTS }
+	var novBatch []SessionAppendInput
+	for i := 0; i < 40; i++ {
+		novBatch = append(novBatch, SessionAppendInput{
+			SessionID: fmt.Sprintf("nov-migrated-%02d", i),
+			Role:      "user",
+			Scope:     "self",
+			Timestamp: novTS.Format(time.RFC3339),
+			Content:   fmt.Sprintf("Old migrated session %d", i),
+		})
+	}
+	if _, _, err := svc.SessionAppendBatch(context.Background(), h, cfg.EntityID, novBatch, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Apply exact file mtimes on the actual session files stored under h.SessionsRoot().
+	diskFiles, err := scanSessionFilesMeta(h.SessionsRoot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessRootDir := h.SessionsRoot().Name()
+	for _, df := range diskFiles {
+		fullPath := filepath.Join(sessRootDir, filepath.FromSlash(df.RelPath))
+		switch {
+		case df.SessionID == "dec-self-chat":
+			if err := os.Chtimes(fullPath, decSelfTS, decSelfTS); err != nil {
+				t.Fatal(err)
+			}
+		case strings.HasPrefix(df.SessionID, "ops-peak-"):
+			var idx int
+			_, _ = fmt.Sscanf(df.SessionID, "ops-peak-%d", &idx)
+			ts := now.Add(-time.Duration(idx+1) * time.Minute)
+			if err := os.Chtimes(fullPath, ts, ts); err != nil {
+				t.Fatal(err)
+			}
+		case strings.HasPrefix(df.SessionID, "nov-migrated-"):
+			var idx int
+			_, _ = fmt.Sscanf(df.SessionID, "nov-migrated-%d", &idx)
+			migratedMtime := now.Add(-time.Duration(idx+1) * time.Second)
+			if err := os.Chtimes(fullPath, migratedMtime, migratedMtime); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	near72h, _, _, _ := ScanCommittedNearSessions(h, cfg, nil, redact.Policy{}, now, "")
+
+	foundSelf := false
+	opsCount := 0
+	for _, c := range near72h {
+		if c.SessionID == "dec-self-chat" {
+			foundSelf = true
+		}
+		if IsOpsScope(c.Scope) {
+			opsCount++
+		}
+	}
+	if !foundSelf {
+		t.Fatalf("2026-12 non-ops session was starved by ops peak or migrated month mtime; got %d sessions", len(near72h))
+	}
+	if opsCount > 8 {
+		t.Fatalf("ops scan quota exceeded: got %d > 8", opsCount)
+	}
+}
+
+func TestA6MathInversionWordBoundaryRareLenAndStableID(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	entries := []EntryV4{
+		{
+			ID:          "k-aaaa111122220000000000000000000000000000000000000000000000000001",
+			Kind:        "decision",
+			TemporalLaw: "state",
+			Topic:       "cinema",
+			Scope:       "self",
+			SourceType:  "told:human",
+			Provenance:  "told:human",
+			Title:       "POCKET4P uses RODE_VMP and FLOAT32_BACKUP with MIC3_LAV",
+			Body:        "POCKET4P RODE_VMP FLOAT32_BACKUP MIC3_LAV",
+			Tags:        []string{"pocket4p", "rode-vmp", "float32-backup", "mic3-lav"},
+			RecordedAt:  now.Add(-4 * time.Hour).Format(time.RFC3339),
+		},
+		{
+			ID:          "k-bbbb111122220000000000000000000000000000000000000000000000000002",
+			Kind:        "decision",
+			TemporalLaw: "state",
+			Topic:       "research",
+			Scope:       "self",
+			SourceType:  "told:human",
+			Provenance:  "told:human",
+			Title:       "AI workflow uses local fallback",
+			Body:        "AI local fallback policy.",
+			Tags:        []string{"ai", "fallback"},
+			RecordedAt:  now.Add(-3 * time.Hour).Format(time.RFC3339),
+		},
+	}
+	for i := 0; i < 8; i++ {
+		entries = append(entries, EntryV4{
+			ID:          fmt.Sprintf("k-cccc0000000%d0000000000000000000000000000000000000000000000000000", i),
+			Kind:        "fact",
+			TemporalLaw: "state",
+			Topic:       "notes",
+			Scope:       "self",
+			SourceType:  "told:human",
+			Provenance:  "told:human",
+			Title:       fmt.Sprintf("Archival filler note %d", i),
+			Body:        fmt.Sprintf("Unrelated archival text %d", i),
+			RecordedAt:  now.Add(-time.Duration(10+i) * 24 * time.Hour).Format(time.RFC3339),
+		})
+	}
+
+	// 1. A6.1: 100% overlap with 0.5 echo weight MUST stay c=1.0 and be eliminated (not inverted to c=0.5!).
+	allEntryAnchors := ExtractStructuralEntryAnchors(entries[0])
+	fullEchoAnchors := make(map[string]float64, len(allEntryAnchors))
+	for _, a := range allEntryAnchors {
+		fullEchoAnchors[a] = 0.5
+	}
+	fullEchoSess := []NearSessionCandidate{{
+		SessionID:  "s_full_echo",
+		Scope:      "self",
+		HumanTurns: 3,
+		LastTurnAt: now.Add(-24 * time.Hour),
+		Anchors:    fullEchoAnchors,
+	}}
+	if got := ComputeNearCrossCollisions(entries, LawLedger{}, nil, fullEchoSess, nil, nil, nil, false, nil, now); len(got) != 0 {
+		t.Fatalf("100%% overlap with echo/decay must be eliminated (c=1.0), got %+v", got)
+	}
+
+	// 2. A6.1 & A6.3: Genuine half-overlap keeps identical c under w=1.0 vs w=0.5, scales score by freshEchoFactor,
+	//    and produces a stable ncID based purely on targetRef even when shared anchor subsets differ!
+	halfFresh := []NearSessionCandidate{{
+		SessionID:  "s_half_fresh",
+		Scope:      "self",
+		HumanTurns: 3,
+		LastTurnAt: now.Add(-5 * time.Minute),
+		Anchors:    map[string]float64{"concept:pocket4p": 1.0, "concept:mic3-lav": 1.0},
+	}}
+	halfEcho := []NearSessionCandidate{{
+		SessionID:  "s_half_echo",
+		Scope:      "self",
+		HumanTurns: 3,
+		LastTurnAt: now.Add(-5 * time.Minute),
+		Anchors:    map[string]float64{"concept:pocket4p": 0.5, "concept:mic3-lav": 0.5},
+	}}
+	halfAltSubset := []NearSessionCandidate{{
+		SessionID:  "s_half_alt",
+		Scope:      "self",
+		HumanTurns: 3,
+		LastTurnAt: now.Add(-5 * time.Minute),
+		Anchors:    map[string]float64{"concept:rode-vmp": 1.0, "concept:float32-backup": 1.0},
+	}}
+	cFresh := ComputeNearCrossCollisions(entries, LawLedger{}, nil, halfFresh, nil, nil, nil, false, nil, now)
+	cEcho := ComputeNearCrossCollisions(entries, LawLedger{}, nil, halfEcho, nil, nil, nil, false, nil, now)
+	cAlt := ComputeNearCrossCollisions(entries, LawLedger{}, nil, halfAltSubset, nil, nil, nil, false, nil, now)
+	if len(cFresh) == 0 || len(cAlt) == 0 {
+		t.Fatalf("expected half-overlap candidates for fresh (%d) and alt (%d)", len(cFresh), len(cAlt))
+	}
+	expectedID := "X-nc-" + digest([]byte("k-aaaa111122"))[:6]
+	if cFresh[0].ID != expectedID || cAlt[0].ID != expectedID {
+		t.Fatalf("ncID must depend only on targetRef (%s): fresh=%s alt=%s", expectedID, cFresh[0].ID, cAlt[0].ID)
+	}
+	if len(cEcho) > 0 {
+		if cEcho[0].Overlap != cFresh[0].Overlap {
+			t.Fatalf("structural overlap c must not change with echo weight: fresh=%.4f echo=%.4f", cFresh[0].Overlap, cEcho[0].Overlap)
+		}
+		if cEcho[0].Score >= cFresh[0].Score*0.6 {
+			t.Fatalf("freshEchoFactor must scale score outside parabola: fresh=%.4f echo=%.4f", cFresh[0].Score, cEcho[0].Score)
+		}
+	}
+
+	// 3. A6.2: ASCII word boundary prevents "ai" from colliding with "said"; meetsRareSurfaceLen checks CJK>=3 / ASCII>=4.
+	if matchAnchorSurface("he said hello yesterday", "ai") {
+		t.Fatal(`ASCII surface "ai" must not match inside "said"`)
+	}
+	if !matchAnchorSurface("he said ai tools work", "ai") {
+		t.Fatal(`ASCII surface "ai" must match standalone word "ai"`)
+	}
+	if meetsRareSurfaceLen("concept:白茶") {
+		t.Fatal("2-char CJK anchor must not qualify for single rare hit")
+	}
+	if !meetsRareSurfaceLen("concept:老白茶") {
+		t.Fatal("3-char CJK anchor must qualify for rare hit")
+	}
+	if meetsRareSurfaceLen("concept:mic") {
+		t.Fatal("3-char ASCII anchor must not qualify for single rare hit")
+	}
+	if !meetsRareSurfaceLen("concept:rode") {
+		t.Fatal("4-char ASCII anchor must qualify for rare hit")
+	}
+
+	saidSess := []NearSessionCandidate{{
+		SessionID:      "s_said",
+		Scope:          "self",
+		HumanTurns:     2,
+		LastTurnAt:     now.Add(-5 * time.Minute),
+		LastHumanQuote: "He said nothing about the schedule today",
+	}}
+	for _, c := range ComputeNearCrossCollisions(entries, LawLedger{}, nil, saidSess, nil, nil, nil, false, nil, now) {
+		if c.TargetRef == "k-bbbb111122" {
+			t.Fatalf(`"said" falsely triggered ASCII anchor "ai": %+v`, c)
+		}
+	}
+}
+
+func TestA7CleanHumanUtteranceExactFencesAndHeaderWhitelist(t *testing.T) {
+	// 1. Saved chat history block stops at FIRST standalone "\n>>>" line, preserving Python ">>>" & git conflict markers.
+	rawPy := "The saved chat history below provides context\n<<<\nolder turn\n>>>\nWhy does Python show:\n>>> print(1)\n<<<<<<< HEAD\n>>>>>>> main"
+	cleanPy, ok := CleanHumanUtterance(rawPy)
+	if !ok {
+		t.Fatal("expected valid cleaned utterance")
+	}
+	if !strings.Contains(cleanPy, ">>> print(1)") || !strings.Contains(cleanPy, ">>>>>>> main") {
+		t.Fatalf("user Python >>> or git conflict marker was truncated: %q", cleanPy)
+	}
+	if strings.Contains(cleanPy, "older turn") {
+		t.Fatalf("saved history preamble was not stripped: %q", cleanPy)
+	}
+
+	// 2. Spotlight-escaped standalone closing fence "\n\u003e\u003e\u003e\n" stops at first boundary.
+	rawEsc := "[Your SOUL.md was updated; reload]\n\\u003c\\u003c\\u003c\npersona lines\n\\u003e\\u003e\\u003e\nKeep >>> example in answer"
+	cleanEsc, ok := CleanHumanUtterance(rawEsc)
+	if !ok || cleanEsc != "Keep >>> example in answer" {
+		t.Fatalf("escaped fence handling failed: ok=%v got=%q", ok, cleanEsc)
+	}
+
+	// 3. Leading user brackets ([TODO] and Markdown [link](...)) are NEVER stripped.
+	for _, userMsg := range []string{
+		"[TODO] audit sandbox write confinement",
+		"[design doc](https://example.com/spec) check section 3",
+	} {
+		got, ok := CleanHumanUtterance(userMsg)
+		if !ok || got != userMsg {
+			t.Fatalf("user bracket prefix was wrongly stripped: in=%q out=%q (ok=%v)", userMsg, got, ok)
+		}
+	}
+
+	// 4. Whitelisted client system header + fenced payload IS stripped, while following [TODO] is preserved.
+	rawWrapped := "[Client: recent chats]\n<<<\nchat-1\n>>>\n[TODO] verify header whitelist"
+	gotWrapped, ok := CleanHumanUtterance(rawWrapped)
+	if !ok || gotWrapped != "[TODO] verify header whitelist" {
+		t.Fatalf("expected client header stripped and [TODO] preserved, got ok=%v %q", ok, gotWrapped)
+	}
+}
+
 

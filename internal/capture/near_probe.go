@@ -17,6 +17,17 @@ import (
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
+const (
+	// NearProbeMaxFilesPerStream caps per-stream unharvested files inspected in one read-only probe.
+	NearProbeMaxFilesPerStream = 12
+
+	// NearProbeMaxTotalBytes caps total delta bytes read across one read-only probe (4 MiB).
+	NearProbeMaxTotalBytes int64 = 4 << 20
+
+	// NearProbeTimeout bounds total latency for one read-only near-field probe (500ms).
+	NearProbeTimeout = 500 * time.Millisecond
+)
+
 // NearProbeOptions configures a strictly read-only in-memory near-field delta probe.
 type NearProbeOptions struct {
 	EntityID         string
@@ -28,6 +39,8 @@ type NearProbeOptions struct {
 	ExcludeSessionID string
 	Policy           redact.Policy
 	Now              time.Time
+	MaxTotalBytes    int64         // optional override (defaults to NearProbeMaxTotalBytes)
+	Timeout          time.Duration // optional override (defaults to NearProbeTimeout)
 }
 
 // ProbeNearFieldReadOnly inspects declarative adapter source files against saved
@@ -48,6 +61,17 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 		opts.HostConfigDir = store.DefaultConfigDir(opts.UserHome)
 	}
 
+	maxTotalBytes := opts.MaxTotalBytes
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = NearProbeMaxTotalBytes
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = NearProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	var snap bio.NearFieldSnapshot
 	sp, err := ResolveSpoolPaths(opts.HostDataDir, opts.UserHome)
 	if err != nil {
@@ -60,6 +84,7 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 
 	cutoff72h := now.Add(-bio.NearWindowDuration)
 	fpHasher := sha256.New()
+	var totalBytesRead int64
 
 	// Lazily initialize entity catalog only when at least one recent file has unharvested bytes.
 	var cat *EntityCatalog
@@ -124,17 +149,23 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 
 		cursors := loadAdapterCursors(sp, desc.Name)
 		type recentFile struct {
-			path  string
-			size  int64
-			mtime time.Time
-			prev  AdapterFileCursor
+			path       string
+			size       int64
+			deltaBytes int64
+			mtime      time.Time
+			prev       AdapterFileCursor
 		}
 		var unharvested []recentFile
 		maxLagMins := 0
+		hadReadBlocked := false
 
 		for _, fp := range files {
 			st, sErr := os.Stat(fp)
-			if sErr != nil || st.IsDir() {
+			if sErr != nil {
+				hadReadBlocked = true
+				continue
+			}
+			if st.IsDir() {
 				continue
 			}
 			mt := st.ModTime().UTC()
@@ -142,7 +173,16 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 				continue
 			}
 			prev, _ := lookupAdapterCursor(cursors, fp)
-			if st.Size() > prev.Offset {
+			effectivePrev := prev
+			var deltaBytes int64
+			if st.Size() < prev.Offset {
+				// File was truncated or rewritten: read from offset 0 in memory.
+				effectivePrev = AdapterFileCursor{}
+				deltaBytes = st.Size()
+			} else if st.Size() > prev.Offset {
+				deltaBytes = st.Size() - prev.Offset
+			}
+			if deltaBytes > 0 {
 				lag := int(now.Sub(mt).Minutes())
 				if lag < 1 {
 					lag = 1
@@ -151,29 +191,32 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 					maxLagMins = lag
 				}
 				unharvested = append(unharvested, recentFile{
-					path:  fp,
-					size:  st.Size(),
-					mtime: mt,
-					prev:  prev,
+					path:       fp,
+					size:       st.Size(),
+					deltaBytes: deltaBytes,
+					mtime:      mt,
+					prev:       effectivePrev,
 				})
 			}
 		}
 
 		if len(unharvested) == 0 {
-			snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
-				Stream: desc.Name,
-				State:  "synced",
-			})
-			_, _ = fmt.Fprintf(fpHasher, "wm:%s:synced\n", desc.Name)
+			if hadReadBlocked {
+				snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
+					Stream:     desc.Name,
+					State:      "lag",
+					LagMinutes: max(1, maxLagMins),
+				})
+				_, _ = fmt.Fprintf(fpHasher, "wm:%s:lag:%d\n", desc.Name, max(1, maxLagMins))
+			} else {
+				snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
+					Stream: desc.Name,
+					State:  "synced",
+				})
+				_, _ = fmt.Fprintf(fpHasher, "wm:%s:synced\n", desc.Name)
+			}
 			continue
 		}
-
-		snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
-			Stream:     desc.Name,
-			State:      "lag",
-			LagMinutes: maxLagMins,
-		})
-		_, _ = fmt.Fprintf(fpHasher, "wm:%s:lag:%d\n", desc.Name, maxLagMins)
 
 		slices.SortFunc(unharvested, func(a, b recentFile) int {
 			if !a.mtime.Equal(b.mtime) {
@@ -184,24 +227,36 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 			}
 			return strings.Compare(a.path, b.path)
 		})
-		if len(unharvested) > 12 {
-			unharvested = unharvested[:12]
+		truncated := false
+		if len(unharvested) > NearProbeMaxFilesPerStream {
+			truncated = true
+			unharvested = unharvested[:NearProbeMaxFilesPerStream]
 		}
 
 		rawPaths := make([]string, len(unharvested))
 		for i, uf := range unharvested {
 			rawPaths[i] = uf.path
 		}
-		agySeeds := hydrateAgyMetadataBatch(ctx, rawPaths, false, nil)
+		agySeeds := hydrateAgyMetadataBatch(probeCtx, rawPaths, false, nil)
 		ec := getCatalog()
 
 		for _, uf := range unharvested {
-			if ctx.Err() != nil {
+			if probeCtx.Err() != nil {
+				truncated = true
 				break
 			}
+			if totalBytesRead+uf.deltaBytes > maxTotalBytes {
+				truncated = true
+				continue
+			}
+			totalBytesRead += uf.deltaBytes
 			seed := agySeeds[filepath.Clean(uf.path)]
 			turns, _, exErr := ExtractFileWithAdapter(desc, uf.path, uf.prev, seed, now)
-			if exErr != nil || len(turns) == 0 {
+			if exErr != nil {
+				hadReadBlocked = true
+				continue
+			}
+			if len(turns) == 0 {
 				continue
 			}
 
@@ -329,6 +384,23 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 				Anchors:        anchors,
 				Uncommitted:    true,
 			})
+		}
+
+		// Watermark semantics (A5): only report "lag" when backlog files were truncated,
+		// byte/timeout budgets were hit, or reads/parses failed. Fully read tails are "synced".
+		if truncated || hadReadBlocked || probeCtx.Err() != nil {
+			snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
+				Stream:     desc.Name,
+				State:      "lag",
+				LagMinutes: max(1, maxLagMins),
+			})
+			_, _ = fmt.Fprintf(fpHasher, "wm:%s:lag:%d\n", desc.Name, max(1, maxLagMins))
+		} else {
+			snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
+				Stream: desc.Name,
+				State:  "synced",
+			})
+			_, _ = fmt.Fprintf(fpHasher, "wm:%s:synced\n", desc.Name)
 		}
 	}
 
