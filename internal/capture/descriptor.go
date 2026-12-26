@@ -965,12 +965,13 @@ func matchGlobDir(dir string, segs []string, out *[]string) {
 // ExtractContext carries conversation-level context merged from sidecars,
 // context_selectors, or Tier B hook payloads.
 type ExtractContext struct {
-	ConversationID string
-	CWD            string
-	WorkspaceURIs  []string
-	Model          string
-	Title          string
-	EnvEntity      string
+	ConversationID        string
+	CWD                   string
+	WorkspaceURIs         []string
+	Model                 string
+	Title                 string
+	EnvEntity             string
+	SkipFallbackHydration bool
 }
 
 // ExtractFileWithAdapter runs a declarative AdapterDescriptor against filePath
@@ -1018,7 +1019,7 @@ func ExtractFileWithAdapter(d AdapterDescriptor, filePath string, prev AdapterFi
 	mergeExtractContext(&ctx, seed)
 	// Single-file fallback hydration for brain/<conv_id>/.system_generated/logs/transcript*.jsonl
 	// when caller (e.g., direct ExtractFileWithAdapter or IngestHook) did not batch-hydrate.
-	if len(ctx.WorkspaceURIs) == 0 {
+	if len(ctx.WorkspaceURIs) == 0 && !seed.SkipFallbackHydration {
 		if _, _, ok := parseAgyBrainTranscriptPath(cleaned); ok {
 			sqliteOK := false
 			if _, err := safeexec.LookPath("sqlite3"); err == nil {
@@ -1236,7 +1237,53 @@ func extractJSONDocument(d AdapterDescriptor, raw []byte, filePath string, ctx *
 	return out, nil
 }
 
+func jsonLineMayMatchContextSelectors(line []byte, selectors []ContextSelector) bool {
+	if len(selectors) == 0 {
+		return false
+	}
+	for _, cs := range selectors {
+		if len(cs.FieldEquals) == 0 && len(cs.FieldExists) == 0 {
+			return true
+		}
+		for ptr, val := range cs.FieldEquals {
+			if val != "" && bytes.Contains(line, []byte(val)) {
+				return true
+			}
+			key := strings.TrimPrefix(ptr, "/")
+			if slash := strings.IndexByte(key, '/'); slash >= 0 {
+				key = key[:slash]
+			}
+			if key != "" && bytes.Contains(line, []byte(`"`+key+`"`)) {
+				return true
+			}
+		}
+		for _, ptr := range cs.FieldExists {
+			key := strings.TrimPrefix(ptr, "/")
+			if slash := strings.IndexByte(key, '/'); slash >= 0 {
+				key = key[:slash]
+			}
+			if key != "" && bytes.Contains(line, []byte(`"`+key+`"`)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func extractJSONLObject(d AdapterDescriptor, line []byte, filePath string, ctx *ExtractContext, nextIndex int, now time.Time) (TurnV1, bool) {
+	// Fast pre-skip for large excluded-type lines (e.g. 50-500 KiB TOOL_RESULT /
+	// TOOL_OUTPUT / GENERIC payloads in transcript_full.jsonl) that cannot match
+	// any ContextSelector, avoiding giant map[string]any allocations.
+	if len(line) > 2048 && d.TurnSelector != nil {
+		if blocked := d.TurnSelector.ExcludeFieldIn["/type"]; len(blocked) > 0 && !jsonLineMayMatchContextSelectors(line, d.ContextSelectors) {
+			var hdr struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(line, &hdr) == nil && hdr.Type != "" && slices.Contains(blocked, hdr.Type) {
+				return TurnV1{}, false
+			}
+		}
+	}
 	var obj any
 	if err := json.Unmarshal(line, &obj); err != nil {
 		return TurnV1{}, false

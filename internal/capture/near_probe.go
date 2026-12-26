@@ -355,6 +355,10 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 			}
 			totalBytesRead += uf.deltaBytes
 			seed := agySeeds[filepath.Clean(uf.path)]
+			// ProbeNearFieldReadOnly already ran read-only batch metadata hydration
+			// (without sqlite3 subprocesses); prevent ExtractFileWithAdapter from
+			// re-spawning per-file sqlite3 subprocesses or re-reading history.jsonl.
+			seed.SkipFallbackHydration = true
 			turns, _, exErr := ExtractFileWithAdapter(desc, uf.path, uf.prev, seed, now)
 			if exErr != nil {
 				hadReadBlocked = true
@@ -586,7 +590,13 @@ func loadConflictedSessionIDsReadOnly(sp SpoolPaths) map[string]bool {
 		if rErr != nil {
 			continue
 		}
-		var rec SpoolRecord
+		var rec struct {
+			Status string `json:"status"`
+			Turn   struct {
+				Client         string `json:"client"`
+				ConversationID string `json:"conversation_id"`
+			} `json:"turn"`
+		}
 		if json.Unmarshal(raw, &rec) != nil {
 			continue
 		}

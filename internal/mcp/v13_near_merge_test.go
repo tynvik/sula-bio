@@ -726,3 +726,112 @@ func TestV13FullProfileAssociateNearCrossSpotlighted(t *testing.T) {
 		t.Fatalf("expected rebuilt res.Text in Full profile to preserve Spotlighted near-cross lines:\n%s", res.Text)
 	}
 }
+
+func TestV13DescribeWithHugeSpoolRecordsStaysFastAndReadPure(t *testing.T) {
+	e := setup(t)
+	cfgDir := filepath.Join(e.config, "sula-bio")
+	dataDir := filepath.Join(e.base, "sula-data")
+	for _, d := range []string{cfgDir, dataDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Date(2026, 12, 26, 15, 30, 0, 0, time.UTC)
+	e.svc.Clock = func() time.Time { return now }
+	ctx := context.Background()
+
+	eng := e.engine(t, route.Full)
+	eng.NoRefresh = true
+	eng.HostConfigDir = cfgDir
+	eng.HostDataDir = dataDir
+
+	// Backdate ledger so portrait.cache warms cleanly on Call 1 and hits on Call 2.
+	ledgerDir := filepath.Join(e.project, ".sula-bio")
+	backdateDirTreeV13(t, ledgerDir, now.Add(-5*time.Minute))
+
+	sp, err := capture.ResolveSpoolPaths(dataDir, e.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sp.Records, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sp.Unattributed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	numRecords := 2000
+	if testing.Short() {
+		numRecords = 400
+	}
+	recBody := []byte(`{"format":"sula-bio/spool-record@1","spool_ref":"r","status":"projected","turn":{"format":"sula-bio/turn@1","client":"claude","conversation_id":"c","turn_index":1,"role":"user","ts":"2026-12-26T15:00:00Z"}}` + "\n")
+	for i := 0; i < numRecords; i++ {
+		if err := os.WriteFile(filepath.Join(sp.Records, fmt.Sprintf("rec-%06d.json", i)), recBody, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Write a >4 MiB stale spool_index.json + fresh health.json older than sp.Records.
+	idxPath := filepath.Join(sp.Root, "spool_index.json")
+	var idxBuf strings.Builder
+	idxBuf.WriteString(`{"format":"sula-bio/spool-index@2","records_dir_mtime_nano":1,"record_count":1,"entries":{`)
+	pad := strings.Repeat("y", 1024)
+	for i := 0; i < 4096; i++ {
+		if i > 0 {
+			idxBuf.WriteByte(',')
+		}
+		fmt.Fprintf(&idxBuf, `"k%05d":{"s":"projected","sa":"2026-12-26T15:00:00Z","dk":"%s"}`, i, pad)
+	}
+	idxBuf.WriteString("}}\n")
+	if err := os.WriteFile(idxPath, []byte(idxBuf.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleMtime := now.Add(-10 * time.Minute)
+	_ = os.Chtimes(idxPath, staleMtime, staleMtime)
+	idxBefore, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := capture.SaveHealthState(sp, capture.HealthStateFile{
+		LastHarvestAt:    now.Add(-2 * time.Minute).Format(time.RFC3339),
+		ResidueUpdatedAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(sp.Unattributed, now.Add(-5*time.Minute), now.Add(-5*time.Minute))
+	_ = os.Chtimes(sp.HealthFile, now.Add(-2*time.Minute), now.Add(-2*time.Minute))
+	_ = os.Chtimes(sp.Records, now, now)
+
+	// Call 1 warms portrait.cache.
+	if _, err := eng.Call(ctx, "bio_describe", []byte(`{"entity":"@here"}`)); err != nil {
+		t.Fatalf("Call 1 bio_describe: %v", err)
+	}
+
+	// Call 2 (warm cache hit, even with sp.Records newer than health.json & 4 MiB stale spool_index.json).
+	writesBefore := store.WriteCount()
+	t0 := time.Now()
+	outAny, err := eng.Call(ctx, "bio_describe", []byte(`{"entity":"@here"}`))
+	dur := time.Since(t0)
+	if err != nil {
+		t.Fatalf("Call 2 bio_describe: %v", err)
+	}
+	outMap := outAny.(map[string]any)
+	if !outMap["cache_hit"].(bool) {
+		t.Fatalf("expected Call 2 cache_hit=true")
+	}
+	if store.WriteCount() != writesBefore {
+		t.Fatalf("READ-PURITY VIOLATION on Call 2: store.WriteCount delta=%d", store.WriteCount()-writesBefore)
+	}
+	idxAfter, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idxAfter.Size() != idxBefore.Size() || !idxAfter.ModTime().Equal(idxBefore.ModTime()) {
+		t.Fatal("READ-PURITY VIOLATION: bio_describe modified spool_index.json")
+	}
+	t.Logf("DESCRIBE WITH HUGE SPOOL (%d records, stale 4 MiB spool_index.json): warm_call=%v", numRecords, dur)
+	if dur > 300*time.Millisecond {
+		t.Fatalf("warm bio_describe unexpectedly slow with huge spool: %v", dur)
+	}
+}

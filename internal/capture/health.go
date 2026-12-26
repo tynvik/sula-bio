@@ -169,10 +169,69 @@ func healthResidueIsFresh(sp SpoolPaths, hs HealthStateFile) bool {
 	if err != nil {
 		return false
 	}
-	if rst, rErr := os.Stat(sp.Records); rErr == nil && rst.ModTime().After(hst.ModTime()) {
+	// Undecided residue (unresolved near-miss, unowned, conflict) is always
+	// mirrored in sp.Unattributed/. Checking sp.Unattributed instead of
+	// sp.Records avoids invalidating residue freshness on every normal
+	// projected turn written to spool/records/.
+	if ust, uErr := os.Stat(sp.Unattributed); uErr == nil && !hst.ModTime().After(ust.ModTime().Add(time.Second)) {
 		return false
 	}
 	return true
+}
+
+// computeResidueFromUnattributedDir scans ONLY sp.Unattributed/*.json strictly
+// read-only (zero disk writes, never touches spool/records/ or spool_index.json)
+// and decodes only {status, candidate_entities} without unmarshaling TurnV1.
+func computeResidueFromUnattributedDir(sp SpoolPaths) (map[string]int, HostResidueCounts, bool) {
+	nearMiss := make(map[string]int)
+	var res HostResidueCounts
+	if sp.Unattributed == "" {
+		return nearMiss, res, false
+	}
+	dirRoot, err := store.OpenDirPinned(sp.Unattributed)
+	if err != nil {
+		return nearMiss, res, false
+	}
+	defer dirRoot.Close()
+	entries, err := os.ReadDir(sp.Unattributed)
+	if err != nil {
+		return nearMiss, res, false
+	}
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		raw, rErr := store.ReadRegularBounded(dirRoot, name, maxSpoolInboxFileBytes)
+		if rErr != nil {
+			continue
+		}
+		var meta struct {
+			Status            string   `json:"status"`
+			CandidateEntities []string `json:"candidate_entities"`
+		}
+		if json.Unmarshal(raw, &meta) != nil {
+			continue
+		}
+		switch meta.Status {
+		case SpoolStatusOwnerless:
+			res.Ownerless++
+		case SpoolStatusUnowned:
+			res.Unowned++
+		case SpoolStatusUnattributedTenantConflict:
+			res.Conflict++
+		case SpoolStatusUnresolved, SpoolStatusUnattributed:
+			res.Unresolved++
+			if meta.Status == SpoolStatusUnresolved {
+				for _, ceid := range meta.CandidateEntities {
+					if ceid != "" {
+						nearMiss[ceid]++
+					}
+				}
+			}
+		}
+	}
+	return nearMiss, res, true
 }
 
 // PurgeHealthForEntity removes entityID from EntityLastProjectedAt and
@@ -385,10 +444,10 @@ func EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome strin
 	if entityID != "" && !opts.IsHost {
 		if opts.AllowLocalNearMiss {
 			nmCount := hs.EntityNearMissCounts[entityID]
-			if nmCount == 0 && !residueFresh {
-				// Read-only fallback when spool records were written directly without a harvest health refresh.
-				if idx, iErr := loadOrBuildSpoolIndex(sp, false); iErr == nil && idx != nil {
-					nmMap, _ := computeResidueFromIndex(idx)
+			if !residueFresh {
+				// Read-only fallback scanning ONLY sp.Unattributed/ (never loads
+				// spool_index.json or scans spool/records/ on read paths).
+				if nmMap, _, ok := computeResidueFromUnattributedDir(sp); ok {
 					nmCount = nmMap[entityID]
 				}
 			}
@@ -402,9 +461,9 @@ func EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome strin
 	} else {
 		residue := hs.HostResidue
 		if !residueFresh {
-			if idx, iErr := loadOrBuildSpoolIndex(sp, false); iErr == nil && idx != nil && len(idx.Entries) > 0 {
-				_, idxRes := computeResidueFromIndex(idx)
-				residue = idxRes
+			if _, unattribRes, ok := computeResidueFromUnattributedDir(sp); ok {
+				unattribRes.Ownerless = hs.HostResidue.Ownerless
+				residue = unattribRes
 			}
 		}
 		rep.HostResidue = residue
@@ -423,56 +482,64 @@ func EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome strin
 	// /srv/ops -> @host) from non-attributable $HOME presumed->null or cross-context
 	// @host reads, working consistently for both entity-scoped and bio_context (entityID=="")
 	// evaluations.
-	hostEntityID := ""
-	hostLedgerPaths := []string{}
-	if userHome != "" {
-		hostLedgerPaths = append(hostLedgerPaths, filepath.Join(userHome, ".sula-bio"))
-	}
-	if sysRoot := store.DefaultSystemRoot(); sysRoot != "" {
-		hostLedgerPaths = append(hostLedgerPaths, sysRoot)
-	}
-	for _, hp := range hostLedgerPaths {
-		if hh, hErr := store.OpenHome(hp, false, userHome); hErr == nil {
-			if hcfg, cErr := bio.OpenConfig(hh); cErr == nil && (hcfg.EntityKind == "machine" || hcfg.EntityKind == "server") {
-				hostEntityID = hcfg.EntityID
-				hh.Close()
-				break
-			}
-			hh.Close()
-		}
-	}
-	if hostEntityID == "" && opts.IsHost && entityID != "" {
-		hostEntityID = entityID
-	}
-	hostHasExplicitTargetLink := false
-	if hostEntityID != "" {
-		if links, _, lErr := route.ReadHostLinks(hostConfigDir, userHome); lErr == nil {
-			for _, lnk := range links.Links {
-				if lnk.To == nil {
-					continue
-				}
-				if *lnk.To == "@host" || *lnk.To == hostEntityID {
-					hostHasExplicitTargetLink = true
-					break
-				}
-				if lnk.Home != "" {
-					for _, hp := range hostLedgerPaths {
-						if store.SamePath(lnk.Home, hp) {
-							hostHasExplicitTargetLink = true
-							break
-						}
-					}
-					if hostHasExplicitTargetLink {
-						break
-					}
-				}
-			}
-		}
-	}
-
 	hasWitnessTrigger := false
 	witnessRecs := ReadMCPWitnessRecords(sp)
 	if len(witnessRecs) > 0 {
+		needLegacyHostCheck := false
+		for _, rec := range witnessRecs {
+			if rec.Attributable == nil {
+				needLegacyHostCheck = true
+				break
+			}
+		}
+		hostEntityID := ""
+		hostHasExplicitTargetLink := false
+		if needLegacyHostCheck {
+			hostLedgerPaths := []string{}
+			if userHome != "" {
+				hostLedgerPaths = append(hostLedgerPaths, filepath.Join(userHome, ".sula-bio"))
+			}
+			if sysRoot := store.DefaultSystemRoot(); sysRoot != "" {
+				hostLedgerPaths = append(hostLedgerPaths, sysRoot)
+			}
+			for _, hp := range hostLedgerPaths {
+				if hh, hErr := store.OpenHome(hp, false, userHome); hErr == nil {
+					if hcfg, cErr := bio.OpenConfig(hh); cErr == nil && (hcfg.EntityKind == "machine" || hcfg.EntityKind == "server") {
+						hostEntityID = hcfg.EntityID
+						hh.Close()
+						break
+					}
+					hh.Close()
+				}
+			}
+			if hostEntityID == "" && opts.IsHost && entityID != "" {
+				hostEntityID = entityID
+			}
+			if hostEntityID != "" {
+				if links, _, lErr := route.ReadHostLinks(hostConfigDir, userHome); lErr == nil {
+					for _, lnk := range links.Links {
+						if lnk.To == nil {
+							continue
+						}
+						if *lnk.To == "@host" || *lnk.To == hostEntityID {
+							hostHasExplicitTargetLink = true
+							break
+						}
+						if lnk.Home != "" {
+							for _, hp := range hostLedgerPaths {
+								if store.SamePath(lnk.Home, hp) {
+									hostHasExplicitTargetLink = true
+									break
+								}
+							}
+							if hostHasExplicitTargetLink {
+								break
+							}
+						}
+					}
+				}
+			}
+		}
 		graceCutoff := now.Add(-WitnessGraceWindow)
 		retentionCutoff := now.Add(-WitnessRetentionDays * 24 * time.Hour)
 		type witnessGroupKey struct {

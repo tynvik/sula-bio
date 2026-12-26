@@ -677,3 +677,149 @@ func TestV13NearProbePrunesNoisySubtreesWithoutMissingTranscripts(t *testing.T) 
 	t.Logf("NOISY TREE STRESS (%d distractor files, 22 registered ledgers): discover=%v | scan_cache=%v | probe=%v | total=%v",
 		noisyFiles, discDur, scanDur, probeDur, scanDur+probeDur)
 }
+
+func TestV13CaptureHealthAvoidsHugeSpoolRecordsAndLargeSpoolIndex(t *testing.T) {
+	now := time.Date(2026, 12, 26, 15, 30, 0, 0, time.UTC)
+	base := t.TempDir()
+	fakeHome := filepath.Join(base, "home")
+	cfgDir := filepath.Join(base, "config", "sula-bio")
+	dataDir := filepath.Join(base, "data")
+	for _, d := range []string{fakeHome, cfgDir, dataDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sp, err := ResolveSpoolPaths(dataDir, fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.ensureDirs(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Populate spool/records/ with thousands of projected records so any
+	// accidental loadOrBuildSpoolIndex full rebuild would be visibly slow.
+	numRecords := 4000
+	if testing.Short() {
+		numRecords = 500
+	}
+	recBody := []byte(`{"format":"sula-bio/spool-record@1","spool_ref":"r","status":"projected","turn":{"format":"sula-bio/turn@1","client":"claude","conversation_id":"c","turn_index":1,"role":"user","ts":"2026-12-26T15:00:00Z"}}` + "\n")
+	for i := 0; i < numRecords; i++ {
+		name := fmt.Sprintf("rec-%06d.json", i)
+		if err := os.WriteFile(filepath.Join(sp.Records, name), recBody, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. Write a large (>4 MiB) stale spool_index.json whose records_dir_mtime_nano
+	// does NOT match sp.Records (forcing loadOrBuildSpoolIndex to rebuild if ever called).
+	idxPath := spoolIndexPath(sp)
+	var idxBuf strings.Builder
+	idxBuf.WriteString(`{"format":"sula-bio/spool-index@2","records_dir_mtime_nano":1,"record_count":1,"entries":{`)
+	pad := strings.Repeat("x", 1024)
+	for i := 0; i < 4096; i++ {
+		if i > 0 {
+			idxBuf.WriteByte(',')
+		}
+		fmt.Fprintf(&idxBuf, `"k%05d":{"s":"projected","sa":"2026-12-26T15:00:00Z","dk":"%s"}`, i, pad)
+	}
+	idxBuf.WriteString("}}\n")
+	idxRaw := []byte(idxBuf.String())
+	if err := os.WriteFile(idxPath, idxRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleIdxMtime := now.Add(-10 * time.Minute)
+	_ = os.Chtimes(idxPath, staleIdxMtime, staleIdxMtime)
+	idxStatBefore, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Populate sp.Unattributed/ with 1 entity near-miss + 1 cross-tenant conflict.
+	targetEID := "e2acme00000000000000000000000000000"
+	nmRec := SpoolRecord{
+		Format:            SpoolRecordFormat,
+		SpoolRef:          "nm000000000000000000000000000001",
+		SpooledAt:         now.Add(-5 * time.Minute).Format(time.RFC3339),
+		Status:            SpoolStatusUnresolved,
+		CandidateEntities: []string{targetEID},
+		Turn:              TurnV1{Client: "claude", ConversationID: "nm-1", TurnIndex: 1},
+	}
+	conflictRec := SpoolRecord{
+		Format:          SpoolRecordFormat,
+		SpoolRef:        "cf000000000000000000000000000002",
+		SpooledAt:       now.Add(-4 * time.Minute).Format(time.RFC3339),
+		Status:          SpoolStatusUnattributedTenantConflict,
+		ConflictCode:    bio.ErrTenantIsolation,
+		ConflictTenants: []string{"acme", "globex"},
+		Turn:            TurnV1{Client: "claude", ConversationID: "cf-1", TurnIndex: 1},
+	}
+	for _, r := range []SpoolRecord{nmRec, conflictRec} {
+		raw, _ := json.Marshal(r)
+		if err := os.WriteFile(filepath.Join(sp.Unattributed, r.SpoolRef+".json"), append(raw, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Write health.json with ResidueUpdatedAt set, sp.Unattributed older than health.json,
+	// AND sp.Records NEWER than health.json (simulating background harvest projecting normal turns).
+	if err := SaveHealthState(sp, HealthStateFile{
+		LastHarvestAt:        now.Add(-2 * time.Minute).Format(time.RFC3339),
+		EntityNearMissCounts: map[string]int{targetEID: 1},
+		HostResidue:          HostResidueCounts{Unresolved: 1, Conflict: 1},
+		ResidueUpdatedAt:     now.Add(-2 * time.Minute).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(sp.Unattributed, now.Add(-5*time.Minute), now.Add(-5*time.Minute))
+	_ = os.Chtimes(sp.HealthFile, now.Add(-2*time.Minute), now.Add(-2*time.Minute))
+	_ = os.Chtimes(sp.Records, now.Add(-1*time.Second), now.Add(-1*time.Second))
+
+	if !healthResidueIsFresh(sp, LoadHealthState(sp)) {
+		t.Fatal("expected healthResidueIsFresh=true when only sp.Records mtime advanced while sp.Unattributed stayed unchanged")
+	}
+
+	// Now make sp.Unattributed NEWER than health.json to exercise the read-only fallback path!
+	_ = os.Chtimes(sp.Unattributed, now, now)
+	if healthResidueIsFresh(sp, LoadHealthState(sp)) {
+		t.Fatal("expected healthResidueIsFresh=false when sp.Unattributed is newer than health.json")
+	}
+
+	writesBefore := store.WriteCount()
+	tEnt0 := time.Now()
+	entRep := EvaluateCaptureHealthWithOptions(cfgDir, dataDir, fakeHome, now, HealthEvalOptions{
+		EntityID:           targetEID,
+		IsHost:             false,
+		AllowLocalNearMiss: true,
+	})
+	entDur := time.Since(tEnt0)
+
+	tHost0 := time.Now()
+	hostRep := EvaluateCaptureHealthWithOptions(cfgDir, dataDir, fakeHome, now, HealthEvalOptions{
+		IsHost: true,
+	})
+	hostDur := time.Since(tHost0)
+
+	if store.WriteCount() != writesBefore {
+		t.Fatalf("READ-PURITY VIOLATION: EvaluateCaptureHealthWithOptions wrote %d times", store.WriteCount()-writesBefore)
+	}
+	idxStatAfter, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idxStatAfter.Size() != idxStatBefore.Size() || !idxStatAfter.ModTime().Equal(idxStatBefore.ModTime()) {
+		t.Fatalf("READ-PURITY VIOLATION: spool_index.json was modified on read path")
+	}
+	if entRep.EntityNearMissCount != 1 || entRep.WarningCode != bio.WarnCaptureHealth {
+		t.Fatalf("expected entity near-miss count=1 + W_CAPTURE_HEALTH, got %+v", entRep)
+	}
+	if hostRep.ConflictCount != 1 || hostRep.WarningCode != bio.WarnCaptureHealth {
+		t.Fatalf("expected host conflict count=1 + W_CAPTURE_HEALTH, got %+v", hostRep)
+	}
+	t.Logf("HUGE SPOOL HEALTH (%d records, %.1f MiB stale spool_index.json): entity_eval=%v | host_eval=%v",
+		numRecords, float64(len(idxRaw))/(1<<20), entDur, hostDur)
+	if entDur > 250*time.Millisecond || hostDur > 250*time.Millisecond {
+		t.Fatalf("capture health unexpectedly slow (likely scanned spool/records or spool_index.json): entity=%v host=%v", entDur, hostDur)
+	}
+}
