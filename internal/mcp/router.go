@@ -458,6 +458,10 @@ func (e *Engine) evaluateCaptureHealthForEntity(h *store.Home, entityID string) 
 }
 
 func (e *Engine) evaluateCaptureHealthWithBound(h *store.Home, bound route.BoundEntity, entityID string) capture.CaptureHealthReport {
+	return e.evaluateCaptureHealthWithBoundAndScan(h, bound, entityID, nil)
+}
+
+func (e *Engine) evaluateCaptureHealthWithBoundAndScan(h *store.Home, bound route.BoundEntity, entityID string, scanCache *capture.AdapterScanCache) capture.CaptureHealthReport {
 	sess := e.session()
 	userHome := ""
 	if sess != nil {
@@ -527,6 +531,7 @@ func (e *Engine) evaluateCaptureHealthWithBound(h *store.Home, bound route.Bound
 		IsHost:                 isHost,
 		AllowLocalNearMiss:     allowLocalNearMiss,
 		EntityLatestCapturedAt: latestCap,
+		ScanCache:              scanCache,
 	})
 	if hsStatKey != "" {
 		e.healthCacheMu.Lock()
@@ -897,8 +902,32 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		// Hidden visibility state is strictly private to the entity itself.
 		cfg.Hidden = false
 	}
+	sess := e.session()
+	userHome := ""
+	if sess != nil {
+		userHome = sess.Options().UserHome
+	}
+	isHost := cfg.EntityID == "" || bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host")
+	needNearProbe := mode == "compact" &&
+		(bound.PeerScope == nil || !bound.PeerScope.IsRestricted()) &&
+		!isHost && !bound.CrossEntity && bound.RoleKind != "peer" &&
+		(userHome != "" || e.HostConfigDir != "" || e.HostDataDir != "")
+
+	var scanCache *capture.AdapterScanCache
+	if needNearProbe {
+		cfgDir := e.HostConfigDir
+		if cfgDir == "" {
+			cfgDir = store.DefaultConfigDir(userHome)
+		}
+		dataDir := e.HostDataDir
+		if dataDir == "" {
+			dataDir = store.DefaultDataDir(userHome)
+		}
+		scanCache = capture.BuildAdapterScanCache(cfgDir, dataDir, userHome)
+	}
+
 	healthLine := ""
-	if health := e.evaluateCaptureHealthWithBound(h, bound, cfg.EntityID); !health.Healthy && health.Line != "" {
+	if health := e.evaluateCaptureHealthWithBoundAndScan(h, bound, cfg.EntityID, scanCache); !health.Healthy && health.Line != "" {
 		healthLine = health.Line
 	}
 	refresh := "skipped:read-purity"
@@ -935,13 +964,7 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 			pv = bio.AssemblePortraitV2(cfg, scopedEntries, scopedLaws, sessOv, bio.OreState{}, nil, "", hostNote, pol, now, tokBudget)
 		} else {
 			var nearSnap bio.NearFieldSnapshot
-			sess := e.session()
-			userHome := ""
-			if sess != nil {
-				userHome = sess.Options().UserHome
-			}
-			isHost := cfg.EntityID == "" || bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host")
-			if !isHost && !bound.CrossEntity && bound.RoleKind != "peer" && (userHome != "" || e.HostConfigDir != "" || e.HostDataDir != "") {
+			if needNearProbe {
 				pol, _ := e.Bio.PolicyFor(h)
 				nearSnap = capture.ProbeNearFieldReadOnly(ctx, capture.NearProbeOptions{
 					EntityID:      cfg.EntityID,
@@ -952,6 +975,7 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 					HostDataDir:   e.HostDataDir,
 					Policy:        pol,
 					Now:           now,
+					ScanCache:     scanCache,
 				})
 			}
 			nearFP := bio.NearFieldFingerprint(nearSnap)

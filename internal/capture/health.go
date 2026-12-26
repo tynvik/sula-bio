@@ -59,6 +59,7 @@ type HealthEvalOptions struct {
 	IsHost                 bool
 	AllowLocalNearMiss     bool
 	EntityLatestCapturedAt time.Time
+	ScanCache              *AdapterScanCache
 }
 
 // CaptureHealthReport is the strictly read-only result of evaluating the
@@ -251,7 +252,12 @@ func EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome strin
 	}
 
 	hs := LoadHealthState(sp)
-	loaded, _ := LoadAdapters(hostConfigDir)
+	var loaded LoadedAdapters
+	if opts.ScanCache != nil {
+		loaded = opts.ScanCache.Loaded
+	} else {
+		loaded, _ = LoadAdapters(hostConfigDir)
+	}
 	byName := make(map[string]AdapterDescriptor, len(loaded.Descriptors))
 	for _, desc := range loaded.Descriptors {
 		byName[desc.Name] = desc
@@ -274,29 +280,49 @@ func EvaluateCaptureHealthWithOptions(hostConfigDir, hostDataDir, userHome strin
 		if desc.Disabled || len(desc.Paths) == 0 {
 			continue
 		}
-		files := DiscoverAdapterFiles(desc, userHome)
-		if len(files) == 0 {
-			continue
+		var scannedFiles []ScannedAdapterFile
+		if opts.ScanCache != nil {
+			sa, ok := opts.ScanCache.ByName[desc.Name]
+			if !ok || len(sa.Files) == 0 {
+				continue
+			}
+			scannedFiles = sa.Files
+		} else {
+			files := DiscoverAdapterFiles(desc, userHome)
+			if len(files) == 0 {
+				continue
+			}
+			cursors := loadAdapterCursors(sp, desc.Name)
+			scannedFiles = make([]ScannedAdapterFile, 0, len(files))
+			for _, fp := range files {
+				st, sErr := os.Stat(fp)
+				if sErr != nil {
+					continue
+				}
+				cur, hasCur := lookupAdapterCursor(cursors, fp)
+				scannedFiles = append(scannedFiles, ScannedAdapterFile{
+					Path:      fp,
+					Size:      st.Size(),
+					Mtime:     st.ModTime().UTC(),
+					Cursor:    cur,
+					HasCursor: hasCur,
+				})
+			}
 		}
 		aState := hs.Adapters[desc.Name]
 		var lastCap time.Time
 		if aState.LastCaptureAt != "" {
 			lastCap, _ = time.Parse(time.RFC3339, aState.LastCaptureAt)
 		}
-		cursors := loadAdapterCursors(sp, desc.Name)
 
 		var newestUncapturedLag time.Duration
 		var minRemainingRetention time.Duration
 		hasRetentionWarning := false
 
-		for _, fp := range files {
-			st, sErr := os.Stat(fp)
-			if sErr != nil {
-				continue
-			}
-			mtime := st.ModTime().UTC()
-			cur, hasCur := lookupAdapterCursor(cursors, fp)
-			capturedUpToDate := hasCur && cur.Offset >= st.Size() && cur.Size == st.Size()
+		for _, sf := range scannedFiles {
+			mtime := sf.Mtime
+			cur, hasCur := sf.Cursor, sf.HasCursor
+			capturedUpToDate := hasCur && cur.Offset >= sf.Size && cur.Size == sf.Size
 
 			if !capturedUpToDate {
 				fileRef := mtime

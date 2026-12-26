@@ -3,6 +3,7 @@ package capture
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/route"
+	"github.com/tynvik/sula-bio/internal/store"
 )
 
 func writeClaudeTranscript(t *testing.T, path string, mtime time.Time, records []map[string]any) {
@@ -391,4 +394,286 @@ func TestV13NearProbeTenantIsolationAndWholeSessionExclusion(t *testing.T) {
 			t.Fatalf("expected post-harvest continuation of conflicted session to stay excluded, got %+v", acmeSnap.Sessions)
 		}
 	})
+}
+
+func TestV13NearProbePrunesNoisySubtreesWithoutMissingTranscripts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	svc := &bio.Service{Clock: func() time.Time { return now }}
+
+	base := t.TempDir()
+	fakeHome := filepath.Join(base, "home")
+	cfgDir := filepath.Join(base, "config", "sula-bio")
+	dataDir := filepath.Join(base, "data")
+	for _, d := range []string{fakeHome, cfgDir, dataDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	targetRoot := filepath.Join(base, "acme-main")
+	targetEID, targetLedger := initTestEntity(t, svc, targetRoot, "acme-main", "acme", true)
+
+	// Register 20 unrelated ledgers + 1 cross-tenant ledger ("globex") in registry.json
+	// to verify LazyRegistry avoids opening unrelated ledgers while preserving tenant isolation.
+	regs := map[string]route.Registration{
+		"acme-main": {EntityID: targetEID, Path: targetLedger},
+	}
+	globexRoot := filepath.Join(base, "globex-other")
+	globexEID, globexLedger := initTestEntity(t, svc, globexRoot, "globex-other", "globex", true)
+	regs["globex-other"] = route.Registration{EntityID: globexEID, Path: globexLedger}
+	for i := 0; i < 20; i++ {
+		name := fmt.Sprintf("unrelated-%02d", i)
+		rRoot := filepath.Join(base, name)
+		rEID, rLedger := initTestEntity(t, svc, rRoot, name, "", true)
+		regs[name] = route.Registration{EntityID: rEID, Path: rLedger}
+	}
+	regRaw, err := json.MarshalIndent(regs, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "registry.json"), append(regRaw, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a noisy host wrapper directory mimicking >4,000 distractor files in
+	// .system_generated/steps/, .system_generated/tasks/, scratch/, builtin/,
+	// browser_recordings/, and custom artifact subdirs, alongside 2 real transcripts.
+	wrapperRoot := filepath.Join(fakeHome, "Library", "Application Support", "TestWrapper", "agy-sessions")
+	sessHash := filepath.Join(wrapperRoot, "hash001")
+	noisyFiles := 0
+	writeNoisy := func(p string) {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("noise\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		noisyFiles++
+	}
+
+	// Non-transcript sibling dirs under sessHash (builtin, browser_recordings, mcp, cache).
+	for _, sub := range []string{"builtin", "browser_recordings", "mcp", "annotations", "cache"} {
+		for i := 0; i < 120; i++ {
+			writeNoisy(filepath.Join(sessHash, sub, fmt.Sprintf("bucket-%02d", i%10), fmt.Sprintf("item-%03d.json", i)))
+		}
+	}
+
+	// 12 conversations under brain/ with massive steps/, tasks/, scratch/, and custom artifact subtrees.
+	convCount := 12
+	stepsPerConv := 250
+	if testing.Short() {
+		stepsPerConv = 40
+	}
+	for c := 0; c < convCount; c++ {
+		convDir := filepath.Join(sessHash, "brain", fmt.Sprintf("conv-%02d", c))
+		for s := 0; s < stepsPerConv; s++ {
+			writeNoisy(filepath.Join(convDir, ".system_generated", "steps", fmt.Sprintf("%d", s), "output.txt"))
+		}
+		for k := 0; k < 20; k++ {
+			writeNoisy(filepath.Join(convDir, ".system_generated", "tasks", fmt.Sprintf("task-%d.log", k)))
+			writeNoisy(filepath.Join(convDir, "scratch", fmt.Sprintf("tmp-%d.txt", k)))
+			writeNoisy(filepath.Join(convDir, "custom-exports", fmt.Sprintf("art-%d.json", k)))
+		}
+		// Decoy transcript.jsonl files inside pruned subtrees MUST NEVER be picked up.
+		writeNoisy(filepath.Join(convDir, ".system_generated", "steps", "1", "transcript.jsonl"))
+		writeNoisy(filepath.Join(convDir, "scratch", "transcript.jsonl"))
+	}
+
+	// Real transcript #1 (both transcript_full.jsonl and transcript.jsonl -> prefer_siblings keeps full).
+	realLogs1 := filepath.Join(sessHash, "brain", "conv-01", ".system_generated", "logs")
+	if err := os.MkdirAll(realLogs1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realFull1 := filepath.Join(realLogs1, "transcript_full.jsonl")
+	realShort1 := filepath.Join(realLogs1, "transcript.jsonl")
+	line1, _ := json.Marshal(map[string]any{
+		"step_index":      1,
+		"source":          "USER_EXPLICIT",
+		"type":            "USER_INPUT",
+		"conversation_id": "conv-01",
+		"created_at":      now.Add(-3 * time.Minute).Format(time.RFC3339),
+		"cwd":             targetRoot,
+		"title":           "Noisy Tree Live Session One",
+		"content":         "Valid live utterance from conv-01 full transcript",
+	})
+	if err := os.WriteFile(realFull1, append(line1, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realShort1, []byte(`{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"SHOULD_BE_DEDUPED"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(realFull1, now.Add(-3*time.Minute), now.Add(-3*time.Minute))
+	_ = os.Chtimes(realShort1, now.Add(-3*time.Minute), now.Add(-3*time.Minute))
+
+	// Real transcript #2: cross-tenant conflict (acme + globex from lazy registry) -> MUST be blocked!
+	realLogs2 := filepath.Join(sessHash, "brain", "conv-02", ".system_generated", "logs")
+	if err := os.MkdirAll(realLogs2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realConflict2 := filepath.Join(realLogs2, "transcript.jsonl")
+	line2, _ := json.Marshal(map[string]any{
+		"step_index":      1,
+		"source":          "USER_EXPLICIT",
+		"type":            "USER_INPUT",
+		"conversation_id": "conv-02",
+		"created_at":      now.Add(-2 * time.Minute).Format(time.RFC3339),
+		"workspace_uris":  []string{targetRoot, globexRoot},
+		"title":           "Conflicted Cross-Tenant Session",
+		"content":         "LAZY_REGISTRY_CONFLICT_MUST_NOT_LEAK",
+	})
+	if err := os.WriteFile(realConflict2, append(line2, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(realConflict2, now.Add(-2*time.Minute), now.Add(-2*time.Minute))
+
+	// Also add a flat CLI layout (<cli_root>/<conv>/.system_generated/logs/transcript.jsonl) + noisy steps.
+	cliRoot := filepath.Join(fakeHome, ".gemini", "antigravity-cli-flat")
+	for s := 0; s < stepsPerConv; s++ {
+		writeNoisy(filepath.Join(cliRoot, "cli-conv-01", ".system_generated", "steps", fmt.Sprintf("%d", s), "output.txt"))
+	}
+	writeNoisy(filepath.Join(cliRoot, "cli-conv-01", "scratch", "notes.txt"))
+	cliLogs := filepath.Join(cliRoot, "cli-conv-01", ".system_generated", "logs")
+	if err := os.MkdirAll(cliLogs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cliTranscript := filepath.Join(cliLogs, "transcript.jsonl")
+	cliLine, _ := json.Marshal(map[string]any{
+		"step_index":      1,
+		"source":          "USER_EXPLICIT",
+		"type":            "USER_INPUT",
+		"conversation_id": "cli-conv-01",
+		"created_at":      now.Add(-1 * time.Minute).Format(time.RFC3339),
+		"cwd":             targetRoot,
+		"title":           "Flat CLI Transcript",
+		"content":         "Valid live utterance from flat CLI transcript",
+	})
+	if err := os.WriteFile(cliTranscript, append(cliLine, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(cliTranscript, now.Add(-1*time.Minute), now.Add(-1*time.Minute))
+
+	// Also add a built-in claude-jsonl transcript + noisy tool-results/.
+	claudeProj := filepath.Join(fakeHome, ".claude", "projects", "acme-proj")
+	for i := 0; i < 150; i++ {
+		writeNoisy(filepath.Join(claudeProj, "tool-results", fmt.Sprintf("res-%03d.txt", i)))
+	}
+	claudeFile := filepath.Join(claudeProj, "claude-live.jsonl")
+	writeClaudeTranscript(t, claudeFile, now.Add(-4*time.Minute), []map[string]any{
+		{
+			"type":      "user",
+			"sessionId": "claude-live",
+			"uuid":      "cl-live-1",
+			"timestamp": now.Add(-4 * time.Minute).Format(time.RFC3339),
+			"cwd":       targetRoot,
+			"title":     "Claude Live Session",
+			"message":   map[string]any{"role": "user", "content": "Valid live utterance from claude-jsonl"},
+		},
+	})
+
+	// Install a trust-approved host adapter using "**" glob patterns over both wrapperRoot and cliRoot.
+	extAdapterPath := filepath.Join(cfgDir, "adapters", "wrapper-agy-jsonl.json")
+	if err := os.MkdirAll(filepath.Dir(extAdapterPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	extAdapterJSON := fmt.Sprintf(`{
+  "format": "sula-bio/adapter@1",
+  "name": "wrapper-agy-jsonl",
+  "client": "agy",
+  "file_format": "jsonl",
+  "paths": [
+    "%s/**/transcript_full.jsonl",
+    "%s/**/transcript.jsonl",
+    "%s/**/.system_generated/logs/transcript.jsonl"
+  ],
+  "prefer_siblings": {
+    "transcript.jsonl": "transcript_full.jsonl"
+  },
+  "turn_selector": {
+    "role_map": {
+      "USER_EXPLICIT": "user",
+      "USER_INPUT": "user"
+    }
+  },
+  "fields": {
+    "conversation_id": ["/conversation_id"],
+    "turn_index": ["/step_index"],
+    "role": ["/source", "/type"],
+    "content": ["/content"],
+    "ts": ["/created_at"],
+    "cwd": ["/cwd"],
+    "workspace_from": ["/workspace_uris/*"],
+    "title": ["/title"]
+  }
+}
+`, filepath.ToSlash(wrapperRoot), filepath.ToSlash(wrapperRoot), filepath.ToSlash(cliRoot))
+	if err := os.WriteFile(extAdapterPath, []byte(extAdapterJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	desc, err := ParseAdapterDescriptor([]byte(extAdapterJSON))
+	if err != nil {
+		t.Fatalf("ParseAdapterDescriptor: %v", err)
+	}
+	if _, err := ApproveTrustItem(filepath.Join(cfgDir, "trust.json"), "adapter", "wrapper-agy-jsonl", []byte(extAdapterJSON), now); err != nil {
+		t.Fatalf("ApproveTrustItem: %v", err)
+	}
+
+	// 1. Direct DiscoverAdapterFiles check: must find ONLY the 3 real transcripts and 0 decoys.
+	tDisc0 := time.Now()
+	discovered := DiscoverAdapterFiles(desc, fakeHome)
+	discDur := time.Since(tDisc0)
+	if len(discovered) != 3 {
+		t.Fatalf("expected exactly 3 real transcripts (0 decoys, sibling dedup active), got %d: %v", len(discovered), discovered)
+	}
+	for _, fp := range discovered {
+		if strings.Contains(fp, string(os.PathSeparator)+"steps"+string(os.PathSeparator)) ||
+			strings.Contains(fp, string(os.PathSeparator)+"scratch"+string(os.PathSeparator)) {
+			t.Fatalf("PRUNE FAILURE: discovered decoy file inside pruned subtree: %s", fp)
+		}
+	}
+
+	// 2. BuildAdapterScanCache + ProbeNearFieldReadOnly: strictly zero disk writes,
+	// finds all 3 valid non-conflicting transcripts (conv-01, cli-conv-01, claude-live),
+	// blocks cross-tenant conv-02 via LazyRegistry!
+	writesBefore := store.WriteCount()
+	tScan0 := time.Now()
+	scanCache := BuildAdapterScanCache(cfgDir, dataDir, fakeHome)
+	scanDur := time.Since(tScan0)
+
+	tProbe0 := time.Now()
+	snap := ProbeNearFieldReadOnly(ctx, NearProbeOptions{
+		EntityID:      targetEID,
+		EntityRoot:    targetRoot,
+		LedgerDir:     targetLedger,
+		UserHome:      fakeHome,
+		HostConfigDir: cfgDir,
+		HostDataDir:   dataDir,
+		Now:           now,
+		ScanCache:     scanCache,
+	})
+	probeDur := time.Since(tProbe0)
+
+	if store.WriteCount() != writesBefore {
+		t.Fatalf("READ-PURITY VIOLATION: store.WriteCount increased by %d", store.WriteCount()-writesBefore)
+	}
+
+	gotQuotes := map[string]bool{}
+	for _, s := range snap.Sessions {
+		if strings.Contains(s.LastHumanQuote, "LAZY_REGISTRY_CONFLICT_MUST_NOT_LEAK") || s.SessionID == "agy-conv-02" {
+			t.Fatalf("TENANT LEAK under LazyRegistry: conflicted conv-02 appeared in near-field: %+v", s)
+		}
+		gotQuotes[s.LastHumanQuote] = true
+	}
+	for _, want := range []string{
+		"Valid live utterance from conv-01 full transcript",
+		"Valid live utterance from flat CLI transcript",
+		"Valid live utterance from claude-jsonl",
+	} {
+		if !gotQuotes[want] {
+			t.Fatalf("MISSED LEGITIMATE TRANSCRIPT %q; got sessions=%+v", want, snap.Sessions)
+		}
+	}
+
+	t.Logf("NOISY TREE STRESS (%d distractor files, 22 registered ledgers): discover=%v | scan_cache=%v | probe=%v | total=%v",
+		noisyFiles, discDur, scanDur, probeDur, scanDur+probeDur)
 }

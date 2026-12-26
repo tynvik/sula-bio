@@ -73,6 +73,18 @@ type DiscoverOptions struct {
 	HostDataDir    string
 	ExtraLedgers   []string // explicit ledger dirs (.sula-bio) from active session/CLI
 	ExtraWorkspace []string // explicit workspace dirs to inspect
+	// LazyRegistry defers opening/hydrating registry.json ledgers until a turn's
+	// spatial paths, env_entity, witness proof, or redacted workspace actually
+	// references them (used by read-only near-field probing to avoid loading 70+
+	// unrelated ledgers on every describe call).
+	LazyRegistry bool
+}
+
+type lazyRegEntry struct {
+	ledgerPath string
+	entityRoot string
+	entityID   string
+	loaded     bool
 }
 
 type discoverResult struct {
@@ -92,6 +104,7 @@ type EntityCatalog struct {
 	Fingerprint     string
 	opts            DiscoverOptions
 	discoverCache   map[string]discoverResult
+	lazyRegistry    []lazyRegEntry
 }
 
 // DiscoverEntities builds an EntityCatalog from registry.json, host links.json,
@@ -146,7 +159,15 @@ func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 		}
 		for _, r := range regs {
 			if r.Path != "" {
-				cat.addLedgerPath(r.Path, false)
+				if opts.LazyRegistry {
+					cat.lazyRegistry = append(cat.lazyRegistry, lazyRegEntry{
+						ledgerPath: r.Path,
+						entityRoot: store.LexicalPath(filepath.Dir(r.Path)),
+						entityID:   r.EntityID,
+					})
+				} else {
+					cat.addLedgerPath(r.Path, false)
+				}
 			}
 		}
 	}
@@ -408,6 +429,62 @@ func (c *EntityCatalog) rebuildListAndFingerprint() {
 		_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%t\n", e.EntityID, e.EntityRoot, e.GitCommonDir, e.Tenant, e.IsHost)
 	}
 	c.Fingerprint = hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// materializeLazyRegistryForTurn loads only the deferred registry.json ledgers
+// whose root prefix or entity ID can participate in scoring this turn (or all
+// remaining entries when needAll is true for redacted/deleted/witness paths).
+func (c *EntityCatalog) materializeLazyRegistryForTurn(resolvedCWD string, resolvedWS, resolvedTouched []string, envEntity string, needAll bool) {
+	if len(c.lazyRegistry) == 0 {
+		return
+	}
+	added := false
+	remaining := 0
+	for i := range c.lazyRegistry {
+		entry := &c.lazyRegistry[i]
+		if entry.loaded {
+			continue
+		}
+		match := needAll
+		if !match && envEntity != "" && entry.entityID == envEntity {
+			match = true
+		}
+		if !match && entry.entityRoot != "" {
+			if resolvedCWD != "" && (store.LexicalPathHasPrefix(entry.entityRoot, resolvedCWD) || store.LexicalPathHasPrefix(resolvedCWD, entry.entityRoot)) {
+				match = true
+			}
+			if !match {
+				for _, wp := range resolvedWS {
+					if store.LexicalPathHasPrefix(entry.entityRoot, wp) || store.LexicalPathHasPrefix(wp, entry.entityRoot) {
+						match = true
+						break
+					}
+				}
+			}
+			if !match {
+				for _, tp := range resolvedTouched {
+					if store.LexicalPathHasPrefix(entry.entityRoot, tp) || store.LexicalPathHasPrefix(tp, entry.entityRoot) {
+						match = true
+						break
+					}
+				}
+			}
+		}
+		if match {
+			entry.loaded = true
+			if _, ok := c.addLedgerPath(entry.ledgerPath, false); ok {
+				added = true
+			}
+		} else {
+			remaining++
+		}
+	}
+	if remaining == 0 {
+		c.lazyRegistry = nil
+	}
+	if added {
+		c.rebuildListAndFingerprint()
+	}
 }
 
 // ScoreTurn evaluates a single TurnV1 against all discovered entities per
@@ -800,6 +877,28 @@ func (c *EntityCatalog) ScoreTurnWithContext(t TurnV1, proof *SpoolPathProof, sp
 		ambiguousGitHashes[gh] = true
 	}
 
+	hasRedactedWorkspace := strings.Contains(t.CWD, "[REDACTED:")
+	if !hasRedactedWorkspace {
+		for _, u := range t.WorkspaceURIs {
+			if strings.Contains(u, "[REDACTED:") {
+				hasRedactedWorkspace = true
+				break
+			}
+		}
+	}
+
+	if len(c.lazyRegistry) > 0 {
+		needAll := hasRedactedWorkspace ||
+			liveCWDProbe.fromSurvivingAncestor ||
+			cwdWitness.ProvenGitHash != "" ||
+			wsWitness.ProvenGitHash != "" ||
+			ptWitness.ProvenGitHash != "" ||
+			(proof != nil && ((len(proof.CWDHashes) > 0 && resolvedCWD == "") ||
+				(len(proof.WorkspaceHashes) > 0 && len(resolvedWS) == 0) ||
+				(len(proof.PathsTouchedHashes) > 0 && len(resolvedTouched) == 0)))
+		c.materializeLazyRegistryForTurn(resolvedCWD, resolvedWS, resolvedTouched, t.EnvEntity, needAll)
+	}
+
 	// Track known entity git hashes so we can detect UNOWNED{g}.
 	knownGitHashes := make(map[string]bool, len(c.List))
 	for _, ent := range c.List {
@@ -815,15 +914,6 @@ func (c *EntityCatalog) ScoreTurnWithContext(t TurnV1, proof *SpoolPathProof, sp
 	var nearMisses []AttributionMatch
 	rejectedEnvEID := ""
 
-	hasRedactedWorkspace := strings.Contains(t.CWD, "[REDACTED:")
-	if !hasRedactedWorkspace {
-		for _, u := range t.WorkspaceURIs {
-			if strings.Contains(u, "[REDACTED:") {
-				hasRedactedWorkspace = true
-				break
-			}
-		}
-	}
 	liveLinksPresent := len(linkedByEID) > 0
 	for _, ent := range c.List {
 		entRootHash := pathMatchHash(ent.EntityRoot)

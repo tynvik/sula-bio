@@ -42,10 +42,10 @@ const (
 	// so concurrent O_APPEND file descriptors finish flushing safely.
 	WitnessRotatedGracePeriod = 5 * time.Minute
 
-	witnessSkewSeconds        = 120  // +-2m tolerance around [ib, max_t]
-	witnessBranchSkewSeconds  = 3600 // +1h tolerance when branch ref matches
-	maxWitnessObsLineBytes    = 512
-	maxWitnessIntervalSKs     = 64
+	witnessSkewSeconds       = 120  // +-2m tolerance around [ib, max_t]
+	witnessBranchSkewSeconds = 3600 // +1h tolerance when branch ref matches
+	maxWitnessObsLineBytes   = 512
+	maxWitnessIntervalSKs    = 64
 )
 
 // MCPWitnessRecord is a content-free operational call witness line appended to
@@ -65,18 +65,18 @@ type MCPWitnessRecord struct {
 // $SULA_BIO_DATA/spool/mcp/witness.jsonl via lockless O_APPEND (<= 512 B).
 // NEVER stores entity_id conclusions.
 type WitnessObsRecord struct {
-	Format string `json:"format"`          // "sula-bio/mcp-witness@1"
-	Kind   string `json:"kind"`            // "obs"
-	Ev     string `json:"ev"`              // "birth" | "seen" | "death"
-	Src    string `json:"src"`             // "mcp.cwd" | "mcp.root" | "sibling" | "hook" | "cli" | "scan"
-	P      string `json:"p"`               // pathMatchHash(Canon(worktreeRoot))
-	G      string `json:"g"`               // pathMatchHash(Canon(gitCommonDir))
-	IB     int64  `json:"ib"`              // instance birth unix sec (0 = -inf for main checkout)
-	T      int64  `json:"t"`               // observation unix sec
-	BH     string `json:"bh,omitempty"`    // optional 16-hex hash of normalized branch ref
-	SK     string `json:"sk,omitempty"`    // optional 16-hex SHA-256("sula-bio:sk@1:" + client + "\x00" + convID)
-	PID    int    `json:"pid,omitempty"`   // optional process PID for birth/death correlation
-	PST    int64  `json:"pst,omitempty"`   // optional process start unix sec
+	Format string `json:"format"`        // "sula-bio/mcp-witness@1"
+	Kind   string `json:"kind"`          // "obs"
+	Ev     string `json:"ev"`            // "birth" | "seen" | "death"
+	Src    string `json:"src"`           // "mcp.cwd" | "mcp.root" | "sibling" | "hook" | "cli" | "scan"
+	P      string `json:"p"`             // pathMatchHash(Canon(worktreeRoot))
+	G      string `json:"g"`             // pathMatchHash(Canon(gitCommonDir))
+	IB     int64  `json:"ib"`            // instance birth unix sec (0 = -inf for main checkout)
+	T      int64  `json:"t"`             // observation unix sec
+	BH     string `json:"bh,omitempty"`  // optional 16-hex hash of normalized branch ref
+	SK     string `json:"sk,omitempty"`  // optional 16-hex SHA-256("sula-bio:sk@1:" + client + "\x00" + convID)
+	PID    int    `json:"pid,omitempty"` // optional process PID for birth/death correlation
+	PST    int64  `json:"pst,omitempty"` // optional process start unix sec
 }
 
 // WitnessInterval aggregates obs records for one (p, g, ib) checkout instance.
@@ -1041,37 +1041,104 @@ func LatestEntitySessionCapturedAt(h *store.Home) time.Time {
 	months, _ := sessDir.ReadDir(-1)
 	_ = sessDir.Close()
 
-	var latest time.Time
+	type monthEntry struct {
+		name  string
+		mtime time.Time
+	}
+	var mlist []monthEntry
+	var maxDirMtime time.Time
 	for _, m := range months {
 		if !m.IsDir() {
 			continue
 		}
-		mRel := filepath.Join("sessions", m.Name())
+		var mt time.Time
+		if info, iErr := m.Info(); iErr == nil {
+			mt = info.ModTime().UTC()
+			if mt.After(maxDirMtime) {
+				maxDirMtime = mt
+			}
+		}
+		mlist = append(mlist, monthEntry{name: m.Name(), mtime: mt})
+	}
+	if len(mlist) == 0 {
+		return time.Time{}
+	}
+	// Sort months descending so newest YYYY-MM directories are inspected first.
+	slices.SortFunc(mlist, func(a, b monthEntry) int {
+		return strings.Compare(b.name, a.name)
+	})
+
+	type candFile struct {
+		rel   string
+		size  int64
+		mtime time.Time
+	}
+	var cands []candFile
+	nonEmptyMonths := 0
+	recentCutoff := maxDirMtime.Add(-7 * 24 * time.Hour)
+	for _, m := range mlist {
+		if nonEmptyMonths >= 2 && (m.mtime.IsZero() || m.mtime.Before(recentCutoff)) {
+			continue
+		}
+		mRel := filepath.Join("sessions", m.name)
 		md, oErr := sroot.Open(mRel)
 		if oErr != nil {
 			continue
 		}
 		files, _ := md.ReadDir(-1)
 		_ = md.Close()
+		foundInMonth := 0
 		for _, fe := range files {
 			if fe.IsDir() || !strings.HasSuffix(fe.Name(), ".jsonl") {
 				continue
 			}
-			fRel := filepath.Join(mRel, fe.Name())
-			f, fErr := sroot.Open(fRel)
-			if fErr != nil {
+			info, iErr := fe.Info()
+			if iErr != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			if st, sErr := f.Stat(); sErr == nil && st.Mode().IsRegular() {
-				ts := lastTurnTimestampFromFile(f, st.Size())
-				if ts.IsZero() {
-					ts = st.ModTime().UTC()
-				}
-				if ts.After(latest) {
-					latest = ts
-				}
+			cands = append(cands, candFile{
+				rel:   filepath.Join(mRel, fe.Name()),
+				size:  info.Size(),
+				mtime: info.ModTime().UTC(),
+			})
+			foundInMonth++
+		}
+		if foundInMonth > 0 {
+			nonEmptyMonths++
+		}
+	}
+	if len(cands) == 0 {
+		return time.Time{}
+	}
+	// Inspect only the top 16 most-recently modified session files instead of
+	// opening/reading thousands of historical sessions sequentially.
+	slices.SortFunc(cands, func(a, b candFile) int {
+		if !a.mtime.Equal(b.mtime) {
+			if a.mtime.After(b.mtime) {
+				return -1
 			}
-			_ = f.Close()
+			return 1
+		}
+		return strings.Compare(b.rel, a.rel)
+	})
+	const maxTailInspect = 16
+	if len(cands) > maxTailInspect {
+		cands = cands[:maxTailInspect]
+	}
+
+	var latest time.Time
+	for _, cf := range cands {
+		f, fErr := sroot.Open(cf.rel)
+		if fErr != nil {
+			continue
+		}
+		ts := lastTurnTimestampFromFile(f, cf.size)
+		_ = f.Close()
+		if ts.IsZero() {
+			ts = cf.mtime
+		}
+		if ts.After(latest) {
+			latest = ts
 		}
 	}
 	return latest

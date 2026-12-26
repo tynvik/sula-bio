@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tynvik/sula-bio/internal/bio"
@@ -28,6 +29,112 @@ const (
 	NearProbeTimeout = 500 * time.Millisecond
 )
 
+// ScannedAdapterFile holds read-only metadata and cursor state for one
+// discovered adapter file within a single describe/health request.
+type ScannedAdapterFile struct {
+	Path      string
+	Size      int64
+	Mtime     time.Time
+	Cursor    AdapterFileCursor
+	HasCursor bool
+}
+
+// ScannedAdapter holds one enabled adapter's read-only file discovery snapshot
+// for a single request.
+type ScannedAdapter struct {
+	Descriptor   AdapterDescriptor
+	Degraded     bool
+	HadStatError bool
+	Files        []ScannedAdapterFile
+}
+
+// AdapterScanCache holds a strictly read-only, request-scoped concurrent scan
+// of all enabled capture adapters so EvaluateCaptureHealth and
+// ProbeNearFieldReadOnly within one describe call share one filesystem walk.
+type AdapterScanCache struct {
+	Loaded   LoadedAdapters
+	Adapters []ScannedAdapter
+	ByName   map[string]ScannedAdapter
+}
+
+// BuildAdapterScanCache discovers and stats all enabled adapter files once in
+// parallel (strictly read-only, zero disk writes).
+func BuildAdapterScanCache(hostConfigDir, hostDataDir, userHome string) *AdapterScanCache {
+	if userHome == "" && hostConfigDir == "" && hostDataDir == "" {
+		if uh, err := os.UserHomeDir(); err == nil {
+			userHome = uh
+		}
+	}
+	if hostConfigDir == "" && userHome != "" {
+		hostConfigDir = store.DefaultConfigDir(userHome)
+	}
+	sp, spErr := ResolveSpoolPaths(hostDataDir, userHome)
+	loaded, lErr := LoadAdapters(hostConfigDir)
+	if lErr != nil {
+		return nil
+	}
+
+	var enabled []AdapterDescriptor
+	for _, desc := range loaded.Descriptors {
+		if desc.Disabled || len(desc.Paths) == 0 {
+			continue
+		}
+		enabled = append(enabled, desc)
+	}
+	results := make([]ScannedAdapter, len(enabled))
+	if len(enabled) > 0 {
+		var wg sync.WaitGroup
+		wg.Add(len(enabled))
+		for i, desc := range enabled {
+			go func(idx int, d AdapterDescriptor) {
+				defer wg.Done()
+				sa := ScannedAdapter{
+					Descriptor: d,
+					Degraded:   CheckAdapterRequires(d, nil).Degraded,
+				}
+				files := DiscoverAdapterFiles(d, userHome)
+				if len(files) > 0 {
+					var cursors AdapterCursorStore
+					if spErr == nil {
+						cursors = loadAdapterCursors(sp, d.Name)
+					}
+					sa.Files = make([]ScannedAdapterFile, 0, len(files))
+					for _, fp := range files {
+						st, sErr := os.Stat(fp)
+						if sErr != nil {
+							sa.HadStatError = true
+							continue
+						}
+						if st.IsDir() {
+							continue
+						}
+						cur, hasCur := lookupAdapterCursor(cursors, fp)
+						sa.Files = append(sa.Files, ScannedAdapterFile{
+							Path:      fp,
+							Size:      st.Size(),
+							Mtime:     st.ModTime().UTC(),
+							Cursor:    cur,
+							HasCursor: hasCur,
+						})
+					}
+				}
+				results[idx] = sa
+			}(i, desc)
+		}
+		wg.Wait()
+	}
+
+	byName := make(map[string]ScannedAdapter, len(results))
+	for _, sa := range results {
+		byName[sa.Descriptor.Name] = sa
+	}
+	return &AdapterScanCache{
+		Loaded:   loaded,
+		Adapters: results,
+		ByName:   byName,
+	}
+}
+
 // NearProbeOptions configures a strictly read-only in-memory near-field delta probe.
 type NearProbeOptions struct {
 	EntityID         string
@@ -39,8 +146,9 @@ type NearProbeOptions struct {
 	ExcludeSessionID string
 	Policy           redact.Policy
 	Now              time.Time
-	MaxTotalBytes    int64         // optional override (defaults to NearProbeMaxTotalBytes)
-	Timeout          time.Duration // optional override (defaults to NearProbeTimeout)
+	MaxTotalBytes    int64             // optional override (defaults to NearProbeMaxTotalBytes)
+	Timeout          time.Duration     // optional override (defaults to NearProbeTimeout)
+	ScanCache        *AdapterScanCache // optional request-scoped read-only scan shared with health check
 }
 
 // ProbeNearFieldReadOnly inspects declarative adapter source files against saved
@@ -77,8 +185,11 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 	if err != nil {
 		return snap
 	}
-	loaded, err := LoadAdapters(opts.HostConfigDir)
-	if err != nil {
+	scanCache := opts.ScanCache
+	if scanCache == nil {
+		scanCache = BuildAdapterScanCache(opts.HostConfigDir, opts.HostDataDir, opts.UserHome)
+	}
+	if scanCache == nil {
 		return snap
 	}
 
@@ -87,6 +198,8 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 	var totalBytesRead int64
 
 	// Lazily initialize entity catalog only when at least one recent file has unharvested bytes.
+	// Use LazyRegistry so hosts with dozens of registered ledgers only open/hydrate ledgers
+	// actually referenced by unharvested turns (preserving 100% tenant isolation).
 	var cat *EntityCatalog
 	getCatalog := func() *EntityCatalog {
 		if cat == nil {
@@ -99,6 +212,7 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 				HostConfigDir: opts.HostConfigDir,
 				HostDataDir:   opts.HostDataDir,
 				ExtraLedgers:  extra,
+				LazyRegistry:  true,
 			})
 		}
 		return cat
@@ -123,12 +237,12 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 		return conflictedSIDs[sid]
 	}
 
-	for _, desc := range loaded.Descriptors {
+	for _, sa := range scanCache.Adapters {
+		desc := sa.Descriptor
 		if desc.Disabled || len(desc.Paths) == 0 {
 			continue
 		}
-		dep := CheckAdapterRequires(desc, nil)
-		if dep.Degraded {
+		if sa.Degraded {
 			snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
 				Stream: desc.Name,
 				State:  "unseen",
@@ -137,8 +251,7 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 			continue
 		}
 
-		files := DiscoverAdapterFiles(desc, opts.UserHome)
-		if len(files) == 0 {
+		if len(sa.Files) == 0 && !sa.HadStatError {
 			snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
 				Stream: desc.Name,
 				State:  "unseen",
@@ -147,7 +260,6 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 			continue
 		}
 
-		cursors := loadAdapterCursors(sp, desc.Name)
 		type recentFile struct {
 			path       string
 			size       int64
@@ -157,30 +269,22 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 		}
 		var unharvested []recentFile
 		maxLagMins := 0
-		hadReadBlocked := false
+		hadReadBlocked := sa.HadStatError
 
-		for _, fp := range files {
-			st, sErr := os.Stat(fp)
-			if sErr != nil {
-				hadReadBlocked = true
-				continue
-			}
-			if st.IsDir() {
-				continue
-			}
-			mt := st.ModTime().UTC()
+		for _, sf := range sa.Files {
+			mt := sf.Mtime
 			if mt.Before(cutoff72h) {
 				continue
 			}
-			prev, _ := lookupAdapterCursor(cursors, fp)
+			prev := sf.Cursor
 			effectivePrev := prev
 			var deltaBytes int64
-			if st.Size() < prev.Offset {
+			if sf.Size < prev.Offset {
 				// File was truncated or rewritten: read from offset 0 in memory.
 				effectivePrev = AdapterFileCursor{}
-				deltaBytes = st.Size()
-			} else if st.Size() > prev.Offset {
-				deltaBytes = st.Size() - prev.Offset
+				deltaBytes = sf.Size
+			} else if sf.Size > prev.Offset {
+				deltaBytes = sf.Size - prev.Offset
 			}
 			if deltaBytes > 0 {
 				lag := int(now.Sub(mt).Minutes())
@@ -191,8 +295,8 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 					maxLagMins = lag
 				}
 				unharvested = append(unharvested, recentFile{
-					path:       fp,
-					size:       st.Size(),
+					path:       sf.Path,
+					size:       sf.Size,
 					deltaBytes: deltaBytes,
 					mtime:      mt,
 					prev:       effectivePrev,
@@ -272,9 +376,23 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 				asstSeen          = map[string]bool{}
 			)
 
+			decCache := make(map[string]AttributionDecision, 4)
+			hasWitness := ec.WitnessIdx != nil && len(ec.WitnessIdx.Intervals) > 0
 			for _, t := range turns {
-				proof := buildSpoolPathProofWithHome(t, opts.UserHome)
-				dec := ec.ScoreTurnWithContext(t, proof, now, now)
+				var dec AttributionDecision
+				var decOK bool
+				var cacheKey string
+				if !hasWitness {
+					cacheKey = nearTurnAttribCacheKey(t)
+					dec, decOK = decCache[cacheKey]
+				}
+				if !decOK {
+					proof := buildSpoolPathProofWithHome(t, opts.UserHome)
+					dec = ec.ScoreTurnWithContext(t, proof, now, now)
+					if !hasWitness {
+						decCache[cacheKey] = dec
+					}
+				}
 				projectable, tenantConflict := nearTurnProjectionStatus(dec, opts.EntityID)
 				if tenantConflict {
 					// Fail closed for the entire conversation tail: a session that crosses
@@ -407,6 +525,26 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 	sum := fpHasher.Sum(nil)
 	snap.Fingerprint = hex.EncodeToString(sum[:16])
 	return snap
+}
+
+func nearTurnAttribCacheKey(t TurnV1) string {
+	var b strings.Builder
+	b.WriteString(t.CWD)
+	b.WriteByte('\x00')
+	b.WriteString(t.EnvEntity)
+	b.WriteByte('\x00')
+	b.WriteString(extractTurnBranch(t))
+	b.WriteByte('\x01')
+	for _, u := range t.WorkspaceURIs {
+		b.WriteString(u)
+		b.WriteByte('\x00')
+	}
+	b.WriteByte('\x02')
+	for _, p := range t.PathsTouched {
+		b.WriteString(p)
+		b.WriteByte('\x00')
+	}
+	return b.String()
 }
 
 // nearTurnProjectionStatus enforces the invariant that near-field visibility is
