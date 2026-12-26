@@ -1,0 +1,415 @@
+package capture
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tynvik/sula-bio/internal/bio"
+	"github.com/tynvik/sula-bio/internal/redact"
+	"github.com/tynvik/sula-bio/internal/store"
+)
+
+// NearProbeOptions configures a strictly read-only in-memory near-field delta probe.
+type NearProbeOptions struct {
+	EntityID         string
+	EntityRoot       string // canonical workspace root of the target entity
+	LedgerDir        string // <entity_root>/.sula-bio
+	UserHome         string
+	HostConfigDir    string
+	HostDataDir      string
+	ExcludeSessionID string
+	Policy           redact.Policy
+	Now              time.Time
+}
+
+// ProbeNearFieldReadOnly inspects declarative adapter source files against saved
+// byte cursors strictly in memory (zero disk writes, zero cursor mutations).
+// It returns 3-state stream watermarks ("synced" | "lag" | "unseen") plus any
+// unharvested tail sessions attributable to the target entity within 72 hours.
+func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.NearFieldSnapshot {
+	now := opts.Now.UTC()
+	if opts.Now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if opts.UserHome == "" && opts.HostConfigDir == "" && opts.HostDataDir == "" {
+		if uh, err := os.UserHomeDir(); err == nil {
+			opts.UserHome = uh
+		}
+	}
+	if opts.HostConfigDir == "" && opts.UserHome != "" {
+		opts.HostConfigDir = store.DefaultConfigDir(opts.UserHome)
+	}
+
+	var snap bio.NearFieldSnapshot
+	sp, err := ResolveSpoolPaths(opts.HostDataDir, opts.UserHome)
+	if err != nil {
+		return snap
+	}
+	loaded, err := LoadAdapters(opts.HostConfigDir)
+	if err != nil {
+		return snap
+	}
+
+	cutoff72h := now.Add(-bio.NearWindowDuration)
+	fpHasher := sha256.New()
+
+	// Lazily initialize entity catalog only when at least one recent file has unharvested bytes.
+	var cat *EntityCatalog
+	getCatalog := func() *EntityCatalog {
+		if cat == nil {
+			var extra []string
+			if opts.LedgerDir != "" {
+				extra = append(extra, opts.LedgerDir)
+			}
+			cat = DiscoverEntities(DiscoverOptions{
+				UserHome:      opts.UserHome,
+				HostConfigDir: opts.HostConfigDir,
+				HostDataDir:   opts.HostDataDir,
+				ExtraLedgers:  extra,
+			})
+		}
+		return cat
+	}
+
+	for _, desc := range loaded.Descriptors {
+		if desc.Disabled || len(desc.Paths) == 0 {
+			continue
+		}
+		dep := CheckAdapterRequires(desc, nil)
+		if dep.Degraded {
+			snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
+				Stream: desc.Name,
+				State:  "unseen",
+			})
+			_, _ = fmt.Fprintf(fpHasher, "wm:%s:unseen\n", desc.Name)
+			continue
+		}
+
+		files := DiscoverAdapterFiles(desc, opts.UserHome)
+		if len(files) == 0 {
+			snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
+				Stream: desc.Name,
+				State:  "unseen",
+			})
+			_, _ = fmt.Fprintf(fpHasher, "wm:%s:unseen\n", desc.Name)
+			continue
+		}
+
+		cursors := loadAdapterCursors(sp, desc.Name)
+		type recentFile struct {
+			path  string
+			size  int64
+			mtime time.Time
+			prev  AdapterFileCursor
+		}
+		var unharvested []recentFile
+		maxLagMins := 0
+
+		for _, fp := range files {
+			st, sErr := os.Stat(fp)
+			if sErr != nil || st.IsDir() {
+				continue
+			}
+			mt := st.ModTime().UTC()
+			if mt.Before(cutoff72h) {
+				continue
+			}
+			prev, _ := lookupAdapterCursor(cursors, fp)
+			if st.Size() > prev.Offset {
+				lag := int(now.Sub(mt).Minutes())
+				if lag < 1 {
+					lag = 1
+				}
+				if lag > maxLagMins {
+					maxLagMins = lag
+				}
+				unharvested = append(unharvested, recentFile{
+					path:  fp,
+					size:  st.Size(),
+					mtime: mt,
+					prev:  prev,
+				})
+			}
+		}
+
+		if len(unharvested) == 0 {
+			snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
+				Stream: desc.Name,
+				State:  "synced",
+			})
+			_, _ = fmt.Fprintf(fpHasher, "wm:%s:synced\n", desc.Name)
+			continue
+		}
+
+		snap.Watermarks = append(snap.Watermarks, bio.NearWatermark{
+			Stream:     desc.Name,
+			State:      "lag",
+			LagMinutes: maxLagMins,
+		})
+		_, _ = fmt.Fprintf(fpHasher, "wm:%s:lag:%d\n", desc.Name, maxLagMins)
+
+		slices.SortFunc(unharvested, func(a, b recentFile) int {
+			if !a.mtime.Equal(b.mtime) {
+				if a.mtime.After(b.mtime) {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.path, b.path)
+		})
+		if len(unharvested) > 12 {
+			unharvested = unharvested[:12]
+		}
+
+		rawPaths := make([]string, len(unharvested))
+		for i, uf := range unharvested {
+			rawPaths[i] = uf.path
+		}
+		agySeeds := hydrateAgyMetadataBatch(ctx, rawPaths, false, nil)
+		ec := getCatalog()
+
+		for _, uf := range unharvested {
+			if ctx.Err() != nil {
+				break
+			}
+			seed := agySeeds[filepath.Clean(uf.path)]
+			turns, _, exErr := ExtractFileWithAdapter(desc, uf.path, uf.prev, seed, now)
+			if exErr != nil || len(turns) == 0 {
+				continue
+			}
+
+			var (
+				matchedHuman int
+				matchedOps   int
+				lastQuote    string
+				lastAt       time.Time
+				title        string
+				sid          string
+				anchors      = map[string]float64{}
+				asstSeen     = map[string]bool{}
+			)
+
+			for _, t := range turns {
+				proof := buildSpoolPathProofWithHome(t, opts.UserHome)
+				dec := ec.ScoreTurnWithContext(t, proof, now, now)
+				belongs := false
+				for _, m := range dec.Matched {
+					if m.Entity.EntityID == opts.EntityID {
+						belongs = true
+						break
+					}
+				}
+				if !belongs {
+					continue
+				}
+				if sid == "" && t.ConversationID != "" {
+					sid = formatProjectedSessionID(t.Client, t.ConversationID)
+				}
+				if title == "" && strings.TrimSpace(t.Title) != "" {
+					title = strings.TrimSpace(t.Title)
+				}
+
+				rawText := joinTurnPartsText(t)
+				role := strings.ToLower(strings.TrimSpace(t.Role))
+				if role == "assistant" {
+					for _, a := range bio.ExtractTextAnchors(rawText) {
+						asstSeen[a] = true
+					}
+					for _, a := range bio.ExtractConceptAnchors(LimitUTF8Safe(rawText, 1024), bio.ConceptAnchorOptions{IncludeBodyTerms: true, MaxTerms: 6}) {
+						asstSeen[a] = true
+					}
+					continue
+				}
+				if role != "user" {
+					continue
+				}
+				clean, ok := bio.CleanHumanUtterance(rawText)
+				if !ok {
+					continue
+				}
+				matchedHuman++
+				inferredScope := InferPerTurnScope(t, opts.EntityID, ec)
+				if bio.IsOpsScope(inferredScope) {
+					matchedOps++
+				}
+				ts := uf.mtime
+				if parsedTS, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(t.TS)); pErr == nil {
+					ts = parsedTS.UTC()
+				} else if parsedTS2, pErr2 := time.Parse(time.RFC3339, strings.TrimSpace(t.TS)); pErr2 == nil {
+					ts = parsedTS2.UTC()
+				}
+				if ts.After(lastAt) {
+					lastAt = ts
+				}
+				lastQuote = clean
+
+				for _, a := range bio.ExtractTextAnchors(clean) {
+					w := 1.0
+					if asstSeen[a] {
+						w = 0.5
+					}
+					if w > anchors[a] {
+						anchors[a] = w
+					}
+				}
+				for _, a := range bio.ExtractConceptAnchors(LimitUTF8Safe(clean, 1024), bio.ConceptAnchorOptions{IncludeBodyTerms: true, MaxTerms: 6}) {
+					w := 1.0
+					if asstSeen[a] {
+						w = 0.5
+					}
+					if w > anchors[a] {
+						anchors[a] = w
+					}
+				}
+			}
+
+			if matchedHuman == 0 || sid == "" || sid == opts.ExcludeSessionID {
+				continue
+			}
+			if opts.Policy.ID() != "" {
+				lastQuote = opts.Policy.Redact(lastQuote).Text
+				title = opts.Policy.Redact(title).Text
+			}
+			scope := "self"
+			if matchedOps*2 > matchedHuman {
+				scope = "ops"
+			}
+			_, _ = fmt.Fprintf(fpHasher, "tail:%s:%d:%d\n", sid, uf.size, matchedHuman)
+			snap.Sessions = append(snap.Sessions, bio.NearSessionCandidate{
+				SessionID:      sid,
+				Client:         desc.Client,
+				Scope:          scope,
+				Title:          title,
+				HumanTurns:     matchedHuman,
+				LastTurnAt:     lastAt,
+				LastHumanQuote: lastQuote,
+				Anchors:        anchors,
+				Uncommitted:    true,
+			})
+		}
+	}
+
+	sum := fpHasher.Sum(nil)
+	snap.Fingerprint = hex.EncodeToString(sum[:8])
+	return snap
+}
+
+func formatProjectedSessionID(client, convID string) string {
+	c := strings.TrimSpace(client)
+	id := strings.TrimSpace(convID)
+	if c != "" && id != "" && !strings.HasPrefix(id, c+"-") {
+		cand := c + "-" + id
+		if bio.IsSessionID(cand) {
+			return cand
+		}
+	}
+	return id
+}
+
+func joinTurnPartsText(t TurnV1) string {
+	var parts []string
+	for _, p := range t.ContentParts {
+		if p.Text != "" {
+			parts = append(parts, p.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// LimitUTF8Safe truncates s to at most maxBytes on a valid UTF-8 boundary.
+func LimitUTF8Safe(s string, maxBytes int) string {
+	return bio.LimitUTF8(s, maxBytes)
+}
+
+// InferPerTurnScope classifies an un-scoped turn projected into a personal primary ledger
+// as either "self" or "ops:<repo>" when its CWD or touched paths fall inside a distinct repository.
+func InferPerTurnScope(t TurnV1, targetEntityID string, cat *EntityCatalog) string {
+	if strings.TrimSpace(t.Scope) != "" {
+		return strings.TrimSpace(t.Scope)
+	}
+	if cat == nil {
+		return ""
+	}
+	var probePaths []string
+	if t.CWD != "" {
+		probePaths = append(probePaths, t.CWD)
+	}
+	probePaths = append(probePaths, t.PathsTouched...)
+	for _, rawP := range probePaths {
+		cleanP := filepath.Clean(strings.TrimPrefix(strings.TrimSpace(rawP), "file://"))
+		if cleanP == "" || cleanP == "." {
+			continue
+		}
+		for _, ent := range cat.List {
+			if ent.IsHost || ent.EntityID == targetEntityID || ent.EntityRoot == "" {
+				continue
+			}
+			if cleanP == ent.EntityRoot || strings.HasPrefix(cleanP, ent.EntityRoot+string(os.PathSeparator)) {
+				slug := sanitizeScopeSlug(filepath.Base(ent.EntityRoot))
+				if slug != "" {
+					return "ops:" + slug
+				}
+				return "ops"
+			}
+		}
+	}
+	return ""
+}
+
+// InferTurnScopeAgainstEntityRoot classifies an un-scoped turn projected into a personal
+// primary ledger as "ops:<repo>" when its CWD or touched paths fall inside a sibling repository.
+func InferTurnScopeAgainstEntityRoot(t TurnV1, entityRoot, userHome string) string {
+	if strings.TrimSpace(t.Scope) != "" {
+		return strings.TrimSpace(t.Scope)
+	}
+	entityRoot = filepath.Clean(strings.TrimSpace(entityRoot))
+	if entityRoot == "" || entityRoot == "." {
+		return ""
+	}
+	projectsParent := filepath.Dir(entityRoot)
+	var probePaths []string
+	if t.CWD != "" {
+		probePaths = append(probePaths, t.CWD)
+	}
+	probePaths = append(probePaths, t.PathsTouched...)
+	for _, rawP := range probePaths {
+		cleanP := filepath.Clean(strings.TrimPrefix(strings.TrimSpace(rawP), "file://"))
+		if cleanP == "" || cleanP == "." || cleanP == entityRoot || strings.HasPrefix(cleanP, entityRoot+string(os.PathSeparator)) {
+			continue
+		}
+		if projectsParent != "" && projectsParent != "/" && strings.HasPrefix(cleanP, projectsParent+string(os.PathSeparator)) {
+			rel, err := filepath.Rel(projectsParent, cleanP)
+			if err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+				repoName, _, _ := strings.Cut(rel, string(os.PathSeparator))
+				if slug := sanitizeScopeSlug(repoName); slug != "" {
+					return "ops:" + slug
+				}
+				return "ops"
+			}
+		}
+	}
+	return ""
+}
+
+func sanitizeScopeSlug(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+		case r == '-' || r == '_':
+			b.WriteByte('-')
+		}
+		if b.Len() >= 24 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}

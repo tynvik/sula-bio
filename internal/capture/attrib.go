@@ -1949,7 +1949,7 @@ func projectTurnToEntity(ctx context.Context, svc *bio.Service, ent CandidateEnt
 		ActorRole:      strings.ToValidUTF8(t.ActorRole, "\uFFFD"),
 		Model:          strings.ToValidUTF8(t.Model, "\uFFFD"),
 		Harness:        strings.ToValidUTF8(firstNonEmptyStr(t.Harness, t.Client), "\uFFFD"),
-		Scope:          strings.ToValidUTF8(t.Scope, "\uFFFD"),
+		Scope:          strings.ToValidUTF8(InferTurnScopeAgainstEntityRoot(t, ent.EntityRoot, opts.UserHome), "\uFFFD"),
 		Channel:        "harvest",
 	}
 	return svc.SessionAppend(ctx, h, ent.EntityID, in)

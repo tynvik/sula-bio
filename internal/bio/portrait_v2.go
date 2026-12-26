@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	PortraitCacheVersion  = "sula-bio/portrait-v2@4"
+	PortraitCacheVersion  = "sula-bio/portrait-v2@5"
 	PortraitCacheFileName = "portrait.cache"
 	maxPortraitCacheBytes = 1 << 20
 
@@ -77,6 +77,13 @@ func portraitCachePath(h *store.Home) string {
 // entries/ shards, laws/events/ shards, session_meta/sessions, ore.json, visibility.json,
 // hidden state, and hostNote hash. Returns (fingerprint, isRacyRecent).
 func ComputePortraitFingerprint(h *store.Home, cfg ConfigV3, hostNote string, now time.Time) (string, bool) {
+	return ComputePortraitFingerprintWithNear(h, cfg, hostNote, "", now)
+}
+
+// ComputePortraitFingerprintWithNear extends ComputePortraitFingerprint with an in-memory
+// near-field probe digest and recent session file mtime/size so appended session turns
+// or unharvested adapter tails immediately refresh Portrait v2 without mutating disk.
+func ComputePortraitFingerprintWithNear(h *store.Home, cfg ConfigV3, hostNote, nearFP string, now time.Time) (string, bool) {
 	if h == nil || h.Root() == nil {
 		return "", true
 	}
@@ -85,8 +92,8 @@ func ComputePortraitFingerprint(h *store.Home, cfg ConfigV3, hostNote string, no
 	}
 	caps := h.Caps()
 	hasher := sha256.New()
-	_, _ = fmt.Fprintf(hasher, "%s|%s|%s|%s|%t|%t|%s|%s\n",
-		PortraitCacheVersion, cfg.EntityID, cfg.DisplayName, cfg.EntityKind, cfg.Hidden, len(cfg.ActiveControllers()) > 0, now.UTC().Format("2006-01-02"), digest([]byte(hostNote)))
+	_, _ = fmt.Fprintf(hasher, "%s|%s|%s|%s|%t|%t|%s|%s|%s|%s\n",
+		PortraitCacheVersion, cfg.EntityID, cfg.DisplayName, cfg.EntityKind, cfg.Hidden, len(cfg.ActiveControllers()) > 0, now.UTC().Format("2006-01-02"), digest([]byte(hostNote)), nearFP, os.Getenv("SULA_BIO_DISABLE_NEAR_CROSS"))
 
 	racy := false
 	checkTime := func(mt time.Time) {
@@ -139,7 +146,7 @@ func ComputePortraitFingerprint(h *store.Home, cfg ConfigV3, hostNote string, no
 		}
 	}
 
-	// 3. Sessions months mtime (using SessionsRoot).
+	// 3. Sessions months mtime + newest 72h session file mtime/size (using SessionsRoot).
 	if sroot := h.SessionsRoot(); sroot != nil {
 		if st, err := sroot.Lstat("sessions"); err == nil && st.IsDir() {
 			_, _ = fmt.Fprintf(hasher, "sess:%d\n", st.ModTime().UnixNano())
@@ -153,6 +160,15 @@ func ComputePortraitFingerprint(h *store.Home, cfg ConfigV3, hostNote string, no
 					}
 					if info, iErr := it.Info(); iErr == nil {
 						_, _ = fmt.Fprintf(hasher, "sm:%s:%d\n", it.Name(), info.ModTime().UnixNano())
+					}
+				}
+			}
+			if diskFiles, dfErr := scanSessionFilesMeta(sroot); dfErr == nil {
+				cutoff72 := now.Add(-NearWindowDuration).UnixNano()
+				for _, df := range diskFiles {
+					if df.MtimeNano >= cutoff72 {
+						_, _ = fmt.Fprintf(hasher, "sf:%s:%d:%d\n", df.SessionID, df.Size, df.MtimeNano)
+						checkTime(time.Unix(0, df.MtimeNano).UTC())
 					}
 				}
 			}
@@ -320,12 +336,28 @@ func (s *Service) BuildPortraitV2(
 	tokenBudget int,
 	allowWriteCache bool,
 ) (PortraitV2, error) {
+	return s.BuildPortraitV2WithNear(h, cfg, liveCompact, hostNote, NearFieldSnapshot{}, "", tokenBudget, allowWriteCache)
+}
+
+// BuildPortraitV2WithNear builds Portrait v2 merging committed ledger entries with
+// read-time near-field session deltas, 3-state stream watermarks, and half-overlap collisions.
+func (s *Service) BuildPortraitV2WithNear(
+	h *store.Home,
+	cfg ConfigV3,
+	liveCompact string,
+	hostNote string,
+	nearProbe NearFieldSnapshot,
+	excludeSessionID string,
+	tokenBudget int,
+	allowWriteCache bool,
+) (PortraitV2, error) {
 	if tokenBudget <= 0 || tokenBudget > HardPortraitTokenCeiling {
 		tokenBudget = DefaultPortraitTokenBudget
 	}
 	now := s.now()
-	fp, racy := ComputePortraitFingerprint(h, cfg, hostNote, now)
-	if !racy && fp != "" {
+	fp, racy := ComputePortraitFingerprintWithNear(h, cfg, hostNote, nearProbe.Fingerprint, now)
+	canCache := len(nearProbe.Sessions) == 0 && len(nearProbe.Watermarks) == 0 && excludeSessionID == ""
+	if canCache && !racy && fp != "" {
 		if cached, ok := LoadPortraitCache(h, cfg.EntityID, fp); ok && cached.EstimatedToks <= tokenBudget+50 {
 			return cached, nil
 		}
@@ -351,10 +383,22 @@ func (s *Service) BuildPortraitV2(
 		}
 	}
 
-	pv := AssemblePortraitV2(cfg, entries, laws, &sessOverview, ore, cat, liveCompact, hostNote, policy, now, tokenBudget)
+	commNear, detour14d, presentedCounts, _ := ScanCommittedNearSessions(h, cfg, entries, policy, now, excludeSessionID)
+	rankedTop, allMerged := MergeAndRankNearSessions(commNear, nearProbe.Sessions, excludeSessionID, now)
+	mergedNear := NearFieldSnapshot{
+		Watermarks:               nearProbe.Watermarks,
+		Sessions:                 rankedTop,
+		DetourSessions:           append(detour14d, allMerged...),
+		PresentedNearCrossCounts: presentedCounts,
+		PeerSlots:                nearProbe.PeerSlots,
+		DisableNearCross:         nearProbe.DisableNearCross,
+		Fingerprint:              nearProbe.Fingerprint,
+	}
+
+	pv := AssemblePortraitV2WithNear(cfg, entries, laws, &sessOverview, ore, cat, mergedNear, liveCompact, hostNote, policy, now, tokenBudget)
 	pv.Fingerprint = fp
 	pv.BuiltAtNano = now.UnixNano()
-	if allowWriteCache && !racy && fp != "" {
+	if allowWriteCache && canCache && !racy && fp != "" {
 		_ = SavePortraitCache(h, cfg, pv)
 	}
 	return pv, nil
@@ -394,6 +438,24 @@ func AssemblePortraitV2(
 	sessions *SessionOverview,
 	ore OreState,
 	cat *SessionCatalog,
+	liveCompact string,
+	hostNote string,
+	policy redact.Policy,
+	now time.Time,
+	tokenBudget int,
+) PortraitV2 {
+	return AssemblePortraitV2WithNear(cfg, entries, laws, sessions, ore, cat, NearFieldSnapshot{}, liveCompact, hostNote, policy, now, tokenBudget)
+}
+
+// AssemblePortraitV2WithNear constructs PortraitV2 with optional v1.3 ◉ Near and near-cross blocks.
+func AssemblePortraitV2WithNear(
+	cfg ConfigV3,
+	entries []EntryV4,
+	laws LawLedger,
+	sessions *SessionOverview,
+	ore OreState,
+	cat *SessionCatalog,
+	near NearFieldSnapshot,
 	liveCompact string,
 	hostNote string,
 	policy redact.Policy,
@@ -754,12 +816,32 @@ func AssemblePortraitV2(
 		}
 	}
 
+	// 2c. ◉ Near (v1.3 read-time merged 3-state watermarks + <= 3 uncommitted 72h sessions, <= 130 tokens)
+	nearLines := FormatNearPortraitLines(near.Watermarks, near.Sessions, red, now, min(MaxNearSectionTokens, budgetLeft()))
+	for _, nl := range nearLines {
+		lines = append(lines, nl)
+		used += EstimateConservativeTokens(nl.Text) + 1
+	}
+
+	// Scope guard: when ledger holds non-ops personal entries, operational (ops/ops:*) entries
+	// stay out of Pulse, State, and Loops candidate pools so engineering volume never dilutes personal portrait.
+	hasNonOpsEntries := false
+	for _, e := range fold.ActiveEntries {
+		if !e.Erased && e.Kind != "amend" && e.Kind != "observation" && !IsOpsScope(e.Scope) {
+			hasNonOpsEntries = true
+			break
+		}
+	}
+
 	// 3. = State (budget <= 125 tokens when grain Pulse exists, else <= 140; <= 6..8 hot folded slots)
 	var slotCands []portraitCandidate
 	// Pre-scan grain Pulse candidates so = State and ◇ Pulse share balanced dual-timeline seats.
 	var pulseCands []portraitCandidate
 	for _, e := range fold.ActiveEntries {
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.Kind == "ethos" || e.Kind == "boundary" {
+			continue
+		}
+		if hasNonOpsEntries && IsOpsScope(e.Scope) {
 			continue
 		}
 		if e.EffectiveTemporalLaw() != "grain" {
@@ -822,6 +904,9 @@ func AssemblePortraitV2(
 		}
 		slotHeadIDs[sl.Head] = true
 		headEntry := entryByID[sl.Head]
+		if hasNonOpsEntries && IsOpsScope(headEntry.Scope) {
+			continue
+		}
 		actTS := entryActivityTimeForPortrait(headEntry, bulkBuckets)
 		asOf := ""
 		if !actTS.IsZero() {
@@ -934,6 +1019,9 @@ func AssemblePortraitV2(
 			if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.Kind == "ethos" || e.Kind == "boundary" || e.Kind == "question" || slotHeadIDs[e.ID] {
 				continue
 			}
+			if hasNonOpsEntries && IsOpsScope(e.Scope) {
+				continue
+			}
 			if e.EffectiveTemporalLaw() == "grain" && len(pulseCands) > 0 {
 				continue
 			}
@@ -984,11 +1072,25 @@ func AssemblePortraitV2(
 		appendLines(submodularSelect(pulseCands, min(125, budgetLeft()), 3))
 	}
 
-	// 4. ⚠ 访客陷阱 (budget <= 100 tokens; <= 3 traps with >= 2 sessions)
+	// 4. ⚠ 访客陷阱 (budget <= 100 tokens; <= 3 traps with >= 2 sessions; ops traps capped at 1)
 	var trapCands []portraitCandidate
+	opsTrapCount := 0
 	for i, tr := range ore.VisitorTraps {
 		if len(tr.Sessions) < 2 {
 			continue
+		}
+		isOpsTrap := false
+		for _, a := range tr.Anchors {
+			if a == "topic:ops" || strings.HasPrefix(a, "path:") || strings.HasPrefix(a, "error:") {
+				isOpsTrap = true
+				break
+			}
+		}
+		if hasNonOpsEntries && isOpsTrap {
+			if opsTrapCount >= 1 {
+				continue
+			}
+			opsTrapCount++
 		}
 		modInfo := ""
 		if len(tr.Models) > 0 {
@@ -1012,11 +1114,14 @@ func AssemblePortraitV2(
 	// 5. ↻ 回路 / 盲点 (budget <= 100 tokens; <= 2 mirrors + 1 blindspot line)
 	var loopCands []portraitCandidate
 	for i, m := range tensions.Mirrors {
-		if i >= 2 {
+		if len(loopCands) >= 2 {
 			break
 		}
 		ea, okA := entryByID[m.EntryA]
 		eb, okB := entryByID[m.EntryB]
+		if hasNonOpsEntries && ((okA && IsOpsScope(ea.Scope)) || (okB && IsOpsScope(eb.Scope))) {
+			continue
+		}
 		mTrusted := okA && okB && humanTrustTier(ea, hasCtrl) >= 1 && humanTrustTier(eb, hasCtrl) >= 1
 		mProv := "told:agent"
 		if !mTrusted {
@@ -1107,6 +1212,50 @@ func AssemblePortraitV2(
 		})
 	}
 	appendLines(submodularSelect(tensCands, min(100, budgetLeft()), 3))
+
+	// 6b. ⚡ near-cross (v1.3.1 half-overlap collision clues `4c(1-c)`, <= 90 tokens, max 2 lines)
+	if !near.DisableNearCross && os.Getenv("SULA_BIO_DISABLE_NEAR_CROSS") != "1" && (len(near.Sessions) > 0 || len(near.DetourSessions) > 0) && budgetLeft() >= 20 {
+		ncCands := ComputeNearCrossCollisions(
+			fold.ActiveEntries,
+			laws,
+			slots,
+			near.Sessions,
+			near.DetourSessions,
+			near.PeerSlots,
+			near.PresentedNearCrossCounts,
+			hasCtrl,
+			red,
+			now,
+		)
+		ncBudget := min(MaxNearCrossTokens, budgetLeft())
+		ncUsed := 0
+		ncShown := 0
+		for _, nc := range ncCands {
+			if ncShown >= 2 {
+				break
+			}
+			lineText := " near-cross" + nc.Text
+			cost := EstimateConservativeTokens(lineText) + 1
+			if ncUsed+cost > ncBudget {
+				if ncBudget-ncUsed >= 18 {
+					lineText = truncateTokensConservative(lineText, ncBudget-ncUsed-1)
+					cost = EstimateConservativeTokens(lineText) + 1
+				} else {
+					break
+				}
+			}
+			lines = append(lines, PortraitLine{
+				Section:    "⚡ Tension",
+				Text:       lineText,
+				Provenance: nc.Provenance,
+				SourceType: "derived",
+				Trusted:    nc.Trusted,
+			})
+			ncUsed += cost
+			used += cost
+			ncShown++
+		}
+	}
 
 	// 7. → Trend / ? Open (budget <= 70 tokens)
 	trajLine := computeTopicTrajectoryLine(fold.ActiveEntries, bulkBuckets, now)

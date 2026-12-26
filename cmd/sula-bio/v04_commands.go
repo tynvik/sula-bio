@@ -506,6 +506,8 @@ func renderTrace(res bio.TraceResult) string {
 	return b.String()
 }
 
+var harnessLookPathOverride func(string) (string, error)
+
 func (c *cli) cmdSetup(args []string) (any, error) {
 	fs := c.flags("setup")
 	dry := fs.Bool("dry-run", false, "preview detected clients and actions without writing")
@@ -521,6 +523,9 @@ func (c *cli) cmdSetup(args []string) (any, error) {
 	env, err := harness.DefaultEnv()
 	if err != nil {
 		return nil, err
+	}
+	if harnessLookPathOverride != nil {
+		env.LookPath = harnessLookPathOverride
 	}
 	if *timer {
 		plan, err := capture.BuildTimerPlan(*targetOS, "", env.HomeDir)

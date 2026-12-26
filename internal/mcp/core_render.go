@@ -197,6 +197,13 @@ func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio
 	if res.MirrorLine != "" {
 		emitCard(res.MirrorLine, res.MirrorLineProvenance)
 	}
+	for i, ncl := range res.NearCrossLines {
+		prov := "told:agent"
+		if i < len(res.NearCrossProvenances) && res.NearCrossProvenances[i] != "" {
+			prov = res.NearCrossProvenances[i]
+		}
+		emitCard(ncl, prov)
+	}
 	if hitchhike != "" {
 		w.writeTrusted(hitchhike)
 	}

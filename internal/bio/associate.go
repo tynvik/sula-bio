@@ -53,11 +53,13 @@ type AssociateResult struct {
 	SlotCards                []string               `json:"slot_cards,omitempty"`
 	PremiseMirrors           []string               `json:"premise_mirrors,omitempty"`
 	MirrorLine               string                 `json:"mirror_line,omitempty"`
+	NearCrossLines           []string               `json:"near_cross_lines,omitempty"`
 	Hitchhike                string                 `json:"hitchhike,omitempty"`
 	Text                     string                 `json:"text,omitempty"`
 	SlotCardProvenances      []string               `json:"-"`
 	PremiseMirrorProvenances []string               `json:"-"`
 	MirrorLineProvenance     string                 `json:"-"`
+	NearCrossProvenances     []string               `json:"-"`
 }
 
 var assocStopwords = map[string]bool{
@@ -503,6 +505,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				Topic:       e.Topic,
 				Tags:        strings.Join(append(slices.Clone(e.Tags), e.Concepts...), " "),
 				Body:        searchText(e.Body),
+				Scope:       e.Scope,
 				ActiveBoost: 1.0,
 			})
 		}
@@ -1796,6 +1799,45 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	}
 	res.Hitchhike = SelectTopEVIPrompt(eviCands, 30)
 
+	// Attach up to 2 half-overlap cross-boundary clues (`4c(1-c)`) from query cues.
+	if os.Getenv("SULA_BIO_DISABLE_NEAR_CROSS") != "1" && len(cleanCues) > 0 && len(activeEntries) > 0 {
+		cueAnchors := map[string]float64{}
+		joinedCues := strings.Join(cleanCues, " ")
+		for _, a := range ExtractTextAnchors(joinedCues) {
+			cueAnchors[a] = 1.0
+		}
+		for _, a := range ExtractConceptAnchors(joinedCues, ConceptAnchorOptions{IncludeTitleTerms: true, IncludeBodyTerms: true, MaxTerms: 12}) {
+			cueAnchors[a] = 1.0
+		}
+		if len(cueAnchors) > 0 {
+			synthNear := []NearSessionCandidate{{
+				SessionID:  "query",
+				HumanTurns: 1,
+				LastTurnAt: s.now(),
+				Anchors:    cueAnchors,
+			}}
+			ncCands := ComputeNearCrossCollisions(activeEntries, laws, nil, synthNear, nil, nil, nil, hasCtrl, func(v string) string { return policy.Redact(v).Text }, s.now())
+			selectedRefSet := map[string]bool{}
+			for _, it := range selected {
+				if len(it.ID) >= 12 {
+					selectedRefSet[it.ID[:12]] = true
+				}
+				selectedRefSet[it.Ref] = true
+			}
+			for _, nc := range ncCands {
+				if selectedRefSet[nc.TargetRef] {
+					continue
+				}
+				line := "⚡ near-cross" + nc.Text
+				res.NearCrossLines = append(res.NearCrossLines, line)
+				res.NearCrossProvenances = append(res.NearCrossProvenances, nc.Provenance)
+				if len(res.NearCrossLines) >= 2 {
+					break
+				}
+			}
+		}
+	}
+
 	var outText strings.Builder
 	for _, card := range slotCards {
 		outText.WriteString(card)
@@ -1810,6 +1852,10 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	outText.WriteString(text)
 	if res.MirrorLine != "" {
 		outText.WriteString(res.MirrorLine)
+		outText.WriteByte('\n')
+	}
+	for _, ncl := range res.NearCrossLines {
+		outText.WriteString(ncl)
 		outText.WriteByte('\n')
 	}
 	res.Text = outText.String()

@@ -934,21 +934,33 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 			}
 			pv = bio.AssemblePortraitV2(cfg, scopedEntries, scopedLaws, sessOv, bio.OreState{}, nil, "", hostNote, pol, now, tokBudget)
 		} else {
-			fp, racy := bio.ComputePortraitFingerprint(h, cfg, hostNote, now)
-			if !racy && fp != "" {
-				if cached, ok := bio.LoadPortraitCache(h, cfg.EntityID, fp); ok && cached.EstimatedToks <= tokBudget+50 {
-					pv = cached
-				}
+			var nearSnap bio.NearFieldSnapshot
+			sess := e.session()
+			userHome := ""
+			if sess != nil {
+				userHome = sess.Options().UserHome
 			}
-			if pv.Version == "" {
-				live := ""
-				if sample, sErr := observe.SampleSubjectAt(ctx, cfg, h.Path()); sErr == nil {
-					live = observe.SummarizeSampleCompact(sample)
-				}
-				pv, pvErr = e.Bio.BuildPortraitV2(h, cfg, live, hostNote, tokBudget, e.allowCacheWrite(bound))
-				if pvErr != nil {
-					return nil, pvErr
-				}
+			isHost := cfg.EntityID == "" || bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host")
+			if !isHost && !bound.CrossEntity && bound.RoleKind != "peer" && (userHome != "" || e.HostConfigDir != "" || e.HostDataDir != "") {
+				pol, _ := e.Bio.PolicyFor(h)
+				nearSnap = capture.ProbeNearFieldReadOnly(ctx, capture.NearProbeOptions{
+					EntityID:      cfg.EntityID,
+					EntityRoot:    filepath.Dir(h.Path()),
+					LedgerDir:     h.Path(),
+					UserHome:      userHome,
+					HostConfigDir: e.HostConfigDir,
+					HostDataDir:   e.HostDataDir,
+					Policy:        pol,
+					Now:           now,
+				})
+			}
+			live := ""
+			if sample, sErr := observe.SampleSubjectAt(ctx, cfg, h.Path()); sErr == nil {
+				live = observe.SummarizeSampleCompact(sample)
+			}
+			pv, pvErr = e.Bio.BuildPortraitV2WithNear(h, cfg, live, hostNote, nearSnap, "", tokBudget, e.allowCacheWrite(bound))
+			if pvErr != nil {
+				return nil, pvErr
 			}
 		}
 		nonce, err := GenerateSpotlightingNonce()
