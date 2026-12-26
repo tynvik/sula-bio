@@ -165,11 +165,23 @@ func ComputePortraitFingerprintWithNear(h *store.Home, cfg ConfigV3, hostNote, n
 			}
 			if diskFiles, dfErr := scanSessionFilesMeta(sroot); dfErr == nil {
 				cutoff72 := now.Add(-NearWindowDuration).UnixNano()
+				cutoff1h := now.Add(-time.Hour).UnixNano()
+				hasRecent72h := false
+				hasRecent1h := false
 				for _, df := range diskFiles {
 					if df.MtimeNano >= cutoff72 {
+						hasRecent72h = true
+						if df.MtimeNano >= cutoff1h {
+							hasRecent1h = true
+						}
 						_, _ = fmt.Fprintf(hasher, "sf:%s:%d:%d\n", df.SessionID, df.Size, df.MtimeNano)
 						checkTime(time.Unix(0, df.MtimeNano).UTC())
 					}
+				}
+				if hasRecent1h {
+					_, _ = fmt.Fprintf(hasher, "age1h:%s\n", now.UTC().Format("2006-01-02T15:04"))
+				} else if hasRecent72h {
+					_, _ = fmt.Fprintf(hasher, "age72h:%s\n", now.UTC().Format("2006-01-02T15"))
 				}
 			}
 		}
@@ -355,8 +367,9 @@ func (s *Service) BuildPortraitV2WithNear(
 		tokenBudget = DefaultPortraitTokenBudget
 	}
 	now := s.now()
-	fp, racy := ComputePortraitFingerprintWithNear(h, cfg, hostNote, nearProbe.Fingerprint, now)
-	canCache := len(nearProbe.Sessions) == 0 && len(nearProbe.Watermarks) == 0 && excludeSessionID == ""
+	nearFP := NearFieldFingerprint(nearProbe)
+	fp, racy := ComputePortraitFingerprintWithNear(h, cfg, hostNote, nearFP, now)
+	canCache := excludeSessionID == ""
 	if canCache && !racy && fp != "" {
 		if cached, ok := LoadPortraitCache(h, cfg.EntityID, fp); ok && cached.EstimatedToks <= tokenBudget+50 {
 			return cached, nil
@@ -399,6 +412,13 @@ func (s *Service) BuildPortraitV2WithNear(
 	pv.Fingerprint = fp
 	pv.BuiltAtNano = now.UnixNano()
 	if allowWriteCache && canCache && !racy && fp != "" {
+		// Recompute fingerprint after LoadEntriesCataloged / ListSessionsOverviewCached
+		// so any self-healed local/session_meta.json mtime is baked into pv.Fingerprint
+		// and the very next describe call hits local/portrait.cache immediately.
+		if fpAfter, racyAfter := ComputePortraitFingerprintWithNear(h, cfg, hostNote, nearFP, now); !racyAfter && fpAfter != "" {
+			fp = fpAfter
+			pv.Fingerprint = fp
+		}
 		_ = SavePortraitCache(h, cfg, pv)
 	}
 	return pv, nil

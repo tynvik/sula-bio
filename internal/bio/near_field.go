@@ -71,19 +71,55 @@ type NearFieldSnapshot struct {
 	Fingerprint              string                 `json:"fingerprint,omitempty"`
 }
 
+// NearFieldFingerprint returns a deterministic cache-key digest for snap so
+// local/portrait.cache can safely cache near-field portraits and invalidate
+// immediately on any watermark, tail session, peer slot, or toggle change.
+func NearFieldFingerprint(snap NearFieldSnapshot) string {
+	if snap.Fingerprint != "" && len(snap.PeerSlots) == 0 && !snap.DisableNearCross {
+		return snap.Fingerprint
+	}
+	if snap.Fingerprint == "" && len(snap.Watermarks) == 0 && len(snap.Sessions) == 0 && len(snap.PeerSlots) == 0 && !snap.DisableNearCross {
+		return ""
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "fp:%s|dis:%t\n", snap.Fingerprint, snap.DisableNearCross)
+	for _, wm := range snap.Watermarks {
+		_, _ = fmt.Fprintf(h, "wm:%s:%s:%d\n", wm.Stream, wm.State, wm.LagMinutes)
+	}
+	for _, s := range snap.Sessions {
+		_, _ = fmt.Fprintf(h, "s:%s:%s:%s:%d:%d:%q:%q\n",
+			s.SessionID, s.Client, s.Scope, s.HumanTurns, s.LastTurnAt.UnixNano(), s.Title, s.LastHumanQuote)
+		if len(s.Anchors) > 0 {
+			keys := make([]string, 0, len(s.Anchors))
+			for k := range s.Anchors {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				_, _ = fmt.Fprintf(h, "a:%s:%.2f\n", k, s.Anchors[k])
+			}
+		}
+	}
+	for _, ps := range snap.PeerSlots {
+		_, _ = fmt.Fprintf(h, "ps:%s:%s:%s:%s\n", ps.PeerAlias, ps.SlotKey, ps.Value, ps.EntryID)
+	}
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
 // NearCrossCandidate represents one zero-LLM half-overlap collision clue (`4c(1-c)`).
 type NearCrossCandidate struct {
-	ID              string   `json:"id"`
-	TargetRef       string   `json:"target_ref"`
-	Kind            string   `json:"kind"` // constraint-absent | open-meets-new | peer-divergence | repeated-detour
-	Score           float64  `json:"score"`
-	Overlap         float64  `json:"overlap"`
-	SharedAnchors   []string `json:"shared_anchors,omitempty"`
-	MissingAnchors  []string `json:"missing_anchors,omitempty"`
-	NearSessionID   string   `json:"near_session_id,omitempty"`
-	Text            string   `json:"text"`
-	Provenance      string   `json:"provenance"`
-	Trusted         bool     `json:"trusted"`
+	ID             string   `json:"id"`
+	TargetRef      string   `json:"target_ref"`
+	Kind           string   `json:"kind"` // constraint-absent | open-meets-new | peer-divergence | repeated-detour
+	Score          float64  `json:"score"`
+	Overlap        float64  `json:"overlap"`
+	SharedAnchors  []string `json:"shared_anchors,omitempty"`
+	MissingAnchors []string `json:"missing_anchors,omitempty"`
+	NearSessionID  string   `json:"near_session_id,omitempty"`
+	Text           string   `json:"text"`
+	Provenance     string   `json:"provenance"`
+	Trusted        bool     `json:"trusted"`
 }
 
 var (
@@ -908,7 +944,7 @@ func ComputeNearCrossCollisions(
 			return
 		}
 
-		ncID := "X-nc-" + digest([]byte(targetRef+"|"+strings.Join(shared, ",")))[:6]
+		ncID := "X-nc-" + digest([]byte(targetRef + "|" + strings.Join(shared, ",")))[:6]
 		antiNag := 1.0
 		if presentedCounts[ncID] >= 3 {
 			antiNag = 0.15
@@ -1085,7 +1121,7 @@ func ComputeNearCrossCollisions(
 			}
 		}
 		if bestAnchor != "" {
-			ncID := "X-nc-" + digest([]byte("detour|"+bestAnchor))[:6]
+			ncID := "X-nc-" + digest([]byte("detour|" + bestAnchor))[:6]
 			antiNag := 1.0
 			if presentedCounts[ncID] >= 3 {
 				antiNag = 0.15

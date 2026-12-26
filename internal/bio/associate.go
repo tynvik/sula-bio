@@ -1816,7 +1816,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				LastTurnAt: s.now(),
 				Anchors:    cueAnchors,
 			}}
-			ncCands := ComputeNearCrossCollisions(activeEntries, laws, nil, synthNear, nil, nil, nil, hasCtrl, func(v string) string { return policy.Redact(v).Text }, s.now())
+			ncLaws := laws
+			if opts.PeerScope != nil && opts.PeerScope.IsRestricted() {
+				ncLaws = FilterLawsForPeerScope(laws, opts.PeerScope)
+			}
+			ncCands := ComputeNearCrossCollisions(activeEntries, ncLaws, nil, synthNear, nil, nil, nil, hasCtrl, func(v string) string { return policy.Redact(v).Text }, s.now())
 			selectedRefSet := map[string]bool{}
 			for _, it := range selected {
 				if len(it.ID) >= 12 {

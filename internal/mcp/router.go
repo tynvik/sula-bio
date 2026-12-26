@@ -954,13 +954,22 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 					Now:           now,
 				})
 			}
-			live := ""
-			if sample, sErr := observe.SampleSubjectAt(ctx, cfg, h.Path()); sErr == nil {
-				live = observe.SummarizeSampleCompact(sample)
+			nearFP := bio.NearFieldFingerprint(nearSnap)
+			fp, racy := bio.ComputePortraitFingerprintWithNear(h, cfg, hostNote, nearFP, now)
+			if !racy && fp != "" {
+				if cached, ok := bio.LoadPortraitCache(h, cfg.EntityID, fp); ok && cached.EstimatedToks <= tokBudget+50 {
+					pv = cached
+				}
 			}
-			pv, pvErr = e.Bio.BuildPortraitV2WithNear(h, cfg, live, hostNote, nearSnap, "", tokBudget, e.allowCacheWrite(bound))
-			if pvErr != nil {
-				return nil, pvErr
+			if pv.Version == "" {
+				live := ""
+				if sample, sErr := observe.SampleSubjectAt(ctx, cfg, h.Path()); sErr == nil {
+					live = observe.SummarizeSampleCompact(sample)
+				}
+				pv, pvErr = e.Bio.BuildPortraitV2WithNear(h, cfg, live, hostNote, nearSnap, "", tokBudget, e.allowCacheWrite(bound))
+				if pvErr != nil {
+					return nil, pvErr
+				}
 			}
 		}
 		nonce, err := GenerateSpotlightingNonce()

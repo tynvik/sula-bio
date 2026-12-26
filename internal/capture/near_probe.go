@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,6 +77,25 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 			})
 		}
 		return cat
+	}
+
+	// Lazily inspect previously spooled cross-tenant conflicts only when a file has a non-zero
+	// cursor offset AND health.json reports active cross-tenant conflict residue (zero extra I/O
+	// on clean hosts, strictly read-only).
+	var conflictedSIDsLoaded bool
+	var conflictedSIDs map[string]bool
+	isPreviouslyConflictedSID := func(sid string) bool {
+		if sid == "" {
+			return false
+		}
+		if !conflictedSIDsLoaded {
+			conflictedSIDsLoaded = true
+			hs := LoadHealthState(sp)
+			if hs.HostResidue.Conflict > 0 {
+				conflictedSIDs = loadConflictedSessionIDsReadOnly(sp)
+			}
+		}
+		return conflictedSIDs[sid]
 	}
 
 	for _, desc := range loaded.Descriptors {
@@ -186,27 +206,29 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 			}
 
 			var (
-				matchedHuman int
-				matchedOps   int
-				lastQuote    string
-				lastAt       time.Time
-				title        string
-				sid          string
-				anchors      = map[string]float64{}
-				asstSeen     = map[string]bool{}
+				matchedHuman      int
+				matchedOps        int
+				lastQuote         string
+				lastAt            time.Time
+				title             string
+				sid               string
+				sessionConflicted bool
+				anchors           = map[string]float64{}
+				asstSeen          = map[string]bool{}
 			)
 
 			for _, t := range turns {
 				proof := buildSpoolPathProofWithHome(t, opts.UserHome)
 				dec := ec.ScoreTurnWithContext(t, proof, now, now)
-				belongs := false
-				for _, m := range dec.Matched {
-					if m.Entity.EntityID == opts.EntityID {
-						belongs = true
-						break
-					}
+				projectable, tenantConflict := nearTurnProjectionStatus(dec, opts.EntityID)
+				if tenantConflict {
+					// Fail closed for the entire conversation tail: a session that crosses
+					// tenant boundaries shares conversation-level metadata (Title/context)
+					// and must not surface any quote, title, or anchor in near-field.
+					sessionConflicted = true
+					break
 				}
-				if !belongs {
+				if !projectable {
 					continue
 				}
 				if sid == "" && t.ConversationID != "" {
@@ -270,7 +292,10 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 				}
 			}
 
-			if matchedHuman == 0 || sid == "" || sid == opts.ExcludeSessionID {
+			if sessionConflicted || matchedHuman == 0 || sid == "" || sid == opts.ExcludeSessionID {
+				continue
+			}
+			if uf.prev.Offset > 0 && isPreviouslyConflictedSID(sid) {
 				continue
 			}
 			if opts.Policy.ID() != "" {
@@ -281,7 +306,18 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 			if matchedOps*2 > matchedHuman {
 				scope = "ops"
 			}
-			_, _ = fmt.Fprintf(fpHasher, "tail:%s:%d:%d\n", sid, uf.size, matchedHuman)
+			_, _ = fmt.Fprintf(fpHasher, "tail:%s:%s:%s:%d:%d:%d:%d:%q:%q\n",
+				sid, desc.Client, scope, uf.size, uf.mtime.UnixNano(), matchedHuman, lastAt.UnixNano(), title, lastQuote)
+			if len(anchors) > 0 {
+				aKeys := make([]string, 0, len(anchors))
+				for k := range anchors {
+					aKeys = append(aKeys, k)
+				}
+				slices.Sort(aKeys)
+				for _, k := range aKeys {
+					_, _ = fmt.Fprintf(fpHasher, "a:%s:%.2f\n", k, anchors[k])
+				}
+			}
 			snap.Sessions = append(snap.Sessions, bio.NearSessionCandidate{
 				SessionID:      sid,
 				Client:         desc.Client,
@@ -297,8 +333,61 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 	}
 
 	sum := fpHasher.Sum(nil)
-	snap.Fingerprint = hex.EncodeToString(sum[:8])
+	snap.Fingerprint = hex.EncodeToString(sum[:16])
 	return snap
+}
+
+// nearTurnProjectionStatus enforces the invariant that near-field visibility is
+// never wider than normal attrib@1 spool projection: cross-tenant conflicts
+// (SPEC-1.0 §7.4, E_TENANT_ISOLATION), non-projected statuses (ownerless,
+// unowned, unresolved), and non-writable target ledgers are strictly excluded.
+func nearTurnProjectionStatus(dec AttributionDecision, targetEntityID string) (projectable bool, tenantConflict bool) {
+	if dec.TenantConflict || dec.Status == SpoolStatusUnattributedTenantConflict {
+		return false, true
+	}
+	if dec.Status != SpoolStatusProjected || len(dec.Matched) == 0 {
+		return false, false
+	}
+	for _, m := range dec.Matched {
+		if m.Entity.EntityID == targetEntityID {
+			return m.Entity.Writable, false
+		}
+	}
+	return false, false
+}
+
+// loadConflictedSessionIDsReadOnly scans sp.Unattributed strictly read-only to
+// identify sessions that already recorded a cross-tenant conflict in an earlier
+// harvested segment before the current adapter cursor offset.
+func loadConflictedSessionIDsReadOnly(sp SpoolPaths) map[string]bool {
+	out := map[string]bool{}
+	if sp.Unattributed == "" {
+		return out
+	}
+	entries, err := os.ReadDir(sp.Unattributed)
+	if err != nil {
+		return out
+	}
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+			continue
+		}
+		raw, rErr := store.ReadRegular(filepath.Join(sp.Unattributed, de.Name()))
+		if rErr != nil {
+			continue
+		}
+		var rec SpoolRecord
+		if json.Unmarshal(raw, &rec) != nil {
+			continue
+		}
+		if rec.Status != SpoolStatusUnattributedTenantConflict {
+			continue
+		}
+		if sid := formatProjectedSessionID(rec.Turn.Client, rec.Turn.ConversationID); sid != "" {
+			out[sid] = true
+		}
+	}
+	return out
 }
 
 func formatProjectedSessionID(client, convID string) string {

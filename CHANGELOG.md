@@ -2,6 +2,15 @@
 
 All notable changes to **Sula Bio** (`sula-bio`) are documented in this file.
 
+## [v1.3.1] (Standard Edition 1.0, unreleased)
+
+Read-time near-field working memory, half-overlap collision clues, tenant-isolated near-field probing, and restored Portrait v2 caching. The data format is unchanged.
+
+- **Read-time near-field merge & 3-state watermarks (`internal/capture/near_probe.go`, `internal/bio/near_field.go`, `internal/bio/portrait_v2.go`, `internal/mcp/router.go`)**: Merges committed 72-hour unlinked sessions with strictly read-only in-memory unharvested adapter tails under `◉ Near` (`<= 130` tokens, ops capped at 1 row) alongside 3-state stream freshness watermarks (`synced` silent, `lag`, `unseen`); strips harness context preambles and Spotlight-escaped persona/history fences in `CleanHumanUtterance`.
+- **Per-scope BM25 IDF & half-overlap `near-cross` (`internal/bio/search.go`, `internal/bio/near_field.go`, `internal/bio/associate.go`, `internal/capture/attrib.go`, `internal/mcp/core_render.go`, `internal/mcp/spotlighting.go`)**: Isolates operational (`ops`/`ops:*`) corpus volume from personal (`self`) BM25 IDF statistics; adds zero-LLM parabolic half-overlap collision clues (`4c(1-c)`) with anti-nag decay to Portrait v2 and `bio_associate`; filters standing laws through `PeerScope` before `ComputeNearCrossCollisions` in `Associate` and applies full-profile Spotlighting to `NearCrossLines`.
+- **Near-field tenant isolation & projection-parity gate (`internal/capture/near_probe.go`, `internal/capture/attrib.go`)**: Enforces that `ProbeNearFieldReadOnly` is never wider than normal `attrib@1` projection — rejecting `TenantConflict` (`SPEC-1.0 §7.4`, `E_TENANT_ISOLATION`), non-projected statuses, and non-writable targets (`!Writable` / `IdentityCopied`) — and fails closed for the entire conversation tail (including post-harvest continuations of previously conflicted sessions) so no quote, title, or anchor leaks across tenants.
+- **Portrait v2 cache with near-field fingerprint (`internal/bio/near_field.go`, `internal/bio/portrait_v2.go`, `internal/mcp/router.go`)**: Restores pre-`observe` `local/portrait.cache` lookup in `DescribeWithMode` and keys `ComputePortraitFingerprintWithNear` on `NearFieldFingerprint` (watermarks, tail metadata/quotes/anchors, and committed 72-hour session age buckets), restoring sub-second warm `describe` on large ledgers while immediately invalidating on any near-field change and preserving strict truth-layer and read-only zero-write guarantees.
+
 ## [v1.2.2] (Standard Edition 1.0, unreleased)
 
 One damaged file no longer takes a whole ledger offline. The data format is unchanged.

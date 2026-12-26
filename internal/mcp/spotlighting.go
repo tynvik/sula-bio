@@ -854,6 +854,17 @@ func spotlightAssociateResult(nonce, entityID, roleKind string, hasCtrl bool, re
 		}
 		res.MirrorLine = wrapped
 	}
+	for i := range res.NearCrossLines {
+		prov := "told:agent"
+		if i < len(res.NearCrossProvenances) && res.NearCrossProvenances[i] != "" {
+			prov = res.NearCrossProvenances[i]
+		}
+		wrapped := spotlightCardText(nonce, entityID, roleKind, hasCtrl, res.NearCrossLines[i], prov)
+		if wrapped != res.NearCrossLines[i] {
+			anyWrapped = true
+		}
+		res.NearCrossLines[i] = wrapped
+	}
 	for i := range res.Items {
 		it := &res.Items[i]
 		prov := it.Provenance
@@ -915,6 +926,10 @@ func spotlightAssociateResult(nonce, entityID, roleKind string, hasCtrl bool, re
 	}
 	if res.MirrorLine != "" {
 		b.WriteString(res.MirrorLine)
+		b.WriteByte('\n')
+	}
+	for _, ncl := range res.NearCrossLines {
+		b.WriteString(ncl)
 		b.WriteByte('\n')
 	}
 	res.Text = b.String()
