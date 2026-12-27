@@ -210,15 +210,6 @@ func composeWithLimit(c []Candidate, w []float64, b Budget, maxPlaced int) ([]Pl
 		}
 		return false
 	}
-	anyLaterAddsNewFacet := func(startPos int) bool {
-		for k := startPos + 1; k < len(groups); k++ {
-			candIdx := groups[k].idx
-			if addsNewExplicitFacet(candIdx) && !isNearDupOfBreadth(candIdx) {
-				return true
-			}
-		}
-		return false
-	}
 	tryPlaceBreadth := func(idx int) bool {
 		for _, lvl := range []int{1, 0} {
 			cost := c[idx].Cost[lvl]
@@ -242,28 +233,28 @@ func composeWithLimit(c []Candidate, w []float64, b Budget, maxPlaced int) ([]Pl
 		return false
 	}
 
-	var deferred []groupBest
-	for gi, gb := range groups {
-		if placedCount >= breadthMax {
-			break
+	// Lock 3 R3: Three rank-ordered passes so deferred higher-ranked groups (e.g. g2, g3)
+	// are always placed ahead of lower-ranked same-facet groups (g5, g6, g7) once all
+	// uncovered facets have been seated.
+	done := make([]bool, len(groups))
+	runPass := func(eligible func(idx int) bool) {
+		for gi, gb := range groups {
+			if placedCount >= breadthMax {
+				return
+			}
+			if done[gi] || !eligible(gb.idx) {
+				continue
+			}
+			done[gi] = true
+			tryPlaceBreadth(gb.idx)
 		}
-		if isNearDupOfBreadth(gb.idx) {
-			deferred = append(deferred, gb)
-			continue
-		}
-		if len(selectedBreadth) > 0 && numExplicitFacets > 0 && !addsNewExplicitFacet(gb.idx) && anyLaterAddsNewFacet(gi) {
-			deferred = append(deferred, gb)
-			continue
-		}
-		tryPlaceBreadth(gb.idx)
 	}
-	// Backfill deferred groups in rank order only if breadth slots remain.
-	for _, gb := range deferred {
-		if placedCount >= breadthMax {
-			break
-		}
-		tryPlaceBreadth(gb.idx)
-	}
+	// 1: top item + uncovered facets; 2: remaining novel groups; 3: near-duplicates.
+	runPass(func(i int) bool {
+		return !isNearDupOfBreadth(i) && (len(selectedBreadth) == 0 || addsNewExplicitFacet(i))
+	})
+	runPass(func(i int) bool { return !isNearDupOfBreadth(i) })
+	runPass(func(int) bool { return true })
 
 	// Helper: compute current coverage product prodNot[f] = prod_k (1 - q[L_k] * r_kf).
 	prodNot := make([]float64, numFacets)

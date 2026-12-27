@@ -34,7 +34,7 @@ type PortraitLine struct {
 	Provenance string `json:"p,omitempty"`
 	SourceType string `json:"st,omitempty"`
 	Trusted    bool   `json:"tr,omitempty"`
-	SessionID  string `json:"sid,omitempty"`
+	SessionID  string `json:"-"`
 }
 
 // PortraitV2 holds the structured, pre-selected old-hand intuition portrait (<= 750 tokens).

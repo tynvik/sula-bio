@@ -214,7 +214,11 @@ func RecordAliasEdge(h *store.Home, cue, sid, mcpSessionID string, now time.Time
 	if lockErr != nil {
 		return AliasEdge{}, fmt.Errorf("acquire alias-v1 lock: %w", lockErr)
 	}
-	_, _ = lf.WriteString(lockOwnerTok)
+	if _, wErr := lf.WriteString(lockOwnerTok); wErr != nil {
+		_ = lf.Close()
+		_ = os.Remove(lockPath)
+		return AliasEdge{}, fmt.Errorf("write alias-v1 lock token: %w", wErr)
+	}
 	_ = lf.Close()
 	defer func() {
 		// Lock 3 R2 P2: Verify lockfile owner token before removing to avoid deleting another holder's lock.

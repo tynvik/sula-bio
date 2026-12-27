@@ -1152,3 +1152,42 @@ func TestLock3R2P1BComposeWithLimitNoveltyBreadth(t *testing.T) {
 		t.Fatalf("R2-P1-B(b) expected {A, B} covering both facets at limit=2, got placements=%+v", plFacet)
 	}
 }
+
+// TestLock3R3Compose3PassRankOrderPreserved verifies the exact Round-3 7-group fixture:
+// maxPlaced=5 (limit=5), explicit facets A & B, no near-duplicates, all groups fit budget,
+// ranked g1(A), g2(A), g3(A), g4(B), g5(A), g6(A), g7(A) -> selects {g1,g2,g3,g4,g5}
+// (NOT {g1,g4,g5,g6,g7}).
+func TestLock3R3Compose3PassRankOrderPreserved(t *testing.T) {
+	cost := [4]Budget{
+		{Tokens: 10, Bytes: 40},
+		{Tokens: 20, Bytes: 80},
+		{Tokens: 40, Bytes: 160},
+		{},
+	}
+	cands := []Candidate{
+		{ID: "g1", Group: "g1", Kind: "state", Rank: 70, R: []float64{1.0, 0.0, 1.0}, Shingles: ComputeRecallShingles("Alpha one distinct design rationale"), Cost: cost},
+		{ID: "g2", Group: "g2", Kind: "state", Rank: 60, R: []float64{1.0, 0.0, 0.9}, Shingles: ComputeRecallShingles("Bravo two completely separate storage note"), Cost: cost},
+		{ID: "g3", Group: "g3", Kind: "state", Rank: 50, R: []float64{1.0, 0.0, 0.8}, Shingles: ComputeRecallShingles("Charlie three independent scheduler observation"), Cost: cost},
+		{ID: "g4", Group: "g4", Kind: "state", Rank: 40, R: []float64{0.0, 1.0, 0.7}, Shingles: ComputeRecallShingles("Delta four second facet verification protocol"), Cost: cost},
+		{ID: "g5", Group: "g5", Kind: "state", Rank: 30, R: []float64{1.0, 0.0, 0.6}, Shingles: ComputeRecallShingles("Echo five telemetry retention guideline"), Cost: cost},
+		{ID: "g6", Group: "g6", Kind: "state", Rank: 20, R: []float64{1.0, 0.0, 0.5}, Shingles: ComputeRecallShingles("Foxtrot six networking timeout threshold"), Cost: cost},
+		{ID: "g7", Group: "g7", Kind: "state", Rank: 10, R: []float64{1.0, 0.0, 0.4}, Shingles: ComputeRecallShingles("Golf seven cold archive policy"), Cost: cost},
+	}
+	pls, _ := composeWithLimit(cands, nil, Budget{Tokens: 600, Bytes: 2400}, 5)
+	shown := map[string]bool{}
+	for _, p := range pls {
+		if p.Disp == DispShown {
+			shown[p.ID] = true
+		}
+	}
+	for _, want := range []string{"g1", "g2", "g3", "g4", "g5"} {
+		if !shown[want] {
+			t.Fatalf("R3 3-pass breadth missing %s (expected {g1..g5}); got shown=%v", want, shown)
+		}
+	}
+	for _, unwanted := range []string{"g6", "g7"} {
+		if shown[unwanted] {
+			t.Fatalf("R3 3-pass breadth wrongly placed lower-ranked %s ahead of g2/g3; got shown=%v", unwanted, shown)
+		}
+	}
+}

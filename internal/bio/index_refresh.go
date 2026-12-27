@@ -1399,7 +1399,7 @@ func applySessionDeltasToCatalog(h *store.Home, cfg ConfigV3, base *SessionCatal
 	}
 	return &SessionCatalog{
 		CatalogVersion: base.CatalogVersion,
-		Classifier:     firstNonEmptyString(base.Classifier, SpanClassifierVersion),
+		Classifier:     base.Classifier,
 		EntityID:       base.EntityID,
 		GovDigest:      base.GovDigest,
 		SessionsDigest: SessionsDigestFromCatalog(newSessions),
