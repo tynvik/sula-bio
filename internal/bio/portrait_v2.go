@@ -503,11 +503,30 @@ func AssemblePortraitV2WithNear(
 	}
 	bulkBuckets := detectBulkImportBuckets(fold.ActiveEntries)
 	amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
-	slots := buildSlotIndexForPortrait(fold, amend, hasCtrl)
+	slots, slotOracle := buildSlotIndexForPortrait(fold, amend, hasCtrl)
 	shapes := BuildShapeIndex(cfg.EntityID, fold.Canonical, amend.ShapeByTarget)
 	tensions := detectTensionsWithFold(cfg.EntityID, fold, laws, amend, slots, shapes, cat, now)
 
-	// 1. ◎ Header (max ~45 tokens)
+	// 1. ◎ Header (max ~45 tokens) — memoize activity timestamps once across all active entries
+	// so Header, Pulse, State, and Trajectory never re-parse 30k timestamps 3 times.
+	actTSByID := make(map[string]time.Time, len(fold.ActiveEntries))
+	archMemo := make(map[string]bool, len(fold.ActiveEntries))
+	isArchived := func(e EntryV4) bool {
+		if v, ok := archMemo[e.ID]; ok {
+			return v
+		}
+		v := isArchivedOrOverviewEntry(e)
+		archMemo[e.ID] = v
+		return v
+	}
+	getActTS := func(e EntryV4) time.Time {
+		if ts, ok := actTSByID[e.ID]; ok {
+			return ts
+		}
+		ts := entryActivityTimeForPortrait(e, bulkBuckets)
+		actTSByID[e.ID] = ts
+		return ts
+	}
 	var minTS, maxTS time.Time
 	activeCount := 0
 	for _, e := range fold.ActiveEntries {
@@ -515,7 +534,7 @@ func AssemblePortraitV2WithNear(
 			continue
 		}
 		activeCount++
-		ts := entryActivityTimeForPortrait(e, bulkBuckets)
+		ts := getActTS(e)
 		if !ts.IsZero() {
 			if minTS.IsZero() || ts.Before(minTS) {
 				minTS = ts
@@ -899,7 +918,7 @@ func AssemblePortraitV2WithNear(
 		if e.EffectiveTemporalLaw() != "grain" {
 			continue
 		}
-		actTS := entryActivityTimeForPortrait(e, bulkBuckets)
+		actTS := getActTS(e)
 		recency := 0.20
 		dateTag := ""
 		if !actTS.IsZero() {
@@ -925,7 +944,7 @@ func AssemblePortraitV2WithNear(
 				provW *= 0.40
 			}
 		}
-		if isArchivedOrOverviewEntry(e) {
+		if isArchived(e) {
 			provW *= 0.35
 		}
 		kindW := 1.0
@@ -991,7 +1010,7 @@ func AssemblePortraitV2WithNear(
 		if hasNonOpsEntries && IsOpsScope(headEntry.Scope) {
 			continue
 		}
-		actTS := entryActivityTimeForPortrait(headEntry, bulkBuckets)
+		actTS := getActTS(headEntry)
 		// Never grant undated bulk-imported entries false recent recency!
 		recency := 0.20
 		if !actTS.IsZero() {
@@ -1020,7 +1039,7 @@ func AssemblePortraitV2WithNear(
 				v *= 0.85
 			}
 		}
-		isArchOverview := isArchivedOrOverviewEntry(headEntry)
+		isArchOverview := isArchived(headEntry)
 		if isArchOverview {
 			if headEntry.SourceType == "imported" && !sl.Split && sl.Challenger == nil {
 				v *= 0.05
@@ -1065,7 +1084,73 @@ func AssemblePortraitV2WithNear(
 		})
 		return items[:portraitShortlistCap]
 	}
-	materializeSlotCand := func(ss scoredSlot) portraitCandidate {
+	// Compute exact CoreAnchors (identical to BuildSlotIndexWithGovernance: head +
+	// chain members, excluding topic:/tag:, filtered by oracle.isHighIDF) strictly
+	// for the bounded shortlisted slots. When no two shortlisted slots share any
+	// non-topic/tag candidate anchor, pairwise Jaccard overlap is identically 0 so
+	// oracle.ensureDF() can be skipped with zero semantic difference.
+	computeShortlistCoreAnchors := func(items []scoredSlot) [][]string {
+		out := make([][]string, len(items))
+		if len(items) == 0 {
+			return out
+		}
+		rawSets := make([]map[string]bool, len(items))
+		shortlistFreq := make(map[string]int)
+		hasOverlap := false
+		for i, ss := range items {
+			sl := ss.slot
+			if len(sl.CoreAnchors) > 0 {
+				out[i] = sl.CoreAnchors
+				continue
+			}
+			set := make(map[string]bool)
+			addMember := func(id string) {
+				if id == "" || slotOracle == nil {
+					return
+				}
+				for _, a := range slotOracle.anchorsOf(id) {
+					if strings.HasPrefix(a, "topic:") || strings.HasPrefix(a, "tag:") {
+						continue
+					}
+					set[a] = true
+				}
+			}
+			addMember(sl.Head)
+			for _, cid := range sl.Chain {
+				addMember(cid)
+			}
+			rawSets[i] = set
+			for a := range set {
+				shortlistFreq[a]++
+				if shortlistFreq[a] >= 2 {
+					hasOverlap = true
+				}
+			}
+		}
+		if !hasOverlap {
+			for i, set := range rawSets {
+				if len(set) > 0 {
+					out[i] = sortedSetKeys(set)
+				}
+			}
+			return out
+		}
+		for i, set := range rawSets {
+			if len(set) == 0 {
+				continue
+			}
+			filtered := make(map[string]bool, len(set))
+			for a := range set {
+				if slotOracle.isHighIDF(a) {
+					filtered[a] = true
+				}
+			}
+			out[i] = sortedSetKeys(filtered)
+		}
+		return out
+	}
+
+	materializeSlotCand := func(ss scoredSlot, coreAnchors []string) portraitCandidate {
 		sl := ss.slot
 		headEntry := ss.headEntry
 		asOf := ""
@@ -1105,10 +1190,6 @@ func AssemblePortraitV2WithNear(
 			fmt.Fprintf(&sb, " ⟂ challenger %s: %q (unrecorded)", sl.Challenger.Ref, truncateTokensConservative(red(sl.Challenger.Quote), 10))
 		}
 		txt := sb.String()
-		anchors := sl.CoreAnchors
-		if len(anchors) == 0 {
-			anchors = ExtractEntryAnchors(headEntry)
-		}
 		return portraitCandidate{
 			id:         "slot:" + sl.Key,
 			section:    "= State",
@@ -1118,14 +1199,15 @@ func AssemblePortraitV2WithNear(
 			trusted:    ss.tier >= 1 || strings.HasPrefix(headEntry.Provenance, "observed:"),
 			value:      ss.value,
 			cost:       EstimateConservativeTokens(txt),
-			anchors:    anchors,
+			anchors:    coreAnchors,
 		}
 	}
 
 	rawSlots = sortShortlistSlots(rawSlots)
+	slotAnchors := computeShortlistCoreAnchors(rawSlots)
 	slotCands := make([]portraitCandidate, 0, len(rawSlots))
-	for _, ss := range rawSlots {
-		slotCands = append(slotCands, materializeSlotCand(ss))
+	for i, ss := range rawSlots {
+		slotCands = append(slotCands, materializeSlotCand(ss, slotAnchors[i]))
 	}
 	stateBudget, stateMax := 140, 8
 	if hasPulse {
@@ -1195,8 +1277,10 @@ func AssemblePortraitV2WithNear(
 		}
 	}
 	if len(slotCands) == 0 && len(rawArchivedSlots) > 0 {
-		for _, ss := range sortShortlistSlots(rawArchivedSlots) {
-			slotCands = append(slotCands, materializeSlotCand(ss))
+		archSlots := sortShortlistSlots(rawArchivedSlots)
+		archAnchors := computeShortlistCoreAnchors(archSlots)
+		for i, ss := range archSlots {
+			slotCands = append(slotCands, materializeSlotCand(ss, archAnchors[i]))
 		}
 	}
 	appendLines(submodularSelect(slotCands, min(stateBudget, budgetLeft()), stateMax))
@@ -1392,7 +1476,7 @@ func AssemblePortraitV2WithNear(
 	}
 
 	// 7. → Trend / ? Open (budget <= 70 tokens)
-	trajLine := computeTopicTrajectoryLine(fold.ActiveEntries, bulkBuckets, now)
+	trajLine := red(computeTopicTrajectoryLineCached(fold.ActiveEntries, getActTS, isArchived, now))
 	if trajLine != "" && budgetLeft() >= EstimateConservativeTokens(trajLine) {
 		lines = append(lines, PortraitLine{Section: "→ Trend", Text: trajLine, Trusted: true})
 		used += EstimateConservativeTokens(trajLine) + 1
@@ -1542,6 +1626,15 @@ func isArchivedOrOverviewEntry(e EntryV4) bool {
 }
 
 func computeTopicTrajectoryLine(active []EntryV4, bulkBuckets map[string]bool, now time.Time) string {
+	return computeTopicTrajectoryLineCached(
+		active,
+		func(e EntryV4) time.Time { return entryActivityTimeForPortrait(e, bulkBuckets) },
+		isArchivedOrOverviewEntry,
+		now,
+	)
+}
+
+func computeTopicTrajectoryLineCached(active []EntryV4, getTS func(EntryV4) time.Time, isArch func(EntryV4) bool, now time.Time) string {
 	if len(active) < 6 {
 		return ""
 	}
@@ -1553,8 +1646,8 @@ func computeTopicTrajectoryLine(active []EntryV4, bulkBuckets map[string]bool, n
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.Topic == "" || e.Topic == "unsorted" {
 			continue
 		}
-		ts := entryActivityTimeForPortrait(e, bulkBuckets)
-		if !ts.IsZero() && !ts.Before(cutoff) && !isArchivedOrOverviewEntry(e) {
+		ts := getTS(e)
+		if !ts.IsZero() && !ts.Before(cutoff) && !isArch(e) {
 			recent[e.Topic]++
 			totalRecent++
 		} else {

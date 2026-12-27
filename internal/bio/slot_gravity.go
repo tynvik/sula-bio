@@ -119,10 +119,17 @@ func canonExactKey(raw string) string {
 		return ""
 	}
 	parts := strings.FieldsFunc(s, isSlotKeySep)
-	if len(parts) == 0 {
+	out := parts[:0]
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
 		return ""
 	}
-	return strings.Join(parts, ".")
+	return strings.Join(out, ".")
 }
 
 // slotKeyOf returns the FoldRev=2 effective slot key for an entry:
@@ -176,15 +183,21 @@ func NormalizeSlotKey(raw string) string {
 		return ""
 	}
 	parts := strings.FieldsFunc(s, isSlotKeySep)
-	if len(parts) == 0 {
+	out := parts[:0]
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if canon, ok := slotAttrSynonyms[p]; ok {
+			p = canon
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
 		return ""
 	}
-	for i, p := range parts {
-		if canon, ok := slotAttrSynonyms[p]; ok {
-			parts[i] = canon
-		}
-	}
-	return strings.Join(parts, ".")
+	return strings.Join(out, ".")
 }
 
 // KeyDSU implements a deterministic Union-Find over slot keys merging ONLY
@@ -1230,6 +1243,9 @@ func (o *anchorOracle) isHighIDF(a string) bool {
 		return false
 	}
 	limit := max(5.0, float64(o.totalDocs)*0.35)
+	if float64(o.eligible) <= limit {
+		return true
+	}
 	o.ensureDF()
 	df := o.df[a]
 	return df > 0 && float64(df) <= limit
@@ -1248,9 +1264,8 @@ func buildSlotIndexForDueReviews(fold FoldResult, amend AmendOverlay, hasActiveC
 	return si
 }
 
-func buildSlotIndexForPortrait(fold FoldResult, amend AmendOverlay, hasActiveControllers bool) *SlotIndex {
-	si, _ := buildSlotIndexSem(fold, amend, hasActiveControllers, true, defaultSlotSemantics())
-	return si
+func buildSlotIndexForPortrait(fold FoldResult, amend AmendOverlay, hasActiveControllers bool) (*SlotIndex, *anchorOracle) {
+	return buildSlotIndexSem(fold, amend, hasActiveControllers, true, defaultSlotSemantics())
 }
 
 func buildSlotIndexInternal(fold FoldResult, amend AmendOverlay, hasActiveControllers bool, skipCoreAnchors bool) (*SlotIndex, *anchorOracle) {

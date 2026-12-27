@@ -403,98 +403,32 @@ func parseSpotlightingHeaderAttrs(attrs string) (prov, eid string) {
 	return prov, eid
 }
 
-// spotlightDescribeEntries clones entries and redacts+wraps untrusted entry
-// titles individually so Describe/Brief never merge trusted told:human✓ lines
-// and untrusted told:agent lines into one shared envelope.
-func spotlightDescribeEntries(nonce, entityID, roleKind string, hasCtrl bool, entries []bio.EntryV3, redactFn func(string) string) []bio.EntryV3 {
-	out := make([]bio.EntryV3, len(entries))
-	copy(out, entries)
-
-	// When a ledger has many entries, Describe/DescribeFull only renders titles
-	// from recent entries (top 20 by event time), due reviews (ReviewAt != "",
-	// top 8 earliest), ethos (top 6 by event time), and grain (top 6 by event
-	// time). Restricting regex redaction + Spotlighting wrapping to a strict
-	// bounded superset avoids O(N) regex work across 30k+ state/grain titles.
-	var need map[int]bool
-	if len(entries) > 64 {
-		need = make(map[int]bool, 128)
-		type recIdx struct {
-			i  int
-			ts string
-		}
-		rankKey := func(e bio.EntryV3) string {
-			if e.EventTime.Precision != "unknown" && e.EventTime.Time != "" {
-				return e.EventTime.Time
-			}
-			return e.RecordedAt
-		}
-		ranked := make([]recIdx, 0, len(entries))
-		var ethosRanked []recIdx
-		var grainRanked []recIdx
-		var dueRanked []recIdx
-		for i, e := range entries {
-			if e.Erased || e.Kind == "observation" {
-				continue
-			}
-			rk := rankKey(e)
-			ranked = append(ranked, recIdx{i: i, ts: rk})
-			if e.ReviewAt != "" {
-				dueRanked = append(dueRanked, recIdx{i: i, ts: e.ReviewAt})
-			}
-			if e.EffectiveTemporalLaw() == "grain" {
-				if e.Kind == "ethos" {
-					ethosRanked = append(ethosRanked, recIdx{i: i, ts: rk})
-				} else {
-					grainRanked = append(grainRanked, recIdx{i: i, ts: rk})
-				}
-			}
-		}
-		markTopDesc := func(list []recIdx, capN int) {
-			if len(list) > capN {
-				slices.SortFunc(list, func(a, b recIdx) int {
-					if n := strings.Compare(b.ts, a.ts); n != 0 {
-						return n
-					}
-					return strings.Compare(entries[a.i].ID, entries[b.i].ID)
-				})
-				list = list[:capN]
-			}
-			for _, item := range list {
-				need[item.i] = true
-			}
-		}
-		markTopDesc(ranked, 64)
-		markTopDesc(ethosRanked, 32)
-		markTopDesc(grainRanked, 32)
-		if len(dueRanked) > 64 {
-			slices.SortFunc(dueRanked, func(a, b recIdx) int {
-				if n := strings.Compare(a.ts, b.ts); n != 0 {
-					return n
-				}
-				return strings.Compare(entries[a.i].ID, entries[b.i].ID)
-			})
-			dueRanked = dueRanked[:64]
-		}
-		for _, item := range dueRanked {
-			need[item.i] = true
-		}
-	}
-
-	for i := range out {
-		if need != nil && !need[i] {
-			continue
-		}
-		e := out[i]
+// describeTitleFormatter returns a render-time formatter that redacts an entry's
+// title and encloses untrusted entries in a per-response Spotlighting envelope.
+// Passing this callback to bio.DescribeFull / bio.DescribeWithExtra guarantees
+// every rendered title is redacted and spotlighted without pre-guessing a superset.
+func describeTitleFormatter(nonce, entityID, roleKind string, hasCtrl bool, redactFn func(string) string) func(bio.EntryV3) string {
+	return func(e bio.EntryV3) string {
 		title := e.Title
 		if redactFn != nil {
 			title = redactFn(title)
 		}
 		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
 			prov := effectiveEntryProvenance(e, roleKind)
-			e.Title = WrapSpotlighting(nonce, prov, entityID, title)
-		} else {
-			e.Title = title
+			return WrapSpotlighting(nonce, prov, entityID, title)
 		}
+		return title
+	}
+}
+
+// spotlightDescribeEntries clones entries and redacts+wraps untrusted entry
+// titles individually so Describe/Brief never merge trusted told:human✓ lines
+// and untrusted told:agent lines into one shared envelope.
+func spotlightDescribeEntries(nonce, entityID, roleKind string, hasCtrl bool, entries []bio.EntryV3, redactFn func(string) string) []bio.EntryV3 {
+	fmtTitle := describeTitleFormatter(nonce, entityID, roleKind, hasCtrl, redactFn)
+	out := make([]bio.EntryV3, len(entries))
+	for i, e := range entries {
+		e.Title = fmtTitle(e)
 		out[i] = e
 	}
 	return out

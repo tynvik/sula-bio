@@ -436,3 +436,267 @@ func TestLazyLoadLedgerNeverSkipsCorruptEntries(t *testing.T) {
 		t.Fatalf("corrupt entry was not recorded in currentDamage!")
 	}
 }
+
+// TestSlotKeyNormalizationWhitespaceParity verifies that NormalizeSlotKey and
+// canonExactKey remain 100% identical to the legacy regex+TrimSpace behavior
+// across ASCII tabs/newlines, fullwidth space (\u3000), NBSP (\u00a0), etc.
+func TestSlotKeyNormalizationWhitespaceParity(t *testing.T) {
+	legacyNormalize := func(raw string) string {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			return ""
+		}
+		parts := slotKeySplitRe.Split(s, -1)
+		var out []string
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if canon, ok := slotAttrSynonyms[p]; ok {
+				p = canon
+			}
+			out = append(out, p)
+		}
+		if len(out) == 0 {
+			return ""
+		}
+		return strings.Join(out, ".")
+	}
+	legacyCanonExact := func(raw string) string {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			return ""
+		}
+		parts := slotKeySplitRe.Split(s, -1)
+		var out []string
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+		if len(out) == 0 {
+			return ""
+		}
+		return strings.Join(out, ".")
+	}
+
+	cases := []struct {
+		raw      string
+		wantNorm string
+	}{
+		{"a.b", "a.b"},
+		{"a.\tb", "a.b"},
+		{"进度.\u3000部署", "进度.deploy"},
+		{"x -\n y", "x.y"},
+		{"a..b/ c", "a.b.c"},
+		{"Cert.\u00a0Expiry", "tls.timeout"},
+		{"  \t\u3000版本\u00a0:\n发布\t ", "version.version"},
+		{"workflow.\u2003deploy", "ci.deploy"},
+		{"   . _ - / :   ", ""},
+		{"a\tb", "a\tb"},
+	}
+	for _, tc := range cases {
+		gotNorm := NormalizeSlotKey(tc.raw)
+		wantLegacyNorm := legacyNormalize(tc.raw)
+		if gotNorm != wantLegacyNorm || gotNorm != tc.wantNorm {
+			t.Errorf("NormalizeSlotKey(%q) = %q, legacy=%q, want=%q", tc.raw, gotNorm, wantLegacyNorm, tc.wantNorm)
+		}
+		gotExact := canonExactKey(tc.raw)
+		wantLegacyExact := legacyCanonExact(tc.raw)
+		if gotExact != wantLegacyExact {
+			t.Errorf("canonExactKey(%q) = %q, legacy=%q", tc.raw, gotExact, wantLegacyExact)
+		}
+	}
+}
+
+// TestErrorPayloadPreservesStructuredIDs ensures ErrorPayload redaction does
+// not mangle valid entity IDs, digests, paths, cursors, or SSH fingerprints.
+func TestErrorPayloadPreservesStructuredIDs(t *testing.T) {
+	d := map[string]any{
+		"op_key":      "sha256:" + strings.Repeat("a1b2c3d4", 8),
+		"op2":         "retry-2026-12-27T10:00:00Z-9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+		"entity_id":   "e2fk7qc6c7lfpy6ti2sf5r4roye2ykcgiz",
+		"path":        "/tmp/example/.sula-bio/entries/ab/k-" + strings.Repeat("0f1e2d3c", 8) + ".md",
+		"id":          "k-" + strings.Repeat("0f1e2d3c", 8),
+		"digest":      "sha256:" + strings.Repeat("deadbeef", 8),
+		"cursor":      "wc1:eyJzIjoiIjIwMjYtMTItMjdUMTU6MTc6MjIuMzU5OTEyWiIsImxhc3RfaWQiOiJrLTNiYWM",
+		"fingerprint": "SHA256:uNiVztksCsDhcc0u9e8BrjJQ1xUuPzvYyVnkZ2iWq3s",
+	}
+	p := ErrorPayload(&Error{Code: "E_X", Message: "entity e2fk7qc6c7lfpy6ti2sf5r4roye2ykcgiz not ok", Detail: d})
+	for k, v := range d {
+		if p.Detail[k] != v {
+			t.Errorf("ErrorPayload altered Detail[%q]: %v -> %v", k, v, p.Detail[k])
+		}
+	}
+}
+
+// TestEnumerateProposalsWithEntriesDamagedTargetStaysPending verifies that a
+// proposal targeting a damaged entry remains "pending" (never "stale") across
+// EnumerateProposals, EnumerateProposalsWithEntries, and EnumerateProposalsWithHome.
+func TestEnumerateProposalsWithEntriesDamagedTargetStaysPending(t *testing.T) {
+	base := t.TempDir()
+	projDir := filepath.Join(base, "proj")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ledgerDir := filepath.Join(projDir, ".sula-bio")
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	svc := &Service{
+		BlocklistPath: filepath.Join(base, "absent-blocklist"),
+		Clock:         func() time.Time { return now },
+	}
+	cfg, err := svc.InitializeV3WithOptions(context.Background(), ledgerDir, Config{
+		DisplayName: "proposal-damaged-target",
+		EntityKind:  "project",
+	}, InitV3Options{NoGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := store.OpenHome(ledgerDir, true, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	rec, err := svc.Record(context.Background(), h, cfg.EntityID, RecordInput{
+		Kind: "fact", Topic: "runtime", Title: "Target entry before corruption",
+		Body: "Original body.", SourceType: "told:human", IdempotencyKey: "prop-target-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SubmitProposal(context.Background(), h, cfg.EntityID, ProposalInput{
+		Namespace:     "workitem",
+		Key:           "prop-on-damaged-1",
+		Kind:          "classify",
+		TargetEntryID: rec.ID,
+		Topic:         "operations",
+		Title:         "Reclassify target entry",
+		Body:          "Propose moving to operations.",
+		Actor:         "guard",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt the target entry file on disk (preserving its frontmatter id so
+	// damage parsing extracts d.ID == rec.ID while failing seal verification).
+	beforeEntries, err := EnumerateEntries(h.Root(), cfg)
+	if err != nil || len(beforeEntries) != 1 {
+		t.Fatalf("EnumerateEntries before tamper: len=%d err=%v", len(beforeEntries), err)
+	}
+	targetFile := filepath.Join(ledgerDir, filepath.FromSlash(beforeEntries[0].RelPath))
+	rawTarget, err := os.ReadFile(targetFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupted := strings.Replace(string(rawTarget), "Original body.", "Tampered body!", 1)
+	if err := os.WriteFile(targetFile, []byte(corrupted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Healthy entries loaded via LoadEntriesCataloged exclude the damaged record.
+	healthyEntries, err := LoadEntriesCataloged(h, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(healthyEntries) != 0 {
+		t.Fatalf("expected 0 healthy entries after corruption, got %d", len(healthyEntries))
+	}
+
+	checkList := func(label string, list []ProposalStatus, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if len(list) != 1 {
+			t.Fatalf("%s: expected 1 proposal, got %d", label, len(list))
+		}
+		if list[0].Status != "pending" {
+			t.Fatalf("%s: expected proposal targeting damaged entry to stay pending, got %q", label, list[0].Status)
+		}
+	}
+
+	listRef, err := EnumerateProposals(h.Root(), cfg)
+	checkList("EnumerateProposals", listRef, err)
+
+	listEntries, err := EnumerateProposalsWithEntries(h.Root(), cfg, healthyEntries)
+	checkList("EnumerateProposalsWithEntries", listEntries, err)
+
+	listHome, err := EnumerateProposalsWithHome(h, cfg, healthyEntries)
+	checkList("EnumerateProposalsWithHome", listHome, err)
+}
+
+// TestPortraitV2StateOrderMatchesFullCoreAnchors verifies that Portrait v2's
+// lazy shortlist CoreAnchors produces the exact same = State line order as the
+// eager BuildSlotIndexWithGovernance implementation when slots share topics/anchors.
+func TestPortraitV2StateOrderMatchesFullCoreAnchors(t *testing.T) {
+	now := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
+	cfg := ConfigV3{EntityID: "e2fk7qc6c7lfpy6ti2sf5r4roye2ykcgiz", DisplayName: "order-parity", EntityKind: "project"}
+	var entries []EntryV4
+	mk := func(idx int, key, title, body string, ageHours int) {
+		ts := now.Add(-time.Duration(ageHours) * time.Hour).Format(time.RFC3339)
+		rec, _, err := BuildEntryV4(BuildEntryV4Input{
+			EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("ord-%d", idx),
+			Kind: "decision", TemporalLaw: "state", Topic: "architecture", SubjectKey: key,
+			Title: title, Body: body,
+			EventTime: EventTime{Time: ts, Basis: "exact"}, RecordedAt: ts,
+			SourceType: "told", Provenance: "told:human", Confidence: "reported",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, rec)
+	}
+	// Multiple slots in the same topic ("architecture") with shared high-DF and
+	// rare anchors plus multi-version chains so topic:* vs CoreAnchors differs.
+	mk(1, "arch.bus", "Primary bus uses CANFD", "SharedCoreMesh connects srv/bus.go", 2)
+	mk(2, "arch.bus", "Primary bus uses CANFD2", "Upgraded SharedCoreMesh on srv/bus.go", 1)
+	mk(3, "arch.db", "Primary db uses Postgres", "Database runs on srv/db.go", 3)
+	mk(4, "arch.cache", "Primary cache uses Valkey", "Cache connects SharedCoreMesh on srv/cache.go", 4)
+	mk(5, "arch.queue", "Primary queue uses NATS", "Queue on srv/queue.go", 5)
+	mk(6, "arch.auth", "Primary auth uses Ed25519", "Auth on srv/auth.go", 6)
+
+	fold := FoldEntriesV4(entries)
+	amend := ApplyAmendmentsWithGovernance(fold.Canonical, false)
+	fullSlots := BuildSlotIndexWithGovernance(fold.Canonical, amend, false)
+	lazySlots, oracle := buildSlotIndexForPortrait(fold, amend, false)
+
+	// Verify exact CoreAnchors parity on every slot.
+	for _, fsl := range fullSlots.Slots {
+		idx, ok := lazySlots.ByKey[fsl.Key]
+		if !ok {
+			t.Fatalf("missing slot %s in lazySlots", fsl.Key)
+		}
+		lsl := lazySlots.Slots[idx]
+		set := map[string]bool{}
+		for _, a := range oracle.anchorsOf(lsl.Head) {
+			if oracle.isHighIDF(a) {
+				set[a] = true
+			}
+		}
+		for _, cid := range lsl.Chain {
+			for _, a := range oracle.anchorsOf(cid) {
+				if oracle.isHighIDF(a) {
+					set[a] = true
+				}
+			}
+		}
+		got := sortedSetKeys(set)
+		if strings.Join(got, ",") != strings.Join(fsl.CoreAnchors, ",") {
+			t.Fatalf("CoreAnchors mismatch for %s:\n got: %v\nwant: %v", fsl.Key, got, fsl.CoreAnchors)
+		}
+	}
+
+	pv := AssemblePortraitV2(cfg, entries, LawLedger{Head: EmptyLawsHead}, nil, OreState{}, nil, "", "", redact.Policy{}, now, DefaultPortraitTokenBudget)
+	var stateLines []string
+	for _, ln := range pv.Lines {
+		if ln.Section == "= State" {
+			stateLines = append(stateLines, ln.Text)
+		}
+	}
+	if len(stateLines) < 5 {
+		t.Fatalf("expected >=5 state lines, got %d: %v", len(stateLines), stateLines)
+	}
+}

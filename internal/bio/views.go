@@ -1250,7 +1250,7 @@ func renderSessionsBlock(overview *SessionOverview, maxItems int) string {
 	return b.String()
 }
 
-func renderDueReviewsBlock(due []DueReview, maxItems int) string {
+func renderDueReviewsBlock(due []DueReview, maxItems int, byID map[string]EntryV3, titleFn func(EntryV3) string) string {
 	if len(due) == 0 {
 		return ""
 	}
@@ -1265,7 +1265,13 @@ func renderDueReviewsBlock(due []DueReview, maxItems int) string {
 		} else if d.DaysUntil == 0 {
 			status = "due today"
 		}
-		fmt.Fprintf(&b, "- %s [%s · %s] %s (%s)\n", d.ID[:min(len(d.ID), 12)], d.ReviewAt, status, d.Title, d.Topic)
+		title := d.Title
+		if titleFn != nil {
+			if e, ok := byID[d.ID]; ok {
+				title = titleFn(e)
+			}
+		}
+		fmt.Fprintf(&b, "- %s [%s · %s] %s (%s)\n", d.ID[:min(len(d.ID), 12)], d.ReviewAt, status, title, d.Topic)
 	}
 	if len(due) > n {
 		fmt.Fprintf(&b, "+%d more due reviews\n", len(due)-n)
@@ -1273,7 +1279,7 @@ func renderDueReviewsBlock(due []DueReview, maxItems int) string {
 	return b.String()
 }
 
-func renderGrainBlock(sorted []EntryV3, superseded map[string]bool, maxEthos, maxPulse int) string {
+func renderGrainBlock(sorted []EntryV3, superseded map[string]bool, maxEthos, maxPulse int, titleFn func(EntryV3) string) string {
 	var ethos []EntryV3
 	var pulse []EntryV3
 	for _, e := range sorted {
@@ -1289,11 +1295,17 @@ func renderGrainBlock(sorted []EntryV3, superseded map[string]bool, maxEthos, ma
 	if len(ethos) == 0 && len(pulse) == 0 {
 		return ""
 	}
+	fmtTitle := func(e EntryV3) string {
+		if titleFn != nil {
+			return titleFn(e)
+		}
+		return e.Title
+	}
 	var b strings.Builder
 	b.WriteString("## Grain\n")
 	for i := 0; i < min(maxEthos, len(ethos)); i++ {
 		e := ethos[i]
-		fmt.Fprintf(&b, "- [ethos/%s] %s\n", e.Topic, e.Title)
+		fmt.Fprintf(&b, "- [ethos/%s] %s\n", e.Topic, fmtTitle(e))
 	}
 	for i := 0; i < min(maxPulse, len(pulse)); i++ {
 		e := pulse[i]
@@ -1303,7 +1315,7 @@ func renderGrainBlock(sorted []EntryV3, superseded map[string]bool, maxEthos, ma
 		} else if len(e.RecordedAt) >= 10 {
 			when = e.RecordedAt[:10]
 		}
-		fmt.Fprintf(&b, "- [%s/%s %s] %s\n", e.Kind, e.Topic, when, e.Title)
+		fmt.Fprintf(&b, "- [%s/%s %s] %s\n", e.Kind, e.Topic, when, fmtTitle(e))
 	}
 	return b.String()
 }
@@ -1318,13 +1330,43 @@ func DescribeWithSessions(cfg ConfigV3, entries []EntryV3, laws LawLedger, live,
 // DescribeWithNow renders the compact entity portrait using an explicit clock
 // for deterministic due-review evaluation.
 func DescribeWithNow(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host string, pending, budget int, sessions *SessionOverview, now time.Time) string {
+	return DescribeWithExtra(cfg, entries, laws, live, host, pending, budget, DescribeExtra{
+		Sessions: sessions,
+		Now:      now,
+	})
+}
+
+// DescribeWithExtra renders the compact entity portrait with optional render-time
+// TitleTransform and TextRedact hooks so callers (e.g. MCP Spotlighting) redact
+// and wrap strictly every rendered line without pre-guessing a superset.
+func DescribeWithExtra(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host string, pending, budget int, extra DescribeExtra) string {
 	if budget <= 0 {
 		budget = 3072
+	}
+	now := extra.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	fmtTitle := func(e EntryV3) string {
+		if extra.TitleTransform != nil {
+			return extra.TitleTransform(e)
+		}
+		return e.Title
+	}
+	redText := func(s string) string {
+		if extra.TextRedact != nil {
+			return extra.TextRedact(s)
+		}
+		return s
 	}
 	fold := FoldEntriesV4(entries)
 	sorted := slices.Clone(fold.Canonical)
 	slices.SortFunc(sorted, fastCompareEntriesEvent)
 	superseded := fold.SupersededSet
+	byID := make(map[string]EntryV3, len(fold.Canonical))
+	for _, e := range fold.Canonical {
+		byID[e.ID] = e
+	}
 	var recent strings.Builder
 	recent.WriteString("## Recent\n")
 	n := 0
@@ -1340,7 +1382,7 @@ func DescribeWithNow(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host
 			if when == "" {
 				when = "time=unknown"
 			}
-			fmt.Fprintf(&recent, "- %s %s (%s)\n", SourcePrefix(entry), entry.Title, when)
+			fmt.Fprintf(&recent, "- %s %s (%s)\n", SourcePrefix(entry), fmtTitle(entry), when)
 			n++
 		}
 	}
@@ -1382,7 +1424,7 @@ func DescribeWithNow(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host
 	if topConcepts := activeTopConceptsFromFold(fold, 24); len(topConcepts) > 0 {
 		slugs := make([]string, len(topConcepts))
 		for i, cc := range topConcepts {
-			slugs[i] = cc.Concept
+			slugs[i] = redText(cc.Concept)
 		}
 		fmt.Fprintf(&active, "## Concepts\n%s\n", strings.Join(slugs, ", "))
 	}
@@ -1393,10 +1435,10 @@ func DescribeWithNow(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host
 	if cfg.Hidden {
 		hiddenTag = " · hidden"
 	}
-	header := fmt.Sprintf("# %s\n%s · %s · %s%s · laws %s\n", cfg.DisplayName, cfg.EntityKind, cfg.EntityID, cfg.RoleKind, hiddenTag, laws.Head[:min(len(laws.Head), 17)])
-	dueBlock := renderDueReviewsBlock(CollectEntityDueReviews(entries, fold, cfg, now, DueReviewOptions{}, redact.Policy{}), 3)
-	grainBlock := renderGrainBlock(sorted, superseded, 3, 3)
-	sessBlock := renderSessionsBlock(sessions, 3)
+	header := fmt.Sprintf("# %s\n%s · %s · %s%s · laws %s\n", redText(cfg.DisplayName), cfg.EntityKind, cfg.EntityID, cfg.RoleKind, hiddenTag, laws.Head[:min(len(laws.Head), 17)])
+	dueBlock := renderDueReviewsBlock(CollectEntityDueReviews(entries, fold, cfg, now, DueReviewOptions{}, redact.Policy{}), 3, byID, extra.TitleTransform)
+	grainBlock := renderGrainBlock(sorted, superseded, 3, 3, extra.TitleTransform)
+	sessBlock := renderSessionsBlock(extra.Sessions, 3)
 
 	blocks := []string{header, live, recent.String(), core.String()}
 	alloc := []int{200, 560, 560, 820}
@@ -1486,6 +1528,11 @@ type DescribeExtra struct {
 	OpenArchaeology  []string
 	Sessions         *SessionOverview
 	Now              time.Time
+	// TitleTransform, when non-nil, formats each rendered entry title at emit time
+	// (used by MCP to redact & apply Spotlighting strictly to rendered entries).
+	TitleTransform func(EntryV3) string
+	// TextRedact, when non-nil, redacts auxiliary text fields (display name, concepts).
+	TextRedact func(string) string
 }
 
 // DescribeFull renders an expanded entity portrait for --mode full:
@@ -1496,17 +1543,33 @@ func DescribeFull(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host st
 	if budget <= 0 {
 		budget = 16384
 	}
+	fmtTitle := func(e EntryV3) string {
+		if extra.TitleTransform != nil {
+			return extra.TitleTransform(e)
+		}
+		return e.Title
+	}
+	redText := func(s string) string {
+		if extra.TextRedact != nil {
+			return extra.TextRedact(s)
+		}
+		return s
+	}
 	fold := FoldEntriesV4(entries)
 	sorted := slices.Clone(fold.Canonical)
 	slices.SortFunc(sorted, fastCompareEntriesEvent)
 	superseded := fold.SupersededSet
+	byID := make(map[string]EntryV3, len(fold.Canonical))
+	for _, e := range fold.Canonical {
+		byID[e.ID] = e
+	}
 
 	var header strings.Builder
 	hiddenTag := ""
 	if cfg.Hidden {
 		hiddenTag = " · hidden"
 	}
-	fmt.Fprintf(&header, "# %s\n%s · %s · %s%s · laws %s\n", cfg.DisplayName, cfg.EntityKind, cfg.EntityID, cfg.RoleKind, hiddenTag, laws.Head[:min(len(laws.Head), 17)])
+	fmt.Fprintf(&header, "# %s\n%s · %s · %s%s · laws %s\n", redText(cfg.DisplayName), cfg.EntityKind, cfg.EntityID, cfg.RoleKind, hiddenTag, laws.Head[:min(len(laws.Head), 17)])
 	if extra.LedgerRoot != "" {
 		fmt.Fprintf(&header, "ledger: %s\n", extra.LedgerRoot)
 	}
@@ -1544,7 +1607,7 @@ func DescribeFull(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host st
 				when = "time=unknown"
 			}
 			idShort := entry.ID[:min(len(entry.ID), 12)]
-			fmt.Fprintf(&recent, "- %s [%s/%s] %s %s (%s)\n", idShort, entry.Kind, entry.Topic, SourcePrefix(entry), entry.Title, when)
+			fmt.Fprintf(&recent, "- %s [%s/%s] %s %s (%s)\n", idShort, entry.Kind, entry.Topic, SourcePrefix(entry), fmtTitle(entry), when)
 			n++
 		}
 	}
@@ -1603,7 +1666,7 @@ func DescribeFull(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host st
 	if topConcepts := activeTopConceptsFromFold(fold, 24); len(topConcepts) > 0 {
 		slugs := make([]string, len(topConcepts))
 		for i, cc := range topConcepts {
-			slugs[i] = cc.Concept
+			slugs[i] = redText(cc.Concept)
 		}
 		fmt.Fprintf(&state, "concepts: %s\n", strings.Join(slugs, ", "))
 	}
@@ -1625,8 +1688,8 @@ func DescribeFull(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host st
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	dueBlock := renderDueReviewsBlock(CollectEntityDueReviews(entries, fold, cfg, now, DueReviewOptions{}, redact.Policy{}), 8)
-	grainBlock := renderGrainBlock(sorted, superseded, 6, 6)
+	dueBlock := renderDueReviewsBlock(CollectEntityDueReviews(entries, fold, cfg, now, DueReviewOptions{}, redact.Policy{}), 8, byID, extra.TitleTransform)
+	grainBlock := renderGrainBlock(sorted, superseded, 6, 6, extra.TitleTransform)
 	sessBlock := renderSessionsBlock(extra.Sessions, 5)
 	blocks := []string{header.String(), live, recent.String(), rulesBlock.String()}
 	alloc := []int{600, 1800, 4400, 4400}

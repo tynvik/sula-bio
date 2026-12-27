@@ -306,6 +306,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 
 	if combinedPlan.EmptyAfterStrip && explicitQueryShape.IsEmpty() {
 		hints := NearestConceptHints(cleanCues, entries, 8)
+		for i := range hints {
+			hints[i] = policy.Redact(hints[i]).Text
+		}
 		text := "no strong associations (quiet)\n"
 		if len(hints) > 0 {
 			text = fmt.Sprintf("no strong associations (quiet)\nvocab_hint: %s\n", strings.Join(hints, ", "))
@@ -1247,11 +1250,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			}
 			cardProv := slotProvenanceForCard(sm.Slot, entryByID, hasCtrl)
 			if sm.PremiseConflict != "" {
-				premiseMirrors = append(premiseMirrors, sm.PremiseConflict)
+				premiseMirrors = append(premiseMirrors, policy.Redact(sm.PremiseConflict).Text)
 				premiseMirrorProvs = append(premiseMirrorProvs, cardProv)
 			}
 			if combinedPlan.Intent == IntentCurrent {
-				slotCards = append(slotCards, FormatSlotAnswerCard(sm.Slot, sm.PremiseConflict))
+				slotCards = append(slotCards, policy.Redact(FormatSlotAnswerCard(sm.Slot, sm.PremiseConflict)).Text)
 				slotCardProvs = append(slotCardProvs, cardProv)
 				// Boost resolved slot Head so current value wins cleanly over stale mentions.
 				if sm.Slot.Head != "" {
@@ -1386,6 +1389,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 
 	if len(seeds) == 0 {
 		hints := NearestConceptHints(cleanCues, entries, 8)
+		for i := range hints {
+			hints[i] = policy.Redact(hints[i]).Text
+		}
 		text := "no strong associations (quiet)\n"
 		if len(hints) > 0 {
 			text = fmt.Sprintf("no strong associations (quiet)\nvocab_hint: %s\n", strings.Join(hints, ", "))
@@ -1716,7 +1722,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		Items:        []AssociationCandidate{},
 	}
 	if res.Quiet {
-		res.VocabHint = NearestConceptHints(cleanCues, entries, 8)
+		hints := NearestConceptHints(cleanCues, entries, 8)
+		for i := range hints {
+			hints[i] = policy.Redact(hints[i]).Text
+		}
+		res.VocabHint = hints
 		if len(res.VocabHint) > 0 {
 			res.Text = fmt.Sprintf("no strong associations (quiet)\nvocab_hint: %s\n", strings.Join(res.VocabHint, ", "))
 		} else {

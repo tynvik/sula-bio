@@ -1094,7 +1094,7 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		return nil, err
 	}
 	pending := 0
-	if list, err := bio.EnumerateProposalsWithEntries(h.Root(), cfg, entries); err == nil {
+	if list, err := bio.EnumerateProposalsWithHome(h, cfg, entries); err == nil {
 		for _, pr := range list {
 			if pr.Status == "pending" {
 				pending++
@@ -1164,11 +1164,12 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		return out, nil
 	}
 
-	// Non-peer entity: spotlight each untrusted item/segment individually with its
-	// true provenance so trusted told:human✓ lines remain outside untrusted envelopes
-	// and untrusted entries can never spoof trusted sections inside a shared block.
+	// Non-peer entity: spotlight each rendered untrusted item/segment individually
+	// at emit time with its true provenance so trusted told:human✓ lines remain
+	// outside untrusted envelopes, untrusted entries can never spoof trusted
+	// sections, and no timezone mix or supersede chain can ever bypass wrapping.
 	hasCtrl := len(cfg.ActiveControllers()) > 0
-	spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, entries, redactFn)
+	titleTransform := describeTitleFormatter(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, redactFn)
 	spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, laws, redactFn)
 	spotLive := ""
 	if live != "" {
@@ -1198,15 +1199,22 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 	effectiveBudget := renderBudget + headroom
 	if mode == "full" {
 		openArch := readOpenArchaeology(h)
-		text = bio.DescribeFull(cfg, spotEntries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, bio.DescribeExtra{
+		text = bio.DescribeFull(cfg, entries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, bio.DescribeExtra{
 			LedgerRoot:       h.Path(),
 			IncompleteGroups: incomplete,
 			OpenArchaeology:  openArch,
 			Sessions:         renderSessPtr,
 			Now:              now,
+			TitleTransform:   titleTransform,
+			TextRedact:       redactFn,
 		})
 	} else {
-		text = bio.DescribeWithNow(cfg, spotEntries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, renderSessPtr, now)
+		text = bio.DescribeWithExtra(cfg, entries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, bio.DescribeExtra{
+			Sessions:       renderSessPtr,
+			Now:            now,
+			TitleTransform: titleTransform,
+			TextRedact:     redactFn,
+		})
 	}
 	text = spotlightSessionsSectionInText(text, nonce, cfg.EntityID, bound.RoleKind)
 	text = mergeAdjacentSpotlightingBlocks(text, nonce)
@@ -3693,9 +3701,13 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 			briefText := redactFn(bio.RenderBrief(cfg, entries, ledger))
 			return WrapSpotlighting(nonce, "peer:told:agent", cfg.EntityID, briefText), md, nil
 		}
-		spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, entries, redactFn)
+		titleTransform := describeTitleFormatter(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, redactFn)
 		spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, ledger, redactFn)
-		briefText := bio.DescribeWithNow(cfg, spotEntries, spotLaws, "", "", -1, 5500, nil, e.now())
+		briefText := bio.DescribeWithExtra(cfg, entries, spotLaws, "", "", -1, 5500, bio.DescribeExtra{
+			Now:            e.now(),
+			TitleTransform: titleTransform,
+			TextRedact:     redactFn,
+		})
 		briefText = mergeAdjacentSpotlightingBlocks(briefText, nonce)
 		briefText = ensureClosedEnvelopes(briefText, nonce)
 		return redactFn(briefText), md, nil

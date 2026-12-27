@@ -907,16 +907,18 @@ func projectContestedForView(
 		}
 		titleA, _ := NormalizeInvisibleUnicode(policy.Redact(ea.Title).Text)
 		titleB, _ := NormalizeInvisibleUnicode(policy.Redact(eb.Title).Text)
+		redSubj, _ := NormalizeInvisibleUnicode(policy.Redact(subj).Text)
+		redKey, _ := NormalizeInvisibleUnicode(policy.Redact(grp.Key).Text)
 		out = append(out, WorldConflict{
 			Reason:            string(grp.Reason),
-			Key:               grp.Key,
+			Key:               redKey,
 			EntryA:            ea.ID,
 			TitleA:            titleA,
 			EntryB:            eb.ID,
 			TitleB:            titleB,
 			Entries:           visIDs,
 			Topic:             ea.Topic,
-			Subject:           subj,
+			Subject:           redSubj,
 			CounterpartHidden: grp.CounterpartHidden,
 		})
 	}

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -306,5 +308,416 @@ func TestMCPLazyRedactDescribeWorldRecallAssociateAndIsolation(t *testing.T) {
 	}
 	if accErr := ledC.AccessError(); accErr == nil || bio.ErrorPayload(accErr).Code != bio.ErrCorruptEntry {
 		t.Fatalf("expected E_CORRUPT_ENTRY on damaged peer ledger, got %v", accErr)
+	}
+}
+
+var spotlightOpenRe = regexp.MustCompile(`<<<SULA-BIO-DATA nonce=([0-9a-f]{16}) provenance=[^>\s]+ entity=[^>\s]+>>>`)
+
+// assertAllOccurrencesInsideSpotlighting verifies that every occurrence of marker
+// in text appears strictly inside a balanced <<<SULA-BIO-DATA nonce=...>>> ...
+// <<<END-SULA-BIO-DATA nonce=...>>> envelope (never bare outside an envelope).
+func assertAllOccurrencesInsideSpotlighting(t *testing.T, label, text, marker string, mustAppear bool) {
+	t.Helper()
+	if !strings.Contains(text, marker) {
+		if mustAppear {
+			t.Fatalf("%s: expected marker %q to be rendered in output:\n%s", label, marker, text)
+		}
+		return
+	}
+	// Parse balanced spotlighting spans in text.
+	type span struct{ start, end int }
+	var spans []span
+	pos := 0
+	for pos < len(text) {
+		loc := spotlightOpenRe.FindStringSubmatchIndex(text[pos:])
+		if loc == nil {
+			break
+		}
+		openEnd := pos + loc[1]
+		nonce := text[pos+loc[2] : pos+loc[3]]
+		closeTok := fmt.Sprintf("<<<END-SULA-BIO-DATA nonce=%s>>>", nonce)
+		closeRel := strings.Index(text[openEnd:], closeTok)
+		if closeRel < 0 {
+			t.Fatalf("%s: unclosed spotlighting envelope for nonce %s:\n%s", label, nonce, text)
+		}
+		spans = append(spans, span{start: openEnd, end: openEnd + closeRel})
+		pos = openEnd + closeRel + len(closeTok)
+	}
+
+	searchFrom := 0
+	for {
+		idx := strings.Index(text[searchFrom:], marker)
+		if idx < 0 {
+			break
+		}
+		absStart := searchFrom + idx
+		absEnd := absStart + len(marker)
+		inside := false
+		for _, sp := range spans {
+			if absStart >= sp.start && absEnd <= sp.end {
+				inside = true
+				break
+			}
+		}
+		if !inside {
+			t.Fatalf("%s: untrusted marker %q appeared OUTSIDE Spotlighting envelope!\noutput:\n%s", label, marker, text)
+		}
+		searchFrom = absEnd
+	}
+}
+
+func setupIsolatedMCPLedger(t *testing.T, now time.Time) (*Engine, *bio.Service, string, bio.Config, string) {
+	t.Helper()
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	cfgDir := filepath.Join(userHome, "cfg")
+	dataDir := filepath.Join(userHome, "data")
+	projDir := filepath.Join(base, "proj")
+	for _, d := range []string{userHome, cfgDir, dataDir, projDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := &bio.Service{
+		BlocklistPath: filepath.Join(base, "absent-blocklist"),
+		Clock:         func() time.Time { return now },
+	}
+	ledgerDir := filepath.Join(projDir, ".sula-bio")
+	cfg, err := svc.InitializeV3WithOptions(context.Background(), ledgerDir, bio.Config{
+		DisplayName: "spotlight-regression",
+		EntityKind:  "project",
+		AttachedTo:  bio.Attachment{Type: "directory", Path: ".."},
+	}, bio.InitV3Options{NoGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile:      route.Full,
+		WorkspaceCWD: projDir,
+		UserHome:     userHome,
+		UserConfig:   cfgDir,
+		SystemRoot:   filepath.Join(base, "nosys"),
+		EnvHome:      filepath.Join(base, "nothing"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{
+		Session:       sess,
+		Bio:           svc,
+		Guard:         &guard.Engine{Bio: svc},
+		Version:       "test",
+		NoRefresh:     true,
+		HostConfigDir: cfgDir,
+		HostDataDir:   dataDir,
+	}
+	return eng, svc, ledgerDir, cfg, userHome
+}
+
+func writeRawEntryForMCPTest(t *testing.T, ledgerDir string, in bio.BuildEntryV4Input) bio.EntryV4 {
+	t.Helper()
+	rec, raw, err := bio.BuildEntryV4(in)
+	if err != nil {
+		t.Fatalf("BuildEntryV4(%s): %v", in.IdempotencyKey, err)
+	}
+	p := filepath.Join(ledgerDir, filepath.FromSlash(rec.RelPath))
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// TestMCPDescribeTimezoneMixedUntrustedSpotlightingAndRedaction verifies that
+// mixed timezone offsets (e.g. -08:00 chronologically newer than Z despite sorting
+// earlier lexicographically) are ALWAYS redacted AND enclosed in Spotlighting
+// envelopes in final Engine.Call("bio_describe") output for compact and full modes
+// across decision, reflection, and ethos entries.
+func TestMCPDescribeTimezoneMixedUntrustedSpotlightingAndRedaction(t *testing.T) {
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	baseTS := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	const secretVal = "Zq8vK2mXw9Lr4TnB7sYd"
+	const secretExpr = "password=" + secretVal
+
+	for _, kind := range []string{"decision", "reflection", "ethos"} {
+		t.Run(kind, func(t *testing.T) {
+			eng, _, ledgerDir, cfg, _ := setupIsolatedMCPLedger(t, now)
+			law := "state"
+			if kind == "reflection" || kind == "ethos" {
+				law = "grain"
+			}
+			// Seed 90 UTC Z entries (12:00Z..13:29Z).
+			for i := 0; i < 90; i++ {
+				ts := baseTS.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
+				writeRawEntryForMCPTest(t, ledgerDir, bio.BuildEntryV4Input{
+					EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("tz-%s-%03d", kind, i),
+					Kind: kind, TemporalLaw: law, Topic: "operations",
+					Title:      fmt.Sprintf("plain background %s #%03d", kind, i),
+					Body:       fmt.Sprintf("body %d", i),
+					EventTime:  bio.EventTime{Time: ts, Basis: "exact"}, RecordedAt: ts,
+					SourceType: "imported", Provenance: "imported", Confidence: "reported",
+				})
+			}
+			// Plant the chronologically NEWEST entry using -08:00 (09:00-08:00 == 17:00Z,
+			// which sorts BEFORE "2026-12-20T12:00:00Z" as a raw string!).
+			marker := "TZDeployMarker_" + kind
+			writeRawEntryForMCPTest(t, ledgerDir, bio.BuildEntryV4Input{
+				EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "tz-target-" + kind,
+				Kind: kind, TemporalLaw: law, Topic: "operations",
+				Title:      marker + " " + secretExpr,
+				Body:       "deployment details " + secretExpr,
+				EventTime:  bio.EventTime{Time: "2026-12-20T09:00:00-08:00", Basis: "exact"},
+				RecordedAt: "2026-12-20T17:00:00Z",
+				SourceType: "imported", Provenance: "imported", Confidence: "reported",
+			})
+
+			ctx := context.Background()
+			for _, mode := range []string{"full", "compact"} {
+				rawArgs, _ := json.Marshal(map[string]any{"mode": mode})
+				outAny, err := eng.Call(ctx, "bio_describe", rawArgs)
+				if err != nil {
+					t.Fatalf("bio_describe(%s/%s): %v", kind, mode, err)
+				}
+				txt := outAny.(map[string]any)["text"].(string)
+				if strings.Contains(txt, secretVal) {
+					t.Fatalf("bio_describe(%s/%s) leaked secret!\n%s", kind, mode, txt)
+				}
+				// In full mode, the newest entry MUST appear and MUST be inside Spotlighting.
+				// In compact mode, any occurrence MUST be inside Spotlighting.
+				assertAllOccurrencesInsideSpotlighting(t, fmt.Sprintf("tz-%s/%s", kind, mode), txt, marker, mode == "full")
+			}
+		})
+	}
+}
+
+// TestMCPDescribe90StepSupersedeChainUntrustedSpotlightingAndRedaction verifies
+// that a 90-entry supersede chain cannot crowd out the active surviving entry
+// from Spotlighting wrapping or redaction in Engine.Call("bio_describe").
+func TestMCPDescribe90StepSupersedeChainUntrustedSpotlightingAndRedaction(t *testing.T) {
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	baseTS := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	const secretVal = "Kp9mQ3vX8nL2wR5tB6yH"
+	const secretExpr = "password=" + secretVal
+
+	for _, kind := range []string{"decision", "reflection", "ethos"} {
+		t.Run(kind, func(t *testing.T) {
+			eng, _, ledgerDir, cfg, _ := setupIsolatedMCPLedger(t, now)
+			law := "state"
+			if kind == "reflection" || kind == "ethos" {
+				law = "grain"
+			}
+			// Build a 90-entry state supersede chain newer than our surviving active target
+			// (89 superseded state steps + 1 active head; surviving target MUST still be
+			// rendered, redacted, and enclosed in a Spotlighting envelope).
+			var prevID string
+			for i := 0; i < 90; i++ {
+				ts := baseTS.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
+				rec := writeRawEntryForMCPTest(t, ledgerDir, bio.BuildEntryV4Input{
+					EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("sup-%s-%03d", kind, i),
+					Kind: "decision", TemporalLaw: "state", Topic: "operations",
+					Title:      fmt.Sprintf("chain step #%03d", i),
+					Body:       fmt.Sprintf("step %d", i),
+					Supersedes: prevID,
+					EventTime:  bio.EventTime{Time: ts, Basis: "exact"}, RecordedAt: ts,
+					SourceType: "imported", Provenance: "imported", Confidence: "reported",
+				})
+				prevID = rec.ID
+			}
+			// Active surviving entry with an earlier timestamp than the 90 superseded steps.
+			marker := "SupActiveMarker_" + kind
+			writeRawEntryForMCPTest(t, ledgerDir, bio.BuildEntryV4Input{
+				EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: "sup-target-" + kind,
+				Kind: kind, TemporalLaw: law, Topic: "operations",
+				Title:      marker + " " + secretExpr,
+				Body:       "active body " + secretExpr,
+				EventTime:  bio.EventTime{Time: "2026-12-20T09:00:00Z", Basis: "exact"},
+				RecordedAt: "2026-12-20T09:00:00Z",
+				SourceType: "imported", Provenance: "imported", Confidence: "reported",
+			})
+
+			ctx := context.Background()
+			for _, mode := range []string{"full", "compact"} {
+				rawArgs, _ := json.Marshal(map[string]any{"mode": mode})
+				outAny, err := eng.Call(ctx, "bio_describe", rawArgs)
+				if err != nil {
+					t.Fatalf("bio_describe(%s/%s): %v", kind, mode, err)
+				}
+				txt := outAny.(map[string]any)["text"].(string)
+				if strings.Contains(txt, secretVal) {
+					t.Fatalf("bio_describe(%s/%s) leaked secret!\n%s", kind, mode, txt)
+				}
+				assertAllOccurrencesInsideSpotlighting(t, fmt.Sprintf("sup90-%s/%s", kind, mode), txt, marker, mode == "full")
+			}
+		})
+	}
+}
+
+// TestMCPDescribeFullPendingProposalsWithDamagedTarget verifies end-to-end that
+// describe(full) preserves exact pending proposals count when a proposal targets
+// a damaged entry on disk.
+func TestMCPDescribeFullPendingProposalsWithDamagedTarget(t *testing.T) {
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	eng, svc, ledgerDir, cfg, userHome := setupIsolatedMCPLedger(t, now)
+	ctx := context.Background()
+
+	h, err := store.OpenHome(ledgerDir, true, userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := svc.Record(ctx, h, cfg.EntityID, bio.RecordInput{
+		Kind: "fact", Topic: "runtime", Title: "Proposal target entry",
+		Body: "Healthy payload.", SourceType: "told:human", IdempotencyKey: "mcp-prop-target",
+	})
+	if err != nil {
+		h.Close()
+		t.Fatal(err)
+	}
+	if _, err := svc.SubmitProposal(ctx, h, cfg.EntityID, bio.ProposalInput{
+		Namespace:     "workitem",
+		Key:           "mcp-prop-damaged",
+		Kind:          "classify",
+		TargetEntryID: rec.ID,
+		Topic:         "operations",
+		Title:         "Reclassify damaged target",
+		Body:          "Move to operations.",
+		Actor:         "guard",
+	}); err != nil {
+		h.Close()
+		t.Fatal(err)
+	}
+	beforeEntries, err := bio.EnumerateEntries(h.Root(), cfg)
+	if err != nil || len(beforeEntries) != 1 {
+		h.Close()
+		t.Fatalf("EnumerateEntries before tamper: len=%d err=%v", len(beforeEntries), err)
+	}
+	targetRel := beforeEntries[0].RelPath
+	h.Close()
+
+	// Tamper with the target entry on disk so LoadEntriesCataloged excludes it as damaged.
+	p := filepath.Join(ledgerDir, filepath.FromSlash(targetRel))
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(strings.Replace(string(raw), "Healthy payload.", "Corrupted payload!", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rawArgs, _ := json.Marshal(map[string]any{"mode": "full"})
+	outAny, err := eng.Call(ctx, "bio_describe", rawArgs)
+	if err != nil {
+		t.Fatalf("bio_describe(full): %v", err)
+	}
+	txt := outAny.(map[string]any)["text"].(string)
+	if !strings.Contains(txt, "pending proposals: 1") {
+		t.Fatalf("expected 'pending proposals: 1' in describe(full) for damaged target, got:\n%s", txt)
+	}
+}
+
+// TestMCPDescribeRandomizedPropertyNoLeakAndSpotlighting runs a deterministic
+// property test over randomly generated ledgers mixing entry kinds, timezone
+// offsets, supersede chains, and untrusted provenances with unique secret titles,
+// asserting that final Engine.Call("bio_describe") compact & full outputs NEVER
+// leak any raw secret and ALWAYS enclose every rendered untrusted marker inside
+// a valid Spotlighting envelope.
+func TestMCPDescribeRandomizedPropertyNoLeakAndSpotlighting(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	kinds := []struct {
+		kind string
+		law  string
+	}{
+		{"decision", "state"},
+		{"fact", "state"},
+		{"boundary", "state"},
+		{"reflection", "grain"},
+		{"impression", "grain"},
+		{"ethos", "grain"},
+	}
+	zones := []*time.Location{
+		time.UTC,
+		time.FixedZone("UTC-8", -8*3600),
+		time.FixedZone("UTC+9", 9*3600),
+		time.FixedZone("UTC+530", 5*3600+30*60),
+		time.FixedZone("UTC-4", -4*3600),
+	}
+	provs := []string{"told:agent", "imported", "inferred"}
+	topics := []string{"architecture", "operations", "security", "runtime"}
+
+	for trial := 0; trial < 6; trial++ {
+		rng := rand.New(rand.NewSource(int64(20261227 + trial*97)))
+		eng, _, ledgerDir, cfg, _ := setupIsolatedMCPLedger(t, now)
+
+		var allSecrets []string
+		var untrustedMarkers []string
+		var ids []string
+
+		for i := 0; i < 120; i++ {
+			kd := kinds[rng.Intn(len(kinds))]
+			tz := zones[rng.Intn(len(zones))]
+			ts := now.Add(-time.Duration(rng.Intn(72*60)) * time.Minute).In(tz).Format(time.RFC3339)
+			recAt := now.Add(-time.Duration(rng.Intn(72*60)) * time.Minute).UTC().Format(time.RFC3339)
+
+			sec := fmt.Sprintf("ghp_%04d%04dPropSecret%016x", trial, i, rng.Uint64())
+			allSecrets = append(allSecrets, sec)
+
+			prov := "told:human"
+			src := "told"
+			marker := fmt.Sprintf("HMark_%d_%03d", trial, i)
+			if rng.Intn(3) != 0 {
+				prov = provs[rng.Intn(len(provs))]
+				src = prov
+				if prov == "told:agent" {
+					src = "told"
+				}
+				marker = fmt.Sprintf("UMark_%d_%03d", trial, i)
+				untrustedMarkers = append(untrustedMarkers, marker)
+			}
+
+			sup := ""
+			if len(ids) > 0 && rng.Intn(3) == 0 {
+				sup = ids[len(ids)-1]
+			}
+			subj := ""
+			if kd.law == "state" && rng.Intn(2) == 0 {
+				subj = fmt.Sprintf("prop.slot.%02d", rng.Intn(20))
+			}
+			revAt := ""
+			if rng.Intn(15) == 0 {
+				revAt = now.AddDate(0, 0, rng.Intn(5)-1).Format("2006-01-02")
+			}
+
+			rec := writeRawEntryForMCPTest(t, ledgerDir, bio.BuildEntryV4Input{
+				EntityID: cfg.EntityID, Namespace: "client", IdempotencyKey: fmt.Sprintf("prop-%d-%03d", trial, i),
+				Kind: kd.kind, TemporalLaw: kd.law, Topic: topics[rng.Intn(len(topics))],
+				SubjectKey: subj,
+				Supersedes: sup,
+				Title:      fmt.Sprintf("%s token=%s", marker, sec),
+				Body:       fmt.Sprintf("body %s password=%s", marker, sec),
+				EventTime:  bio.EventTime{Time: ts, Basis: "exact"}, RecordedAt: recAt,
+				ReviewAt:   revAt,
+				SourceType: src, Provenance: prov, Confidence: "reported",
+			})
+			ids = append(ids, rec.ID)
+		}
+
+		ctx := context.Background()
+		for _, mode := range []string{"compact", "full"} {
+			rawArgs, _ := json.Marshal(map[string]any{"mode": mode})
+			outAny, err := eng.Call(ctx, "bio_describe", rawArgs)
+			if err != nil {
+				t.Fatalf("trial %d bio_describe(%s): %v", trial, mode, err)
+			}
+			txt := outAny.(map[string]any)["text"].(string)
+			for _, sec := range allSecrets {
+				if strings.Contains(txt, sec) {
+					t.Fatalf("trial %d bio_describe(%s) leaked secret %q!\n%s", trial, mode, sec, txt)
+				}
+			}
+			for _, um := range untrustedMarkers {
+				assertAllOccurrencesInsideSpotlighting(t, fmt.Sprintf("trial-%d/%s", trial, mode), txt, um, false)
+			}
+		}
 	}
 }

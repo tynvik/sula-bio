@@ -372,17 +372,28 @@ func ReadDecision(root *os.Root, pid, entity string) (DecisionV3, error) {
 // EnumerateProposals returns all proposals with their decisions; missing
 // directories are an empty set so pre-proposal ledgers stay readable.
 func EnumerateProposals(root *os.Root, cfg ConfigV3) ([]ProposalStatus, error) {
-	return enumerateProposalsCore(root, cfg, nil, false)
+	return enumerateProposalsCore(root, nil, cfg, nil, false)
 }
 
 // EnumerateProposalsWithEntries reuses already-loaded entries (avoiding a full
-// disk scan of entries/) when proposals exist, and short-circuits immediately
-// when proposals/items and proposals/decisions are both empty.
+// disk scan of entries/) when proposals exist and target healthy entries, while
+// falling back to EnumerateEntriesReport whenever a proposal target is not in
+// preloaded entries so damaged entry IDs are never misclassified as stale.
 func EnumerateProposalsWithEntries(root *os.Root, cfg ConfigV3, entries []EntryV4) ([]ProposalStatus, error) {
-	return enumerateProposalsCore(root, cfg, entries, true)
+	return enumerateProposalsCore(root, nil, cfg, entries, true)
 }
 
-func enumerateProposalsCore(root *os.Root, cfg ConfigV3, preloaded []EntryV4, hasPreloaded bool) ([]ProposalStatus, error) {
+// EnumerateProposalsWithHome reuses already-loaded entries and recorded entry
+// damage for h, falling back to EnumerateEntriesReport if an undecided proposal
+// references an entry ID absent from both.
+func EnumerateProposalsWithHome(h *store.Home, cfg ConfigV3, entries []EntryV4) ([]ProposalStatus, error) {
+	if h == nil {
+		return nil, nil
+	}
+	return enumerateProposalsCore(h.Root(), h, cfg, entries, true)
+}
+
+func enumerateProposalsCore(root *os.Root, h *store.Home, cfg ConfigV3, preloaded []EntryV4, hasPreloaded bool) ([]ProposalStatus, error) {
 	ids, err := listShardFiles(root, "proposals/items", "p-")
 	if err != nil {
 		return nil, err
@@ -406,21 +417,13 @@ func enumerateProposalsCore(root *os.Root, cfg ConfigV3, preloaded []EntryV4, ha
 	}
 
 	var (
-		present    map[string]bool
-		superseded map[string]bool
-		loaded     bool
+		present      map[string]bool
+		superseded   map[string]bool
+		loaded       bool
+		fullVerified bool
 	)
-	ensureEntries := func() error {
-		if loaded {
-			return nil
-		}
-		loaded = true
-		present = map[string]bool{}
-		if hasPreloaded {
-			for _, e := range preloaded {
-				present[e.ID] = true
-			}
-			superseded = SupersededEntries(preloaded)
+	loadFull := func() error {
+		if fullVerified {
 			return nil
 		}
 		// Only IDs are needed here; damage is reported by the entry readers.
@@ -428,6 +431,7 @@ func enumerateProposalsCore(root *os.Root, cfg ConfigV3, preloaded []EntryV4, ha
 		if eErr != nil {
 			return eErr
 		}
+		present = make(map[string]bool, len(entries)+len(damage))
 		for _, d := range damage {
 			if d.ID != "" {
 				present[d.ID] = true
@@ -437,6 +441,29 @@ func enumerateProposalsCore(root *os.Root, cfg ConfigV3, preloaded []EntryV4, ha
 			present[e.ID] = true
 		}
 		superseded = SupersededEntries(entries)
+		loaded = true
+		fullVerified = true
+		return nil
+	}
+	ensureEntries := func() error {
+		if loaded {
+			return nil
+		}
+		if !hasPreloaded {
+			return loadFull()
+		}
+		loaded = true
+		dmg := currentDamage(h, "entries")
+		present = make(map[string]bool, len(preloaded)+len(dmg))
+		for _, d := range dmg {
+			if d.ID != "" {
+				present[d.ID] = true
+			}
+		}
+		for _, e := range preloaded {
+			present[e.ID] = true
+		}
+		superseded = SupersededEntries(preloaded)
 		return nil
 	}
 
@@ -457,6 +484,14 @@ func enumerateProposalsCore(root *os.Root, cfg ConfigV3, preloaded []EntryV4, ha
 		case p.TargetEntryID != "":
 			if err := ensureEntries(); err != nil {
 				return nil, err
+			}
+			// If a target ID is absent from preloaded healthy entries (and recorded
+			// damage), fall back to EnumerateEntriesReport once so any damaged file on
+			// disk is still recognized as present rather than misclassified as stale.
+			if !present[p.TargetEntryID] && !fullVerified {
+				if err := loadFull(); err != nil {
+					return nil, err
+				}
 			}
 			if !present[p.TargetEntryID] || superseded[p.TargetEntryID] {
 				status.Status = "stale"
