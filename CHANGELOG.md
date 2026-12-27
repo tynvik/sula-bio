@@ -2,7 +2,14 @@
 
 All notable changes to **Sula Bio** (`sula-bio`) are documented in this file.
 
-## [v1.3.1] (Standard Edition 1.0, `release_seq=15`) — 2026-12-27
+## [v1.3.2] (Standard Edition 1.0, `release_seq=15`) — 2026-12-27
+
+Published stable cut superseding the unpublished `v1.3.1` tag (`37eb349`). Includes all `v1.3.1` near-field, `near-cross`, Portrait v2 cache, `turn_index.bin` harvest refresh / bounded MCP memory, and folded `v1.2.2` damage-isolation & recovery improvements, plus Windows `-race` near-probe spatial deduplication and post-scan-cache timeout hardening (`a89786f`). The data format is unchanged.
+
+- **Near-probe spatial deduplication & post-scan-cache timeout budget (`internal/capture/attrib.go`, `internal/capture/near_probe.go`, `internal/capture/v13_near_isolation_test.go`)**: Deduplicates lazy canonical-root and git-common-dir resolution per unique `entityRoot` on `EntityCatalog` (`resolveLazyCanonRoot`, `resolveLazyGitHash`) and skips `InspectGitWorktreeState` filesystem walks completely when `len(turnGitHashes) == 0`; starts the `NearProbeTimeout` context after `BuildAdapterScanCache` completes (matching the MCP path so one-time adapter discovery/PATH probes do not starve tail reading on slower filesystems); and hardens `TestV13NearProbeLazyHostLinksPerformanceAndTenantIsolation` under slow Windows `-race` runners with explicit probe budgets and regression assertions.
+- **Release metadata (`scripts/release-seq.json`, `Makefile`, `internal/harness/adapter.go`, `internal/harness/harness_test.go`, `README.md`, `README.zh-CN.md`)**: Aligns all release channels, reproducible build defaults (`1.3.2`, `release_seq=15`, `previous_release_seq=13`), Harness `plugin.json` (`1.3.2`), and documentation lineage ranges.
+
+## [v1.3.1] (Standard Edition 1.0, unpublished tag — superseded by `v1.3.2`) — 2026-12-27
 
 Read-time near-field working memory, half-overlap collision clues, tenant-isolated near-field probing, restored Portrait v2 caching, `turn_index.bin` harvest refresh with bounded MCP memory, and ledger damage-isolation & recovery (incorporating all unreleased `v1.2.2` reliability improvements, which were not released separately). The data format is unchanged.
 
