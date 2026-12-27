@@ -51,18 +51,18 @@ type AttributionMatch struct {
 
 // AttributionDecision is the deterministic per-turn outcome of sula-bio/attrib@1.
 type AttributionDecision struct {
-	Rule              string
-	Matched           []AttributionMatch
-	NearMiss          []AttributionMatch
-	Status            string // projected | ownerless | unowned | unresolved | unattributed_tenant_conflict
-	Ambiguous         bool
-	ExplicitNullLink  bool
-	PresumedNullLink  bool
-	UnownedGitHash    string
-	TenantConflict    bool
-	ConflictTenants   []string
-	RejectedEnvEID    string
-	Evidence          map[string]any
+	Rule             string
+	Matched          []AttributionMatch
+	NearMiss         []AttributionMatch
+	Status           string // projected | ownerless | unowned | unresolved | unattributed_tenant_conflict
+	Ambiguous        bool
+	ExplicitNullLink bool
+	PresumedNullLink bool
+	UnownedGitHash   string
+	TenantConflict   bool
+	ConflictTenants  []string
+	RejectedEnvEID   string
+	Evidence         map[string]any
 }
 
 // DiscoverOptions controls how attrib@1 discovers candidate entities.
@@ -73,6 +73,48 @@ type DiscoverOptions struct {
 	HostDataDir    string
 	ExtraLedgers   []string // explicit ledger dirs (.sula-bio) from active session/CLI
 	ExtraWorkspace []string // explicit workspace dirs to inspect
+	// LazyRegistry defers opening/hydrating registry.json and links.json target
+	// ledgers until a turn's spatial paths, host-link anchor/hash, env_entity,
+	// witness proof, or redacted workspace actually references them (used by
+	// read-only near-field probing to avoid loading dozens of unrelated ledgers
+	// on every describe call).
+	LazyRegistry bool
+}
+
+type lazyRegEntry struct {
+	ledgerPath     string
+	entityRoot     string
+	anchorPath     string
+	anchorHash     string
+	entityID       string
+	verifyTargetID string
+	isHostTarget   bool
+	loaded         bool
+
+	spatialResolved bool
+	canonRoot       string // canonical entityRoot, resolved on first use
+	gitHash         string // pathMatchHash of entityRoot's git common dir, "" outside Git
+}
+
+// resolveSpatial computes the deferred ledger's canonical root and git common
+// dir hash (pure filesystem, no ledger open) exactly as loadCandidate would.
+func (e *lazyRegEntry) resolveSpatial() {
+	if e.spatialResolved {
+		return
+	}
+	e.spatialResolved = true
+	if e.entityRoot == "" {
+		return
+	}
+	e.canonRoot = store.CanonicalPath(e.entityRoot)
+	if gs := store.InspectGitWorktreeState(e.entityRoot); gs.IsGit && gs.GitCommonDir != "" {
+		e.gitHash = pathMatchHash(store.CanonicalPath(gs.GitCommonDir))
+	}
+}
+
+type cachedCandidateLoad struct {
+	cand CandidateEntity
+	ok   bool
 }
 
 type discoverResult struct {
@@ -92,12 +134,15 @@ type EntityCatalog struct {
 	Fingerprint     string
 	opts            DiscoverOptions
 	discoverCache   map[string]discoverResult
+	loadedByPath    map[string]cachedCandidateLoad
+	lazyRegistry    []lazyRegEntry
 }
 
 // DiscoverEntities builds an EntityCatalog from registry.json, host links.json,
 // witness.idx.json/witness.jsonl (read-only), active workspaces, explicit session
 // ledgers, and @host without mutating any ledger or file.
 func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
+	explicitIsolation := opts.HostConfigDir != "" || opts.UserHome != ""
 	if opts.UserHome == "" {
 		if uh, err := os.UserHomeDir(); err == nil {
 			opts.UserHome = uh
@@ -106,7 +151,7 @@ func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 	if opts.HostConfigDir == "" {
 		opts.HostConfigDir = store.DefaultConfigDir(opts.UserHome)
 	}
-	if opts.UserConfig == "" {
+	if opts.UserConfig == "" && !explicitIsolation {
 		if uc, err := os.UserConfigDir(); err == nil {
 			opts.UserConfig = uc
 		}
@@ -128,10 +173,11 @@ func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 	}
 
 	// 3. Registered entities from registry.json (both HostConfigDir and UserConfig/sula-bio).
-	regDirs := dedupeStrings([]string{
-		opts.HostConfigDir,
-		filepath.Join(opts.UserConfig, "sula-bio"),
-	})
+	regDirCandidates := []string{opts.HostConfigDir}
+	if opts.UserConfig != "" {
+		regDirCandidates = append(regDirCandidates, filepath.Join(opts.UserConfig, "sula-bio"))
+	}
+	regDirs := dedupeStrings(regDirCandidates)
 	for _, dir := range regDirs {
 		if dir == "" {
 			continue
@@ -146,7 +192,15 @@ func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 		}
 		for _, r := range regs {
 			if r.Path != "" {
-				cat.addLedgerPath(r.Path, false)
+				if opts.LazyRegistry {
+					cat.lazyRegistry = append(cat.lazyRegistry, lazyRegEntry{
+						ledgerPath: r.Path,
+						entityRoot: store.LexicalPath(filepath.Dir(r.Path)),
+						entityID:   r.EntityID,
+					})
+				} else {
+					cat.addLedgerPath(r.Path, false)
+				}
 			}
 		}
 	}
@@ -155,7 +209,7 @@ func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 	// does not accidentally swallow project subdirectories.
 	if opts.UserHome != "" {
 		hostLedger := filepath.Join(opts.UserHome, ".sula-bio")
-		if cand, ok := cat.loadCandidate(hostLedger, true); ok {
+		if cand, ok := cat.loadCandidateCached(hostLedger, true); ok {
 			cp := cand
 			cat.HostEntity = &cp
 			if _, exists := cat.ByID[cand.EntityID]; !exists {
@@ -173,9 +227,25 @@ func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 				continue
 			}
 			isHostTarget := *hl.To == "@host"
-			if cand, ok := cat.loadCandidate(hl.Home, isHostTarget); ok {
+			if opts.LazyRegistry {
+				targetID := ""
+				if !isHostTarget {
+					targetID = *hl.To
+				}
+				cat.lazyRegistry = append(cat.lazyRegistry, lazyRegEntry{
+					ledgerPath:     hl.Home,
+					entityRoot:     store.LexicalPath(filepath.Dir(hl.Home)),
+					anchorPath:     store.LexicalPath(hl.At),
+					anchorHash:     hl.Hash,
+					entityID:       targetID,
+					verifyTargetID: *hl.To,
+					isHostTarget:   isHostTarget,
+				})
+				continue
+			}
+			if cand, ok := cat.loadCandidateCached(hl.Home, isHostTarget); ok {
 				if isHostTarget || cand.EntityID == *hl.To {
-					cat.addLedgerPath(hl.Home, isHostTarget)
+					cat.addCandidate(cand)
 				}
 			}
 		}
@@ -190,11 +260,7 @@ func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 	return cat
 }
 
-func (c *EntityCatalog) addLedgerPath(ledgerPath string, isHost bool) (CandidateEntity, bool) {
-	cand, ok := c.loadCandidate(ledgerPath, isHost)
-	if !ok {
-		return CandidateEntity{}, false
-	}
+func (c *EntityCatalog) addCandidate(cand CandidateEntity) (CandidateEntity, bool) {
 	if existing, exists := c.ByID[cand.EntityID]; exists {
 		// Prefer non-worktree / primary path if one has an empty GitCommonDir.
 		if existing.GitCommonDir == "" && cand.GitCommonDir != "" {
@@ -204,6 +270,40 @@ func (c *EntityCatalog) addLedgerPath(ledgerPath string, isHost bool) (Candidate
 	}
 	c.ByID[cand.EntityID] = cand
 	return cand, true
+}
+
+func (c *EntityCatalog) addLedgerPath(ledgerPath string, isHost bool) (CandidateEntity, bool) {
+	cand, ok := c.loadCandidateCached(ledgerPath, isHost)
+	if !ok {
+		return CandidateEntity{}, false
+	}
+	return c.addCandidate(cand)
+}
+
+func (c *EntityCatalog) loadCandidateCached(ledgerPath string, isHostHint bool) (CandidateEntity, bool) {
+	trimmed := strings.TrimSpace(ledgerPath)
+	if trimmed == "" {
+		return CandidateEntity{}, false
+	}
+	absLedger, err := filepath.Abs(trimmed)
+	if err != nil {
+		return CandidateEntity{}, false
+	}
+	cleanKey := filepath.Clean(absLedger)
+	if isHostHint {
+		cleanKey = "host|" + cleanKey
+	}
+	if c.loadedByPath != nil {
+		if hit, exists := c.loadedByPath[cleanKey]; exists {
+			return hit.cand, hit.ok
+		}
+	}
+	cand, ok := c.loadCandidate(absLedger, isHostHint)
+	if c.loadedByPath == nil {
+		c.loadedByPath = make(map[string]cachedCandidateLoad, 16)
+	}
+	c.loadedByPath[cleanKey] = cachedCandidateLoad{cand: cand, ok: ok}
+	return cand, ok
 }
 
 func (c *EntityCatalog) loadCandidate(ledgerPath string, isHostHint bool) (CandidateEntity, bool) {
@@ -231,10 +331,9 @@ func (c *EntityCatalog) loadCandidate(ledgerPath string, isHostHint bool) (Candi
 		return CandidateEntity{}, false
 	}
 	// Hydrate mutable entity.* state attributes (including entity.tenant for
-	// SPEC-1.0 §7.4 cross-tenant isolation) strictly read-only via incremental catalog.
-	if entries, eErr := bio.LoadEntriesCataloged(h, cfg, false); eErr == nil {
-		bio.HydrateConfigFromEntries(&cfg, entries)
-	}
+	// SPEC-1.0 §7.4 cross-tenant isolation) strictly read-only, reusing the
+	// in-process hydration cache populated by bind/describe when available.
+	bio.HydrateConfig(h, &cfg)
 
 	entityRoot := h.EntityRoot()
 	canonRoot := store.CanonicalPath(entityRoot)
@@ -258,7 +357,7 @@ func (c *EntityCatalog) loadCandidate(ledgerPath string, isHostHint bool) (Candi
 		GitCommonDir: gcd,
 		Tenant:       strings.TrimSpace(cfg.Tenant),
 		IsHost:       isHost,
-		Writable:     cfg.FormatAccess.CanWrite() && cfg.RoleKind != "backup_readonly" && !h.Caps().ReadOnly,
+		Writable:     cfg.FormatAccess.CanWrite() && cfg.RoleKind != "backup_readonly" && !cfg.IdentityCopied && !h.Caps().ReadOnly,
 		Hidden:       cfg.Hidden,
 		PrivatePath:  h.PrivatePath(),
 	}, true
@@ -278,6 +377,17 @@ func (c *EntityCatalog) isExplicitlyAllowedForFS(lexPath string) bool {
 			continue
 		}
 		if store.LexicalPathHasPrefix(ent.EntityRoot, lexPath) {
+			return true
+		}
+	}
+	for _, entry := range c.lazyRegistry {
+		if entry.isHostTarget {
+			continue
+		}
+		if entry.entityRoot != "" && store.LexicalPathHasPrefix(entry.entityRoot, lexPath) {
+			return true
+		}
+		if entry.anchorPath != "" && store.LexicalPathHasPrefix(entry.anchorPath, lexPath) {
 			return true
 		}
 	}
@@ -379,8 +489,9 @@ func (c *EntityCatalog) discoverFromPath(p string) (linkedEID string, linkPath s
 	// 3. Check Git worktree common-dir -> main repo checkout (.sula-bio in parent of .git).
 	gs := store.InspectGitWorktreeState(dir)
 	if gs.IsGit && gs.GitCommonDir != "" {
-		if filepath.Base(gs.GitCommonDir) == ".git" {
-			mainRepo := filepath.Dir(gs.GitCommonDir)
+		canonCommon := store.CanonicalPath(gs.GitCommonDir)
+		if filepath.Base(canonCommon) == ".git" {
+			mainRepo := filepath.Dir(canonCommon)
 			mainLedger := filepath.Join(mainRepo, ".sula-bio")
 			if st, err := os.Lstat(mainLedger); err == nil && st.IsDir() {
 				if _, ok := c.addLedgerPath(mainLedger, false); ok {
@@ -408,6 +519,105 @@ func (c *EntityCatalog) rebuildListAndFingerprint() {
 		_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%t\n", e.EntityID, e.EntityRoot, e.GitCommonDir, e.Tenant, e.IsHost)
 	}
 	c.Fingerprint = hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// materializeLazyRegistryForTurn loads only the deferred registry.json and
+// links.json target ledgers whose root prefix, link anchor/hash, linked entity
+// ID, or env_entity can participate in scoring this turn (or all remaining
+// entries when needAll is true for redacted/deleted/witness paths). Ledgers that
+// share a git common dir with any turn path (sibling worktree or repo subdirectory)
+// are matched through turnGitHashes; missing one would hide a tenant conflict.
+func (c *EntityCatalog) materializeLazyRegistryForTurn(
+	resolvedCWD string,
+	resolvedWS, resolvedTouched []string,
+	linkedByEID map[string][]string,
+	ambiguousEIDs map[string]bool,
+	cwdAncHashes, wsAncHashes, ptAncHashes []string,
+	turnGitHashes map[string]bool,
+	envEntity string,
+	needAll bool,
+) {
+	if len(c.lazyRegistry) == 0 {
+		return
+	}
+	var ancSet map[string]bool
+	if !needAll && (len(cwdAncHashes) > 0 || len(wsAncHashes) > 0 || len(ptAncHashes) > 0) {
+		ancSet = make(map[string]bool, len(cwdAncHashes)+len(wsAncHashes)+len(ptAncHashes))
+		for _, h := range cwdAncHashes {
+			ancSet[h] = true
+		}
+		for _, h := range wsAncHashes {
+			ancSet[h] = true
+		}
+		for _, h := range ptAncHashes {
+			ancSet[h] = true
+		}
+	}
+	matchesPath := func(root string) bool {
+		if root == "" {
+			return false
+		}
+		if resolvedCWD != "" && (store.LexicalPathHasPrefix(root, resolvedCWD) || store.LexicalPathHasPrefix(resolvedCWD, root)) {
+			return true
+		}
+		for _, wp := range resolvedWS {
+			if store.LexicalPathHasPrefix(root, wp) || store.LexicalPathHasPrefix(wp, root) {
+				return true
+			}
+		}
+		for _, tp := range resolvedTouched {
+			if store.LexicalPathHasPrefix(root, tp) || store.LexicalPathHasPrefix(tp, root) {
+				return true
+			}
+		}
+		return false
+	}
+
+	added := false
+	remaining := 0
+	for i := range c.lazyRegistry {
+		entry := &c.lazyRegistry[i]
+		if entry.loaded {
+			continue
+		}
+		match := needAll
+		if !match && entry.entityID != "" {
+			if len(linkedByEID[entry.entityID]) > 0 || ambiguousEIDs[entry.entityID] || (envEntity != "" && entry.entityID == envEntity) {
+				match = true
+			}
+		}
+		if !match && entry.anchorHash != "" && ancSet[entry.anchorHash] {
+			match = true
+		}
+		if !match && (matchesPath(entry.anchorPath) || matchesPath(entry.entityRoot)) {
+			match = true
+		}
+		if !match && !entry.isHostTarget {
+			entry.resolveSpatial()
+			match = (entry.gitHash != "" && turnGitHashes[entry.gitHash]) || matchesPath(entry.canonRoot)
+		}
+		if match {
+			entry.loaded = true
+			if entry.verifyTargetID != "" {
+				if cand, ok := c.loadCandidateCached(entry.ledgerPath, entry.isHostTarget); ok {
+					if entry.isHostTarget || cand.EntityID == entry.verifyTargetID {
+						c.addCandidate(cand)
+						added = true
+					}
+				}
+			} else if _, ok := c.addLedgerPath(entry.ledgerPath, false); ok {
+				added = true
+			}
+		} else {
+			remaining++
+		}
+	}
+	if remaining == 0 {
+		c.lazyRegistry = nil
+	}
+	if added {
+		c.rebuildListAndFingerprint()
+	}
 }
 
 // ScoreTurn evaluates a single TurnV1 against all discovered entities per
@@ -800,6 +1010,58 @@ func (c *EntityCatalog) ScoreTurnWithContext(t TurnV1, proof *SpoolPathProof, sp
 		ambiguousGitHashes[gh] = true
 	}
 
+	hasRedactedWorkspace := strings.Contains(t.CWD, "[REDACTED:")
+	if !hasRedactedWorkspace {
+		for _, u := range t.WorkspaceURIs {
+			if strings.Contains(u, "[REDACTED:") {
+				hasRedactedWorkspace = true
+				break
+			}
+		}
+	}
+
+	if len(c.lazyRegistry) > 0 {
+		needAll := hasRedactedWorkspace ||
+			liveCWDProbe.fromSurvivingAncestor ||
+			cwdWitness.ProvenGitHash != "" ||
+			wsWitness.ProvenGitHash != "" ||
+			ptWitness.ProvenGitHash != "" ||
+			(proof != nil && ((len(proof.CWDHashes) > 0 && resolvedCWD == "") ||
+				(len(proof.WorkspaceHashes) > 0 && len(resolvedWS) == 0) ||
+				(len(proof.PathsTouchedHashes) > 0 && len(resolvedTouched) == 0)))
+		turnGitHashes := make(map[string]bool, 4)
+		addGitHash := func(gh string) {
+			if gh != "" {
+				turnGitHashes[gh] = true
+			}
+		}
+		addGitHash(liveCWDProbe.gitHash)
+		for _, wp := range resolvedWS {
+			addGitHash(getCommonDir(wp).gitHash)
+		}
+		for _, tp := range resolvedTouched {
+			addGitHash(getCommonDir(tp).gitHash)
+		}
+		if proof != nil {
+			addGitHash(proof.CWDGitCommonHash)
+			for _, gh := range proof.WorkspaceGitCommonHashes {
+				addGitHash(gh)
+			}
+			for _, gh := range proof.PathsTouchedGitCommonHashes {
+				addGitHash(gh)
+			}
+		}
+		for gh := range ambiguousGitHashes {
+			addGitHash(gh)
+		}
+		c.materializeLazyRegistryForTurn(
+			resolvedCWD, resolvedWS, resolvedTouched,
+			linkedByEID, ambiguousEIDs,
+			cwdAncHashes, wsAncHashes, ptAncHashes,
+			turnGitHashes, t.EnvEntity, needAll,
+		)
+	}
+
 	// Track known entity git hashes so we can detect UNOWNED{g}.
 	knownGitHashes := make(map[string]bool, len(c.List))
 	for _, ent := range c.List {
@@ -815,15 +1077,6 @@ func (c *EntityCatalog) ScoreTurnWithContext(t TurnV1, proof *SpoolPathProof, sp
 	var nearMisses []AttributionMatch
 	rejectedEnvEID := ""
 
-	hasRedactedWorkspace := strings.Contains(t.CWD, "[REDACTED:")
-	if !hasRedactedWorkspace {
-		for _, u := range t.WorkspaceURIs {
-			if strings.Contains(u, "[REDACTED:") {
-				hasRedactedWorkspace = true
-				break
-			}
-		}
-	}
 	liveLinksPresent := len(linkedByEID) > 0
 	for _, ent := range c.List {
 		entRootHash := pathMatchHash(ent.EntityRoot)
@@ -1325,6 +1578,7 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 			}
 			if cfg, cErr := bio.OpenConfig(h); cErr == nil && cfg.EntityID == ent.EntityID {
 				_ = svc.CompactOrRefreshIndex(ctx, h, cfg)
+				_, _ = svc.EnsureTurnIndexFresh(ctx, h, cfg)
 				// v1.1.1: O(Δ new turns) incremental ore prospecting + Portrait v2 cache refresh.
 				ents, _ := bio.LoadEntriesCataloged(h, cfg, true)
 				lws, _ := bio.ReadLawsTolerant(h, cfg)
@@ -1590,11 +1844,11 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 }
 
 const (
-	maxDynamicJCSDepth        = 24
-	maxHarvestContentBytes    = 512 << 10 // 512 KiB
-	maxHarvestToolCallsBytes  = 256 << 10 // 256 KiB
-	maxHarvestTotalWireBytes  = 850 << 10 // safely below bio.MaxSessionLineBytes (1 MiB)
-	harvestTruncSuffix        = "\n...[truncated]"
+	maxDynamicJCSDepth       = 24
+	maxHarvestContentBytes   = 512 << 10 // 512 KiB
+	maxHarvestToolCallsBytes = 256 << 10 // 256 KiB
+	maxHarvestTotalWireBytes = 850 << 10 // safely below bio.MaxSessionLineBytes (1 MiB)
+	harvestTruncSuffix       = "\n...[truncated]"
 )
 
 func isPoisonPillProjectionErr(code string) bool {
@@ -1949,7 +2203,7 @@ func projectTurnToEntity(ctx context.Context, svc *bio.Service, ent CandidateEnt
 		ActorRole:      strings.ToValidUTF8(t.ActorRole, "\uFFFD"),
 		Model:          strings.ToValidUTF8(t.Model, "\uFFFD"),
 		Harness:        strings.ToValidUTF8(firstNonEmptyStr(t.Harness, t.Client), "\uFFFD"),
-		Scope:          strings.ToValidUTF8(t.Scope, "\uFFFD"),
+		Scope:          strings.ToValidUTF8(InferTurnScopeAgainstEntityRoot(t, ent.EntityRoot, opts.UserHome), "\uFFFD"),
 		Channel:        "harvest",
 	}
 	return svc.SessionAppend(ctx, h, ent.EntityID, in)

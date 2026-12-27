@@ -373,11 +373,17 @@ func ReadDecision(root *os.Root, pid, entity string) (DecisionV3, error) {
 // directories are an empty set so pre-proposal ledgers stay readable.
 func EnumerateProposals(root *os.Root, cfg ConfigV3) ([]ProposalStatus, error) {
 	var out []ProposalStatus
-	entries, err := EnumerateEntries(root, cfg)
+	// Only IDs are needed here; damage is reported by the entry readers.
+	entries, damage, err := EnumerateEntriesReport(root, entryVerifyOptions(root, cfg))
 	if err != nil {
 		return nil, err
 	}
 	present := map[string]bool{}
+	for _, d := range damage {
+		if d.ID != "" {
+			present[d.ID] = true
+		}
+	}
 	for _, e := range entries {
 		present[e.ID] = true
 	}
@@ -749,7 +755,7 @@ func (s *Service) AdjudicateProposal(ctx context.Context, h *store.Home, expecte
 }
 
 func lawDraft(h *store.Home, cfg Config, p ProposalV3) (*LawDraft, error) {
-	ledger, err := ReadLawsTolerant(h, cfg)
+	ledger, err := ReadLawsForWrite(h, cfg)
 	if err != nil {
 		return nil, err
 	}

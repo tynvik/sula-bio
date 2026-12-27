@@ -36,13 +36,13 @@ Every pull request is gated automatically by [`cmd/sula-bio/arch_test.go`](cmd/s
 Before submitting a PR, run the full local verification pipeline:
 
 ```sh
-# 1. Full race-detected test suite (includes TestArchitecture and 334 golden vectors)
+# 1. Full race-detected test suite (includes TestArchitecture and 351 golden vectors)
 go test -count=1 -race ./...
 
 # 2. Cross-OS static analysis (including -tags=faultinject)
 make vet
 
-# 3. Dual-verifier golden vector suite (Go + independent <=300 LOC Python Reader-L1 verifier)
+# 3. Dual-verifier golden vector suite (Go + independent <=650-line Python Reader-L1 verifier)
 make vectors
 
 # 4. 5-parser fuzzing smoke suite
@@ -73,6 +73,6 @@ Standard 1.0 supports forward-compatible extensions without breaking existing re
 
 Building a Sula Bio implementation in Rust, Python, TypeScript, Zig, or another language?
 
-- Start with [`spec/SPEC-1.0.md`](spec/SPEC-1.0.md) (`CC-BY-4.0`) and validate against all 11 vector categories in `spec/vectors/` (334 golden vectors).
-- Use [`verifiers/python/sbverify.py`](verifiers/python/sbverify.py) (<= 300 LOC, Python stdlib only) as a minimal reference for `Reader-L1` semantics.
+- Start with [`spec/SPEC-1.0.md`](spec/SPEC-1.0.md) (`CC-BY-4.0`) and validate against all 11 vector categories in `spec/vectors/` (351 golden vectors).
+- Use [`verifiers/python/sbverify.py`](verifiers/python/sbverify.py) (<= 650 lines, Python stdlib only) as a minimal reference for `Reader-L1` semantics.
 - Every conforming ledger minted by your `Writer-L1` implementation should pass both `sula-bio doctor` and `python3 verifiers/python/sbverify.py --ledger <path>`.

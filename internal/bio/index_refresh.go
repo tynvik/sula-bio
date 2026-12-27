@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -675,6 +676,8 @@ func (s *Service) compactIndexWithTx(
 	if cat != nil && len(cat.Sessions) > 0 {
 		if binData, bErr := buildTurnIndexFromDisk(h, cfg, cat, sessGovDig, s.now()); bErr == nil && len(binData) > 0 {
 			_ = tx.WriteCacheFile(turnIndexBinFileName, binData)
+			binData = nil
+			debug.FreeOSMemory()
 		}
 	}
 

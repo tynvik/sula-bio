@@ -3,6 +3,7 @@ package bio
 import (
 	"bytes"
 	"container/heap"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -1619,7 +1621,58 @@ func buildTurnIndexFromDisk(h *store.Home, cfg ConfigV3, metaCat *SessionCatalog
 		GovDigest:      govDigest,
 		BuiltAt:        now.UTC().Format(time.RFC3339Nano),
 	}
-	return BuildTurnIndexBytes(meta, files, allDocs)
+	results = nil
+	binData, err := BuildTurnIndexBytes(meta, files, allDocs)
+	files = nil
+	allDocs = nil
+	debug.FreeOSMemory()
+	return binData, err
+}
+
+// EnsureTurnIndexFresh checks whether local/turn_index.bin matches the current
+// session catalog digest and, if missing or stale, rebuilds and persists it
+// atomically then returns scratch memory to the OS. Intended for short-lived
+// harvest runs so long-lived MCP servers avoid full on-demand rebuilds.
+func (s *Service) EnsureTurnIndexFresh(ctx context.Context, h *store.Home, cfg ConfigV3) (bool, error) {
+	if h == nil || h.SessionsRoot() == nil || !cfg.FormatAccess.CanWrite() || h.CachePath() == "" || !h.PotentiallyWritable() || cfg.RoleKind == "backup_readonly" {
+		return false, nil
+	}
+	metaCat, okMeta := loadSessionMetaIfFresh(h, cfg)
+	if !okMeta {
+		diskFiles, dErr := scanSessionFilesMeta(h.SessionsRoot())
+		if dErr != nil || len(diskFiles) == 0 {
+			return false, dErr
+		}
+		if cErr := s.CompactOrRefreshIndex(ctx, h, cfg); cErr != nil {
+			return false, cErr
+		}
+		return true, nil
+	}
+	if metaCat == nil || len(metaCat.Sessions) == 0 || metaCat.GovDigest == "" {
+		return false, nil
+	}
+	if r, fresh := openFreshTurnIndex(h, cfg.EntityID, metaCat.SessionsDigest, metaCat.GovDigest); fresh {
+		_ = r.Close()
+		return false, nil
+	}
+	binData, bErr := buildTurnIndexFromDisk(h, cfg, metaCat, metaCat.GovDigest, s.now())
+	if bErr != nil {
+		return false, bErr
+	}
+	if len(binData) == 0 {
+		return false, nil
+	}
+	var writeErr error
+	trySelfHealDerivedCache(h, cfg, true, func(writeFn func(string, []byte) error) error {
+		writeErr = writeFn(turnIndexBinFileName, binData)
+		return writeErr
+	})
+	binData = nil
+	debug.FreeOSMemory()
+	if writeErr != nil {
+		return false, writeErr
+	}
+	return true, nil
 }
 
 func scanSessionRawForTurnIndex(raw []byte, entityID, sessionID string, fileID uint32) ([]TurnIndexInputDoc, string, string, string, []string, string, string, error) {
@@ -1878,6 +1931,9 @@ func (s *Service) searchSessionsViaTurnIndex(
 			if rErr != nil {
 				return page, false, nil
 			}
+		} else {
+			binData = nil
+			debug.FreeOSMemory()
 		}
 	}
 	defer reader.Close()

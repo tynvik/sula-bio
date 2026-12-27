@@ -55,6 +55,9 @@ func isolate(t *testing.T) string {
 	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "xdg-data"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "xdg-cache"))
 	t.Setenv("SULA_BIO_SYSTEM_ROOT", filepath.Join(base, "no-system"))
+	prevLookPath := harnessLookPathOverride
+	harnessLookPathOverride = func(string) (string, error) { return "", os.ErrNotExist }
+	t.Cleanup(func() { harnessLookPathOverride = prevLookPath })
 	return base
 }
 

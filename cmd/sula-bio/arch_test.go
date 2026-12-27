@@ -16,7 +16,11 @@ import (
 
 func TestArchitecture(t *testing.T) {
 	_, testPath, _, _ := runtime.Caller(0)
-	root := filepath.Join(filepath.Dir(testPath), "..", "..")
+	// WalkDir does not follow a symlinked root, so resolve it first.
+	root, err := filepath.EvalSymlinks(filepath.Join(filepath.Dir(testPath), "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. Enforce zero external dependencies in go.mod (pure Go stdlib).
 	mod, err := os.ReadFile(filepath.Join(root, "go.mod"))

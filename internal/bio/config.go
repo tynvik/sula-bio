@@ -613,7 +613,7 @@ func HydrateConfigLoaded(ctx context.Context, h *store.Home, cfg *Config) (*Load
 	}
 	if len(led.Entries()) > 0 {
 		hydrateConfigFromFold(cfg, led.Fold())
-		if catPath != "" && beforeFinger.ok && beforeFFOK {
+		if catPath != "" && beforeFinger.ok && beforeFFOK && led.AccessError() == nil {
 			afterFinger := entriesTreeFinger(h)
 			if afterFinger.ok && afterFinger.digest == beforeFinger.digest && afterFinger.newest == beforeFinger.newest {
 				if afterFF, ok := statFileFinger(catPath); ok && afterFF == beforeFF {
@@ -701,7 +701,12 @@ func HydrateConfigCheckedCtx(ctx context.Context, h *store.Home, cfg *Config) er
 			hydrateMemMu.RUnlock()
 		}
 	}
-	_, err = HydrateConfigLoaded(ctx, h, cfg)
+	led, err := HydrateConfigLoaded(ctx, h, cfg)
+	if err == nil {
+		// cfg holds what the healthy records say; the error tells callers that
+		// decide access across ledgers not to rely on it.
+		err = led.AccessError()
+	}
 	return err
 }
 

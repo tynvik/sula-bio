@@ -32,8 +32,8 @@ type AdapterDescriptor struct {
 	Client                 string            `json:"client"`
 	Description            string            `json:"description,omitempty"`
 	Disabled               bool              `json:"disabled,omitempty"`
-	FileFormat             string            `json:"file_format"`                         // "jsonl" | "json"
-	RecordsPointer         string            `json:"records_pointer,omitempty"`           // for file_format=="json"
+	FileFormat             string            `json:"file_format"`               // "jsonl" | "json"
+	RecordsPointer         string            `json:"records_pointer,omitempty"` // for file_format=="json"
 	Paths                  []string          `json:"paths"`
 	PreferSiblings         map[string]string `json:"prefer_siblings,omitempty"`           // basename -> preferred sibling basename in same dir
 	ConversationIDFromPath string            `json:"conversation_id_from_path,omitempty"` // "parent:<N>" | "basename" | "regex:<re>" | path template with {conversation_id}
@@ -295,7 +295,7 @@ func cursorFileKey(fp string) string {
 }
 
 func lookupAdapterCursor(cs AdapterCursorStore, fp string) (AdapterFileCursor, bool) {
-	if cs.Files == nil {
+	if len(cs.Files) == 0 {
 		return AdapterFileCursor{}, false
 	}
 	if cur, ok := cs.Files[cursorFileKey(fp)]; ok {
@@ -433,14 +433,7 @@ func DiscoverAdapterFiles(d AdapterDescriptor, userHome string) []string {
 	}
 	var found []string
 	seen := make(map[string]bool)
-	for _, pat := range d.Paths {
-		expanded, ok := expandAdapterPattern(pat, userHome)
-		if !ok || expanded == "" {
-			continue
-		}
-		// Path template placeholder {conversation_id} matches any single segment during discovery.
-		globPat := strings.ReplaceAll(expanded, "{conversation_id}", "*")
-		matches := matchGlobSegments(globPat)
+	addMatches := func(matches []string) {
 		for _, m := range matches {
 			canon := filepath.Clean(m)
 			if seen[canon] {
@@ -454,6 +447,64 @@ func DiscoverAdapterFiles(d AdapterDescriptor, userHome string) []string {
 			found = append(found, canon)
 		}
 	}
+
+	// Coalesce patterns that share the same static prefix and start their glob tail
+	// with "**" so sibling patterns (e.g. **/transcript_full.jsonl + **/transcript.jsonl)
+	// walk the directory tree once instead of repeatedly.
+	type starGroup struct {
+		prefix string
+		rests  [][]string
+	}
+	var starGroups []starGroup
+	starGroupIdx := make(map[string]int)
+
+	for _, pat := range d.Paths {
+		expanded, ok := expandAdapterPattern(pat, userHome)
+		if !ok || expanded == "" {
+			continue
+		}
+		// Path template placeholder {conversation_id} matches any single segment during discovery.
+		globPat := strings.ReplaceAll(expanded, "{conversation_id}", "*")
+		staticPrefix, tailSegs, isStatic, valid := splitGlobPattern(globPat)
+		if !valid {
+			continue
+		}
+		if isStatic {
+			st, err := os.Lstat(staticPrefix)
+			if err == nil && st.Mode().IsRegular() && st.Mode()&os.ModeSymlink == 0 {
+				addMatches([]string{staticPrefix})
+			}
+			continue
+		}
+		if len(tailSegs) > 0 && tailSegs[0] == "**" {
+			rest := trimLeadingDoubleStars(tailSegs)
+			if idx, exists := starGroupIdx[staticPrefix]; exists {
+				starGroups[idx].rests = append(starGroups[idx].rests, rest)
+			} else {
+				starGroupIdx[staticPrefix] = len(starGroups)
+				starGroups = append(starGroups, starGroup{prefix: staticPrefix, rests: [][]string{rest}})
+			}
+			continue
+		}
+		st, err := os.Stat(staticPrefix)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		var matches []string
+		matchGlobDir(staticPrefix, tailSegs, &matches)
+		addMatches(matches)
+	}
+
+	for _, grp := range starGroups {
+		st, err := os.Stat(grp.prefix)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		var matches []string
+		matchGlobDirMultiStar(grp.prefix, grp.rests, &matches)
+		addMatches(matches)
+	}
+
 	slices.Sort(found)
 	return filterPreferredSiblings(found, d.PreferSiblings)
 }
@@ -610,13 +661,10 @@ func hasGlobMeta(seg string) bool {
 	return strings.ContainsAny(seg, "*?[")
 }
 
-// matchGlobSegments resolves an already-expanded slash-normalized path pattern
-// supporting spaces, dotfiles, arbitrary * / ? / [...] and ** segments at any
-// position without traversing symlinked directories or matching symlinked files.
-func matchGlobSegments(pattern string) []string {
+func splitGlobPattern(pattern string) (staticPrefix string, tailSegs []string, isStatic bool, ok bool) {
 	slashed := filepath.ToSlash(strings.TrimSpace(pattern))
 	if slashed == "" {
-		return nil
+		return "", nil, false, false
 	}
 
 	var root, rest string
@@ -652,9 +700,29 @@ func matchGlobSegments(pattern string) []string {
 	prefixParts := make([]string, 0, firstGlob+1)
 	prefixParts = append(prefixParts, filepath.FromSlash(root))
 	prefixParts = append(prefixParts, segs[:firstGlob]...)
-	staticPrefix := filepath.Join(prefixParts...)
-
+	staticPrefix = filepath.Join(prefixParts...)
 	if firstGlob == len(segs) {
+		return staticPrefix, nil, true, true
+	}
+	return staticPrefix, segs[firstGlob:], false, true
+}
+
+func trimLeadingDoubleStars(segs []string) []string {
+	for len(segs) > 0 && segs[0] == "**" {
+		segs = segs[1:]
+	}
+	return segs
+}
+
+// matchGlobSegments resolves an already-expanded slash-normalized path pattern
+// supporting spaces, dotfiles, arbitrary * / ? / [...] and ** segments at any
+// position without traversing symlinked directories or matching symlinked files.
+func matchGlobSegments(pattern string) []string {
+	staticPrefix, tailSegs, isStatic, ok := splitGlobPattern(pattern)
+	if !ok {
+		return nil
+	}
+	if isStatic {
 		st, err := os.Lstat(staticPrefix)
 		if err != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
 			return nil
@@ -668,8 +736,176 @@ func matchGlobSegments(pattern string) []string {
 	}
 
 	var results []string
-	matchGlobDir(staticPrefix, segs[firstGlob:], &results)
+	matchGlobDir(staticPrefix, tailSegs, &results)
 	return results
+}
+
+func suffixMentionsLiteral(rest []string, name string) bool {
+	for _, s := range rest {
+		if !hasGlobMeta(s) && s == name {
+			return true
+		}
+	}
+	return false
+}
+
+func anySuffixMentionsLiteral(rests [][]string, name string) bool {
+	for _, r := range rests {
+		if suffixMentionsLiteral(r, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonRepeatingAnchorDir(name string) bool {
+	switch name {
+	case ".system_generated", "brain", "chats", ".logs":
+		return true
+	}
+	return false
+}
+
+func isTranscriptTargetSuffix(rest []string) bool {
+	if len(rest) == 0 {
+		return false
+	}
+	if rest[0] == ".system_generated" {
+		return true
+	}
+	last := rest[len(rest)-1]
+	return last == "transcript.jsonl" || last == "transcript_full.jsonl" || strings.HasPrefix(last, "transcript")
+}
+
+func allTranscriptTargetSuffixes(rests [][]string) bool {
+	if len(rests) == 0 {
+		return false
+	}
+	for _, r := range rests {
+		if !isTranscriptTargetSuffix(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isKnownNonTranscriptDir(name string) bool {
+	switch name {
+	case "steps", "tasks", "scratch", "builtin",
+		"browser", "browser_recordings", "screenshots",
+		"artifacts", "media", "images", "recordings", "snapshots",
+		"code_tracker", "implicit", "knowledge",
+		"plugins", "mcp", "annotations", "tool-results",
+		"crashpad", "extensions", "telemetry",
+		"node_modules", ".git", "cache", "caches", "blobs",
+		"vendor", "__pycache__", ".venv":
+		return true
+	}
+	return false
+}
+
+func shouldPruneDoubleStarDir(parentDir, childName string, rests [][]string) bool {
+	// 1. Anchor non-reentry: if every suffix starts with the same non-repeating structural
+	// directory (e.g. ".system_generated", "chats", ".logs"), the zero-level match in
+	// parentDir already traversed parentDir/<childName>/... directly — never re-enter it via "**".
+	if isNonRepeatingAnchorDir(childName) && len(rests) > 0 {
+		allAnchor := true
+		for _, r := range rests {
+			if len(r) == 0 || hasGlobMeta(r[0]) || r[0] != childName {
+				allAnchor = false
+				break
+			}
+		}
+		if allAnchor {
+			return true
+		}
+	}
+
+	// 2. Inside ".system_generated/", only "logs" (or a directory explicitly named in a suffix)
+	// can contain conversation transcripts; prune heavy sibling subtrees like steps/ and tasks/.
+	parentBase := filepath.Base(parentDir)
+	if parentBase == ".system_generated" {
+		if childName != "logs" && !anySuffixMentionsLiteral(rests, childName) {
+			return true
+		}
+		return false
+	}
+
+	// 3. Inside "brain/<conv_id>/" when searching for transcript files, only descend into
+	// transcript metadata/log containers (.system_generated, logs, .logs) or explicit suffix literals.
+	if filepath.Base(filepath.Dir(parentDir)) == "brain" && allTranscriptTargetSuffixes(rests) {
+		if childName != ".system_generated" && childName != "logs" && childName != ".logs" && !anySuffixMentionsLiteral(rests, childName) {
+			return true
+		}
+		return false
+	}
+
+	// 4. Prune known non-transcript bulk directories unless explicitly named in a suffix.
+	// Only transcript-shaped suffixes qualify: broad patterns such as
+	// ~/.claude/projects/**/*.jsonl or ~/.gemini/tmp/**/chats/*.json have user-named
+	// project directories under "**", and a project called "tasks" or "media" must
+	// never be skipped by harvest.
+	if allTranscriptTargetSuffixes(rests) && isKnownNonTranscriptDir(childName) && !anySuffixMentionsLiteral(rests, childName) {
+		return true
+	}
+	return false
+}
+
+func matchGlobDirMultiStar(dir string, rests [][]string, out *[]string) {
+	hasEmptyRest := false
+	for _, rest := range rests {
+		if len(rest) == 0 {
+			hasEmptyRest = true
+			continue
+		}
+		// Match zero directory levels for this suffix.
+		matchGlobDir(dir, rest, out)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	// Leaf conversation directory short-circuit: when searching for transcript files and
+	// this directory contains ".system_generated/" (without a "brain/" container), it is
+	// a leaf conversation directory — never descend into arbitrary sibling artifact dirs.
+	isLeafConvDir := false
+	if allTranscriptTargetSuffixes(rests) {
+		hasSysGen := false
+		hasBrain := false
+		for _, e := range entries {
+			if e.Type()&os.ModeSymlink != 0 || !e.IsDir() {
+				continue
+			}
+			switch e.Name() {
+			case ".system_generated":
+				hasSysGen = true
+			case "brain":
+				hasBrain = true
+			}
+		}
+		isLeafConvDir = hasSysGen && !hasBrain
+	}
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := e.Name()
+		child := filepath.Join(dir, name)
+		if e.IsDir() {
+			if isLeafConvDir && name != ".system_generated" && name != "logs" && name != ".logs" && !anySuffixMentionsLiteral(rests, name) {
+				continue
+			}
+			if shouldPruneDoubleStarDir(dir, name, rests) {
+				continue
+			}
+			matchGlobDirMultiStar(child, rests, out)
+		} else if hasEmptyRest {
+			if st, sErr := os.Lstat(child); sErr == nil && st.Mode().IsRegular() && st.Mode()&os.ModeSymlink == 0 {
+				*out = append(*out, child)
+			}
+		}
+	}
 }
 
 func matchGlobDir(dir string, segs []string, out *[]string) {
@@ -680,32 +916,8 @@ func matchGlobDir(dir string, segs []string, out *[]string) {
 	rest := segs[1:]
 
 	if seg == "**" {
-		for len(rest) > 0 && rest[0] == "**" {
-			rest = rest[1:]
-		}
-		// Match zero directory levels.
-		if len(rest) > 0 {
-			matchGlobDir(dir, rest, out)
-		}
-		// Match one or more directory levels (never following symlinks).
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return
-		}
-		nextSegs := append([]string{"**"}, rest...)
-		for _, e := range entries {
-			if e.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			child := filepath.Join(dir, e.Name())
-			if e.IsDir() {
-				matchGlobDir(child, nextSegs, out)
-			} else if len(rest) == 0 {
-				if st, sErr := os.Lstat(child); sErr == nil && st.Mode().IsRegular() && st.Mode()&os.ModeSymlink == 0 {
-					*out = append(*out, child)
-				}
-			}
-		}
+		rest = trimLeadingDoubleStars(rest)
+		matchGlobDirMultiStar(dir, [][]string{rest}, out)
 		return
 	}
 
@@ -757,12 +969,13 @@ func matchGlobDir(dir string, segs []string, out *[]string) {
 // ExtractContext carries conversation-level context merged from sidecars,
 // context_selectors, or Tier B hook payloads.
 type ExtractContext struct {
-	ConversationID string
-	CWD            string
-	WorkspaceURIs  []string
-	Model          string
-	Title          string
-	EnvEntity      string
+	ConversationID        string
+	CWD                   string
+	WorkspaceURIs         []string
+	Model                 string
+	Title                 string
+	EnvEntity             string
+	SkipFallbackHydration bool
 }
 
 // ExtractFileWithAdapter runs a declarative AdapterDescriptor against filePath
@@ -810,7 +1023,7 @@ func ExtractFileWithAdapter(d AdapterDescriptor, filePath string, prev AdapterFi
 	mergeExtractContext(&ctx, seed)
 	// Single-file fallback hydration for brain/<conv_id>/.system_generated/logs/transcript*.jsonl
 	// when caller (e.g., direct ExtractFileWithAdapter or IngestHook) did not batch-hydrate.
-	if len(ctx.WorkspaceURIs) == 0 {
+	if len(ctx.WorkspaceURIs) == 0 && !seed.SkipFallbackHydration {
 		if _, _, ok := parseAgyBrainTranscriptPath(cleaned); ok {
 			sqliteOK := false
 			if _, err := safeexec.LookPath("sqlite3"); err == nil {
@@ -1028,7 +1241,53 @@ func extractJSONDocument(d AdapterDescriptor, raw []byte, filePath string, ctx *
 	return out, nil
 }
 
+func jsonLineMayMatchContextSelectors(line []byte, selectors []ContextSelector) bool {
+	if len(selectors) == 0 {
+		return false
+	}
+	for _, cs := range selectors {
+		if len(cs.FieldEquals) == 0 && len(cs.FieldExists) == 0 {
+			return true
+		}
+		for ptr, val := range cs.FieldEquals {
+			if val != "" && bytes.Contains(line, []byte(val)) {
+				return true
+			}
+			key := strings.TrimPrefix(ptr, "/")
+			if slash := strings.IndexByte(key, '/'); slash >= 0 {
+				key = key[:slash]
+			}
+			if key != "" && bytes.Contains(line, []byte(`"`+key+`"`)) {
+				return true
+			}
+		}
+		for _, ptr := range cs.FieldExists {
+			key := strings.TrimPrefix(ptr, "/")
+			if slash := strings.IndexByte(key, '/'); slash >= 0 {
+				key = key[:slash]
+			}
+			if key != "" && bytes.Contains(line, []byte(`"`+key+`"`)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func extractJSONLObject(d AdapterDescriptor, line []byte, filePath string, ctx *ExtractContext, nextIndex int, now time.Time) (TurnV1, bool) {
+	// Fast pre-skip for large excluded-type lines (e.g. 50-500 KiB TOOL_RESULT /
+	// TOOL_OUTPUT / GENERIC payloads in transcript_full.jsonl) that cannot match
+	// any ContextSelector, avoiding giant map[string]any allocations.
+	if len(line) > 2048 && d.TurnSelector != nil {
+		if blocked := d.TurnSelector.ExcludeFieldIn["/type"]; len(blocked) > 0 && !jsonLineMayMatchContextSelectors(line, d.ContextSelectors) {
+			var hdr struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(line, &hdr) == nil && hdr.Type != "" && slices.Contains(blocked, hdr.Type) {
+				return TurnV1{}, false
+			}
+		}
+	}
 	var obj any
 	if err := json.Unmarshal(line, &obj); err != nil {
 		return TurnV1{}, false

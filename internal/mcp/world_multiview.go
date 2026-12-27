@@ -830,10 +830,12 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			vResults = append(vResults, vr)
 		}
 
+		entDamage, damaged := damageError(bound.Handle, cfg.EntityID, h.Path())
+
 		// Persist SBWS01 skeleton strictly under callerSkelStore (NEVER into peer dir!) if S1==S2,
 		// ctx is healthy, AllowWrite is true, AND we don't already have an up-to-date valid skeleton (P2).
 		alreadyValid := hyd != nil && hyd.SkeletonWasValid && hyd.Skeleton != nil && hyd.Skeleton.CheckScope(liveBound.PeerScope)
-		if callerSkelStore.AllowWrite && !alreadyValid && hyd != nil && hyd.Cacheable && hyd.Listing != nil && entCtx.Err() == nil {
+		if callerSkelStore.AllowWrite && !alreadyValid && hyd != nil && hyd.Cacheable && hyd.Listing != nil && entCtx.Err() == nil && !damaged {
 			_ = bio.PersistWorldSkeleton(entCtx, callerSkelStore, h, cfg, base, hyd.Root, hyd.Listing, hyd.Cacheable, scanStarted, e.SkeletonHooks)
 		}
 
@@ -844,6 +846,9 @@ func (e *Engine) worldMultiView(ctx context.Context, cs callSession, selector st
 			LedgerHead: base.LedgerHead(),
 			Warnings:   base.Warnings(),
 			Views:      vResults,
+		}
+		if damaged {
+			ev.Warnings = append(slices.Clone(ev.Warnings), entDamage.Message)
 		}
 		spotlightWorldMultiViewEntity(nonce, cfg.EntityID, effRole, cfg, base.Entries(), base.Laws(), &ev)
 		return mvWorkerResult{

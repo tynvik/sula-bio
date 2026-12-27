@@ -458,6 +458,10 @@ func (e *Engine) evaluateCaptureHealthForEntity(h *store.Home, entityID string) 
 }
 
 func (e *Engine) evaluateCaptureHealthWithBound(h *store.Home, bound route.BoundEntity, entityID string) capture.CaptureHealthReport {
+	return e.evaluateCaptureHealthWithBoundAndScan(h, bound, entityID, nil)
+}
+
+func (e *Engine) evaluateCaptureHealthWithBoundAndScan(h *store.Home, bound route.BoundEntity, entityID string, scanCache *capture.AdapterScanCache) capture.CaptureHealthReport {
 	sess := e.session()
 	userHome := ""
 	if sess != nil {
@@ -527,6 +531,7 @@ func (e *Engine) evaluateCaptureHealthWithBound(h *store.Home, bound route.Bound
 		IsHost:                 isHost,
 		AllowLocalNearMiss:     allowLocalNearMiss,
 		EntityLatestCapturedAt: latestCap,
+		ScanCache:              scanCache,
 	})
 	if hsStatKey != "" {
 		e.healthCacheMu.Lock()
@@ -897,8 +902,32 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		// Hidden visibility state is strictly private to the entity itself.
 		cfg.Hidden = false
 	}
+	sess := e.session()
+	userHome := ""
+	if sess != nil {
+		userHome = sess.Options().UserHome
+	}
+	isHost := cfg.EntityID == "" || bound.Handle == "@host" || slices.Contains(bound.Aliases, "@host")
+	needNearProbe := mode == "compact" &&
+		(bound.PeerScope == nil || !bound.PeerScope.IsRestricted()) &&
+		!isHost && !bound.CrossEntity && bound.RoleKind != "peer" &&
+		(userHome != "" || e.HostConfigDir != "" || e.HostDataDir != "")
+
+	var scanCache *capture.AdapterScanCache
+	if needNearProbe {
+		cfgDir := e.HostConfigDir
+		if cfgDir == "" {
+			cfgDir = store.DefaultConfigDir(userHome)
+		}
+		dataDir := e.HostDataDir
+		if dataDir == "" {
+			dataDir = store.DefaultDataDir(userHome)
+		}
+		scanCache = capture.BuildAdapterScanCache(cfgDir, dataDir, userHome)
+	}
+
 	healthLine := ""
-	if health := e.evaluateCaptureHealthWithBound(h, bound, cfg.EntityID); !health.Healthy && health.Line != "" {
+	if health := e.evaluateCaptureHealthWithBoundAndScan(h, bound, cfg.EntityID, scanCache); !health.Healthy && health.Line != "" {
 		healthLine = health.Line
 	}
 	refresh := "skipped:read-purity"
@@ -934,7 +963,23 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 			}
 			pv = bio.AssemblePortraitV2(cfg, scopedEntries, scopedLaws, sessOv, bio.OreState{}, nil, "", hostNote, pol, now, tokBudget)
 		} else {
-			fp, racy := bio.ComputePortraitFingerprint(h, cfg, hostNote, now)
+			var nearSnap bio.NearFieldSnapshot
+			if needNearProbe {
+				pol, _ := e.Bio.PolicyFor(h)
+				nearSnap = capture.ProbeNearFieldReadOnly(ctx, capture.NearProbeOptions{
+					EntityID:      cfg.EntityID,
+					EntityRoot:    filepath.Dir(h.Path()),
+					LedgerDir:     h.Path(),
+					UserHome:      userHome,
+					HostConfigDir: e.HostConfigDir,
+					HostDataDir:   e.HostDataDir,
+					Policy:        pol,
+					Now:           now,
+					ScanCache:     scanCache,
+				})
+			}
+			nearFP := bio.NearFieldFingerprint(nearSnap)
+			fp, racy := bio.ComputePortraitFingerprintWithNear(h, cfg, hostNote, nearFP, now)
 			if !racy && fp != "" {
 				if cached, ok := bio.LoadPortraitCache(h, cfg.EntityID, fp); ok && cached.EstimatedToks <= tokBudget+50 {
 					pv = cached
@@ -945,7 +990,7 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 				if sample, sErr := observe.SampleSubjectAt(ctx, cfg, h.Path()); sErr == nil {
 					live = observe.SummarizeSampleCompact(sample)
 				}
-				pv, pvErr = e.Bio.BuildPortraitV2(h, cfg, live, hostNote, tokBudget, e.allowCacheWrite(bound))
+				pv, pvErr = e.Bio.BuildPortraitV2WithNear(h, cfg, live, hostNote, nearSnap, "", tokBudget, e.allowCacheWrite(bound))
 				if pvErr != nil {
 					return nil, pvErr
 				}
@@ -1569,7 +1614,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return nil, err
 		}
-		laws, err := bio.ReadLawLedger(h, cfg)
+		laws, err := bio.ReadLawsTolerant(h, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -2545,7 +2590,11 @@ func (e *Engine) recallAll(ctx context.Context, cs callSession, selector string,
 		fetchFilter.Budget = 0
 		fetchFilter.PeerScope = liveBound.PeerScope
 		page, rErr := e.Bio.RecallV3Cached(h, cfg, fetchFilter, allowCache)
+		entDamage, damaged := damageError(bound.Handle, cfg.EntityID, h.Path())
 		h.Close()
+		if rErr == nil && damaged {
+			errs = append(errs, entDamage)
+		}
 		if rErr != nil {
 			ep := bio.ErrorPayload(rErr)
 			if ep.Code == bio.ErrPeerScopeDenied {
@@ -2868,14 +2917,16 @@ func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, 
 	perEntityOpts.BudgetBytes = min(4096, max(512, budget))
 
 	type workerResult struct {
-		hasEntry bool
-		entry    bio.WorldEntityEntry
-		text     string
-		isHere   bool
-		tenant   string
-		hasErr   bool
-		entErr   bio.WorldEntityError
-		fatalErr error
+		hasEntry  bool
+		entry     bio.WorldEntityEntry
+		text      string
+		isHere    bool
+		tenant    string
+		damaged   bool
+		entDamage bio.WorldEntityError
+		hasErr    bool
+		entErr    bio.WorldEntityError
+		fatalErr  error
 	}
 
 	callerTenant := ""
@@ -2944,6 +2995,7 @@ func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, 
 		entOpts.PeerScope = liveBound.PeerScope
 		entOpts.AllowSessionCacheWrite = allowCache
 		snap, entries, laws, wErr := e.Bio.WorldFromLedger(entCtx, h, cfg, led, entOpts)
+		entDamage, damaged := damageError(bound.Handle, cfg.EntityID, h.Path())
 		h.Close()
 		if wErr != nil {
 			ep := bio.ErrorPayload(wErr)
@@ -2967,7 +3019,9 @@ func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, 
 		entTrunc := len(snap.Truncated) > 0
 
 		return workerResult{
-			hasEntry: true,
+			hasEntry:  true,
+			damaged:   damaged,
+			entDamage: entDamage,
 			entry: bio.WorldEntityEntry{
 				Handle:    bound.Handle,
 				EntityID:  cfg.EntityID,
@@ -3106,6 +3160,9 @@ func (e *Engine) worldAll(ctx context.Context, cs callSession, selector string, 
 		if r.hasErr {
 			errs = append(errs, r.entErr)
 			continue
+		}
+		if r.damaged {
+			errs = append(errs, r.entDamage)
 		}
 		if r.hasEntry {
 			if callerTenant == "" && r.tenant != "" {

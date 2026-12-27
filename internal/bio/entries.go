@@ -1254,29 +1254,43 @@ func EnumerateEntriesRaw(root *os.Root, entityID string, tombstones []ErasureV1,
 
 // EnumerateEntriesWithOptions reads and verifies all entry@4 files under entries/<2hex>/k-<hk>.<c[:12]>.md
 // using full VerifyEntryV4Options (including Revoked honored sets and Endorsements).
+//
+// It fails on the first file that does not verify. Readers that must keep
+// working around damage use EnumerateEntriesReport.
 func EnumerateEntriesWithOptions(root *os.Root, opts VerifyEntryV4Options) ([]EntryV4, error) {
+	entries, _, err := enumerateEntries(root, opts, false)
+	return entries, err
+}
+
+// EnumerateEntriesReport reads every healthy entry@4 file from disk and lists
+// each file it had to leave out.
+func EnumerateEntriesReport(root *os.Root, opts VerifyEntryV4Options) ([]EntryV4, []DamagedRecord, error) {
+	return enumerateEntries(root, opts, true)
+}
+
+func enumerateEntries(root *os.Root, opts VerifyEntryV4Options, isolate bool) ([]EntryV4, []DamagedRecord, error) {
 	before, err := root.Lstat("entries")
 	if errors.Is(err, os.ErrNotExist) {
-		return []EntryV4{}, nil
+		return []EntryV4{}, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !before.IsDir() {
-		return nil, fail(ErrCorruptEntry, "entries is not a directory")
+		return nil, nil, fail(ErrCorruptEntry, "entries is not a directory")
 	}
 	dir, err := root.Open("entries")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer dir.Close()
 	after, err := dir.Stat()
 	if err != nil || !os.SameFile(before, after) {
-		return nil, fail(ErrCorruptEntry, "entries directory changed")
+		return nil, nil, fail(ErrCorruptEntry, "entries directory changed")
 	}
 	items, err := dir.ReadDir(-1)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	type entryJob struct {
 		rel  string
@@ -1285,6 +1299,7 @@ func EnumerateEntriesWithOptions(root *os.Root, opts VerifyEntryV4Options) ([]En
 		name string
 	}
 	var jobs []entryJob
+	var damage []DamagedRecord
 	for _, item := range items {
 		name := item.Name()
 		if store.ClassifyEntryName(name) != store.EntryNormal {
@@ -1292,20 +1307,29 @@ func EnumerateEntriesWithOptions(root *os.Root, opts VerifyEntryV4Options) ([]En
 		}
 		if !shardName.MatchString(name) || !item.IsDir() {
 			if strings.HasSuffix(name, ".md") {
-				return nil, fail(ErrCorruptEntry, fmt.Sprintf("unsharded entry file %q forbidden in Standard 1.0", name))
+				if isolate {
+					damage = append(damage, strayEntryFile(path.Join("entries", name), nil))
+					continue
+				}
+				return nil, nil, fail(ErrCorruptEntry, fmt.Sprintf("unsharded entry file %q forbidden in Standard 1.0", name))
 			}
 			continue
 		}
 		files, err := readShard(root, path.Join("entries", name))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		canonicalIDs := canonicalShardIDs(name, files)
 		for _, f := range files {
 			if store.ClassifyEntryName(f.Name()) != store.EntryNormal || !strings.HasSuffix(f.Name(), ".md") {
 				continue
 			}
 			if !IsCanonicalEntryFilename(name, f.Name()) {
-				return nil, fail(ErrCorruptEntry, fmt.Sprintf("invalid entry@4 filename %s/%s", name, f.Name()))
+				if isolate {
+					damage = append(damage, strayEntryFile(path.Join("entries", name, f.Name()), canonicalIDs))
+					continue
+				}
+				return nil, nil, fail(ErrCorruptEntry, fmt.Sprintf("invalid entry@4 filename %s/%s", name, f.Name()))
 			}
 			jobs = append(jobs, entryJob{
 				rel:  path.Join("entries", name, f.Name()),
@@ -1316,40 +1340,36 @@ func EnumerateEntriesWithOptions(root *os.Root, opts VerifyEntryV4Options) ([]En
 		}
 	}
 	if len(jobs) == 0 {
-		return []EntryV4{}, nil
+		return []EntryV4{}, damage, nil
 	}
 	slices.SortFunc(jobs, func(a, b entryJob) int { return strings.Compare(a.rel, b.rel) })
 
-	parseOne := func(j entryJob) (EntryV4, error) {
+	parseOne := func(j entryJob) (EntryV4, *DamagedRecord, error) {
 		raw, err := store.ReadRegularBounded(root, j.rel, maxEntryBytes)
-		if err != nil {
-			return EntryV4{}, err
+		if err == nil {
+			var e EntryV4
+			if e, err = parseEntryV4TolerantCRLF(raw, opts); err == nil {
+				if e.HK == j.hk && strings.HasPrefix(e.ContentHex, j.c12) {
+					e.RelPath = j.rel
+					return e, nil, nil
+				}
+				err = fail(ErrCorruptEntry, "filename does not match id/content commitment")
+			}
 		}
-		e, err := parseEntryV4TolerantCRLF(raw, opts)
-		if err != nil {
-			return EntryV4{}, fmt.Errorf("%s: %w", j.rel, err)
+		if isolate && isolatableErr(err) {
+			d := damagedEntry(j.rel, raw, err)
+			return EntryV4{}, &d, nil
 		}
-		if e.HK != j.hk || !strings.HasPrefix(e.ContentHex, j.c12) {
-			return EntryV4{}, fail(ErrCorruptEntry, fmt.Sprintf("%s filename does not match id/content commitment", j.rel))
-		}
-		e.RelPath = j.rel
-		return e, nil
+		return EntryV4{}, nil, withRecordPath(err, j.rel)
 	}
 
 	entries := make([]EntryV4, len(jobs))
-	if len(jobs) < 32 {
-		for i, j := range jobs {
-			e, err := parseOne(j)
-			if err != nil {
-				return nil, err
-			}
-			entries[i] = e
-		}
-		return entries, nil
-	}
-
-	workers := min(max(runtime.GOMAXPROCS(0), 2), 8)
+	bad := make([]*DamagedRecord, len(jobs))
 	errs := make([]error, len(jobs))
+	workers := 1
+	if len(jobs) >= 32 {
+		workers = min(max(runtime.GOMAXPROCS(0), 2), 8)
+	}
 	ch := make(chan int, len(jobs))
 	for i := range jobs {
 		ch <- i
@@ -1361,22 +1381,33 @@ func EnumerateEntriesWithOptions(root *os.Root, opts VerifyEntryV4Options) ([]En
 		go func() {
 			defer wg.Done()
 			for i := range ch {
-				e, err := parseOne(jobs[i])
-				if err != nil {
-					errs[i] = err
-					continue
-				}
-				entries[i] = e
+				entries[i], bad[i], errs[i] = parseOne(jobs[i])
 			}
 		}()
 	}
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
+	healthy := entries[:0]
+	for i := range jobs {
+		if errs[i] != nil {
+			return nil, nil, errs[i]
+		}
+		if bad[i] != nil {
+			damage = append(damage, *bad[i])
+			continue
+		}
+		healthy = append(healthy, entries[i])
+	}
+	return healthy, damage, nil
+}
+
+func canonicalShardIDs(shard string, files []os.DirEntry) map[string]bool {
+	ids := make(map[string]bool, len(files))
+	for _, f := range files {
+		if IsCanonicalEntryFilename(shard, f.Name()) {
+			ids[f.Name()[:66]] = true
 		}
 	}
-	return entries, nil
+	return ids
 }
 
 // EnumerateEntries reads all verified entry@4 files from root using full controller governance.
@@ -1384,14 +1415,30 @@ func EnumerateEntries(root *os.Root, cfg Config) ([]EntryV4, error) {
 	if cfg.GovernanceErr != nil && !cfg.GovernanceUnapprovedBoot {
 		return nil, cfg.GovernanceErr
 	}
-	pubkeys := mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(root))
-	return EnumerateEntriesWithOptions(root, VerifyEntryV4Options{
+	return EnumerateEntriesWithOptions(root, entryVerifyOptions(root, cfg))
+}
+
+// EnumerateHealthyEntries reads entry files from disk like EnumerateEntries but
+// leaves out damaged ones and records them for SeriousDamage.
+func EnumerateHealthyEntries(h *store.Home, cfg Config) ([]EntryV4, error) {
+	if cfg.GovernanceErr != nil && !cfg.GovernanceUnapprovedBoot {
+		return nil, cfg.GovernanceErr
+	}
+	entries, damage, err := EnumerateEntriesReport(h.Root(), entryVerifyOptions(h.Root(), cfg))
+	if err == nil {
+		noteDamage(h, "entries", damage)
+	}
+	return entries, err
+}
+
+func entryVerifyOptions(root *os.Root, cfg Config) VerifyEntryV4Options {
+	return VerifyEntryV4Options{
 		ExpectedEID:  cfg.EntityID,
 		Controllers:  cfg.ActiveControllers(),
-		PubKeys:      pubkeys,
+		PubKeys:      mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(root)),
 		Revoked:      cfg.ControllerRevoked(),
 		Endorsements: cfg.ControllerEndorsements(),
-	})
+	}
 }
 
 // LedgerHead computes a deterministic content digest across all entry seals.

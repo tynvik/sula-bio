@@ -345,12 +345,29 @@ func readAgyHistoryJSONL(appDir string, want map[string]bool) map[string]Extract
 	}
 	defer f.Close()
 	out := make(map[string]ExtractContext)
+	wantNeedles := make([][]byte, 0, len(want))
+	for cid := range want {
+		if cid != "" {
+			wantNeedles = append(wantNeedles, []byte(cid))
+		}
+	}
+	if len(wantNeedles) == 0 {
+		return out
+	}
+	lineMentionsWanted := func(line []byte) bool {
+		for _, needle := range wantNeedles {
+			if bytes.Contains(line, needle) {
+				return true
+			}
+		}
+		return false
+	}
 	br := bufio.NewReaderSize(io.LimitReader(f, maxHistoryScanBytes), 64*1024)
 	for {
 		line, rErr := br.ReadBytes('\n')
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 {
+			if len(trimmed) > 0 && lineMentionsWanted(trimmed) {
 				var doc map[string]any
 				if json.Unmarshal(trimmed, &doc) == nil {
 					cid := evalFirstString(doc, []string{"/conversation_id", "/conversationId", "/session_id", "/id"})

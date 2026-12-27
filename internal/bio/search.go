@@ -34,6 +34,7 @@ type SearchDocument struct {
 	Tags        string
 	Summary     string
 	Body        string
+	Scope       string
 	ActiveBoost float64
 }
 
@@ -203,35 +204,65 @@ func prepDoc(d SearchDocument) preppedDoc {
 
 // ScoreCorpus scores docs deterministically against query using BM25-lite +
 // exact phrase boost + multi-term clause coverage + field weights.
+// When docs span both operational (ops/ops:*) and non-operational scopes, term
+// document frequencies (IDF) and average document length are partitioned by
+// scope class so high-volume operational logs never dilute personal corpus weights.
 func ScoreCorpus(q SearchQuery, docs []SearchDocument) []SearchMatch {
 	matches := make([]SearchMatch, len(docs))
 	if len(q.Clauses) == 0 || len(docs) == 0 {
 		return matches
 	}
 	prepped := make([]preppedDoc, len(docs))
-	df := make(map[string]int, len(q.AllTokens))
-	var sumLen float64
+	isOps := make([]bool, len(docs))
+	var dfNonOps, dfOps map[string]int
+	dfNonOps = make(map[string]int, len(q.AllTokens))
+	dfOps = make(map[string]int, len(q.AllTokens))
+	var sumLenNonOps, sumLenOps float64
+	var countNonOps, countOps int
+
 	for i, d := range docs {
 		pd := prepDoc(d)
 		prepped[i] = pd
-		sumLen += pd.total
+		opsFlag := IsOpsScope(d.Scope)
+		isOps[i] = opsFlag
+		if opsFlag {
+			countOps++
+			sumLenOps += pd.total
+		} else {
+			countNonOps++
+			sumLenNonOps += pd.total
+		}
 		for _, tok := range q.AllTokens {
 			allowSubstr := !containsUnspacedOrHangul(tok) && countBaseClusters(tok) >= 4
 			for _, f := range pd.fields {
 				if f.tokens[tok] > 0 || (allowSubstr && strings.Contains(f.text, tok)) {
-					df[tok]++
+					if opsFlag {
+						dfOps[tok]++
+					} else {
+						dfNonOps[tok]++
+					}
 					break
 				}
 			}
 		}
 	}
-	avgLen := max(10.0, sumLen/float64(len(docs)))
-	nDocs := float64(len(docs))
-	idf := make(map[string]float64, len(q.AllTokens))
-	for _, tok := range q.AllTokens {
-		d := float64(df[tok])
-		idf[tok] = math.Log(1.0 + (nDocs-d+0.5)/(d+0.5))
+
+	buildIDFAndAvg := func(dfMap map[string]int, count int, sumL float64) (map[string]float64, float64) {
+		if count <= 0 {
+			return map[string]float64{}, 10.0
+		}
+		avgL := max(10.0, sumL/float64(count))
+		nF := float64(count)
+		m := make(map[string]float64, len(q.AllTokens))
+		for _, tok := range q.AllTokens {
+			d := float64(dfMap[tok])
+			m[tok] = math.Log(1.0 + (nF-d+0.5)/(d+0.5))
+		}
+		return m, avgL
 	}
+
+	idfNonOps, avgLenNonOps := buildIDFAndAvg(dfNonOps, countNonOps, sumLenNonOps)
+	idfOps, avgLenOps := buildIDFAndAvg(dfOps, countOps, sumLenOps)
 
 	const k1 = 1.2
 	const b = 0.65
@@ -241,6 +272,12 @@ func ScoreCorpus(q SearchQuery, docs []SearchDocument) []SearchMatch {
 	for i, pd := range prepped {
 		if len(pd.fields) == 0 {
 			continue
+		}
+		idf := idfNonOps
+		avgLen := avgLenNonOps
+		if isOps[i] {
+			idf = idfOps
+			avgLen = avgLenOps
 		}
 		var rawScore float64
 		matchedSet := map[string]bool{}
@@ -691,6 +728,7 @@ func searchSessionRecords(
 				Tags:        strings.Join(t.Tags, " "),
 				Summary:     t.Summary,
 				Body:        t.Content,
+				Scope:       t.Scope,
 				ActiveBoost: 1.0,
 			})
 		}

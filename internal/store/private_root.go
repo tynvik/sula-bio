@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"runtime"
 	"strings"
 )
@@ -1275,4 +1276,17 @@ func SeedSharedPlaneHygiene(sharedDir string, perm os.FileMode) error {
 		}
 	}
 	return nil
+}
+
+// PrivateRootCandidates lists the directories that may hold PrivateRoot(eid)
+// for a ledger, most likely first. It only inspects paths and creates nothing.
+func PrivateRootCandidates(opts PrivateRootOptions) []string {
+	var out []string
+	if res, err := ResolvePrivateRootWithOptions(opts); err == nil {
+		out = append(out, res.Path)
+	}
+	if colocated := filepath.Join(filepath.Clean(opts.LedgerDir), "private"); opts.LedgerDir != "" && !slices.Contains(out, colocated) {
+		out = append(out, colocated)
+	}
+	return out
 }

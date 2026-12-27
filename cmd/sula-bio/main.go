@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,6 +64,7 @@ type cli struct {
 	svc        *bio.Service
 	ctx        context.Context
 	stdinIsTTY func() bool
+	damage     map[string][]bio.DamagedRecord
 }
 
 func (c *cli) isStdinTTY() bool {
@@ -258,6 +260,12 @@ func runWithTTY(args []string, stdin io.Reader, stdout, stderr io.Writer, isTTY 
 	if err != nil {
 		return c.exit(err)
 	}
+	if sub != "doctor" && sub != "recover" {
+		c.damage = bio.AllSeriousDamage()
+		for ledger, list := range c.damage {
+			fmt.Fprintf(stderr, "%s\n%s", ledger, bio.FormatDamage(list))
+		}
+	}
 	if code, ok := result.(exitResult); ok {
 		c.emit(code.value)
 		return code.code
@@ -278,7 +286,7 @@ func (c *cli) emit(v any) {
 	if c.g.json {
 		enc := json.NewEncoder(c.stdout)
 		enc.SetEscapeHTML(false)
-		_ = enc.Encode(v)
+		_ = enc.Encode(c.withDamage(v))
 		return
 	}
 	switch t := v.(type) {
@@ -293,6 +301,30 @@ func (c *cli) emit(v any) {
 		raw, _ := json.MarshalIndent(v, "", "  ")
 		fmt.Fprintln(c.stdout, string(raw))
 	}
+}
+
+// withDamage adds a "damaged" list to JSON object output, so a script that only
+// reads stdout still learns that records were left out.
+func (c *cli) withDamage(v any) any {
+	if len(c.damage) == 0 {
+		return v
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil || obj == nil || obj["damaged"] != nil {
+		return v
+	}
+	var all []bio.DamagedRecord
+	for _, list := range c.damage {
+		all = append(all, list...)
+	}
+	if obj["damaged"], err = json.Marshal(all); err != nil {
+		return v
+	}
+	return obj
 }
 
 // humanText carries a pre-rendered human form while --json emits data.
@@ -1662,7 +1694,7 @@ Subcommands:
 		if err != nil {
 			return nil, err
 		}
-		ledger, err := bio.ReadLawLedger(h, cfg)
+		ledger, err := bio.ReadLawsTolerant(h, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -2021,7 +2053,7 @@ Subcommands:
 		if err != nil {
 			return nil, err
 		}
-		entries, err := bio.EnumerateEntries(h.Root(), cfg)
+		entries, err := bio.EnumerateHealthyEntries(h, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -2397,7 +2429,18 @@ func (c *cli) attachDetach(args []string, attach bool) (any, error) {
 func (c *cli) cmdAttach(args []string) (any, error) { return c.attachDetach(args, true) }
 func (c *cli) cmdDetach(args []string) (any, error) { return c.attachDetach(args, false) }
 
+const defaultMCPMemoryLimitBytes int64 = 512 << 20 // 512 MiB soft ceiling for long-lived MCP servers
+
+func applyDefaultMCPMemoryLimit() int64 {
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != "" {
+		return -1
+	}
+	debug.SetMemoryLimit(defaultMCPMemoryLimitBytes)
+	return defaultMCPMemoryLimitBytes
+}
+
 func (c *cli) cmdMCP(args []string) error {
+	applyDefaultMCPMemoryLimit()
 	fs := c.flags("mcp")
 	profile := fs.String("profile", "core", "core|full|readonly|guard")
 	workspace := fs.String("workspace", "", "workspace directory bound at startup")

@@ -1248,13 +1248,17 @@ func TestP1_14LoaderAndStateRootCanonicalMatcherParity(t *testing.T) {
 	}
 
 	// Non-noise malformed .md file in shard: ComputeStateRoot excludes it from canonical listing,
-	// and loader rejects it via the SAME IsCanonicalEntryFilename matcher!
+	// the catalog leaves it out via the SAME IsCanonicalEntryFilename matcher, and the strict
+	// loader still rejects it.
 	badMD := filepath.Join(shardDir, "k-not64hex.1234567890ab.md")
 	if err := os.WriteFile(badMD, []byte("corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadEntriesCataloged(h, cfg, false); ErrorPayload(err).Code != ErrCorruptEntry {
-		t.Fatalf("P1-14 FAILED: loader did not reject non-canonical filename via shared matcher: %v", err)
+	if got, err := LoadEntriesCataloged(h, cfg, false); err != nil || len(got) != 1 {
+		t.Fatalf("P1-14 FAILED: catalog must leave out a non-canonical filename: entries=%d err=%v", len(got), err)
+	}
+	if _, err := EnumerateEntries(h.Root(), cfg); ErrorPayload(err).Code != ErrCorruptEntry {
+		t.Fatalf("P1-14 FAILED: strict loader did not reject non-canonical filename via shared matcher: %v", err)
 	}
 }
 

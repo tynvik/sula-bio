@@ -175,10 +175,19 @@ func TestDoctorUniversalFS_CRLFRecoveryAndTamperRefusal(t *testing.T) {
 	// Remove .gitattributes to simulate pre-v1.2.0 ledger checked out with core.autocrlf=true.
 	_ = os.Remove(filepath.Join(path, ".gitattributes"))
 
-	p1 := filepath.Join(path, "entries", rec1.ID[2:4], rec1.ID+".md")
-	p2 := filepath.Join(path, "entries", rec2.ID[2:4], rec2.ID+".md")
-	b1, _ := os.ReadFile(p1)
-	b2, _ := os.ReadFile(p2)
+	entryFile := func(id string) (string, []byte) {
+		m, _ := filepath.Glob(filepath.Join(path, "entries", id[2:4], id+".*.md"))
+		if len(m) != 1 {
+			t.Fatalf("expected one file for %s, got %v", id, m)
+		}
+		raw, err := os.ReadFile(m[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m[0], raw
+	}
+	p1, b1 := entryFile(rec1.ID)
+	p2, b2 := entryFile(rec2.ID)
 	crlf1 := bytes.ReplaceAll(b1, []byte("\n"), []byte("\r\n"))
 	crlf2Tampered := bytes.Replace(bytes.ReplaceAll(b2, []byte("\n"), []byte("\r\n")), []byte("Will be tampered."), []byte("WAS TAMPERED!"), 1)
 	_ = os.WriteFile(p1, crlf1, 0o600)

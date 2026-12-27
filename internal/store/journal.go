@@ -30,7 +30,15 @@ const (
 
 	WarnJournalUnpublished = "W_JOURNAL_UNPUBLISHED"
 	WarnForgedOrForeign    = "W_FORGED_OR_FOREIGN"
+
+	// journalMaxFileBytes is the hard read cap for one journal file.
+	journalMaxFileBytes = 32 << 20
 )
+
+// journalRotateBytes caps one journal file before appends continue in the next
+// <YYYY-MM>.r<NNNN>.jsonl volume, keeping every volume readable under
+// journalMaxFileBytes. Tests may shorten it.
+var journalRotateBytes int64 = 24 << 20
 
 var sha256DigestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
@@ -43,6 +51,7 @@ type JournalRecord struct {
 	GitBranch string `json:"git_branch,omitempty"`
 	GitDir    string `json:"git_dir,omitempty"`
 	GitHead   string `json:"git_head,omitempty"`
+	Mirror    bool   `json:"mirror,omitempty"` // redundant copy of an already-published record; never evidence of a lost write
 	Published bool   `json:"published"`
 	RawB64    string `json:"raw_b64"`
 	RelPath   string `json:"rel_path"`
@@ -251,7 +260,14 @@ func AppendJournalRecord(privateRoot *os.Root, caps *FSCaps, rec JournalRecord) 
 	if err != nil {
 		ts = time.Now().UTC()
 	}
-	monthFile := ts.UTC().Format("2006-01") + ".jsonl"
+	return appendJournalLines(privateRoot, caps, ts.UTC().Format("2006-01"), line)
+}
+
+// appendJournalLines durably appends complete newline-terminated lines to the
+// current volume of month, first discarding any torn tail left by a crash or
+// power loss mid-append. A torn tail was never acknowledged, so dropping it
+// loses nothing; appending after it would corrupt the next record too.
+func appendJournalLines(privateRoot *os.Root, caps *FSCaps, month string, lines []byte) (string, error) {
 	if err := ensurePrivateSubdir(privateRoot, "journal", caps); err != nil {
 		return "", err
 	}
@@ -261,14 +277,21 @@ func AppendJournalRecord(privateRoot *os.Root, caps *FSCaps, rec JournalRecord) 
 	}
 	defer jDir.Close()
 
-	_, statErr := jDir.Lstat(monthFile)
-	created := errors.Is(statErr, os.ErrNotExist)
-	f, err := openAppendSyncable(jDir, monthFile, 0o600)
+	name, size, err := currentJournalVolume(jDir, month, int64(len(lines)))
+	if err != nil {
+		return "", err
+	}
+	if size > 0 {
+		if err := dropTornJournalTail(jDir, name, size, caps); err != nil {
+			return "", err
+		}
+	}
+	f, err := openAppendSyncable(jDir, name, 0o600)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	if _, err := f.Write(line); err != nil {
+	if _, err := f.Write(lines); err != nil {
 		return "", err
 	}
 	if err := configurePermissionsForCaps(f, 0o600, -1, caps); err != nil {
@@ -277,12 +300,149 @@ func AppendJournalRecord(privateRoot *os.Root, caps *FSCaps, rec JournalRecord) 
 	if err := SyncFile(f, caps); err != nil {
 		return "", err
 	}
-	if created {
+	if size < 0 {
 		if err := SyncDir(jDir, caps); err != nil {
 			return "", err
 		}
 	}
-	return path.Join("journal", monthFile), nil
+	return path.Join("journal", name), nil
+}
+
+// currentJournalVolume returns the volume that can take another add bytes and
+// its current size, or size -1 when the volume does not exist yet. Volume names
+// sort chronologically: "2026-12.jsonl" < "2026-12.r0001.jsonl".
+func currentJournalVolume(jDir *os.Root, month string, add int64) (string, int64, error) {
+	name := month + ".jsonl"
+	for i := 1; ; i++ {
+		st, err := jDir.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return name, -1, nil
+		}
+		if err != nil {
+			return "", 0, err
+		}
+		if st.Size() == 0 || st.Size()+add <= journalRotateBytes {
+			return name, st.Size(), nil
+		}
+		if i > 9999 {
+			return "", 0, &Error{Code: "E_BUDGET", Message: "journal volume limit reached for " + month}
+		}
+		name = fmt.Sprintf("%s.r%04d.jsonl", month, i)
+	}
+}
+
+func dropTornJournalTail(jDir *os.Root, name string, size int64, caps *FSCaps) error {
+	f, err := jDir.OpenFile(name, os.O_RDWR|openNoFollowFlags(), 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	const chunk = 64 << 10
+	keep := int64(0)
+	for end := size; end > 0; {
+		start := max(end-chunk, 0)
+		buf := make([]byte, end-start)
+		if _, err := f.ReadAt(buf, start); err != nil {
+			return err
+		}
+		if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
+			keep = start + int64(i) + 1
+			break
+		}
+		end = start
+	}
+	if err := f.Truncate(keep); err != nil {
+		return err
+	}
+	return SyncFile(f, caps)
+}
+
+// MirrorShared appends redundant journal copies for already-published
+// Shared-Plane records so that a later damaged file can be restored byte for
+// byte. Records are written in batches with one sync per batch.
+func (tx *Tx) MirrorShared(files []BulkFile) error {
+	if tx == nil || !tx.active {
+		return errors.New("inactive storage transaction")
+	}
+	pr, err := tx.home.EnsurePrivateRoot()
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	gs := tx.home.GitState()
+	const batchBytes = 4 << 20
+	var batch bytes.Buffer
+	flush := func() error {
+		if batch.Len() == 0 {
+			return nil
+		}
+		if err := tx.lock.CheckFence(); err != nil {
+			return err
+		}
+		_, err := appendJournalLines(pr, &tx.privateCaps, now.Format("2006-01"), batch.Bytes())
+		batch.Reset()
+		return err
+	}
+	for _, bf := range files {
+		if !isJournaledSharedRel(bf.Rel) || !CleanSlashRel(bf.Rel) {
+			return &Error{Code: "E_FS_UNSAFE", Message: "invalid mirror path: " + bf.Rel}
+		}
+		seal := ExtractEmbeddedSeal(bf.Data)
+		if seal == "" {
+			seal = ComputeRawSeal(bf.Data)
+		}
+		line, err := MarshalJournalRecord(JournalRecord{
+			EID:       tx.home.entityID,
+			Format:    JournalRecordFormat,
+			GitBranch: gs.Branch,
+			GitDir:    gs.GitDir,
+			GitHead:   gs.HeadSHA,
+			Mirror:    true,
+			Published: true,
+			RawB64:    base64.StdEncoding.EncodeToString(bf.Data),
+			RelPath:   bf.Rel,
+			Seal:      seal,
+			Status:    JournalStatusCommitted,
+			TS:        now.Format(time.RFC3339),
+			Worktree:  CanonicalPath(tx.home.EntityRoot()),
+		})
+		if err != nil {
+			return err
+		}
+		batch.Write(line)
+		if batch.Len() >= batchBytes {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return flush()
+}
+
+// RestoreShared atomically replaces a damaged or missing Shared-Plane record
+// with raw. Callers MUST have verified raw as the exact record for rel.
+func (tx *Tx) RestoreShared(rel string, raw []byte) error {
+	if tx == nil || !tx.active {
+		return errors.New("inactive storage transaction")
+	}
+	if !isJournaledSharedRel(rel) || !CleanSlashRel(rel) {
+		return &Error{Code: "E_FS_UNSAFE", Message: "invalid restore path: " + rel}
+	}
+	if tx.home.GitState().BlocksSharedWrite() {
+		gs := tx.home.GitState()
+		return &DetachedHeadError{Status: "refused", Reason: "E_DETACHED_HEAD", RelPath: rel, ShortSHA: gs.ShortSHA, InProgressOp: gs.InProgressOp}
+	}
+	if err := tx.ensureParentDirs(tx.home.root, rel, true); err != nil {
+		return err
+	}
+	return tx.writeSharedDirect(rel, raw, "recover", false)
 }
 
 func ensurePrivateSubdir(privateRoot *os.Root, name string, caps *FSCaps) error {
@@ -314,29 +474,37 @@ func ensurePrivateSubdir(privateRoot *os.Root, name string, caps *FSCaps) error 
 	return nil
 }
 
-// ReadJournal reads all journal/<YYYY-MM>.jsonl records from privateRoot in
-// deterministic chronological filename order.
+// ReadJournal reads all journal/*.jsonl records from privateRoot in
+// deterministic chronological filename order. Unreadable lines are skipped so
+// one damaged line never disables recovery of every other record; use
+// ReadJournalReport to learn how many were skipped.
 func ReadJournal(privateRoot *os.Root) ([]JournalRecord, error) {
+	recs, _, err := ReadJournalReport(privateRoot)
+	return recs, err
+}
+
+// ReadJournalReport is ReadJournal plus a description of every skipped line.
+func ReadJournalReport(privateRoot *os.Root) ([]JournalRecord, []string, error) {
 	if privateRoot == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	jDir, err := openChild(privateRoot, "journal")
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer jDir.Close()
 
 	d, err := jDir.Open(".")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	entries, err := d.ReadDir(-1)
 	_ = d.Close()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
@@ -347,29 +515,29 @@ func ReadJournal(privateRoot *os.Root) ([]JournalRecord, error) {
 	slices.Sort(names)
 
 	var out []JournalRecord
+	var skipped []string
 	for _, name := range names {
-		data, err := ReadRegularBounded(jDir, name, 32<<20)
+		data, err := ReadRegularBounded(jDir, name, journalMaxFileBytes)
 		if err != nil {
-			return nil, err
+			skipped = append(skipped, fmt.Sprintf("journal/%s: %v", name, err))
+			continue
 		}
-		sc := bufio.NewScanner(bytes.NewReader(data))
-		sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
-		for sc.Scan() {
-			line := bytes.TrimSpace(sc.Bytes())
+		lineNo := 0
+		for line := range bytes.SplitSeq(data, []byte{'\n'}) {
+			lineNo++
+			line = bytes.TrimSpace(line)
 			if len(line) == 0 {
 				continue
 			}
 			var rec JournalRecord
 			if err := json.Unmarshal(line, &rec); err != nil {
-				return nil, &Error{Code: "E_CORRUPT_ENTRY", Message: fmt.Sprintf("corrupt journal line in %s: %v", name, err)}
+				skipped = append(skipped, fmt.Sprintf("journal/%s:%d: unreadable line", name, lineNo))
+				continue
 			}
 			out = append(out, rec)
 		}
-		if err := sc.Err(); err != nil {
-			return nil, err
-		}
 	}
-	return out, nil
+	return out, skipped, nil
 }
 
 // journalRecordMatchesWorktree reports whether rec originated in the same
@@ -440,7 +608,7 @@ func FindUnpublishedJournal(sharedRoot, privateRoot *os.Root, eid string, scope 
 		if eid != "" && r.EID != "" && r.EID != eid {
 			continue
 		}
-		if r.Status != JournalStatusStaged && r.Status != JournalStatusCommitted && r.Status != JournalStatusApplied {
+		if r.Mirror || (r.Status != JournalStatusStaged && r.Status != JournalStatusCommitted && r.Status != JournalStatusApplied) {
 			continue
 		}
 		if !journalRecordMatchesWorktree(r, scope) {
@@ -655,7 +823,8 @@ func CheckProvenance(sharedRoot, privateRoot *os.Root, eid string, placementMode
 	}
 	known := make(map[string]map[string]bool)
 	for _, r := range recs {
-		if eid != "" && r.EID != "" && r.EID != eid {
+		// Mirrors copy whatever was on disk, so they prove nothing about authorship.
+		if r.Mirror || (eid != "" && r.EID != "" && r.EID != eid) {
 			continue
 		}
 		if known[r.RelPath] == nil {
@@ -831,7 +1000,7 @@ func HasJournalPayloads(privateRoot *os.Root, matchRelPaths, matchSeals map[stri
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") || ClassifyEntryName(e.Name()) != EntryNormal {
 			continue
 		}
-		data, err := ReadRegularBounded(jDir, e.Name(), 32<<20)
+		data, err := ReadRegularBounded(jDir, e.Name(), journalMaxFileBytes)
 		if err != nil {
 			return true, err
 		}
@@ -884,7 +1053,7 @@ func ScrubJournalPayloads(privateRoot *os.Root, caps *FSCaps, matchRelPaths, mat
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") || ClassifyEntryName(e.Name()) != EntryNormal {
 			continue
 		}
-		data, err := ReadRegularBounded(jDir, e.Name(), 32<<20)
+		data, err := ReadRegularBounded(jDir, e.Name(), journalMaxFileBytes)
 		if err != nil {
 			return scrubbed, err
 		}

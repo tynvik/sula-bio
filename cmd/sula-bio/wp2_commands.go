@@ -1,27 +1,52 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/tynvik/sula-bio/internal/bio"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
 func (c *cli) cmdRecover(args []string) (any, error) {
 	fs := c.flags("recover")
+	copiesOnly := fs.Bool("copies-only", false, "only add missing private copies; restore and change nothing else")
 	if err := c.parse(fs, args); err != nil {
 		return nil, err
+	}
+	if *copiesOnly {
+		return c.protectRecords()
+	}
+	var b strings.Builder
+	identity, err := bio.RecoverIdentity(c.recoverTarget())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, name := range identity {
+		fmt.Fprintf(&b, "recover: restored %s\n", name)
 	}
 	h, _, err := c.bindWrite()
 	if err != nil {
 		return nil, err
 	}
 	defer h.Close()
-	res, err := store.RecoverUnpublished(c.ctx, h)
+	ctx, cancel := c.timeoutCtx()
+	defer cancel()
+	res, err := store.RecoverUnpublished(ctx, h)
 	if err != nil {
 		return nil, err
 	}
-	var b strings.Builder
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return nil, err
+	}
+	rep, err := c.svc.RepairDamage(ctx, h, cfg)
+	if err != nil {
+		return nil, err
+	}
 	if res.Count == 0 {
 		b.WriteString("recover: 0 unpublished journal records to restore\n")
 	} else {
@@ -30,7 +55,63 @@ func (c *cli) cmdRecover(args []string) (any, error) {
 			fmt.Fprintf(&b, "  + %s\n", p)
 		}
 	}
-	return humanText{b.String(), res}, nil
+	b.WriteString(bio.DescribeRepair(rep))
+	out := humanText{b.String(), struct {
+		store.RecoverResult
+		Identity []string         `json:"identity,omitempty"`
+		Repair   bio.RepairReport `json:"repair"`
+	}{res, identity, rep}}
+	if len(rep.Unrecoverable) > 0 {
+		return exitResult{out, 5}, nil
+	}
+	return out, nil
+}
+
+func (c *cli) protectRecords() (any, error) {
+	h, _, err := c.bindWrite()
+	if err != nil {
+		return nil, err
+	}
+	defer h.Close()
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := c.timeoutCtx()
+	defer cancel()
+	n, err := c.svc.ProtectRecords(ctx, h, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return humanText{fmt.Sprintf("recover: added a private copy of %d record(s)\n", n), map[string]int{"mirrored": n}}, nil
+}
+
+// recoverTarget locates the ledger without parsing it, because recover must
+// work when FORMAT or bio.json is exactly what is missing.
+func (c *cli) recoverTarget() store.PrivateRootOptions {
+	userHome, _ := os.UserHomeDir()
+	opts := store.PrivateRootOptions{
+		UserHome:      userHome,
+		HostConfigDir: strings.TrimSpace(os.Getenv("SULA_BIO_CONFIG")),
+		HostDataDir:   strings.TrimSpace(os.Getenv("SULA_BIO_DATA")),
+		LedgerDir:     c.g.home,
+	}
+	if opts.LedgerDir != "" || c.g.entity != "" && c.g.entity != "@here" {
+		return opts
+	}
+	dir, err := os.Getwd()
+	for err == nil {
+		cand := filepath.Join(dir, ".sula-bio")
+		if st, sErr := os.Lstat(cand); sErr == nil && st.IsDir() {
+			opts.LedgerDir = cand
+			break
+		}
+		if filepath.Dir(dir) == dir {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+	return opts
 }
 
 func (c *cli) cmdJournal(args []string) (any, error) {
