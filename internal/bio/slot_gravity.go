@@ -106,6 +106,10 @@ var slotAttrSynonyms = map[string]string{
 
 var slotKeySplitRe = regexp.MustCompile(`[._\-/: ]+`)
 
+func isSlotKeySep(r rune) bool {
+	return r == '.' || r == '_' || r == '-' || r == '/' || r == ':' || r == ' '
+}
+
 // canonExactKey normalizes separators and case ONLY (without bilingual synonym
 // collapsing), so distinct keys like "cert.expiry" vs "tls.timeout" or
 // "workflow.deploy" vs "ci.deploy" remain distinct for strict due-review dismissal.
@@ -114,18 +118,11 @@ func canonExactKey(raw string) string {
 	if s == "" {
 		return ""
 	}
-	parts := slotKeySplitRe.Split(s, -1)
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	if len(out) == 0 {
+	parts := strings.FieldsFunc(s, isSlotKeySep)
+	if len(parts) == 0 {
 		return ""
 	}
-	return strings.Join(out, ".")
+	return strings.Join(parts, ".")
 }
 
 // slotKeyOf returns the FoldRev=2 effective slot key for an entry:
@@ -178,22 +175,16 @@ func NormalizeSlotKey(raw string) string {
 	if s == "" {
 		return ""
 	}
-	parts := slotKeySplitRe.Split(s, -1)
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		if canon, ok := slotAttrSynonyms[p]; ok {
-			p = canon
-		}
-		out = append(out, p)
-	}
-	if len(out) == 0 {
+	parts := strings.FieldsFunc(s, isSlotKeySep)
+	if len(parts) == 0 {
 		return ""
 	}
-	return strings.Join(out, ".")
+	for i, p := range parts {
+		if canon, ok := slotAttrSynonyms[p]; ok {
+			parts[i] = canon
+		}
+	}
+	return strings.Join(parts, ".")
 }
 
 // KeyDSU implements a deterministic Union-Find over slot keys merging ONLY

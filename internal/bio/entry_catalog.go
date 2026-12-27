@@ -150,7 +150,8 @@ func (l *LoadedLedger) PersistCatalog(h *store.Home) error {
 		return nil
 	}
 	raw, ok := encodeEntryCatalogBinary(l.dirty)
-	if !ok {
+	if !ok || len(raw) > maxEntryCatalogBytes {
+		l.persisted = true
 		return nil
 	}
 	trySelfHealDerivedCache(h, l.cfg, true, func(w func(string, []byte) error) error {
@@ -239,7 +240,9 @@ func entryGovDigest(h *store.Home, cfg Config) (string, []ErasureV1, error) {
 const (
 	// EntryCatalogFileName is the disposable SBEC01 incremental catalog under PrivateRoot/local/.
 	EntryCatalogFileName = "entry_catalog.bin"
-	maxEntryCatalogBytes = 128 << 20
+	// maxEntryCatalogBytes caps disposable SBEC01 catalog reads/writes at 512 MiB
+	// so 100k+ entry ledgers (~160 MiB catalog) hit warm cache cleanly without rescanning.
+	maxEntryCatalogBytes = 512 << 20
 )
 
 var entryCatalogMagic = [8]byte{'S', 'B', 'E', 'C', '0', '1', 0x00, 0x02}
@@ -303,7 +306,7 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 			totalRecs += len(cat.Shards[i].Records)
 		}
 		if writeFn != nil || totalRecs >= 32 {
-			if raw, ok := encodeEntryCatalogBinary(cat); ok {
+			if raw, ok := encodeEntryCatalogBinary(cat); ok && len(raw) <= maxEntryCatalogBytes {
 				if writeFn != nil {
 					if wErr := writeFn(EntryCatalogFileName, raw); wErr != nil {
 						return nil, false, wErr
