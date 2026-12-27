@@ -433,6 +433,12 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 		toScan = append(toScan, i)
 	}
 
+	entriesRoot, err := store.OpenSubdirPinned(root, "entries")
+	if err != nil {
+		return nil, nil, "", false, false, err
+	}
+	defer entriesRoot.Close()
+
 	// Verify complete shard filename set + per-file mtime/size on cached shards so
 	// both in-place edits and same-mtime additions/deletions/divergent hk files never
 	// serve stale unverified SBEC01 records.
@@ -445,7 +451,19 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 			idx := cleanCandidates[pos]
 			hexName := fmt.Sprintf("%02x", idx)
 			shardRel := path.Join("entries", hexName)
-			files, rErr := readShard(root, shardRel)
+			shardRoot, sRootErr := store.OpenSubdirPinned(entriesRoot, hexName)
+			if sRootErr != nil {
+				shardDirty[pos] = true
+				return
+			}
+			defer shardRoot.Close()
+			d, dErr := shardRoot.Open(".")
+			if dErr != nil {
+				shardDirty[pos] = true
+				return
+			}
+			files, rErr := d.ReadDir(-1)
+			_ = d.Close()
 			if rErr != nil {
 				shardDirty[pos] = true
 				return
@@ -472,7 +490,7 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 					shardDirty[pos] = true
 					return
 				}
-				st, sErr := root.Lstat(rec.Entry.RelPath)
+				st, sErr := shardRoot.Lstat(path.Base(rec.Entry.RelPath))
 				if sErr != nil || !st.Mode().IsRegular() || st.Size() != rec.FileSize || st.ModTime().UnixNano() != rec.FileMtime {
 					shardDirty[pos] = true
 					return
@@ -533,7 +551,19 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 			}
 			hexName := fmt.Sprintf("%02x", idx)
 			shardRel := path.Join("entries", hexName)
-			files, err := readShard(root, shardRel)
+			shardRoot, sRootErr := store.OpenSubdirPinned(entriesRoot, hexName)
+			if sRootErr != nil {
+				results[pos] = shardResult{idx: idx, err: sRootErr}
+				return
+			}
+			defer shardRoot.Close()
+			sd, dErr := shardRoot.Open(".")
+			if dErr != nil {
+				results[pos] = shardResult{idx: idx, err: dErr}
+				return
+			}
+			files, err := sd.ReadDir(-1)
+			_ = sd.Close()
 			if err != nil {
 				results[pos] = shardResult{idx: idx, err: err}
 				return
@@ -578,7 +608,7 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 						continue
 					}
 				}
-				raw, err := store.ReadRegularBounded(root, rel, maxEntryBytes)
+				raw, err := store.ReadRegularBoundedInDir(shardRoot, f.Name(), maxEntryBytes)
 				var e EntryV4
 				if err == nil {
 					e, err = parseEntryV4TolerantCRLF(raw, VerifyEntryV4Options{

@@ -113,6 +113,28 @@ func OpenRegularPinned(root *os.Root, rel string) (*os.File, os.FileInfo, error)
 	return f, st, nil
 }
 
+// OpenSubdirPinned opens a clean slash-separated relative directory under root,
+// verifying every intermediate and leaf component against symlinks and swaps.
+func OpenSubdirPinned(root *os.Root, rel string) (*os.Root, error) {
+	if !cleanRelative(rel) {
+		return nil, &Error{Code: "E_FS_UNSAFE", Message: "invalid store path: " + rel}
+	}
+	parts := strings.Split(rel, "/")
+	current, err := root.OpenRoot(".")
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range parts {
+		next, err := openChild(current, name)
+		current.Close()
+		if err != nil {
+			return nil, err
+		}
+		current = next
+	}
+	return current, nil
+}
+
 // ReadRegularBounded pins the file, rejects special files, symlinks, and
 // hardlinks (E_FS_UNSAFE), and guards against replacement or modification
 // while its bytes are being read.
@@ -122,6 +144,17 @@ func ReadRegularBounded(root *os.Root, rel string, maxBytes int64) ([]byte, erro
 		return nil, err
 	}
 	defer parent.Close()
+	return ReadRegularBoundedInDir(parent, base, maxBytes)
+}
+
+// ReadRegularBoundedInDir performs the exact same symlink, hardlink, O_NOFOLLOW,
+// and preimage verification as ReadRegularBounded for a single leaf filename
+// directly inside an already-pinned directory root (avoiding repeated parent
+// directory traversal when scanning thousands of files in one shard).
+func ReadRegularBoundedInDir(parent *os.Root, base string, maxBytes int64) ([]byte, error) {
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
+		return nil, &Error{Code: "E_FS_UNSAFE", Message: "invalid store filename: " + base}
+	}
 	before, err := parent.Lstat(base)
 	if err != nil {
 		return nil, err

@@ -352,3 +352,86 @@ func TestProfile30kBreakdown(t *testing.T) {
 		}
 	})
 }
+
+func TestProfile30kColdCatalogBreakdown(t *testing.T) {
+	if os.Getenv("SULA_BIO_SCALE_BENCH") != "1" {
+		t.Skip("set SULA_BIO_SCALE_BENCH=1 to measure 30k cold catalog phase breakdown")
+	}
+	base := t.TempDir()
+	userHome := filepath.Join(base, "home")
+	projDir := filepath.Join(base, "proj")
+	ledgerDir := filepath.Join(projDir, ".sula-bio")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	h, cfg, svc := buildScaleActiveLedger(t, ledgerDir, userHome, 30_000, 0, now)
+	defer h.Close()
+
+	cfgDir := filepath.Join(userHome, ".config", "sula-bio")
+	dataDir := filepath.Join(userHome, ".local", "share", "sula-bio")
+	_ = os.MkdirAll(cfgDir, 0o700)
+	_ = os.MkdirAll(dataDir, 0o700)
+	sess, err := route.OpenSession(route.SessionOptions{
+		Profile:      route.Full,
+		WorkspaceCWD: projDir,
+		UserHome:     userHome,
+		UserConfig:   cfgDir,
+		SystemRoot:   filepath.Join(base, "nosys"),
+		EnvHome:      filepath.Join(base, "nothing"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{
+		Session:       sess,
+		Bio:           svc,
+		Guard:         &guard.Engine{Bio: svc},
+		Version:       "test",
+		HostConfigDir: cfgDir,
+		HostDataDir:   dataDir,
+	}
+	ctx := context.Background()
+	bound := route.BoundEntity{Handle: "@here", EntityID: cfg.EntityID, RoleKind: "self", Writable: true}
+
+	// Phase 1: Pure cold LoadLedger (read disk + parse + verify, NO catalog write)
+	bio.ResetRuntimeCaches()
+	_ = os.Remove(filepath.Join(h.CachePath(), bio.EntryCatalogFileName))
+	t0 := time.Now()
+	led, err := bio.LoadLedger(ctx, h, cfg)
+	durColdReadParse := time.Since(t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Phase 2: Encode + write entry_catalog.bin (~49.4 MB)
+	t0 = time.Now()
+	if err := led.PersistCatalog(h); err != nil {
+		t.Fatal(err)
+	}
+	durWriteCatalog := time.Since(t0)
+
+	// Phase 3: Assemble Portrait v2 purely in memory (AssemblePortraitV2WithNear)
+	pol, err := svc.PolicyFor(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	laws, _ := bio.ReadLawsTolerant(h, cfg)
+	t0 = time.Now()
+	_ = bio.AssemblePortraitV2(cfg, led.Entries(), laws, nil, bio.OreState{}, nil, "", "", pol, now, bio.DefaultPortraitTokenBudget)
+	durAssemble := time.Since(t0)
+
+	// Phase 4: Full end-to-end cold describe(compact) (for total comparison)
+	bio.ResetRuntimeCaches()
+	_ = os.Remove(filepath.Join(h.CachePath(), bio.EntryCatalogFileName))
+	bio.InvalidatePortraitCache(h)
+	t0 = time.Now()
+	if _, err := eng.DescribeWithMode(ctx, h, bound, cfg, "compact", 0); err != nil {
+		t.Fatal(err)
+	}
+	durTotalCold := time.Since(t0)
+
+	t.Logf("30k cold describe(compact) phase breakdown: total=%v | cold_read+parse=%v | write_catalog=%v | assemble_portrait=%v",
+		durTotalCold.Round(time.Millisecond),
+		durColdReadParse.Round(time.Millisecond),
+		durWriteCatalog.Round(time.Millisecond),
+		durAssemble.Round(time.Millisecond))
+}
