@@ -77,14 +77,14 @@ type RecallPage struct {
 	Distill                  *DistillPacket      `json:"distill,omitempty"`
 	SessionDrill             *SessionDrillResult `json:"session_drill,omitempty"`
 	SlotCards                []string            `json:"slot_cards,omitempty"`
-	PremiseMirrors           []string           `json:"premise_mirrors,omitempty"`
-	Hitchhike                string             `json:"hitchhike,omitempty"`
-	Errors                   []WorldEntityError `json:"errors,omitempty"`
-	Incomplete               bool               `json:"incomplete,omitempty"`
-	AsOf                     string             `json:"-"`
-	WallNow                  string             `json:"-"`
-	SlotCardProvenances      []string           `json:"-"`
-	PremiseMirrorProvenances []string           `json:"-"`
+	PremiseMirrors           []string            `json:"premise_mirrors,omitempty"`
+	Hitchhike                string              `json:"hitchhike,omitempty"`
+	Errors                   []WorldEntityError  `json:"errors,omitempty"`
+	Incomplete               bool                `json:"incomplete,omitempty"`
+	AsOf                     string              `json:"-"`
+	WallNow                  string              `json:"-"`
+	SlotCardProvenances      []string            `json:"-"`
+	PremiseMirrorProvenances []string            `json:"-"`
 }
 
 type pageCursor struct {
@@ -1764,7 +1764,7 @@ func parsePositiveIntStrict(s string) (int, error) {
 
 // recallSessionDrill executes P2.6 drill-down directly inside bio_recall's ID parameter.
 func (s *Service) recallSessionDrill(h *store.Home, cfg ConfigV3, query RecallOptions) (RecallPage, error) {
-	if query.PeerScope != nil && !query.PeerScope.SessionsAllowed() {
+	if query.PeerScope != nil && (!query.PeerScope.SessionsAllowed() || query.PeerScope.IsRestricted()) {
 		return RecallPage{}, fail(ErrPeerScopeDenied, "peer scope forbids session drill-down")
 	}
 	if hasPurgeInProgressMarker(h) {
@@ -1781,12 +1781,15 @@ func (s *Service) recallSessionDrill(h *store.Home, cfg ConfigV3, query RecallOp
 	redactFn := func(v string) string { return policy.Redact(v).Text }
 
 	if mode == "card" {
-		view, vErr := LoadEffectiveRecallView(h, cfg, DefaultDeltaMaxBytes)
+		view, vErr := LoadEffectiveRecallViewWithPolicy(h, cfg, DefaultDeltaMaxBytes, policy)
 		if vErr != nil {
 			return RecallPage{}, vErr
 		}
 		docID, ok := view.BySID[sid]
 		if !ok {
+			if ns := view.Delta.FormatNotSearchedDelta(); ns != "" {
+				return RecallPage{}, fail(ErrEntityNotFound, fmt.Sprintf("session %s not found (%s)", sid, ns))
+			}
 			return RecallPage{}, fail(ErrEntityNotFound, fmt.Sprintf("session %s not found", sid))
 		}
 		card := view.Cards[docID]
@@ -1815,9 +1818,11 @@ func (s *Service) recallSessionDrill(h *store.Home, cfg ConfigV3, query RecallOp
 		b.WriteByte('\n')
 		// Owner-turn list (re-read and digest-verified from canonical JSONL; tool/paste excluded).
 		seenTurns := map[int]bool{}
+		badDigest := 0
 		for _, loc := range card.Owner {
-			txt, _, err := ReadVerifiedSpan(h, cfg, loc)
+			txt, _, err := ReadVerifiedSpanForSID(h, cfg, sid, loc)
 			if err != nil {
+				badDigest++
 				continue
 			}
 			clean := clipRunesWithEllipsis(redactFn(txt), 140)
@@ -1830,6 +1835,13 @@ func (s *Service) recallSessionDrill(h *store.Home, cfg ConfigV3, query RecallOp
 			} else {
 				fmt.Fprintf(&b, "  %s\n", clean)
 			}
+		}
+		if badDigest > 0 {
+			fmt.Fprintf(&b, "WARNING withheld=bad-digest count=%d\n", badDigest)
+		}
+		if ns := view.Delta.FormatNotSearchedDelta(); ns != "" {
+			b.WriteString(ns)
+			b.WriteByte('\n')
 		}
 		return RecallPage{
 			Entries: []RecallHit{},
@@ -1858,6 +1870,18 @@ func (s *Service) recallSessionDrill(h *store.Home, cfg ConfigV3, query RecallOp
 	if pErr != nil {
 		return RecallPage{}, pErr
 	}
+	writeIndented := func(dst *strings.Builder, body string) {
+		norm := strings.ReplaceAll(body, "\r\n", "\n")
+		norm = strings.ReplaceAll(norm, "\r", "\n")
+		norm = strings.ReplaceAll(norm, "\u0085", "\n")
+		norm = strings.ReplaceAll(norm, "\u2028", "\n")
+		norm = strings.ReplaceAll(norm, "\u2029", "\n")
+		for _, ln := range strings.Split(strings.TrimRight(norm, "\n"), "\n") {
+			dst.WriteString("  ")
+			dst.WriteString(ln)
+			dst.WriteByte('\n')
+		}
+	}
 	var b strings.Builder
 	matched := 0
 	for _, t := range parsed.Turns {
@@ -1869,16 +1893,44 @@ func (s *Service) recallSessionDrill(h *store.Home, cfg ConfigV3, query RecallOp
 			matched++
 			continue
 		}
+		if t.Damaged {
+			fmt.Fprintf(&b, "[session:%s#turn:%d withheld:bad-digest]\n", sid, t.TurnSeq)
+			matched++
+			continue
+		}
 		rt := redactTurnForRead(t, policy)
 		header := fmt.Sprintf("[session:%s#turn:%d role=%s ts=%s]", sid, rt.TurnSeq, rt.Role, rt.Timestamp)
 		if rt.Title != "" {
-			header += " " + strings.ReplaceAll(rt.Title, "\n", " ")
+			cleanTitle := strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "\u0085", " ", "\u2028", " ", "\u2029", " ").Replace(rt.Title)
+			header += " " + strings.TrimSpace(cleanTitle)
 		}
 		b.WriteString(header)
 		b.WriteByte('\n')
-		if strings.TrimSpace(rt.Content) != "" {
-			b.WriteString(rt.Content)
-			b.WriteByte('\n')
+		// Lock 3 P2-3 (conditional P1): render structured content_parts (tool_use/tool_result/paste)
+		// when present so non-text parts are never omitted at L3.
+		renderedParts := false
+		if rt.ContentObj != nil {
+			if parts, ok := rt.ContentObj["content_parts"].([]any); ok && len(parts) > 0 {
+				for _, p := range parts {
+					kind, txt, _ := partKindAndText(p)
+					if txt != "" {
+						renderedParts = true
+						if kind != "" && kind != "text" && kind != "input_text" && kind != "output_text" {
+							writeIndented(&b, fmt.Sprintf("[%s] %s", kind, redactFn(txt)))
+						} else {
+							writeIndented(&b, redactFn(txt))
+						}
+						continue
+					}
+					if rawPart, mErr := json.Marshal(p); mErr == nil {
+						renderedParts = true
+						writeIndented(&b, redactFn(string(rawPart)))
+					}
+				}
+			}
+		}
+		if !renderedParts && strings.TrimSpace(rt.Content) != "" {
+			writeIndented(&b, rt.Content)
 		}
 		matched++
 	}

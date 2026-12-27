@@ -316,9 +316,9 @@ func ScoreRecallCards(view *EffectiveRecallView, facets [][]string, excludeLowTr
 		oDF := len(view.Postings["o:"+term])
 		tIDF := idf(oDF)
 		res.IDF[term] = tIDF
-		// P2.5 related terms: owner-plane terms in >= 2 of the top 32 cards, excluding query terms,
-		// ranked by (df_candidates / |C|) * idf.
-		if cDF < 2 || queryTermSet[term] || len(term) < 2 {
+		// P2.5 / Lock 3 S8: related terms must actually exist in owner-plane postings (oDF > 0)
+		// and appear in >= 2 of the top 32 cards, excluding query terms.
+		if oDF == 0 || cDF < 2 || queryTermSet[term] || len(term) < 2 {
 			continue
 		}
 		rels = append(rels, relTerm{

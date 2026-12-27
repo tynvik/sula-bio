@@ -3,6 +3,7 @@ package bio
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,21 +13,25 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
+var aliasEdgeMu sync.Mutex
+
 const (
-	AliasEdgesFormat       = "sula-bio/local-alias@1"
-	AliasEdgesDirName      = "alias-v1"
-	AliasEdgesFileName     = "edges.jsonl"
-	AliasMaxEdges          = 4096
-	AliasMaxMCPSessions    = 8
-	AliasMaxMatchesPerCue  = 3
-	AliasExpiryDays        = 180
-	AliasWeightSingleProc  = 0.3
-	AliasWeightMultiProc   = 0.6
+	AliasEdgesFormat      = "sula-bio/local-alias@1"
+	AliasEdgesDirName     = "alias-v1"
+	AliasEdgesFileName    = "edges.jsonl"
+	AliasMaxEdges         = 4096
+	AliasMaxMCPSessions   = 8
+	AliasMaxMatchesPerCue = 3
+	AliasExpiryDays       = 180
+	AliasWeightSingleProc = 0.3
+	AliasWeightMultiProc  = 0.6
 )
 
 // AliasEdge records an auditable, derived cue->session shortcut stored strictly
@@ -61,16 +66,12 @@ func ComputeAliasEdgeID(cue, sid string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// AliasV1Path returns PrivateRoot/local/alias-v1/edges.jsonl for h.
+// AliasV1Path returns PrivateRoot/local/alias-v1/edges.jsonl for h, or "" if PrivatePath is unavailable (Lock 3 P2).
 func AliasV1Path(h *store.Home) string {
-	if h == nil {
+	if h == nil || h.PrivatePath() == "" {
 		return ""
 	}
-	base := filepath.Join(h.PrivatePath(), "local")
-	if h.PrivatePath() == "" {
-		base = h.CachePath()
-	}
-	return filepath.Join(base, AliasEdgesDirName, AliasEdgesFileName)
+	return filepath.Join(h.PrivatePath(), "local", AliasEdgesDirName, AliasEdgesFileName)
 }
 
 // LoadAliasEdges reads all non-expired AliasEdges from h strictly read-only.
@@ -118,10 +119,29 @@ func LoadAliasEdges(h *store.Home, now time.Time) ([]AliasEdge, error) {
 		if rec.ID == "" || rec.Cue == "" || rec.SID == "" {
 			continue
 		}
+		if rec.ID != ComputeAliasEdgeID(rec.Cue, rec.SID) {
+			continue
+		}
 		if cutoff > 0 && rec.LastAt > 0 && rec.LastAt < cutoff {
 			continue
 		}
+		// Dedupe and cap MCPSessions on load so hand-edited duplicates cannot forge multi-proc weight.
+		if len(rec.MCPSessions) > 1 {
+			dedup := make([]string, 0, min(len(rec.MCPSessions), AliasMaxMCPSessions))
+			for _, ms := range rec.MCPSessions {
+				if ms != "" && !slices.Contains(dedup, ms) {
+					dedup = append(dedup, ms)
+					if len(dedup) >= AliasMaxMCPSessions {
+						break
+					}
+				}
+			}
+			rec.MCPSessions = dedup
+		}
 		byID[rec.ID] = rec.AliasEdge
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
 	}
 	out := make([]AliasEdge, 0, len(byID))
 	for _, e := range byID {
@@ -146,16 +166,57 @@ func RecordAliasEdge(h *store.Home, cue, sid, mcpSessionID string, now time.Time
 	if h == nil {
 		return AliasEdge{}, errors.New("nil home")
 	}
+	p := AliasV1Path(h)
+	if p == "" {
+		return AliasEdge{}, fail(ErrFSUnsafe, "alias-v1 requires private vault storage")
+	}
 	normCue := NormalizeRecallText(strings.TrimSpace(cue))
 	sid = strings.TrimSpace(sid)
 	if normCue == "" || sid == "" {
 		return AliasEdge{}, fail(ErrInvalidInput, "alias edge requires non-empty cue and sid")
+	}
+	if utf8.RuneCountInString(normCue) > MaxFacetAltRunes {
+		return AliasEdge{}, fail(ErrInvalidInput, fmt.Sprintf("alias edge cue exceeds %d runes", MaxFacetAltRunes))
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	nowUnix := now.UTC().Unix()
 	id := ComputeAliasEdgeID(normCue, sid)
+
+	// Lock 3 P2: Serialize concurrent read-modify-write across goroutines and MCP processes
+	// using an exclusive lockfile in PrivateRoot/local/alias-v1/ (works even when bio_recall
+	// bound h read-only, while respecting purge_in_progress markers).
+	aliasEdgeMu.Lock()
+	defer aliasEdgeMu.Unlock()
+
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return AliasEdge{}, err
+	}
+	lockPath := filepath.Join(dir, ".edges.lock")
+	var lf *os.File
+	var lockErr error
+	for attempt := 0; attempt < 40; attempt++ {
+		lf, lockErr = os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if lockErr == nil {
+			break
+		}
+		if st, sErr := os.Stat(lockPath); sErr == nil && st.ModTime().Before(time.Now().Add(-60*time.Second)) {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if lockErr != nil {
+		return AliasEdge{}, fmt.Errorf("acquire alias-v1 lock: %w", lockErr)
+	}
+	_ = lf.Close()
+	defer func() { _ = os.Remove(lockPath) }()
+
+	if hasPurgeInProgressMarker(h) {
+		return AliasEdge{}, fail(ErrPurgeIncomplete, "unfinished purge in progress")
+	}
 
 	edges, err := LoadAliasEdges(h, now)
 	if err != nil {
@@ -209,11 +270,6 @@ func RecordAliasEdge(h *store.Home, cue, sid, mcpSessionID string, now time.Time
 		list = list[:AliasMaxEdges]
 	}
 
-	p := AliasV1Path(h)
-	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return AliasEdge{}, err
-	}
 	var buf bytes.Buffer
 	for _, e := range list {
 		raw, mErr := json.Marshal(aliasEdgeLine{Format: AliasEdgesFormat, AliasEdge: e})
@@ -223,7 +279,9 @@ func RecordAliasEdge(h *store.Home, cue, sid, mcpSessionID string, now time.Time
 		buf.Write(raw)
 		buf.WriteByte('\n')
 	}
-	tmp := p + ".tmp"
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	tmp := p + ".tmp." + hex.EncodeToString(rnd[:])
 	if err := writeFileFsync(tmp, buf.Bytes()); err != nil {
 		_ = os.Remove(tmp)
 		return AliasEdge{}, err

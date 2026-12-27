@@ -10,12 +10,14 @@ import (
 // RecallTokenizerVersion identifies the deterministic tokenizer used by recall-v1 (P2.2).
 const RecallTokenizerVersion = "recall-tok@1"
 
-// isCJKRecallRune reports whether r belongs to Han, Hiragana, Katakana, or Hangul.
+// isCJKRecallRune reports whether r belongs to Han, Hiragana, Katakana, Hangul,
+// or Japanese prolonged sound marks (U+30FC / U+FF70, Lock 3 P2-14).
 func isCJKRecallRune(r rune) bool {
 	return unicode.Is(unicode.Han, r) ||
 		unicode.Is(unicode.Hiragana, r) ||
 		unicode.Is(unicode.Katakana, r) ||
-		unicode.Is(unicode.Hangul, r)
+		unicode.Is(unicode.Hangul, r) ||
+		r == 0x30FC || r == 0xFF70
 }
 
 func foldFullwidthRune(r rune) rune {

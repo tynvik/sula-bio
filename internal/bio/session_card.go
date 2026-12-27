@@ -26,6 +26,7 @@ type SpanLoc struct {
 	Turn       int    `json:"t"`
 	Part       int    `json:"p"`
 	Start, End int
+	EstTok     int `json:"k,omitempty"` // P2-13: persisted token estimate for 6-tok threshold
 }
 
 // AnchorTF stores a normalized owner-plane anchor term and its term frequency.
@@ -47,7 +48,7 @@ type SessionCard struct {
 
 	// Non-serialized metadata for exact associative MergeCard across arbitrary line splits
 	// (populated from BuildCard in memory or reconstructed from postings.bin on disk).
-	anchorTF map[string]int `json:"-"`
+	anchorTF map[string]int  `json:"-"`
 	spanTok  map[SpanLoc]int `json:"-"`
 }
 
@@ -159,9 +160,12 @@ func selectFirstLastOwner(owners []SpanLoc, spanTok map[SpanLoc]int) (first, las
 	}
 	for i := range owners {
 		loc := owners[i]
-		tok := spanTok[loc]
+		tok := loc.EstTok
+		if tok == 0 && spanTok != nil {
+			tok = spanTok[loc]
+		}
 		if tok == 0 && loc.End > loc.Start {
-			// Fallback estimate from byte length if spanTok map was not hydrated.
+			// Fallback estimate from byte length if neither EstTok nor spanTok was hydrated.
 			tok = max(1, (loc.End-loc.Start+3)/4)
 		}
 		if tok >= 6 {
@@ -205,9 +209,18 @@ func parseSessionTurnUnix(ts string) int64 {
 
 // BuildCard deterministically builds a prose-free SessionCard from indexed turns (P2.1/P2.2).
 func BuildCard(turns []IndexedTurn) SessionCard {
+	return BuildCardWithRedact(turns, nil)
+}
+
+// BuildCardWithRedact builds a prose-free SessionCard, applying redactFn BEFORE tokenizing
+// titles and owner spans so secret-shaped substrings never enter anchors (Lock 3 P1-2).
+func BuildCardWithRedact(turns []IndexedTurn, redactFn func(string) string) SessionCard {
 	card := SessionCard{}
 	if len(turns) == 0 {
 		return card
+	}
+	if redactFn == nil {
+		redactFn = func(s string) string { return s }
 	}
 	ordered := slices.Clone(turns)
 	slices.SortFunc(ordered, func(a, b IndexedTurn) int {
@@ -242,6 +255,9 @@ func BuildCard(turns []IndexedTurn) SessionCard {
 		if card.Client == "" {
 			card.Client = firstNonEmptyString(it.Turn.Client, it.Turn.Harness)
 		}
+		if card.Project == "" && strings.HasPrefix(it.Turn.Scope, "project:") {
+			card.Project = strings.TrimPrefix(it.Turn.Scope, "project:")
+		}
 		ts := parseSessionTurnUnix(it.Turn.Timestamp)
 		if ts > 0 {
 			if card.FirstTS == 0 || ts < card.FirstTS {
@@ -253,22 +269,6 @@ func BuildCard(turns []IndexedTurn) SessionCard {
 		}
 		card.Turns++
 
-		if card.Title == nil && strings.TrimSpace(it.Turn.Title) != "" {
-			loc := SpanLoc{
-				File:  it.File,
-				Off:   it.Off,
-				Len:   it.Len,
-				Turn:  it.Turn.TurnSeq,
-				Part:  -2,
-				Start: 0,
-				End:   len(it.Turn.Title),
-			}
-			card.Title = &loc
-			for _, tok := range TokenizeRecall(it.Turn.Title) {
-				tf[tok]++
-			}
-		}
-
 		spans := it.Spans
 		if len(spans) == 0 {
 			spans = ClassifyTurn(&it.Turn, nil)
@@ -278,18 +278,20 @@ func BuildCard(turns []IndexedTurn) SessionCard {
 			switch sp.Class {
 			case SpanOwner:
 				hasOwner = true
-				txt := turnSpanText(&it.Turn, sp)
+				txt := redactFn(turnSpanText(&it.Turn, sp))
+				tokCount := EstimateTokens(txt)
 				loc := SpanLoc{
-					File:  it.File,
-					Off:   it.Off,
-					Len:   it.Len,
-					Turn:  it.Turn.TurnSeq,
-					Part:  sp.Part,
-					Start: sp.Start,
-					End:   sp.End,
+					File:   it.File,
+					Off:    it.Off,
+					Len:    it.Len,
+					Turn:   it.Turn.TurnSeq,
+					Part:   sp.Part,
+					Start:  sp.Start,
+					End:    sp.End,
+					EstTok: tokCount,
 				}
 				card.Owner = append(card.Owner, loc)
-				spanTok[loc] = EstimateTokens(txt)
+				spanTok[loc] = tokCount
 				for _, tok := range TokenizeRecall(txt) {
 					tf[tok]++
 				}
@@ -299,6 +301,28 @@ func BuildCard(turns []IndexedTurn) SessionCard {
 		}
 		if hasOwner {
 			card.OwnerTurns++
+		}
+		if strings.TrimSpace(it.Turn.Title) != "" {
+			if card.Title == nil {
+				loc := SpanLoc{
+					File:  it.File,
+					Off:   it.Off,
+					Len:   it.Len,
+					Turn:  it.Turn.TurnSeq,
+					Part:  -2,
+					Start: 0,
+					End:   len(it.Turn.Title),
+				}
+				card.Title = &loc
+			}
+			// P2-12: Unified with extractTurnPlanePostings — count title tokens on
+			// owner plane iff this turn contains an owner span (redacted first per P1-2).
+			if hasOwner {
+				redTitle := redactFn(it.Turn.Title)
+				for _, tok := range TokenizeRecall(redTitle) {
+					tf[tok]++
+				}
+			}
 		}
 	}
 
@@ -417,6 +441,12 @@ func MergeCard(base, delta SessionCard) SessionCard {
 // file and verifies turn integrity before returning text (C7, P2.2).
 // Returns errBadSpanDigest on any I/O, offset, digest, or erasure verification failure.
 func ReadVerifiedSpan(h *store.Home, cfg ConfigV3, loc SpanLoc) (string, SessionTurn, error) {
+	return ReadVerifiedSpanForSID(h, cfg, "", loc)
+}
+
+// ReadVerifiedSpanForSID extends ReadVerifiedSpan by asserting that the verified
+// turn belongs to expectedSID when non-empty (Lock 3 P2-2).
+func ReadVerifiedSpanForSID(h *store.Home, cfg ConfigV3, expectedSID string, loc SpanLoc) (string, SessionTurn, error) {
 	if h == nil || loc.File == "" || loc.Off < 0 || loc.Len <= 0 || loc.Len > MaxSessionLineBytes {
 		return "", SessionTurn{}, errBadSpanDigest
 	}
@@ -449,9 +479,12 @@ func ReadVerifiedSpan(h *store.Home, cfg ConfigV3, loc SpanLoc) (string, Session
 	if err != nil {
 		return "", SessionTurn{}, errBadSpanDigest
 	}
-	sid := sessionIDFromRelPath(cleanRel)
+	sid := firstNonEmptyString(expectedSID, sessionIDFromRelPath(cleanRel))
 	turn, ok := verifySingleTurnLineForCard(line, cfg.EntityID, sid, loc.Turn, vOpts)
 	if !ok || turn.Erased || turn.Damaged || turn.TurnSeq != loc.Turn {
+		return "", SessionTurn{}, errBadSpanDigest
+	}
+	if expectedSID != "" && turn.SessionID != expectedSID {
 		return "", SessionTurn{}, errBadSpanDigest
 	}
 	sp := Span{Part: loc.Part, Start: loc.Start, End: loc.End}
@@ -558,7 +591,7 @@ func RenderSessionCardLevel(
 	var titleText string
 	titleFromFirst := false
 	if card.Title != nil {
-		txt, _, err := ReadVerifiedSpan(h, cfg, *card.Title)
+		txt, _, err := ReadVerifiedSpanForSID(h, cfg, card.SID, *card.Title)
 		if err != nil {
 			return "", errBadSpanDigest
 		}
@@ -566,7 +599,7 @@ func RenderSessionCardLevel(
 	}
 	var firstText, lastText string
 	if card.First != nil {
-		txt, _, err := ReadVerifiedSpan(h, cfg, *card.First)
+		txt, _, err := ReadVerifiedSpanForSID(h, cfg, card.SID, *card.First)
 		if err != nil {
 			return "", errBadSpanDigest
 		}
@@ -577,7 +610,7 @@ func RenderSessionCardLevel(
 		titleFromFirst = true
 	}
 	if card.Last != nil && (card.First == nil || compareSpanLoc(*card.Last, *card.First) != 0) {
-		txt, _, err := ReadVerifiedSpan(h, cfg, *card.Last)
+		txt, _, err := ReadVerifiedSpanForSID(h, cfg, card.SID, *card.Last)
 		if err != nil {
 			return "", errBadSpanDigest
 		}
@@ -649,7 +682,7 @@ func RenderSessionCardLevel(
 	}
 	slices.SortFunc(locs, compareSpanLoc)
 	for _, loc := range locs {
-		txt, _, err := ReadVerifiedSpan(h, cfg, loc)
+		txt, _, err := ReadVerifiedSpanForSID(h, cfg, card.SID, loc)
 		if err != nil {
 			return "", errBadSpanDigest
 		}

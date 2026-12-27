@@ -396,13 +396,38 @@ func (s *Service) BuildPortraitV2WithNear(
 		}
 	}
 
-	commNear, detour14d, presentedCounts, _ := ScanCommittedNearSessions(h, cfg, entries, policy, now, excludeSessionID)
+	commNear, detour14d, presentedCounts, _ := ScanCommittedNearSessionsV14(h, cfg, entries, policy, now, excludeSessionID)
 	rankedTop, allMerged := MergeAndRankNearSessions(commNear, nearProbe.Sessions, excludeSessionID, now)
+	// Lock 3 P1-2: Filter allMerged by 14d detour window and ops quota before merging into DetourSessions.
+	cutoff14d := now.Add(-NearDetourWindowDuration)
+	detourSeen := make(map[string]bool, len(detour14d))
+	detourOps := 0
+	detourMerged := make([]NearSessionCandidate, 0, len(detour14d)+len(allMerged))
+	for _, d := range detour14d {
+		detourSeen[d.SessionID] = true
+		if IsOpsScope(d.Scope) {
+			detourOps++
+		}
+		detourMerged = append(detourMerged, d)
+	}
+	for _, c := range allMerged {
+		if detourSeen[c.SessionID] || c.LastTurnAt.IsZero() || c.LastTurnAt.Before(cutoff14d) {
+			continue
+		}
+		if IsOpsScope(c.Scope) {
+			if detourOps >= 8 {
+				continue
+			}
+			detourOps++
+		}
+		detourSeen[c.SessionID] = true
+		detourMerged = append(detourMerged, c)
+	}
 	mergedNear := NearFieldSnapshot{
 		Watermarks:               nearProbe.Watermarks,
 		Sessions:                 rankedTop,
 		AllMergedSessions:        allMerged,
-		DetourSessions:           append(detour14d, allMerged...),
+		DetourSessions:           detourMerged,
 		PresentedNearCrossCounts: presentedCounts,
 		PeerSlots:                nearProbe.PeerSlots,
 		DisableNearCross:         nearProbe.DisableNearCross,
@@ -411,8 +436,12 @@ func (s *Service) BuildPortraitV2WithNear(
 
 	// Load read-only recall-v1 + delta cards for P3.2 Thread Map (zero disk writes).
 	var threadCards []SessionCard
-	if rv, rvErr := LoadEffectiveRecallView(h, cfg, DefaultDeltaMaxBytes); rvErr == nil && rv != nil {
+	rv, rvErr := LoadEffectiveRecallViewWithPolicy(h, cfg, DefaultDeltaMaxBytes, policy)
+	if rvErr == nil && rv != nil {
 		threadCards = rv.Cards
+	} else if rvErr != nil {
+		// Lock 3 P2: Do not persist portrait.cache if recall view failed transiently.
+		canCache = false
 	}
 
 	pv := AssemblePortraitV2WithNearAndCards(cfg, entries, laws, &sessOverview, ore, cat, mergedNear, threadCards, liveCompact, hostNote, policy, now, tokenBudget)
@@ -870,11 +899,12 @@ func AssemblePortraitV2WithNearAndCards(
 	}
 
 	// 2d. THREADS (P3.2 computed thread map: <= 6 lines & <= 160 tokens, enveloped keys/handles + mandatory residual)
+	// Lock 3 P1-4: Always emit THREADS (at least the mandatory residual) even when budgetLeft() < 16.
 	var allThreads []Thread
 	if len(cards) > 0 {
 		allThreads = BuildThreadMapWithContext(cards, cat, entries, amend, now)
-		if len(allThreads) > 0 && budgetLeft() >= 16 {
-			thLines := FormatThreadPortraitLines(allThreads, red, now, min(MaxPortraitThreadTokens, budgetLeft()))
+		if len(allThreads) > 0 {
+			thLines := FormatThreadPortraitLines(allThreads, red, now, min(MaxPortraitThreadTokens, max(1, budgetLeft())))
 			for _, tl := range thLines {
 				lines = append(lines, tl)
 				used += EstimateConservativeTokens(tl.Text) + 1
@@ -1360,7 +1390,8 @@ func AssemblePortraitV2WithNearAndCards(
 	// NEVER drop residual lines (THREADS +..., NEAR +...) or § Laws content.
 	ceiling := min(HardPortraitTokenCeiling, max(tokenBudget, DefaultPortraitTokenBudget))
 	isResidualLine := func(ln PortraitLine) bool {
-		return strings.HasPrefix(ln.Text, "THREADS +") || strings.HasPrefix(ln.Text, "NEAR +")
+		return ln.Trusted && ((ln.Section == "THREADS" && strings.HasPrefix(ln.Text, "THREADS +")) ||
+			(ln.Section == "◉ Near" && strings.HasPrefix(ln.Text, "NEAR +")))
 	}
 	updateThreadResidual := func() {
 		if len(allThreads) == 0 {
@@ -1386,6 +1417,74 @@ func AssemblePortraitV2WithNearAndCards(
 			pv.Lines[resIdx].Text = FormatThreadResidualLine(len(allThreads)-shown, remSess, remUndist)
 		}
 	}
+	// Lock 3 P1-5: Recompute (or insert) the mandatory NEAR +N residual line whenever
+	// an overflow drop removes a ◉ Near session row.
+	updateNearResidual := func() {
+		allNear := near.AllMergedSessions
+		if len(allNear) == 0 {
+			allNear = near.Sessions
+		}
+		if len(allNear) == 0 {
+			return
+		}
+		shownSessRows := 0
+		resIdx := -1
+		lastNearIdx := -1
+		for i, ln := range pv.Lines {
+			if ln.Section == "◉ Near" {
+				lastNearIdx = i
+				if isResidualLine(ln) {
+					resIdx = i
+				} else if !ln.Trusted {
+					shownSessRows++
+				}
+			}
+		}
+		shownIDs := make(map[string]bool, shownSessRows)
+		for i := 0; i < shownSessRows && i < len(near.Sessions); i++ {
+			shownIDs[near.Sessions[i].SessionID] = true
+		}
+		moreCount := 0
+		undistMore := 0
+		var oldest time.Time
+		for _, c := range allNear {
+			if shownIDs[c.SessionID] {
+				continue
+			}
+			moreCount++
+			if !c.Distilled {
+				undistMore++
+			}
+			if !c.LastTurnAt.IsZero() && (oldest.IsZero() || c.LastTurnAt.Before(oldest)) {
+				oldest = c.LastTurnAt
+			}
+		}
+		if moreCount <= 0 {
+			return
+		}
+		oldestStr := "unknown"
+		if !oldest.IsZero() {
+			oldestStr = oldest.UTC().Format("2006-01-02")
+		}
+		resText := fmt.Sprintf("NEAR +%d more, undistilled=%d, oldest=%s", moreCount, undistMore, oldestStr)
+		if resIdx >= 0 {
+			pv.Lines[resIdx].Text = resText
+			return
+		}
+		resLine := PortraitLine{
+			Section:    "◉ Near",
+			Text:       resText,
+			Provenance: "observed:near",
+			SourceType: "observed",
+			Trusted:    true,
+		}
+		if lastNearIdx >= 0 {
+			insertAt := lastNearIdx + 1
+			pv.Lines = append(pv.Lines[:insertAt], append([]PortraitLine{resLine}, pv.Lines[insertAt:]...)...)
+		} else {
+			pv.Lines = append(pv.Lines, resLine)
+		}
+	}
 	dropLastMatching := func(pred func(PortraitLine) bool) bool {
 		for i := len(pv.Lines) - 1; i >= 0; i-- {
 			if pred(pv.Lines[i]) {
@@ -1402,8 +1501,9 @@ func AssemblePortraitV2WithNearAndCards(
 			pv.EstimatedToks = EstimateConservativeTokens(pv.RenderPlain())
 			continue
 		}
-		// 2. Drop Near lines from the bottom (keeping residual intact).
+		// 2. Drop Near lines from the bottom (keeping residual intact & updated).
 		if dropLastMatching(func(ln PortraitLine) bool { return ln.Section == "◉ Near" && !isResidualLine(ln) }) {
+			updateNearResidual()
 			pv.EstimatedToks = EstimateConservativeTokens(pv.RenderPlain())
 			continue
 		}

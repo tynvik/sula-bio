@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/tynvik/sula-bio/internal/bio"
@@ -106,13 +107,44 @@ func renderPortraitV2Spotlighted(nonce, entityID, roleKind string, pv bio.Portra
 	return w.String()
 }
 
+// normalizeLineBreaks collapses CRLF, bare CR, NEL (U+0085), LS (U+2028), and
+// PS (U+2029) into LF so untrusted content cannot smuggle an unprefixed visual line.
+func normalizeLineBreaks(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.ReplaceAll(s, "\u0085", "\n")
+	s = strings.ReplaceAll(s, "\u2028", "\n")
+	s = strings.ReplaceAll(s, "\u2029", "\n")
+	return s
+}
+
+func normalizeInlineText(s string) string {
+	return strings.TrimSpace(strings.ReplaceAll(normalizeLineBreaks(s), "\n", " "))
+}
+
+// safeChromeHandle sanitizes a handle placed on a trusted LEDGER chrome line so
+// arbitrary path selectors cannot inject newlines, non-ASCII, or spoofed chrome keys.
+func safeChromeHandle(h string) string {
+	if h == "" {
+		return "@here"
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if c <= 0x20 || c >= 0x7f || c == '"' {
+			return strconv.QuoteToASCII(h)
+		}
+	}
+	return h
+}
+
 // prefixEnvelopeLines prefixes every line inside a Spotlighting envelope with "| "
 // so untrusted data cannot forge top-level chrome tags (P0.5).
 func prefixEnvelopeLines(s string) string {
 	if s == "" {
 		return ""
 	}
-	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	norm := normalizeLineBreaks(s)
+	lines := strings.Split(strings.TrimRight(norm, "\n"), "\n")
 	for i, ln := range lines {
 		lines[i] = "| " + ln
 	}
@@ -165,9 +197,27 @@ func formatAssociateChromeLines(res bio.AssociateResult) []string {
 // first item in each envelope), 25% item cap, "| " envelope line prefixes, and mandatory
 // LEDGER / WARNING / PASTE / NOT SEARCHED / harvest_age chrome lines (P0.5/C1).
 func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio.AssociateResult, budget bio.Budget, hitchhike string) string {
-	chromeLines := formatAssociateChromeLines(res)
-	appendChrome := func(w *spotlightMarkdownWriter) {
-		for _, cl := range chromeLines {
+	return renderCoreAssociateWithTrailer(nonce, entityID, roleKind, hasCtrl, res, budget, hitchhike, "")
+}
+
+func renderCoreAssociateWithTrailer(nonce, entityID, roleKind string, hasCtrl bool, res bio.AssociateResult, budget bio.Budget, hitchhike, trailingChrome string) string {
+	chromeFor := func(dropped int) []string {
+		rc := res
+		if dropped > 0 && res.Conservation != nil {
+			cp := *res.Conservation
+			dec := min(dropped, cp.Shown)
+			cp.Shown -= dec
+			cp.Folded += dec
+			rc.Conservation = &cp
+		}
+		lines := formatAssociateChromeLines(rc)
+		if trailingChrome != "" {
+			lines = append(lines, trailingChrome)
+		}
+		return lines
+	}
+	appendChrome := func(w *spotlightMarkdownWriter, dropped int) {
+		for _, cl := range chromeFor(dropped) {
 			w.writeTrusted(cl)
 		}
 	}
@@ -177,9 +227,9 @@ func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio
 			w := newSpotlightMarkdownWriter(nonce)
 			w.writeTrusted("quiet: true")
 			if len(res.VocabHint) > 0 {
-				w.writeTrusted("vocab: " + strings.Join(res.VocabHint, ", "))
+				w.writeUntrusted(sessionProvenance(roleKind), entityID, prefixEnvelopeLines("vocab: "+strings.Join(res.VocabHint, ", ")))
 			}
-			appendChrome(w)
+			appendChrome(w, 0)
 			return w.String()
 		}
 	}
@@ -187,6 +237,7 @@ func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio
 	itemCap := budget.ItemCap()
 
 	renderSubset := func(items []bio.AssociationCandidate, includeExtras bool) string {
+		dropped := max(0, len(res.Items)-len(items))
 		w := newSpotlightMarkdownWriter(nonce)
 		emitCard := func(text, cardProv string) {
 			prov := cardProv
@@ -254,8 +305,8 @@ func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio
 					break
 				}
 			}
-			title := strings.TrimSpace(strings.ReplaceAll(it.Title, "\n", " "))
-			snip := strings.TrimSpace(strings.ReplaceAll(it.Snippet, "\n", " "))
+			title := normalizeInlineText(it.Title)
+			snip := normalizeInlineText(it.Snippet)
 			if title == "" {
 				title = snip
 			}
@@ -300,12 +351,12 @@ func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio
 				w.writeTrusted(hitchhike)
 			}
 		}
-		appendChrome(w)
+		appendChrome(w, dropped)
 		return w.String()
 	}
 
 	// Enforce post-Spotlighting total budget (charging envelope delimiters to the first item
-	// in each envelope) while guaranteeing all envelopes close and LEDGER chrome is never dropped.
+	// in each envelope) while guaranteeing all envelopes close and LEDGER chrome stays accurate.
 	out := renderSubset(res.Items, true)
 	if budget.IsZero() || budget.Fits(bio.EstimateTokens(out), len(out)) {
 		return out
@@ -315,7 +366,7 @@ func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio
 	if budget.Fits(bio.EstimateTokens(out), len(out)) {
 		return out
 	}
-	// Shrink item slice cleanly so every emitted envelope is 100% closed and LEDGER stays intact.
+	// Shrink item slice cleanly so every emitted envelope is 100% closed and LEDGER stays accurate.
 	items := res.Items
 	for len(items) > 1 {
 		items = items[:len(items)-1]
@@ -744,23 +795,18 @@ func renderCoreAssociateFederated(
 	hitchhike string,
 ) string {
 	// Single-entity federated case (e.g. @here alone when @host is absent or hidden):
-	// reuse single-entity rendering + constant NOT SEARCHED line so hidden @host
-	// yields output byte-identical to absent @host.
+	// reuse single-entity rendering with trailing NOT SEARCHED accounted inside budget
+	// so hidden @host yields output byte-identical to absent @host.
 	if len(slicesIn) == 1 {
 		s0 := slicesIn[0]
-		out := renderCoreAssociate(nonce, s0.EntityID, s0.RoleKind, s0.HasCtrl, s0.Result, budget, hitchhike)
-		if notSearchedLine != "" {
-			if !strings.HasSuffix(out, "\n") {
-				out += "\n"
-			}
-			out += notSearchedLine + "\n"
-		}
-		return out
+		return renderCoreAssociateWithTrailer(nonce, s0.EntityID, s0.RoleKind, s0.HasCtrl, s0.Result, budget, hitchhike, notSearchedLine)
 	}
 
 	itemCap := budget.ItemCap()
 
 	type envItem struct {
+		sliceIdx  int
+		itemIdx   int
 		handle    string
 		entityID  string
 		prov      string
@@ -770,9 +816,13 @@ func renderCoreAssociateFederated(
 	}
 	var allItems []envItem
 	totalMatched := 0
-	for _, sl := range slicesIn {
+	hasSlotOrPremise := false
+	for si, sl := range slicesIn {
 		totalMatched += sl.Result.TotalMatched
-		for _, it := range sl.Result.Items {
+		if len(sl.Result.SlotCards) > 0 || len(sl.Result.PremiseMirrors) > 0 {
+			hasSlotOrPremise = true
+		}
+		for ii, it := range sl.Result.Items {
 			prov := it.Provenance
 			if it.Kind == "session" {
 				prov = "sessions/"
@@ -803,8 +853,8 @@ func renderCoreAssociateFederated(
 					break
 				}
 			}
-			title := strings.TrimSpace(strings.ReplaceAll(it.Title, "\n", " "))
-			snip := strings.TrimSpace(strings.ReplaceAll(it.Snippet, "\n", " "))
+			title := normalizeInlineText(it.Title)
+			snip := normalizeInlineText(it.Snippet)
 			if title == "" {
 				title = snip
 			}
@@ -824,6 +874,8 @@ func renderCoreAssociateFederated(
 				line, _, _ = bio.ClipToBudget(line, itemCap, it.Ref)
 			}
 			allItems = append(allItems, envItem{
+				sliceIdx:  si,
+				itemIdx:   ii,
 				handle:    sl.Handle,
 				entityID:  sl.EntityID,
 				prov:      prov,
@@ -834,117 +886,208 @@ func renderCoreAssociateFederated(
 		}
 	}
 
-	// Group into one envelope per (entityID, prov) pair ordered by best rank (P2.4).
-	type envGroupKey struct {
-		entityID  string
-		prov      string
-		untrusted bool
-	}
-	type envGroup struct {
-		key       envGroupKey
-		bestScore float64
-		lines     []string
-	}
-	groupIdx := map[envGroupKey]int{}
-	var groups []envGroup
-	for _, it := range allItems {
-		k := envGroupKey{entityID: it.entityID, prov: it.prov, untrusted: it.untrusted}
-		if !it.untrusted {
-			k.prov = ""
+	renderSubset := func(active []envItem, includeExtras bool, droppedBySlice []int) string {
+		// Group into one envelope per (entityID, prov) pair ordered by best rank (P2.4).
+		type envGroupKey struct {
+			entityID  string
+			prov      string
+			untrusted bool
 		}
-		if idx, ok := groupIdx[k]; ok {
-			if it.score > groups[idx].bestScore {
-				groups[idx].bestScore = it.score
+		type envGroup struct {
+			key       envGroupKey
+			bestScore float64
+			lines     []string
+		}
+		groupIdx := map[envGroupKey]int{}
+		var groups []envGroup
+		for _, it := range active {
+			k := envGroupKey{entityID: it.entityID, prov: it.prov, untrusted: it.untrusted}
+			if !it.untrusted {
+				k.prov = ""
 			}
-			groups[idx].lines = append(groups[idx].lines, it.line)
-		} else {
-			groupIdx[k] = len(groups)
-			groups = append(groups, envGroup{
-				key:       k,
-				bestScore: it.score,
-				lines:     []string{it.line},
-			})
-		}
-	}
-	// Deterministic best-rank sort across groups.
-	for i := 0; i < len(groups); i++ {
-		for j := i + 1; j < len(groups); j++ {
-			if groups[j].bestScore > groups[i].bestScore ||
-				(groups[j].bestScore == groups[i].bestScore && (groups[j].key.entityID < groups[i].key.entityID ||
-					(groups[j].key.entityID == groups[i].key.entityID && groups[j].key.prov < groups[i].key.prov))) {
-				groups[i], groups[j] = groups[j], groups[i]
-			}
-		}
-	}
-
-	w := newSpotlightMarkdownWriter(nonce)
-	if len(allItems) == 0 {
-		w.writeTrusted("quiet: true")
-	} else {
-		w.writeTrusted(fmt.Sprintf("# Associations (%d/%d)", len(allItems), totalMatched))
-		for _, g := range groups {
-			if g.key.untrusted {
-				for _, ln := range g.lines {
-					w.writeUntrusted(g.key.prov, g.key.entityID, prefixEnvelopeLines(ln))
+			if idx, ok := groupIdx[k]; ok {
+				if it.score > groups[idx].bestScore {
+					groups[idx].bestScore = it.score
 				}
-				w.flush()
+				groups[idx].lines = append(groups[idx].lines, it.line)
 			} else {
-				for _, ln := range g.lines {
-					w.writeTrusted(ln)
+				groupIdx[k] = len(groups)
+				groups = append(groups, envGroup{
+					key:       k,
+					bestScore: it.score,
+					lines:     []string{it.line},
+				})
+			}
+		}
+		// Deterministic best-rank sort across groups.
+		for i := 0; i < len(groups); i++ {
+			for j := i + 1; j < len(groups); j++ {
+				if groups[j].bestScore > groups[i].bestScore ||
+					(groups[j].bestScore == groups[i].bestScore && (groups[j].key.entityID < groups[i].key.entityID ||
+						(groups[j].key.entityID == groups[i].key.entityID && groups[j].key.prov < groups[i].key.prov))) {
+					groups[i], groups[j] = groups[j], groups[i]
 				}
 			}
 		}
-	}
-	// Related terms per entity strictly inside envelopes.
-	for _, sl := range slicesIn {
-		if len(sl.Result.RelatedTerms) > 0 {
-			w.writeUntrusted(sessionProvenance(sl.RoleKind), sl.EntityID, prefixEnvelopeLines("related: "+strings.Join(sl.Result.RelatedTerms, ", ")))
+
+		w := newSpotlightMarkdownWriter(nonce)
+		emitSliceCard := func(sl federatedAssociateSlice, text, cardProv string) {
+			prov := cardProv
+			if prov == "" {
+				prov = "told:agent"
+			}
+			if sl.RoleKind == "peer" || IsUntrustedProvenanceWithGovernance(prov, prov, sl.RoleKind, sl.HasCtrl) {
+				if sl.RoleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+					prov = "peer:" + prov
+				}
+				w.writeUntrusted(prov, sl.EntityID, prefixEnvelopeLines(text))
+			} else {
+				w.writeTrusted(text)
+			}
 		}
-	}
-	if hitchhike != "" {
-		w.writeTrusted(hitchhike)
-	}
-	// One LEDGER line per searched entity (P2.7) + MODE/PERIOD/OPEN/warnings/facets/delta/harvest_age.
-	for _, sl := range slicesIn {
-		if sl.Result.ModeChrome != "" {
-			w.writeTrusted(sl.Result.ModeChrome)
+		if includeExtras {
+			for _, sl := range slicesIn {
+				for i, card := range sl.Result.SlotCards {
+					prov := ""
+					if i < len(sl.Result.SlotCardProvenances) {
+						prov = sl.Result.SlotCardProvenances[i]
+					}
+					emitSliceCard(sl, card, prov)
+				}
+				if len(sl.Result.SlotCards) == 0 {
+					for i, pm := range sl.Result.PremiseMirrors {
+						prov := ""
+						if i < len(sl.Result.PremiseMirrorProvenances) {
+							prov = sl.Result.PremiseMirrorProvenances[i]
+						}
+						emitSliceCard(sl, pm, prov)
+					}
+				}
+			}
 		}
-		if sl.Result.Conservation != nil {
-			lLine := sl.Result.Conservation.FormatLedgerLine()
-			w.writeTrusted("LEDGER " + sl.Handle + strings.TrimPrefix(lLine, "LEDGER"))
+		if len(active) == 0 && !(includeExtras && hasSlotOrPremise) {
+			w.writeTrusted("quiet: true")
+			for _, sl := range slicesIn {
+				if len(sl.Result.VocabHint) > 0 {
+					w.writeUntrusted(sessionProvenance(sl.RoleKind), sl.EntityID, prefixEnvelopeLines("vocab: "+strings.Join(sl.Result.VocabHint, ", ")))
+				}
+			}
+		} else if len(active) > 0 {
+			w.writeTrusted(fmt.Sprintf("# Associations (%d/%d)", len(active), totalMatched))
+			for _, g := range groups {
+				if g.key.untrusted {
+					for _, ln := range g.lines {
+						w.writeUntrusted(g.key.prov, g.key.entityID, prefixEnvelopeLines(ln))
+					}
+					w.flush()
+				} else {
+					for _, ln := range g.lines {
+						w.writeTrusted(ln)
+					}
+				}
+			}
 		}
-		if fc := bio.FormatFacetsChrome(sl.Result.FacetCounts); fc != "" {
-			w.writeTrusted(fc)
+		if includeExtras {
+			for _, sl := range slicesIn {
+				if sl.Result.MirrorLine != "" {
+					emitSliceCard(sl, sl.Result.MirrorLine, sl.Result.MirrorLineProvenance)
+				}
+				for i, ncl := range sl.Result.NearCrossLines {
+					prov := "told:agent"
+					if i < len(sl.Result.NearCrossProvenances) && sl.Result.NearCrossProvenances[i] != "" {
+						prov = sl.Result.NearCrossProvenances[i]
+					}
+					emitSliceCard(sl, ncl, prov)
+				}
+			}
+			// Related terms per entity strictly inside envelopes.
+			for _, sl := range slicesIn {
+				if len(sl.Result.RelatedTerms) > 0 {
+					w.writeUntrusted(sessionProvenance(sl.RoleKind), sl.EntityID, prefixEnvelopeLines("related: "+strings.Join(sl.Result.RelatedTerms, ", ")))
+				}
+			}
+			if hitchhike != "" {
+				w.writeTrusted(hitchhike)
+			}
 		}
-		for _, p := range sl.Result.SurveyPeriods {
-			w.writeTrusted(p.FormatChrome())
-		}
-		if sl.Result.SurveyInventory != nil {
-			w.writeTrusted(sl.Result.SurveyInventory.FormatChrome())
-		}
-		for _, warn := range sl.Result.Warnings {
-			w.writeTrusted(warn.FormatLine())
-		}
-		if sl.Result.DeltaStats != nil && sl.Result.DeltaStats.BadLines > 0 {
-			w.writeTrusted(fmt.Sprintf("WARNING bad-lines=%d", sl.Result.DeltaStats.BadLines))
-		}
-		if pl := bio.FormatPasteLine(sl.Result.PasteSpans); pl != "" {
-			w.writeTrusted(pl)
-		}
-		if sl.Result.DeltaStats != nil {
-			if ns := sl.Result.DeltaStats.FormatNotSearchedDelta(); ns != "" {
+		// One LEDGER line per searched entity (P2.7) + MODE/PERIOD/OPEN/warnings/facets/delta/harvest_age.
+		for si, sl := range slicesIn {
+			if sl.Result.ModeChrome != "" {
+				w.writeTrusted(sl.Result.ModeChrome)
+			}
+			if sl.Result.Conservation != nil {
+				cp := *sl.Result.Conservation
+				if si < len(droppedBySlice) && droppedBySlice[si] > 0 {
+					dec := min(droppedBySlice[si], cp.Shown)
+					cp.Shown -= dec
+					cp.Folded += dec
+				}
+				lLine := cp.FormatLedgerLine()
+				w.writeTrusted("LEDGER " + safeChromeHandle(sl.Handle) + strings.TrimPrefix(lLine, "LEDGER"))
+			}
+			if fc := bio.FormatFacetsChrome(sl.Result.FacetCounts); fc != "" {
+				w.writeTrusted(fc)
+			}
+			for _, p := range sl.Result.SurveyPeriods {
+				w.writeTrusted(p.FormatChrome())
+			}
+			if sl.Result.SurveyInventory != nil {
+				w.writeTrusted(sl.Result.SurveyInventory.FormatChrome())
+			}
+			for _, warn := range sl.Result.Warnings {
+				w.writeTrusted(warn.FormatLine())
+			}
+			if sl.Result.DeltaStats != nil && sl.Result.DeltaStats.BadLines > 0 {
+				w.writeTrusted(fmt.Sprintf("WARNING bad-lines=%d", sl.Result.DeltaStats.BadLines))
+			}
+			if pl := bio.FormatPasteLine(sl.Result.PasteSpans); pl != "" {
+				w.writeTrusted(pl)
+			}
+			if sl.Result.DeltaStats != nil {
+				if ns := sl.Result.DeltaStats.FormatNotSearchedDelta(); ns != "" {
+					w.writeTrusted(ns)
+				}
+			}
+			if ns := bio.FormatNotSearchedLine(sl.Result.NotSearchedSessions, sl.Result.NotSearchedReason); ns != "" {
 				w.writeTrusted(ns)
 			}
+			if sl.Result.HarvestAgeSec != nil {
+				w.writeTrusted(fmt.Sprintf("harvest_age=%ds", max(0, *sl.Result.HarvestAgeSec)))
+			}
 		}
-		if ns := bio.FormatNotSearchedLine(sl.Result.NotSearchedSessions, sl.Result.NotSearchedReason); ns != "" {
-			w.writeTrusted(ns)
+		if notSearchedLine != "" {
+			w.writeTrusted(notSearchedLine)
 		}
-		if sl.Result.HarvestAgeSec != nil {
-			w.writeTrusted(fmt.Sprintf("harvest_age=%ds", max(0, *sl.Result.HarvestAgeSec)))
+		return w.String()
+	}
+
+	droppedBySlice := make([]int, len(slicesIn))
+	out := renderSubset(allItems, true, droppedBySlice)
+	if budget.IsZero() || budget.Fits(bio.EstimateTokens(out), len(out)) {
+		return out
+	}
+	out = renderSubset(allItems, false, droppedBySlice)
+	if budget.Fits(bio.EstimateTokens(out), len(out)) {
+		return out
+	}
+	// P1-6: Enforce total federated budget by dropping the lowest-ranked item until
+	// the combined rendered payload + LEDGER + NOT SEARCHED fits within budget.
+	active := append([]envItem(nil), allItems...)
+	for len(active) > 1 {
+		worst := 0
+		for i := 1; i < len(active); i++ {
+			if active[i].score < active[worst].score ||
+				(active[i].score == active[worst].score && (active[i].sliceIdx > active[worst].sliceIdx ||
+					(active[i].sliceIdx == active[worst].sliceIdx && active[i].itemIdx > active[worst].itemIdx))) {
+				worst = i
+			}
+		}
+		droppedBySlice[active[worst].sliceIdx]++
+		active = append(active[:worst], active[worst+1:]...)
+		cand := renderSubset(active, false, droppedBySlice)
+		if budget.Fits(bio.EstimateTokens(cand), len(cand)) {
+			return cand
 		}
 	}
-	if notSearchedLine != "" {
-		w.writeTrusted(notSearchedLine)
-	}
-	return w.String()
+	return renderSubset(active, false, droppedBySlice)
 }

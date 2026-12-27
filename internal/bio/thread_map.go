@@ -2,7 +2,6 @@ package bio
 
 import (
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -129,7 +128,7 @@ func BuildThreadMapWithContext(
 	byKey := make(map[string]*accum)
 
 	for _, c := range cards {
-		if c.SID == "" {
+		if c.SID == "" || c.Turns <= 0 {
 			continue
 		}
 		// Key precedence (P3.2):
@@ -145,11 +144,15 @@ func BuildThreadMapWithContext(
 		if key == "" {
 			if sc := catScopeBySID[c.SID]; strings.HasPrefix(sc, "project:") {
 				if p := strings.TrimPrefix(sc, "project:"); p != "" {
-					key = "p:" + lastTwoPathSegments(p)
+					if segs := lastTwoPathSegments(p); segs != "" {
+						key = "p:" + segs
+					}
 				}
 			} else if strings.HasPrefix(sc, "ops:") {
-				if p := strings.TrimPrefix(sc, "ops:"); p != "" && (strings.Contains(p, "/") || strings.Contains(p, string(filepath.Separator))) {
-					key = "p:" + lastTwoPathSegments(p)
+				if p := strings.TrimPrefix(sc, "ops:"); p != "" && strings.ContainsAny(p, "/\\") {
+					if segs := lastTwoPathSegments(p); segs != "" {
+						key = "p:" + segs
+					}
 				}
 			}
 		}
@@ -246,8 +249,13 @@ func FormatThreadPortraitLines(
 	if tokenBudget <= 0 || tokenBudget > MaxPortraitThreadTokens {
 		tokenBudget = MaxPortraitThreadTokens
 	}
-	// Reserve room for the mandatory residual line so it is NEVER dropped.
-	const residualReserve = 14
+	// Reserve exact room for the mandatory residual line so it is NEVER dropped (Lock 3 P2).
+	totalSessions, totalUndist := 0, 0
+	for _, th := range threads {
+		totalSessions += th.Sessions
+		totalUndist += th.Undistilled
+	}
+	residualReserve := EstimateConservativeTokens(FormatThreadResidualLine(len(threads), totalSessions, totalUndist)) + 1
 	itemBudget := max(0, tokenBudget-residualReserve)
 
 	var out []PortraitLine

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/tynvik/sula-bio/internal/redact"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
@@ -40,17 +41,18 @@ func (ds DeltaStats) FormatNotSearchedDelta() string {
 // Queries NEVER write the base (P2.3 step 8).
 type DeltaOverlay struct {
 	DroppedFiles   map[string]bool
-	ReplacedSIDs   map[string]bool            // SIDs whose base card/postings must be dropped & replaced
-	AppendedCards  map[string]SessionCard     // SID -> delta SessionCard (merge with base if not in ReplacedSIDs)
-	DeltaPostings  map[string]map[string]int  // SID -> term -> tf (delta or full replacement)
+	ReplacedSIDs   map[string]bool           // SIDs whose base card/postings must be dropped & replaced
+	AppendedCards  map[string]SessionCard    // SID -> delta SessionCard (merge with base if not in ReplacedSIDs)
+	DeltaPostings  map[string]map[string]int // SID -> term -> tf (delta or full replacement)
 	RebuiltFiles   map[string]bool
-	DroppedSIDHint map[string]bool            // SIDs derived from missing files when no file->SID map exists
+	DroppedSIDHint map[string]bool // SIDs derived from missing files when no file->SID map exists
 }
 
 // ReadSessionDelta implements the P2.3 8-step byte-offset delta protocol strictly read-only.
 // root is the sessions directory (containing *.jsonl files).
 func ReadSessionDelta(root string, m *RecallManifest, maxBytes int64) (*DeltaOverlay, DeltaStats, error) {
-	return readSessionDeltaInternal(root, "", m, maxBytes, VerifySessionV2Options{}, nil, nil)
+	defaultRedact := func(v string) string { return redact.Redact(v).Text }
+	return readSessionDeltaInternal(root, "", m, maxBytes, VerifySessionV2Options{}, nil, nil, defaultRedact)
 }
 
 func readSessionDeltaInternal(
@@ -60,9 +62,13 @@ func readSessionDeltaInternal(
 	vOpts VerifySessionV2Options,
 	hints map[string]map[int]string,
 	fileSIDs map[string][]string,
+	redactFn func(string) string,
 ) (*DeltaOverlay, DeltaStats, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultDeltaMaxBytes
+	}
+	if redactFn == nil {
+		redactFn = func(v string) string { return redact.Redact(v).Text }
 	}
 	ov := &DeltaOverlay{
 		DroppedFiles:   map[string]bool{},
@@ -76,14 +82,24 @@ func readSessionDeltaInternal(
 
 	// Step 1: Validate manifest format, classifier, tokenizer; treat mismatched base as absent.
 	baseMarks := map[string]FileMark{}
+	mergedFileSIDs := map[string][]string{}
+	for k, v := range fileSIDs {
+		mergedFileSIDs[k] = slices.Clone(v)
+	}
 	if m == nil ||
 		m.Format != RecallIndexFormat ||
 		m.Classifier != SpanClassifierVersion ||
 		m.Tokenizer != RecallTokenizerVersion {
 		stats.BaseAbsent = true
 	} else {
+		stats.BadLines += m.BaseBadLines
 		for _, fm := range m.Files {
 			baseMarks[fm.Path] = fm
+			if len(fm.SIDs) > 0 {
+				combined := append(slices.Clone(mergedFileSIDs[fm.Path]), fm.SIDs...)
+				slices.Sort(combined)
+				mergedFileSIDs[fm.Path] = slices.Compact(combined)
+			}
 		}
 	}
 
@@ -105,7 +121,7 @@ func readSessionDeltaInternal(
 				ov.DroppedSIDHint[sid] = true
 				ov.ReplacedSIDs[sid] = true
 			}
-			for _, sid := range fileSIDs[rel] {
+			for _, sid := range mergedFileSIDs[rel] {
 				ov.ReplacedSIDs[sid] = true
 			}
 		}
@@ -125,24 +141,25 @@ func readSessionDeltaInternal(
 	// Step 2 & 3: fstat once per file; classify unchanged / appended / new / rewritten.
 	for _, rel := range rels {
 		full := filepath.Join(sessionsRoot, filepath.FromSlash(rel))
-		st, sErr := os.Lstat(full)
-		if sErr != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
+		lst, lErr := os.Lstat(full)
+		if lErr != nil || !lst.Mode().IsRegular() || lst.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		snapSize := st.Size()
-		mtime := st.ModTime().UTC().UnixNano()
 		fm, hasBase := baseMarks[rel]
 		if !hasBase {
+			snapSize := lst.Size()
 			if snapSize == 0 {
 				continue
 			}
 			primaryWork = append(primaryWork, workItem{
-				rel: rel, full: full, startOff: 0, snapSize: snapSize, mtime: mtime, kind: 1,
+				rel: rel, full: full, startOff: 0, snapSize: snapSize, mtime: lst.ModTime().UTC().UnixNano(), kind: 1,
 			})
 			continue
 		}
-		// Existing base file: verify offset, head hash, tail hash, and trailing '\n' at Offset-1.
+		// Existing base file: single-fd stat + head/tail verification (P2-10).
 		rewritten := false
+		snapSize := lst.Size()
+		mtime := lst.ModTime().UTC().UnixNano()
 		if snapSize < fm.Offset {
 			rewritten = true
 		} else if fm.Offset > 0 {
@@ -150,11 +167,19 @@ func readSessionDeltaInternal(
 			if oErr != nil {
 				rewritten = true
 			} else {
-				headHex, tailHex, lastByte, htErr := computeFileHeadTail(f, fm.Offset)
-				_ = f.Close()
-				if htErr != nil || headHex != fm.HeadSHA256 || tailHex != fm.TailSHA256 || lastByte != '\n' {
-					rewritten = true
+				if fst, fErr := f.Stat(); fErr == nil && fst.Mode().IsRegular() {
+					snapSize = fst.Size()
+					mtime = fst.ModTime().UTC().UnixNano()
 				}
+				if snapSize < fm.Offset {
+					rewritten = true
+				} else {
+					headHex, tailHex, lastByte, htErr := computeFileHeadTail(f, fm.Offset)
+					if htErr != nil || headHex != fm.HeadSHA256 || tailHex != fm.TailSHA256 || lastByte != '\n' {
+						rewritten = true
+					}
+				}
+				_ = f.Close()
 			}
 		}
 		if rewritten {
@@ -163,7 +188,7 @@ func readSessionDeltaInternal(
 			if sid := sessionIDFromRelPath(rel); sid != "" {
 				ov.ReplacedSIDs[sid] = true
 			}
-			for _, sid := range fileSIDs[rel] {
+			for _, sid := range mergedFileSIDs[rel] {
 				ov.ReplacedSIDs[sid] = true
 			}
 			if snapSize > 0 {
@@ -180,28 +205,66 @@ func readSessionDeltaInternal(
 		}
 	}
 
-	// If a rewritten file contributed to a session spanning multiple files, rebuild that whole session
-	// from all its files (P2.3 trailing paragraph).
-	if len(ov.ReplacedSIDs) > 0 && len(fileSIDs) > 0 {
-		alreadyQueued := map[string]bool{}
-		for _, w := range primaryWork {
-			alreadyQueued[w.rel] = true
+	// Lock 3 P1-4: Fixpoint closure over ReplacedSIDs <-> mergedFileSIDs so any multi-file
+	// session touched by a rewritten/missing file has ALL its files rebuilt from offset 0
+	// (including files previously queued as kind==0 appended!).
+	if len(ov.ReplacedSIDs) > 0 && len(mergedFileSIDs) > 0 {
+		affectedFiles := map[string]bool{}
+		for rel := range ov.RebuiltFiles {
+			affectedFiles[rel] = true
 		}
-		for _, w := range rewrittenWork {
-			alreadyQueued[w.rel] = true
-		}
-		for rel, sids := range fileSIDs {
-			if alreadyQueued[rel] || !onDisk[rel] {
-				continue
-			}
-			needsRebuild := false
-			for _, sid := range sids {
-				if ov.ReplacedSIDs[sid] {
-					needsRebuild = true
-					break
+		changed := true
+		for changed {
+			changed = false
+			for rel, sids := range mergedFileSIDs {
+				touches := affectedFiles[rel]
+				if !touches {
+					for _, sid := range sids {
+						if ov.ReplacedSIDs[sid] {
+							touches = true
+							break
+						}
+					}
+				}
+				if touches {
+					if !affectedFiles[rel] {
+						affectedFiles[rel] = true
+						changed = true
+					}
+					for _, sid := range sids {
+						if !ov.ReplacedSIDs[sid] {
+							ov.ReplacedSIDs[sid] = true
+							changed = true
+						}
+					}
 				}
 			}
-			if !needsRebuild {
+		}
+		// Convert any affected primaryWork (especially kind==0 appended!) into rewrittenWork from offset 0.
+		rewrittenSet := map[string]bool{}
+		for _, w := range rewrittenWork {
+			rewrittenSet[w.rel] = true
+		}
+		keptPrimary := primaryWork[:0]
+		for _, w := range primaryWork {
+			if affectedFiles[w.rel] {
+				ov.DroppedFiles[w.rel] = true
+				ov.RebuiltFiles[w.rel] = true
+				if !rewrittenSet[w.rel] {
+					w.startOff = 0
+					w.kind = 2
+					rewrittenWork = append(rewrittenWork, w)
+					rewrittenSet[w.rel] = true
+				}
+				continue
+			}
+			keptPrimary = append(keptPrimary, w)
+		}
+		primaryWork = keptPrimary
+
+		// Queue any remaining on-disk affected files not yet in rewrittenWork.
+		for rel := range affectedFiles {
+			if rewrittenSet[rel] || !onDisk[rel] {
 				continue
 			}
 			full := filepath.Join(sessionsRoot, filepath.FromSlash(rel))
@@ -214,6 +277,7 @@ func readSessionDeltaInternal(
 			rewrittenWork = append(rewrittenWork, workItem{
 				rel: rel, full: full, startOff: 0, snapSize: st.Size(), mtime: st.ModTime().UTC().UnixNano(), kind: 2,
 			})
+			rewrittenSet[rel] = true
 		}
 	}
 
@@ -234,27 +298,57 @@ func readSessionDeltaInternal(
 	queue := append(primaryWork, rewrittenWork...)
 
 	turnsBySID := map[string][]IndexedTurn{}
-	for idx, item := range queue {
+	for _, item := range queue {
 		toRead := item.snapSize - item.startOff
+		// Lock 3 P1-1: For appended files with startOff > 0, warm up EchoWindow on
+		// [0, startOff) using the same fd and account warm-up bytes in maxBytes.
+		if item.kind == 0 && item.startOff > 0 {
+			toRead = item.snapSize
+		}
 		if toRead <= 0 {
 			continue
 		}
+		// Lock 3 P2-8: Skip a single oversized item rather than starving smaller items.
 		if stats.BytesRead+toRead > maxBytes {
 			stats.DeltaCapped = true
-			for _, rem := range queue[idx:] {
-				rb := rem.snapSize - rem.startOff
-				if rb > 0 {
-					stats.SkippedFiles++
-					stats.SkippedBytes += rb
-				}
-			}
-			break
+			stats.SkippedFiles++
+			stats.SkippedBytes += toRead
+			continue
 		}
-		turns, effEnd, badLines, pErr := parseSessionFileRangeForRecall(
-			item.full, item.rel, entityID, item.startOff, item.snapSize, vOpts, hints, nil,
+		f, oErr := os.Open(item.full)
+		if oErr != nil {
+			if !errors.Is(oErr, os.ErrNotExist) {
+				stats.DeltaCapped = true
+				stats.SkippedFiles++
+				stats.SkippedBytes += toRead
+			}
+			continue
+		}
+		echo := NewEchoWindow()
+		if item.kind == 0 && item.startOff > 0 {
+			_, warmEnd, _, wErr := parseSessionFileFromFile(
+				f, item.rel, entityID, 0, item.startOff, vOpts, hints, echo,
+			)
+			if wErr != nil {
+				_ = f.Close()
+				stats.DeltaCapped = true
+				stats.SkippedFiles++
+				stats.SkippedBytes += toRead
+				continue
+			}
+			stats.BytesRead += warmEnd
+		}
+		turns, effEnd, badLines, pErr := parseSessionFileFromFile(
+			f, item.rel, entityID, item.startOff, item.snapSize, vOpts, hints, echo,
 		)
+		_ = f.Close()
 		stats.BadLines += badLines
-		if pErr != nil && !errors.Is(pErr, os.ErrNotExist) {
+		if pErr != nil {
+			if !errors.Is(pErr, os.ErrNotExist) {
+				stats.DeltaCapped = true
+				stats.SkippedFiles++
+				stats.SkippedBytes += item.snapSize - item.startOff
+			}
 			continue
 		}
 		if effEnd > item.startOff {
@@ -282,12 +376,12 @@ func readSessionDeltaInternal(
 				pm = map[string]int{}
 				ov.DeltaPostings[sid] = pm
 			}
-			extractTurnPlanePostings(&it.Turn, it.Spans, pm)
+			extractTurnPlanePostings(&it.Turn, it.Spans, pm, redactFn)
 		}
 	}
 
 	for sid, turns := range turnsBySID {
-		ov.AppendedCards[sid] = BuildCard(turns)
+		ov.AppendedCards[sid] = BuildCardWithRedact(turns, redactFn)
 	}
 	return ov, stats, nil
 }
@@ -301,9 +395,16 @@ type EffectiveRecallView struct {
 }
 
 // LoadEffectiveRecallView loads the base recall-v1 generation (if valid) and merges
-// the read-only byte-offset delta overlay in memory. Never writes to disk (P2.3 step 8).
-// Checks ErasuresDigest at start and again before returning, retrying once on race (P2.1).
+// the read-only byte-offset delta overlay in memory using default r3 redaction.
+// Never writes to disk (P2.3 step 8).
 func LoadEffectiveRecallView(h *store.Home, cfg ConfigV3, maxDeltaBytes int64) (*EffectiveRecallView, error) {
+	return LoadEffectiveRecallViewWithPolicy(h, cfg, maxDeltaBytes, redact.Policy{})
+}
+
+// LoadEffectiveRecallViewWithPolicy loads the base recall-v1 generation (validating
+// ErasuresDigest, PolicyDigest, and VoiceHintsDigest) and merges the read-only
+// byte-offset delta overlay in memory under policy (P1-2, P2-11).
+func LoadEffectiveRecallViewWithPolicy(h *store.Home, cfg ConfigV3, maxDeltaBytes int64, policy redact.Policy) (*EffectiveRecallView, error) {
 	if h == nil {
 		return &EffectiveRecallView{BySID: map[string]int{}, Postings: map[string][]RecallPosting{}}, nil
 	}
@@ -311,12 +412,14 @@ func LoadEffectiveRecallView(h *store.Home, cfg ConfigV3, maxDeltaBytes int64) (
 	if err != nil {
 		return nil, err
 	}
+	policyID := policy.ID()
+	redactFn := func(v string) string { return policy.Redact(v).Text }
 	for attempt := 0; attempt < 2; attempt++ {
 		if hasPurgeInProgressMarker(h) {
 			return nil, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading")
 		}
 		digestStart := ComputeErasuresDigest(h)
-		base, _ := LoadRecallIndex(h)
+		base, _ := LoadRecallIndexWithPolicy(h, policyID)
 		var man *RecallManifest
 		var fileSIDs map[string][]string
 		if base != nil && base.Manifest.ErasuresDigest == digestStart {
@@ -327,7 +430,7 @@ func LoadEffectiveRecallView(h *store.Home, cfg ConfigV3, maxDeltaBytes int64) (
 			base = nil
 		}
 		hints := LoadVoiceHints(RecallV1Dir(h))
-		ov, dStats, err := readSessionDeltaInternal(sessionsDirPath(h), cfg.EntityID, man, maxDeltaBytes, vOpts, hints, fileSIDs)
+		ov, dStats, err := readSessionDeltaInternal(sessionsDirPath(h), cfg.EntityID, man, maxDeltaBytes, vOpts, hints, fileSIDs, redactFn)
 		if err != nil {
 			return nil, err
 		}

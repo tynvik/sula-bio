@@ -8,7 +8,7 @@ import (
 // Candidate is one unit of selection for the P2.4 transmittance compositor.
 type Candidate struct {
 	ID, Group    string
-	Kind         string    // "state"|"grain"|"session"
+	Kind         string // "state"|"grain"|"session"
 	Rank         float64
 	R            []float64 // r_if; last element is the field facet
 	SupersededBy string
@@ -68,6 +68,10 @@ func candidateCostAt(c Candidate, level int) Budget {
 //     occlusion rho_ij applies ONLY for j already placed at L2+ (C3).
 //  4. Unplaced non-superseded candidates are DispFolded; Conservation is exact.
 func Compose(c []Candidate, w []float64, b Budget) ([]Placement, Conservation) {
+	return composeWithLimit(c, w, b, 0)
+}
+
+func composeWithLimit(c []Candidate, w []float64, b Budget, maxPlaced int) ([]Placement, Conservation) {
 	n := len(c)
 	placements := make([]Placement, n)
 	placedLevel := make([]int, n)
@@ -148,10 +152,15 @@ func Compose(c []Candidate, w []float64, b Budget) ([]Placement, Conservation) {
 		}
 		return strings.Compare(c[a.idx].ID, c[b.idx].ID)
 	})
-	if len(groups) > 8 {
-		groups = groups[:8]
+	breadthMax := 8
+	if maxPlaced > 0 && maxPlaced < breadthMax {
+		breadthMax = maxPlaced
+	}
+	if len(groups) > breadthMax {
+		groups = groups[:breadthMax]
 	}
 
+	placedCount := 0
 	for _, gb := range groups {
 		idx := gb.idx
 		// Try L1 first, then L0, within both 40% breadthCap and total item budget b.
@@ -165,6 +174,7 @@ func Compose(c []Candidate, w []float64, b Budget) ([]Placement, Conservation) {
 			if breadthCap.Fits(nextUsed.Tokens, nextUsed.Bytes) && b.Fits(nextUsed.Tokens, nextUsed.Bytes) {
 				placedLevel[idx] = lvl
 				used = nextUsed
+				placedCount++
 				placed = true
 				break
 			}
@@ -246,6 +256,11 @@ func Compose(c []Candidate, w []float64, b Budget) ([]Placement, Conservation) {
 			if curLvl >= 3 {
 				continue
 			}
+			// Lock 3 B5: Respect maxPlaced cap so items that would be truncated
+			// cannot consume budget away from items that will actually be shown.
+			if maxPlaced > 0 && curLvl < 0 && placedCount >= maxPlaced {
+				continue
+			}
 			// Compute T_i = prod_{j != i, L_j >= 2} (1 - rho_ij) (C3).
 			trans := 1.0
 			for _, j := range l2Plus {
@@ -317,10 +332,10 @@ func Compose(c []Candidate, w []float64, b Budget) ([]Placement, Conservation) {
 					continue
 				}
 				gain := trans * deltaU / budgetDenom(delta, byteOnly)
-				gainQ := quantizeScore(gain)
-				if gainQ <= 0 {
+				if gain <= 0 {
 					continue
 				}
+				gainQ := quantizeScore(gain)
 				better := false
 				if bestIdx < 0 || gainQ > bestGainQ {
 					better = true
@@ -345,9 +360,13 @@ func Compose(c []Candidate, w []float64, b Budget) ([]Placement, Conservation) {
 		if bestIdx < 0 || bestGain <= 0 {
 			break
 		}
+		wasUnplaced := placedLevel[bestIdx] < 0
 		delta := budgetDiff(c[bestIdx].Cost[bestLvl], candidateCostAt(c[bestIdx], placedLevel[bestIdx]))
 		used = budgetAdd(used, delta)
 		placedLevel[bestIdx] = bestLvl
+		if wasUnplaced {
+			placedCount++
+		}
 	}
 
 	cons := Conservation{Activated: n}

@@ -35,21 +35,21 @@ const (
 // SessionCatalogEntry holds incremental per-session metadata and packed
 // per-turn anchor references ([turnSeq, count, anchorID...]).
 type SessionCatalogEntry struct {
-	SessionID   string   `json:"id"`
-	Month       string   `json:"m"`
-	RelPath     string   `json:"p"`
-	Size        int64    `json:"sz"`
-	MtimeNano   int64    `json:"mt"`
-	HeadSHA     string   `json:"sha,omitempty"`
-	TurnCount   int      `json:"tc"`
-	Title       string   `json:"t,omitempty"`
-	Topic       string   `json:"tp,omitempty"`
-	FirstTS     string   `json:"f,omitempty"`
-	LastTS      string   `json:"l,omitempty"`
-	Scope       string   `json:"sc,omitempty"`
-	Harness     string   `json:"hr,omitempty"`
-	Machine     string   `json:"mc,omitempty"`
-	Models      []string `json:"md,omitempty"`
+	SessionID       string   `json:"id"`
+	Month           string   `json:"m"`
+	RelPath         string   `json:"p"`
+	Size            int64    `json:"sz"`
+	MtimeNano       int64    `json:"mt"`
+	HeadSHA         string   `json:"sha,omitempty"`
+	TurnCount       int      `json:"tc"`
+	Title           string   `json:"t,omitempty"`
+	Topic           string   `json:"tp,omitempty"`
+	FirstTS         string   `json:"f,omitempty"`
+	LastTS          string   `json:"l,omitempty"`
+	Scope           string   `json:"sc,omitempty"`
+	Harness         string   `json:"hr,omitempty"`
+	Machine         string   `json:"mc,omitempty"`
+	Models          []string `json:"md,omitempty"`
 	ErasedSeqs      []int    `json:"es,omitempty"`
 	TurnAnchors     []int32  `json:"ta,omitempty"`
 	TurnSpanClasses []uint8  `json:"tsc,omitempty"` // index turnSeq-1 -> uint8(SpanClass)
@@ -61,6 +61,7 @@ type SessionCatalogEntry struct {
 // Deleting local/ causes it to rebuild deterministically from plain-text truth.
 type SessionCatalog struct {
 	CatalogVersion string                `json:"catalog_version"`
+	Classifier     string                `json:"classifier,omitempty"`
 	EntityID       string                `json:"entity_id"`
 	GovDigest      string                `json:"gov_digest,omitempty"`
 	SessionsDigest string                `json:"sessions_digest"`
@@ -668,6 +669,7 @@ func readCachedSessionCatalog(h *store.Home) (*SessionCatalog, error) {
 // even on 50k+ turn corpora with large inverted vocabularies.
 type sessionMetaCache struct {
 	CatalogVersion string                `json:"catalog_version"`
+	Classifier     string                `json:"classifier,omitempty"`
 	EntityID       string                `json:"entity_id"`
 	SessionsDigest string                `json:"sessions_digest"`
 	GovDigest      string                `json:"gov_digest,omitempty"`
@@ -746,6 +748,7 @@ func writeCachedSessionCatalogWithWriter(cachePath string, cat *SessionCatalog, 
 	}
 	metaData, mErr := json.Marshal(sessionMetaCache{
 		CatalogVersion: cat.CatalogVersion,
+		Classifier:     cat.Classifier,
 		EntityID:       cat.EntityID,
 		SessionsDigest: cat.SessionsDigest,
 		GovDigest:      cat.GovDigest,
@@ -789,6 +792,7 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 	if len(diskFiles) == 0 {
 		empty := &SessionCatalog{
 			CatalogVersion: SessionCatalogVersion,
+			Classifier:     SpanClassifierVersion,
 			EntityID:       cfg.EntityID,
 			SessionsDigest: SessionsDigest(nil),
 			GovDigest:      govDigest,
@@ -808,6 +812,7 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 	legacyUpgraded := false
 	if c, cErr := readCachedSessionCatalog(h); cErr == nil &&
 		c.CatalogVersion == SessionCatalogVersion &&
+		c.Classifier == SpanClassifierVersion &&
 		c.EntityID == cfg.EntityID &&
 		c.validStructure() {
 		if c.GovDigest == govDigest {
@@ -924,11 +929,17 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 		se.TurnCount = len(ps.Turns)
 		se.HeadSHA = ps.HeadSHA
 		turnAnchors := map[int][]string{}
-		turnSpanClasses := make([]uint8, len(ps.Turns))
+		maxSeq := len(ps.Turns)
+		for _, t := range ps.Turns {
+			if t.TurnSeq > maxSeq {
+				maxSeq = t.TurnSeq
+			}
+		}
+		turnSpanClasses := make([]uint8, maxSeq)
 		echo := NewEchoWindow()
 		modelSet := map[string]bool{}
 		var activeTurns []SessionTurn
-		for idx, t := range ps.Turns {
+		for _, t := range ps.Turns {
 			if se.FirstTS == "" {
 				se.FirstTS = t.Timestamp
 			}
@@ -939,8 +950,8 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 			}
 			spans := ClassifyTurn(&t, echo)
 			echo.RecordTurn(&t, spans)
-			if idx < len(turnSpanClasses) {
-				turnSpanClasses[idx] = uint8(DominantSpanClass(spans))
+			if t.TurnSeq >= 1 && t.TurnSeq-1 < len(turnSpanClasses) {
+				turnSpanClasses[t.TurnSeq-1] = uint8(DominantSpanClass(spans))
 			}
 			activeTurns = append(activeTurns, t)
 			if t.Title != "" {
@@ -1021,6 +1032,7 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 
 	cat := &SessionCatalog{
 		CatalogVersion: SessionCatalogVersion,
+		Classifier:     SpanClassifierVersion,
 		EntityID:       cfg.EntityID,
 		SessionsDigest: SessionsDigestFromCatalog(newSessions),
 		GovDigest:      govDigest,

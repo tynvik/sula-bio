@@ -1518,6 +1518,11 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 			"candidates": candidates,
 		}, nil
 	}
+	if e.WorkspaceLocked {
+		if err := checkWorkspaceLockedSelector(sess, common.Entity); err != nil {
+			return nil, err
+		}
+	}
 	if common.Entity == "*" || common.Entity == "@peers" {
 		// Witness @here on group calls too so Trigger 4 sees active MCP sessions using * / @peers (P3-09).
 		witnessGroup := func(res any, err error) (any, error) {
@@ -1538,6 +1543,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 			}
 			return witnessGroup(e.worldAll(ctx, cs, common.Entity, raw))
 		case "bio_associate":
+			if common.Entity == "*" {
+				return nil, domainError(bio.ErrEntityNotFound, "\"*\" is not valid for bio_associate; pass explicit entity handles or \"@peers\"")
+			}
 			return witnessGroup(e.associateFederated(ctx, cs, common.Entity, raw))
 		case "bio_recall":
 			return witnessGroup(e.recallAll(ctx, cs, common.Entity, raw))
@@ -1549,20 +1557,6 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 	}
 	if spec.Name == "bio_associate" && (common.Entity == "" || strings.Contains(common.Entity, ",")) {
 		return e.associateFederated(ctx, cs, common.Entity, raw)
-	}
-	if e.WorkspaceLocked && route.IsPathSelector(common.Entity) {
-		lockedDir := store.CanonicalPath(sess.Options().WorkspaceCWD)
-		if lp, rErr := route.ResolvePathLedger(common.Entity, sess.Options().WorkspaceCWD, sess.Options().UserHome); rErr == nil {
-			targetDir := lp
-			if filepath.Base(filepath.Clean(lp)) == ".sula-bio" {
-				targetDir = filepath.Dir(filepath.Clean(lp))
-			}
-			if lockedDir != "" && !store.IsSameOrDescendant(lockedDir, store.CanonicalPath(targetDir)) {
-				return nil, domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
-			}
-		} else {
-			return nil, domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
-		}
 	}
 	if spec.Name == "bio_world" {
 		if hasMultiViewPayload(raw) {
@@ -1807,6 +1801,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		// both given -> enforce both. Clamp tokens to 200..8000.
 		if opts.BudgetTokens < 0 {
 			return nil, domainError(bio.ErrBudget, "budget_tokens must be >= 0")
+		}
+		if opts.BudgetBytes < 0 {
+			return nil, domainError(bio.ErrBudget, "budget_bytes must be >= 0")
 		}
 		if opts.BudgetTokens == 0 && opts.BudgetBytes == 0 {
 			opts.BudgetTokens = bio.DefaultMCPAssocBudgetTokens
@@ -2661,6 +2658,31 @@ func spotlightEntityErrors(nonce string, errs []bio.WorldEntityError) []bio.Worl
 	return out
 }
 
+func checkWorkspaceLockedSelector(sess *route.Session, sel string) error {
+	if strings.TrimSpace(sel) == "" {
+		return nil
+	}
+	lockedDir := store.CanonicalPath(sess.Options().WorkspaceCWD)
+	for _, rawTok := range strings.Split(sel, ",") {
+		tok := strings.TrimSpace(rawTok)
+		if tok == "" || !route.IsPathSelector(tok) {
+			continue
+		}
+		lp, rErr := route.ResolvePathLedger(tok, sess.Options().WorkspaceCWD, sess.Options().UserHome)
+		if rErr != nil {
+			return domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
+		}
+		targetDir := lp
+		if filepath.Base(filepath.Clean(lp)) == ".sula-bio" {
+			targetDir = filepath.Dir(filepath.Clean(lp))
+		}
+		if lockedDir != "" && !store.IsSameOrDescendant(lockedDir, store.CanonicalPath(targetDir)) {
+			return domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
+		}
+	}
+	return nil
+}
+
 // associateFederated executes P2.7 federated bio_associate (@here+@host 75%/25% default,
 // unused budget redistributed @here first then @host, zero-oracle hidden vault isolation,
 // and constant NOT SEARCHED disclosure line).
@@ -2671,6 +2693,9 @@ func (e *Engine) associateFederated(ctx context.Context, cs callSession, selecto
 	}
 	if opts.BudgetTokens < 0 {
 		return nil, domainError(bio.ErrBudget, "budget_tokens must be >= 0")
+	}
+	if opts.BudgetBytes < 0 {
+		return nil, domainError(bio.ErrBudget, "budget_bytes must be >= 0")
 	}
 	if opts.BudgetTokens == 0 && opts.BudgetBytes == 0 {
 		opts.BudgetTokens = bio.DefaultMCPAssocBudgetTokens
@@ -2761,25 +2786,50 @@ func (e *Engine) associateFederated(ctx context.Context, cs callSession, selecto
 		return res, nil
 	}
 
-	shares := make([]bio.Budget, len(opened))
-	results := make([]bio.AssociateResult, len(opened))
-	for i, ot := range opened {
+	shares := make([]bio.Budget, 0, len(opened))
+	results := make([]bio.AssociateResult, 0, len(opened))
+	keptOpened := make([]openedTarget, 0, len(opened))
+	droppedImplicitHost := false
+	for _, ot := range opened {
+		var share bio.Budget
 		if len(opened) == 1 {
-			shares[i] = effBudget
+			share = effBudget
 		} else {
-			shares[i] = bio.Budget{
+			share = bio.Budget{
 				Tokens: (totalItemBudget.Tokens*ot.quota)/100 + 120,
 				Bytes:  (totalItemBudget.Bytes * ot.quota) / 100,
 			}
-			if effBudget.Tokens > 0 && shares[i].Tokens < bio.MinAssocBudgetTokens {
-				shares[i].Tokens = bio.MinAssocBudgetTokens
+			if effBudget.Tokens > 0 && share.Tokens < bio.MinAssocBudgetTokens {
+				share.Tokens = bio.MinAssocBudgetTokens
 			}
 		}
-		res, rErr := runOne(ot, shares[i])
+		res, rErr := runOne(ot, share)
 		if rErr != nil {
+			// Lock 3 P2: an implicit @host failing Associate must degrade gracefully
+			// rather than failing the caller's @here recall or leaking host state.
+			if selector == "" && ot.handle == "@host" {
+				droppedImplicitHost = true
+				continue
+			}
 			return nil, rErr
 		}
-		results[i] = res
+		keptOpened = append(keptOpened, ot)
+		shares = append(shares, share)
+		results = append(results, res)
+	}
+	opened = keptOpened
+	if len(opened) == 0 {
+		return nil, domainError(bio.ErrEntityNotFound, "no visible entities available for associate")
+	}
+	// If implicit @host dropped during Associate, rebalance remaining @here to 100%.
+	if droppedImplicitHost && len(opened) == 1 {
+		opened[0].quota = 100
+		if results[0].Conservation != nil && results[0].Conservation.Folded > 0 {
+			if r2, rErr := runOne(opened[0], effBudget); rErr == nil {
+				results[0] = r2
+				shares[0] = effBudget
+			}
+		}
 	}
 
 	// P2.7: Redistribute unused item budget to @here first, then @host second.
@@ -2838,6 +2888,7 @@ func (e *Engine) associateFederated(ctx context.Context, cs callSession, selecto
 	// Full profile federated response: preserve single bio.AssociateResult when only one entity ran.
 	if len(opened) == 1 && selector == "" {
 		res := results[0]
+		res.NotSearchedFederation = notSearchedLine
 		spotlightAssociateResult(nonce, opened[0].cfg.EntityID, opened[0].bound.RoleKind, opened[0].hasCtr, &res)
 		if res.Hitchhike != "" {
 			res.Hitchhike = hitch

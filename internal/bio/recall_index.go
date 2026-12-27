@@ -34,22 +34,26 @@ const (
 
 // FileMark captures the exact validated byte prefix of one sessions/ JSONL file (P2.1).
 type FileMark struct {
-	Path       string `json:"path"`
-	Offset     int64  `json:"offset"`      // always just after '\n'
-	HeadSHA256 string `json:"head_sha256"` // first min(4096, Offset) bytes
-	TailSHA256 string `json:"tail_sha256"` // last min(4096, Offset) bytes before Offset
+	Path       string   `json:"path"`
+	Offset     int64    `json:"offset"`      // always just after '\n'
+	HeadSHA256 string   `json:"head_sha256"` // first min(4096, Offset) bytes
+	TailSHA256 string   `json:"tail_sha256"` // last min(4096, Offset) bytes before Offset
+	SIDs       []string `json:"sids,omitempty"`
 }
 
 // RecallManifest describes one immutable recall-v1 generation (P2.1).
 type RecallManifest struct {
-	Format         string     `json:"format"` // "sula-bio/local-recall@1"
-	Classifier     string     `json:"classifier"`
-	Tokenizer      string     `json:"tokenizer"` // "recall-tok@1"
-	ErasuresDigest string     `json:"erasures_digest"`
-	Files          []FileMark `json:"files"` // sorted by Path
-	Docs           int        `json:"docs"`
-	CardsSHA256    string     `json:"cards_sha256"`
-	PostingsSHA256 string     `json:"postings_sha256"`
+	Format           string     `json:"format"` // "sula-bio/local-recall@1"
+	Classifier       string     `json:"classifier"`
+	Tokenizer        string     `json:"tokenizer"` // "recall-tok@1"
+	ErasuresDigest   string     `json:"erasures_digest"`
+	PolicyDigest     string     `json:"policy_digest,omitempty"`
+	VoiceHintsDigest string     `json:"voice_hints_digest,omitempty"`
+	BaseBadLines     int        `json:"base_bad_lines,omitempty"`
+	Files            []FileMark `json:"files"` // sorted by Path
+	Docs             int        `json:"docs"`
+	CardsSHA256      string     `json:"cards_sha256"`
+	PostingsSHA256   string     `json:"postings_sha256"`
 }
 
 // VoiceHint is one line of PrivateRoot/local/recall-v1/voice-hints.jsonl (P2.1/C5).
@@ -180,6 +184,24 @@ func ComputeErasuresDigest(h *store.Home) string {
 		}
 	}
 	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+// ComputeVoiceHintsDigest returns the SHA-256 hex digest of voice-hints.jsonl
+// (or "" when the file does not exist) so base generations invalidate when hints change (P2-11).
+func ComputeVoiceHintsDigest(recallDir string) string {
+	if recallDir == "" {
+		return ""
+	}
+	p := filepath.Join(recallDir, RecallVoiceHints)
+	st, err := os.Lstat(p)
+	if err != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
+		return ""
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return sha256HexBytes(raw)
 }
 
 // LoadVoiceHints reads PrivateRoot/local/recall-v1/voice-hints.jsonl strictly read-only.
@@ -319,13 +341,16 @@ func sha256HexBytes(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
-func extractTurnPlanePostings(turn *SessionTurn, spans []Span, dst map[string]int) {
+func extractTurnPlanePostings(turn *SessionTurn, spans []Span, dst map[string]int, redactFn func(string) string) {
 	if turn == nil || turn.Erased || turn.Damaged {
 		return
 	}
+	if redactFn == nil {
+		redactFn = func(s string) string { return s }
+	}
 	if strings.TrimSpace(turn.Title) != "" {
 		// Title tokens live on the owner plane if the turn has any owner span,
-		// else on the assistant plane for assistant turns.
+		// else on the assistant plane for assistant turns (redacted first per P1-2).
 		hasOwner := false
 		for _, sp := range spans {
 			if sp.Class == SpanOwner {
@@ -337,7 +362,7 @@ func extractTurnPlanePostings(turn *SessionTurn, spans []Span, dst map[string]in
 		if hasOwner {
 			prefix = "o:"
 		}
-		for _, tok := range TokenizeRecall(turn.Title) {
+		for _, tok := range TokenizeRecall(redactFn(turn.Title)) {
 			dst[prefix+tok]++
 		}
 	}
@@ -346,6 +371,7 @@ func extractTurnPlanePostings(turn *SessionTurn, spans []Span, dst map[string]in
 		if txt == "" {
 			continue
 		}
+		txt = redactFn(txt)
 		var prefix string
 		switch sp.Class {
 		case SpanOwner:
@@ -379,13 +405,24 @@ func parseSessionFileRangeForRecall(
 		return nil, startOff, 0, err
 	}
 	defer f.Close()
-	if startOff > 0 {
-		if _, err := f.Seek(startOff, io.SeekStart); err != nil {
-			return nil, startOff, 0, err
-		}
+	return parseSessionFileFromFile(f, relPath, entityID, startOff, endBound, vOpts, hints, echo)
+}
+
+// parseSessionFileFromFile reads [startOff, endBound) from an already-open *os.File
+// using SectionReader so snapshot stat, hashing, warm-up, and parsing share a single fd (P2-10).
+func parseSessionFileFromFile(
+	f *os.File,
+	relPath, entityID string,
+	startOff, endBound int64,
+	vOpts VerifySessionV2Options,
+	hints map[string]map[int]string,
+	echo *EchoWindow,
+) (turns []IndexedTurn, effectiveEnd int64, badLines int, err error) {
+	if f == nil || endBound <= startOff {
+		return nil, startOff, 0, nil
 	}
 	data := make([]byte, endBound-startOff)
-	n, rErr := io.ReadFull(f, data)
+	n, rErr := io.ReadFull(io.NewSectionReader(f, startOff, endBound-startOff), data)
 	if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
 		return nil, startOff, 0, rErr
 	}
@@ -518,10 +555,14 @@ func encodeRecallPostings(postings map[string][]RecallPosting) []byte {
 	return buf.Bytes()
 }
 
-// decodeRecallPostings decodes an LCRPOST1 binary buffer.
+// decodeRecallPostings decodes an LCRPOST1 binary buffer with strict uint64
+// bounds, monotonic docID delta validation, and safe allocation caps (Lock 3 P2-1).
 func decodeRecallPostings(data []byte, maxDocs int) (map[string][]RecallPosting, error) {
 	if len(data) < len(RecallPostingsMagic) || string(data[:len(RecallPostingsMagic)]) != RecallPostingsMagic {
 		return nil, errors.New("invalid postings.bin magic")
+	}
+	if maxDocs < 0 {
+		return nil, errors.New("invalid maxDocs")
 	}
 	pos := len(RecallPostingsMagic)
 	readUV := func() (uint64, error) {
@@ -536,10 +577,17 @@ func decodeRecallPostings(data []byte, maxDocs int) (map[string][]RecallPosting,
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string][]RecallPosting, min(int(termCount), 65536))
+	if termCount > uint64(len(data)-pos) {
+		return nil, errors.New("postings.bin term count exceeds payload")
+	}
+	outCap := int(termCount)
+	if outCap > 65536 {
+		outCap = 65536
+	}
+	out := make(map[string][]RecallPosting, outCap)
 	for i := uint64(0); i < termCount; i++ {
 		tLen, err := readUV()
-		if err != nil || pos+int(tLen) > len(data) {
+		if err != nil || tLen > uint64(len(data)-pos) {
 			return nil, errors.New("truncated postings.bin term")
 		}
 		term := string(data[pos : pos+int(tLen)])
@@ -548,8 +596,15 @@ func decodeRecallPostings(data []byte, maxDocs int) (map[string][]RecallPosting,
 		if err != nil {
 			return nil, err
 		}
-		list := make([]RecallPosting, 0, min(int(df), max(1, maxDocs)))
-		docID := 0
+		if df > uint64(maxDocs) || df > uint64(len(data)-pos) {
+			return nil, errors.New("postings.bin df out of range")
+		}
+		listCap := int(df)
+		if listCap > 65536 {
+			listCap = 65536
+		}
+		list := make([]RecallPosting, 0, listCap)
+		var docU uint64
 		for j := uint64(0); j < df; j++ {
 			delta, err := readUV()
 			if err != nil {
@@ -560,14 +615,23 @@ func decodeRecallPostings(data []byte, maxDocs int) (map[string][]RecallPosting,
 				return nil, err
 			}
 			if j == 0 {
-				docID = int(delta)
+				docU = delta
 			} else {
-				docID += int(delta)
+				if delta == 0 {
+					return nil, errors.New("postings.bin non-increasing docID delta")
+				}
+				if delta > uint64(maxDocs)-docU {
+					return nil, errors.New("postings.bin docID overflow")
+				}
+				docU += delta
 			}
-			if maxDocs > 0 && (docID < 0 || docID >= maxDocs) {
+			if docU >= uint64(maxDocs) {
 				return nil, errors.New("postings.bin docID out of range")
 			}
-			list = append(list, RecallPosting{DocID: docID, TF: int(tf)})
+			if tf == 0 || tf > 1<<30 {
+				return nil, errors.New("postings.bin tf out of range")
+			}
+			list = append(list, RecallPosting{DocID: int(docU), TF: int(tf)})
 		}
 		out[term] = list
 	}
@@ -669,11 +733,18 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 	}
 
 	erasuresBefore := ComputeErasuresDigest(h)
+	policy, pErr := s.PolicyFor(h)
+	if pErr != nil {
+		return nil, pErr
+	}
+	redactFn := func(v string) string { return policy.Redact(v).Text }
+	policyDigest := policy.ID()
 	vOpts, err := sessionVerifyOptsForConfigStrict(h, cfg)
 	if err != nil {
 		return nil, err
 	}
 	hints := LoadVoiceHints(recallDir)
+	voiceHintsDigest := ComputeVoiceHintsDigest(recallDir)
 
 	sessionsDir := sessionsDirPath(h)
 	rels, err := discoverSessionRelFiles(sessionsDir)
@@ -685,23 +756,32 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 	turnsBySID := map[string][]IndexedTurn{}
 	postingsBySID := map[string]map[string]int{}
 	fileSIDs := map[string][]string{}
+	baseBadLines := 0
 
 	for _, rel := range rels {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		full := filepath.Join(sessionsDir, filepath.FromSlash(rel))
-		st, sErr := os.Lstat(full)
-		if sErr != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
+		lst, lErr := os.Lstat(full)
+		if lErr != nil || !lst.Mode().IsRegular() || lst.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		// P2-10: Single fd snapshot for stat, parse, and head/tail hashing.
+		f, oErr := os.Open(full)
+		if oErr != nil {
+			continue
+		}
+		st, sErr := f.Stat()
+		if sErr != nil || !st.Mode().IsRegular() {
+			_ = f.Close()
 			continue
 		}
 		snapSize := st.Size()
-		turns, effEnd, _, pErr := parseSessionFileRangeForRecall(full, rel, cfg.EntityID, 0, snapSize, vOpts, hints, nil)
-		if pErr != nil {
-			continue
-		}
-		f, oErr := os.Open(full)
-		if oErr != nil {
+		turns, effEnd, badLines, parseErr := parseSessionFileFromFile(f, rel, cfg.EntityID, 0, snapSize, vOpts, hints, nil)
+		baseBadLines += badLines
+		if parseErr != nil {
+			_ = f.Close()
 			continue
 		}
 		headHex, tailHex, _, htErr := computeFileHeadTail(f, effEnd)
@@ -709,12 +789,6 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 		if htErr != nil {
 			continue
 		}
-		marks = append(marks, FileMark{
-			Path:       rel,
-			Offset:     effEnd,
-			HeadSHA256: headHex,
-			TailSHA256: tailHex,
-		})
 		seenInFile := map[string]struct{}{}
 		for _, it := range turns {
 			sid := it.Turn.SessionID
@@ -728,16 +802,24 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 				pm = map[string]int{}
 				postingsBySID[sid] = pm
 			}
-			extractTurnPlanePostings(&it.Turn, it.Spans, pm)
+			extractTurnPlanePostings(&it.Turn, it.Spans, pm, redactFn)
 		}
+		var sidsInFile []string
 		if len(seenInFile) > 0 {
-			sids := make([]string, 0, len(seenInFile))
+			sidsInFile = make([]string, 0, len(seenInFile))
 			for sid := range seenInFile {
-				sids = append(sids, sid)
+				sidsInFile = append(sidsInFile, sid)
 			}
-			slices.Sort(sids)
-			fileSIDs[rel] = sids
+			slices.Sort(sidsInFile)
+			fileSIDs[rel] = sidsInFile
 		}
+		marks = append(marks, FileMark{
+			Path:       rel,
+			Offset:     effEnd,
+			HeadSHA256: headHex,
+			TailSHA256: tailHex,
+			SIDs:       sidsInFile,
+		})
 	}
 
 	slices.SortFunc(marks, func(a, b FileMark) int { return strings.Compare(a.Path, b.Path) })
@@ -753,7 +835,7 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 	var cardsBuf bytes.Buffer
 
 	for docID, sid := range sids {
-		card := BuildCard(turnsBySID[sid])
+		card := BuildCardWithRedact(turnsBySID[sid], redactFn)
 		bySID[sid] = docID
 		cards = append(cards, card)
 		rawCard, mErr := json.Marshal(card)
@@ -773,14 +855,17 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 	postingsBytes := encodeRecallPostings(allPostings)
 
 	manifest := RecallManifest{
-		Format:         RecallIndexFormat,
-		Classifier:     SpanClassifierVersion,
-		Tokenizer:      RecallTokenizerVersion,
-		ErasuresDigest: erasuresBefore,
-		Files:          marks,
-		Docs:           len(cards),
-		CardsSHA256:    sha256HexBytes(cardsBytes),
-		PostingsSHA256: sha256HexBytes(postingsBytes),
+		Format:           RecallIndexFormat,
+		Classifier:       SpanClassifierVersion,
+		Tokenizer:        RecallTokenizerVersion,
+		ErasuresDigest:   erasuresBefore,
+		PolicyDigest:     policyDigest,
+		VoiceHintsDigest: voiceHintsDigest,
+		BaseBadLines:     baseBadLines,
+		Files:            marks,
+		Docs:             len(cards),
+		CardsSHA256:      sha256HexBytes(cardsBytes),
+		PostingsSHA256:   sha256HexBytes(postingsBytes),
 	}
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -790,48 +875,53 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 
 	genName := newRecallGenName()
 	genDir := filepath.Join(recallDir, genName)
-	cleanupGen := func() { _ = os.RemoveAll(genDir) }
-	if err := os.MkdirAll(genDir, 0o700); err != nil {
+	// Lock 3 P1-3: Stage into .staging-<suffix> outside the lock so concurrent builders
+	// sweeping old gen-* directories inside h.Update never delete another builder's in-flight files.
+	stagingDir := filepath.Join(recallDir, ".staging-"+strings.TrimPrefix(genName, "gen-"))
+	cleanupStaging := func() { _ = os.RemoveAll(stagingDir) }
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
 		return nil, err
 	}
 	if testHookRecallGenStep != nil {
 		if err := testHookRecallGenStep("cards"); err != nil {
-			cleanupGen()
+			cleanupStaging()
 			return nil, err
 		}
 	}
-	if err := writeFileFsync(filepath.Join(genDir, RecallCardsFile), cardsBytes); err != nil {
-		cleanupGen()
+	if err := writeFileFsync(filepath.Join(stagingDir, RecallCardsFile), cardsBytes); err != nil {
+		cleanupStaging()
 		return nil, err
 	}
 	if testHookRecallGenStep != nil {
 		if err := testHookRecallGenStep("postings"); err != nil {
-			cleanupGen()
+			cleanupStaging()
 			return nil, err
 		}
 	}
-	if err := writeFileFsync(filepath.Join(genDir, RecallPostingsFile), postingsBytes); err != nil {
-		cleanupGen()
+	if err := writeFileFsync(filepath.Join(stagingDir, RecallPostingsFile), postingsBytes); err != nil {
+		cleanupStaging()
 		return nil, err
 	}
 	if testHookRecallGenStep != nil {
 		if err := testHookRecallGenStep("manifest"); err != nil {
-			cleanupGen()
+			cleanupStaging()
 			return nil, err
 		}
 	}
-	if err := writeFileFsync(filepath.Join(genDir, RecallManifestFile), manifestBytes); err != nil {
-		cleanupGen()
+	if err := writeFileFsync(filepath.Join(stagingDir, RecallManifestFile), manifestBytes); err != nil {
+		cleanupStaging()
 		return nil, err
 	}
-	_ = fsyncFile(genDir)
+	_ = fsyncFile(stagingDir)
 
 	if testHookRecallBeforeCommit != nil {
 		testHookRecallBeforeCommit()
 	}
 
-	// Re-check ErasuresDigest under the purge transaction lock before flipping CURRENT (P2.1).
+	// Re-check ErasuresDigest, promote stagingDir -> genDir, flip CURRENT, and
+	// sweep older gen-* directories strictly INSIDE the ledger lock (P2.1 / Lock 3 P1-3).
 	committed := false
+	promoted := false
 	commitErr := h.Update(ctx, func(_ *store.Tx) error {
 		if hasPurgeInProgressMarker(h) {
 			return fail(ErrPurgeIncomplete, "purge in progress; discarding stale recall generation")
@@ -839,6 +929,14 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 		if ComputeErasuresDigest(h) != erasuresBefore {
 			return fail(ErrSnapshotDrift, "erasures_digest changed during recall-v1 build; discarding stale generation")
 		}
+		// P1-3: Confirm our staged generation directory is intact before promoting & flipping CURRENT.
+		if st, sErr := os.Lstat(filepath.Join(stagingDir, RecallManifestFile)); sErr != nil || !st.Mode().IsRegular() {
+			return fail(ErrSnapshotDrift, "staged recall generation disappeared before commit")
+		}
+		if err := os.Rename(stagingDir, genDir); err != nil {
+			return err
+		}
+		promoted = true
 		if testHookRecallGenStep != nil {
 			if err := testHookRecallGenStep("current_tmp"); err != nil {
 				return err
@@ -860,21 +958,28 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 			return err
 		}
 		_ = fsyncFile(recallDir)
+		// P1-3 & P2-15: Delete older gen-* directories and stale CURRENT.tmp.* files
+		// under lock AFTER CURRENT rename so concurrent builders cannot sweep a live gen.
+		if entries, rErr := os.ReadDir(recallDir); rErr == nil {
+			for _, e := range entries {
+				name := e.Name()
+				if e.IsDir() && strings.HasPrefix(name, "gen-") && name != genName {
+					_ = os.RemoveAll(filepath.Join(recallDir, name))
+				} else if !e.IsDir() && strings.HasPrefix(name, RecallCurrentFile+".tmp.") {
+					_ = os.Remove(filepath.Join(recallDir, name))
+				}
+			}
+		}
 		committed = true
 		return nil
 	})
 	if commitErr != nil || !committed {
-		cleanupGen()
-		return nil, commitErr
-	}
-
-	// Delete older gen-* directories after atomic CURRENT rename.
-	if entries, rErr := os.ReadDir(recallDir); rErr == nil {
-		for _, e := range entries {
-			if e.IsDir() && strings.HasPrefix(e.Name(), "gen-") && e.Name() != genName {
-				_ = os.RemoveAll(filepath.Join(recallDir, e.Name()))
-			}
+		if promoted {
+			_ = os.RemoveAll(genDir)
+		} else {
+			cleanupStaging()
 		}
+		return nil, commitErr
 	}
 
 	ri := &RecallIndex{
@@ -885,7 +990,7 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 		Postings: allPostings,
 		FileSIDs: fileSIDs,
 	}
-	cacheKey := h.PrivatePath() + "|" + erasuresBefore + "|" + genName
+	cacheKey := h.PrivatePath() + "|" + erasuresBefore + "|" + policyDigest + "|" + voiceHintsDigest + "|" + genName
 	recallIdxCacheMu.Lock()
 	for k := range recallIdxCache {
 		if strings.HasPrefix(k, h.PrivatePath()+"|") {
@@ -901,6 +1006,14 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 // Returns (nil, nil) if absent, corrupt, version-mismatched, or ErasuresDigest-mismatched
 // (P2.3 step 1: treat base as absent). Never writes to disk.
 func LoadRecallIndex(h *store.Home) (*RecallIndex, error) {
+	return LoadRecallIndexWithPolicy(h, "")
+}
+
+// LoadRecallIndexWithPolicy loads and verifies the active recall-v1 generation,
+// additionally enforcing redaction policy digest (when expectedPolicyID != "") and
+// voice-hints digest parity, with a single retry if a concurrent commit swept the
+// previously pointed generation right after CURRENT was read (P1-2, P2-11, P2-16).
+func LoadRecallIndexWithPolicy(h *store.Home, expectedPolicyID string) (*RecallIndex, error) {
 	if h == nil {
 		return nil, nil
 	}
@@ -909,127 +1022,164 @@ func LoadRecallIndex(h *store.Home) (*RecallIndex, error) {
 		return nil, nil
 	}
 	curPath := filepath.Join(recallDir, RecallCurrentFile)
-	curRaw, err := os.ReadFile(curPath)
-	if err != nil {
-		return nil, nil
-	}
-	genName := strings.TrimSpace(string(curRaw))
-	if !strings.HasPrefix(genName, "gen-") || strings.ContainsAny(genName, "/\\") {
-		return nil, nil
-	}
-	liveDigest := ComputeErasuresDigest(h)
-	cacheKey := h.PrivatePath() + "|" + liveDigest + "|" + genName
 
-	recallIdxCacheMu.RLock()
-	if cached, ok := recallIdxCache[cacheKey]; ok {
-		recallIdxCacheMu.RUnlock()
-		return cached, nil
-	}
-	recallIdxCacheMu.RUnlock()
-
-	genDir := filepath.Join(recallDir, genName)
-	manRaw, err := os.ReadFile(filepath.Join(genDir, RecallManifestFile))
-	if err != nil {
-		return nil, nil
-	}
-	var manifest RecallManifest
-	if err := json.Unmarshal(manRaw, &manifest); err != nil {
-		return nil, nil
-	}
-	if manifest.Format != RecallIndexFormat ||
-		manifest.Classifier != SpanClassifierVersion ||
-		manifest.Tokenizer != RecallTokenizerVersion ||
-		manifest.ErasuresDigest != liveDigest {
-		return nil, nil
-	}
-	cardsRaw, err := os.ReadFile(filepath.Join(genDir, RecallCardsFile))
-	if err != nil || sha256HexBytes(cardsRaw) != manifest.CardsSHA256 {
-		return nil, nil
-	}
-	postingsRaw, err := os.ReadFile(filepath.Join(genDir, RecallPostingsFile))
-	if err != nil || sha256HexBytes(postingsRaw) != manifest.PostingsSHA256 {
-		return nil, nil
-	}
-
-	cards := make([]SessionCard, 0, manifest.Docs)
-	bySID := make(map[string]int, manifest.Docs)
-	fileSIDs := map[string][]string{}
-	fileSIDSeen := map[string]map[string]struct{}{}
-	sc := bufio.NewScanner(bytes.NewReader(cardsRaw))
-	sc.Buffer(make([]byte, 0, 64*1024), 8<<20)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var card SessionCard
-		if err := json.Unmarshal(line, &card); err != nil {
+	for attempt := 0; attempt < 2; attempt++ {
+		curRaw, err := os.ReadFile(curPath)
+		if err != nil {
 			return nil, nil
 		}
-		docID := len(cards)
-		cards = append(cards, card)
-		bySID[card.SID] = docID
-		for _, loc := range card.Owner {
-			if loc.File != "" {
-				if fileSIDSeen[loc.File] == nil {
-					fileSIDSeen[loc.File] = map[string]struct{}{}
-				}
-				fileSIDSeen[loc.File][card.SID] = struct{}{}
-			}
+		genName := strings.TrimSpace(string(curRaw))
+		if !strings.HasPrefix(genName, "gen-") || strings.ContainsAny(genName, "/\\") {
+			return nil, nil
 		}
-		if card.Title != nil && card.Title.File != "" {
-			if fileSIDSeen[card.Title.File] == nil {
-				fileSIDSeen[card.Title.File] = map[string]struct{}{}
-			}
-			fileSIDSeen[card.Title.File][card.SID] = struct{}{}
-		}
-	}
-	if len(cards) != manifest.Docs {
-		return nil, nil
-	}
-	for f, set := range fileSIDSeen {
-		sids := make([]string, 0, len(set))
-		for sid := range set {
-			sids = append(sids, sid)
-		}
-		slices.Sort(sids)
-		fileSIDs[f] = sids
-	}
+		liveDigest := ComputeErasuresDigest(h)
+		liveVoiceDigest := ComputeVoiceHintsDigest(recallDir)
+		cacheKey := h.PrivatePath() + "|" + liveDigest + "|" + expectedPolicyID + "|" + liveVoiceDigest + "|" + genName
 
-	postings, err := decodeRecallPostings(postingsRaw, len(cards))
-	if err != nil {
-		return nil, nil
-	}
-	// Reconstruct owner anchorTF per card from postings.bin ("o:" prefix) so MergeCard
-	// during delta overlay merges full term frequencies without losing rank-#33+ terms.
-	for term, list := range postings {
-		if bare, ok := strings.CutPrefix(term, "o:"); ok {
-			for _, p := range list {
-				if p.DocID >= 0 && p.DocID < len(cards) {
-					if cards[p.DocID].anchorTF == nil {
-						cards[p.DocID].anchorTF = make(map[string]int, 32)
+		recallIdxCacheMu.RLock()
+		if cached, ok := recallIdxCache[cacheKey]; ok {
+			recallIdxCacheMu.RUnlock()
+			return cached, nil
+		}
+		recallIdxCacheMu.RUnlock()
+
+		genDir := filepath.Join(recallDir, genName)
+		manRaw, err := os.ReadFile(filepath.Join(genDir, RecallManifestFile))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && attempt == 0 {
+				continue
+			}
+			return nil, nil
+		}
+		var manifest RecallManifest
+		if err := json.Unmarshal(manRaw, &manifest); err != nil {
+			return nil, nil
+		}
+		if manifest.Format != RecallIndexFormat ||
+			manifest.Classifier != SpanClassifierVersion ||
+			manifest.Tokenizer != RecallTokenizerVersion ||
+			manifest.ErasuresDigest != liveDigest ||
+			manifest.VoiceHintsDigest != liveVoiceDigest ||
+			(expectedPolicyID != "" && manifest.PolicyDigest != expectedPolicyID) {
+			return nil, nil
+		}
+		cardsRaw, err := os.ReadFile(filepath.Join(genDir, RecallCardsFile))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && attempt == 0 {
+				continue
+			}
+			return nil, nil
+		}
+		if sha256HexBytes(cardsRaw) != manifest.CardsSHA256 {
+			return nil, nil
+		}
+		postingsRaw, err := os.ReadFile(filepath.Join(genDir, RecallPostingsFile))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && attempt == 0 {
+				continue
+			}
+			return nil, nil
+		}
+		if sha256HexBytes(postingsRaw) != manifest.PostingsSHA256 {
+			return nil, nil
+		}
+
+		cards := make([]SessionCard, 0, manifest.Docs)
+		bySID := make(map[string]int, manifest.Docs)
+		fileSIDs := map[string][]string{}
+		fileSIDSeen := map[string]map[string]struct{}{}
+		// P1-4: Seed fileSIDs from FileMark.SIDs persisted in manifest (covers assistant-only/no-owner sessions).
+		for _, fm := range manifest.Files {
+			for _, sid := range fm.SIDs {
+				if sid == "" {
+					continue
+				}
+				if fileSIDSeen[fm.Path] == nil {
+					fileSIDSeen[fm.Path] = map[string]struct{}{}
+				}
+				fileSIDSeen[fm.Path][sid] = struct{}{}
+			}
+		}
+		sc := bufio.NewScanner(bytes.NewReader(cardsRaw))
+		sc.Buffer(make([]byte, 0, 64*1024), 8<<20)
+		for sc.Scan() {
+			line := bytes.TrimSpace(sc.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			var card SessionCard
+			if err := json.Unmarshal(line, &card); err != nil {
+				return nil, nil
+			}
+			docID := len(cards)
+			cards = append(cards, card)
+			bySID[card.SID] = docID
+			for _, loc := range card.Owner {
+				if loc.File != "" {
+					if fileSIDSeen[loc.File] == nil {
+						fileSIDSeen[loc.File] = map[string]struct{}{}
 					}
-					cards[p.DocID].anchorTF[bare] += p.TF
+					fileSIDSeen[loc.File][card.SID] = struct{}{}
+				}
+			}
+			if card.Title != nil && card.Title.File != "" {
+				if fileSIDSeen[card.Title.File] == nil {
+					fileSIDSeen[card.Title.File] = map[string]struct{}{}
+				}
+				fileSIDSeen[card.Title.File][card.SID] = struct{}{}
+			}
+		}
+		if err := sc.Err(); err != nil {
+			return nil, nil
+		}
+		if len(cards) != manifest.Docs {
+			return nil, nil
+		}
+		for f, set := range fileSIDSeen {
+			sids := make([]string, 0, len(set))
+			for sid := range set {
+				sids = append(sids, sid)
+			}
+			slices.Sort(sids)
+			fileSIDs[f] = sids
+		}
+
+		postings, err := decodeRecallPostings(postingsRaw, len(cards))
+		if err != nil {
+			return nil, nil
+		}
+		// Reconstruct owner anchorTF per card from postings.bin ("o:" prefix) so MergeCard
+		// during delta overlay merges full term frequencies without losing rank-#33+ terms.
+		for term, list := range postings {
+			if bare, ok := strings.CutPrefix(term, "o:"); ok {
+				for _, p := range list {
+					if p.DocID >= 0 && p.DocID < len(cards) {
+						if cards[p.DocID].anchorTF == nil {
+							cards[p.DocID].anchorTF = make(map[string]int, 32)
+						}
+						cards[p.DocID].anchorTF[bare] += p.TF
+					}
 				}
 			}
 		}
-	}
 
-	ri := &RecallIndex{
-		GenName:  genName,
-		Manifest: manifest,
-		Cards:    cards,
-		BySID:    bySID,
-		Postings: postings,
-		FileSIDs: fileSIDs,
-	}
-	recallIdxCacheMu.Lock()
-	for k := range recallIdxCache {
-		if strings.HasPrefix(k, h.PrivatePath()+"|") {
-			delete(recallIdxCache, k)
+		ri := &RecallIndex{
+			GenName:  genName,
+			Manifest: manifest,
+			Cards:    cards,
+			BySID:    bySID,
+			Postings: postings,
+			FileSIDs: fileSIDs,
 		}
+		recallIdxCacheMu.Lock()
+		for k := range recallIdxCache {
+			if strings.HasPrefix(k, h.PrivatePath()+"|") {
+				delete(recallIdxCache, k)
+			}
+		}
+		recallIdxCache[cacheKey] = ri
+		recallIdxCacheMu.Unlock()
+		return ri, nil
 	}
-	recallIdxCache[cacheKey] = ri
-	recallIdxCacheMu.Unlock()
-	return ri, nil
+	return nil, nil
 }

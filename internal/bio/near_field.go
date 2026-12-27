@@ -267,6 +267,33 @@ func ScanCommittedNearSessions(
 	now time.Time,
 	excludeSessionID string,
 ) (near72h []NearSessionCandidate, detour14d []NearSessionCandidate, presentedCounts map[string]int, fpDigest string) {
+	return scanCommittedNearSessionsInternal(h, cfg, entries, policy, now, excludeSessionID, true)
+}
+
+// ScanCommittedNearSessionsV14 scans committed sessions for v1.4 windowless Near
+// salience without pre-ranking ops/non-ops quotas on nearAll (Lock 3 P1-1): quotas
+// gate ONLY detour14d while MergeAndRankNearSessions caps ops at 1 displayed row
+// and preserves exact counts in NEAR +N more.
+func ScanCommittedNearSessionsV14(
+	h *store.Home,
+	cfg ConfigV3,
+	entries []EntryV4,
+	policy redact.Policy,
+	now time.Time,
+	excludeSessionID string,
+) (nearAll []NearSessionCandidate, detour14d []NearSessionCandidate, presentedCounts map[string]int, fpDigest string) {
+	return scanCommittedNearSessionsInternal(h, cfg, entries, policy, now, excludeSessionID, false)
+}
+
+func scanCommittedNearSessionsInternal(
+	h *store.Home,
+	cfg ConfigV3,
+	entries []EntryV4,
+	policy redact.Policy,
+	now time.Time,
+	excludeSessionID string,
+	capOpsInNear bool,
+) (near72h []NearSessionCandidate, detour14d []NearSessionCandidate, presentedCounts map[string]int, fpDigest string) {
 	presentedCounts = map[string]int{}
 	if h == nil || h.SessionsRoot() == nil {
 		return nil, nil, presentedCounts, ""
@@ -318,9 +345,10 @@ func ScanCommittedNearSessions(
 	fpHasher := sha256.New()
 	nonOpsKept := 0
 	opsKept := 0
+	nearOpsKept := 0
 	rawScanned := 0
 	for _, df := range recentFiles {
-		if rawScanned >= maxNearRawScan || (nonOpsKept >= maxNonOpsNearQuota && opsKept >= maxOpsNearQuota) {
+		if rawScanned >= maxNearRawScan {
 			break
 		}
 		rawScanned++
@@ -339,25 +367,34 @@ func ScanCommittedNearSessions(
 			continue
 		}
 		cand.Distilled = linkedSessions[df.SessionID]
-		if IsOpsScope(cand.Scope) {
-			if opsKept >= maxOpsNearQuota {
-				continue
+
+		// Lock 3 P1-1: For v1.4 Portrait (capOpsInNear == false), append ALL non-excluded
+		// sessions BEFORE detour quotas so pre-ranking ops/non-ops caps never hide
+		// older undistilled sessions or undercount NEAR +N more. Legacy ScanCommittedNearSessions
+		// keeps ops <= 8 for v1.3 compatibility (TestA5ScanCommittedMonthOrderAndOpsQuota).
+		if df.SessionID != excludeSessionID {
+			if !capOpsInNear || !IsOpsScope(cand.Scope) || nearOpsKept < maxOpsNearQuota {
+				if IsOpsScope(cand.Scope) {
+					nearOpsKept++
+				}
+				near72h = append(near72h, cand)
 			}
-			opsKept++
-		} else {
-			if nonOpsKept >= maxNonOpsNearQuota {
-				continue
-			}
-			nonOpsKept++
 		}
 
 		if !cand.LastTurnAt.Before(cutoff14d) {
+			if IsOpsScope(cand.Scope) {
+				if opsKept >= maxOpsNearQuota {
+					continue
+				}
+				opsKept++
+			} else {
+				if nonOpsKept >= maxNonOpsNearQuota {
+					continue
+				}
+				nonOpsKept++
+			}
 			detour14d = append(detour14d, cand)
 		}
-		if df.SessionID == excludeSessionID {
-			continue
-		}
-		near72h = append(near72h, cand)
 	}
 	sum := fpHasher.Sum(nil)
 	return near72h, detour14d, presentedCounts, hex.EncodeToString(sum[:8])
@@ -518,9 +555,13 @@ func NearSalience(c NearSessionCandidate, now time.Time) float64 {
 	if c.HumanTurns <= 0 {
 		return 0
 	}
-	ageDays := 0.0
-	if !c.LastTurnAt.IsZero() && now.After(c.LastTurnAt) {
-		ageDays = now.Sub(c.LastTurnAt).Hours() / 24.0
+	// Lock 3 P2: Treat zero LastTurnAt as maximally old rather than age=0.
+	ageDays := 36500.0
+	if !c.LastTurnAt.IsZero() {
+		ageDays = 0.0
+		if now.After(c.LastTurnAt) {
+			ageDays = now.Sub(c.LastTurnAt).Hours() / 24.0
+		}
 	}
 	boost := 2.0
 	if c.Distilled {
@@ -560,6 +601,7 @@ func MergeAndRankNearSessions(
 		if cur, exists := byID[d.SessionID]; exists {
 			cur.HumanTurns += d.HumanTurns
 			cur.Uncommitted = true
+			cur.Distilled = cur.Distilled || d.Distilled
 			if d.LastTurnAt.After(cur.LastTurnAt) || cur.LastTurnAt.IsZero() {
 				if !d.LastTurnAt.IsZero() {
 					cur.LastTurnAt = d.LastTurnAt
@@ -720,14 +762,30 @@ func FormatNearPortraitLinesWithResidual(
 		}
 	}
 
-	// Reserve space for residual line if total merged sessions exceed what can be shown.
+	// Lock 3 P2: Compute exact residual line reserve whenever unshown rows may remain
+	// (either >5 sessions or tight maxTokens that may stop before allMerged fits).
 	reserveResidual := 0
 	if len(allMerged) > 0 {
-		reserveResidual = 14
+		undistTotal := 0
+		var oldestAll time.Time
+		for _, c := range allMerged {
+			if !c.Distilled {
+				undistTotal++
+			}
+			if !c.LastTurnAt.IsZero() && (oldestAll.IsZero() || c.LastTurnAt.Before(oldestAll)) {
+				oldestAll = c.LastTurnAt
+			}
+		}
+		oldestStr := "unknown"
+		if !oldestAll.IsZero() {
+			oldestStr = oldestAll.UTC().Format("2006-01-02")
+		}
+		sampleRes := fmt.Sprintf("NEAR +%d more, undistilled=%d, oldest=%s", len(allMerged), undistTotal, oldestStr)
+		reserveResidual = EstimateConservativeTokens(sampleRes) + 1
 	}
 	shownIDs := make(map[string]bool, min(5, len(topSessions)))
 	sessionBudget := maxTokens
-	if len(allMerged) > min(5, len(topSessions)) && maxTokens > reserveResidual+16 {
+	if len(allMerged) > 0 && maxTokens > reserveResidual {
 		sessionBudget = maxTokens - reserveResidual
 	}
 

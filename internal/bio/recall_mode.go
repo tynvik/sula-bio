@@ -173,24 +173,30 @@ func RunSurveyStratifiedAt(cands []SurveyCandidate, itemBudget Budget, limit int
 		Tokens: (itemBudget.Tokens * 85) / 100,
 		Bytes:  (itemBudget.Bytes * 85) / 100,
 	}
-	if itemBudget.Tokens > 0 && capBudget.Tokens < 40 {
-		capBudget.Tokens = itemBudget.Tokens
+	// Lock 3 P1-3: Strictly enforce the 85% cap (never raise to 100% via floor overrides).
+	if itemBudget.Tokens > 0 && capBudget.Tokens <= 0 {
+		capBudget.Tokens = 1
 	}
-	if itemBudget.Bytes > 0 && capBudget.Bytes < 160 {
-		capBudget.Bytes = itemBudget.Bytes
+	if itemBudget.Bytes > 0 && capBudget.Bytes <= 0 {
+		capBudget.Bytes = 1
 	}
 
 	bestByGroup := map[string]SurveyCandidate{}
 	for _, c := range cands {
+		ent := c.Entity
+		if ent == "" {
+			ent = "@here"
+		}
 		g := c.Group
 		if g == "" {
 			g = fmt.Sprintf("#%d", c.Index)
 		}
-		cur, ok := bestByGroup[g]
+		dedupeKey := ent + "\x00" + g
+		cur, ok := bestByGroup[dedupeKey]
 		if !ok ||
 			quantizeScore(c.Rank) > quantizeScore(cur.Rank) ||
 			(quantizeScore(c.Rank) == quantizeScore(cur.Rank) && c.Index < cur.Index) {
-			bestByGroup[g] = c
+			bestByGroup[dedupeKey] = c
 		}
 	}
 
@@ -254,8 +260,9 @@ func RunSurveyStratifiedAt(cands []SurveyCandidate, itemBudget Budget, limit int
 			}
 			cand := list[cursors[si]]
 			cursors[si]++
+			progressed = true
 
-			// Try L1 first, else L0. NEVER L2 or above (P3.3 step 3)!
+			// Try L1 first, else L0. NEVER L2 or above, and NEVER exceed 85% capBudget (P3.3 / Lock 3 P1-3).
 			placed := false
 			if cand.L1 != "" && !cand.CostL1.IsZero() {
 				next := budgetAdd(used, cand.CostL1)
@@ -273,7 +280,7 @@ func RunSurveyStratifiedAt(cands []SurveyCandidate, itemBudget Budget, limit int
 			}
 			if !placed && cand.L0 != "" && !cand.CostL0.IsZero() {
 				next := budgetAdd(used, cand.CostL0)
-				if capBudget.Fits(next.Tokens, next.Bytes) || len(selected) == 0 {
+				if capBudget.Fits(next.Tokens, next.Bytes) {
 					used = next
 					selected = append(selected, SurveySelection{
 						Index:   cand.Index,
@@ -282,11 +289,7 @@ func RunSurveyStratifiedAt(cands []SurveyCandidate, itemBudget Budget, limit int
 						Level:   0,
 						Line:    cand.L0,
 					})
-					placed = true
 				}
-			}
-			if placed {
-				progressed = true
 			}
 		}
 		if !progressed {
@@ -360,10 +363,18 @@ func ComputeSurveyPeriodsAndInventory(
 		}
 	}
 	for _, r := range laws.Rules {
-		if r.UpdatedAt != "" && len(r.UpdatedAt) >= 7 {
-			if pl := getMonth(r.UpdatedAt[:7]); pl != nil {
-				pl.Laws++
-			}
+		if r.UpdatedAt == "" {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339Nano, r.UpdatedAt)
+		if err != nil {
+			ts, err = time.Parse(time.RFC3339, r.UpdatedAt)
+		}
+		if err != nil {
+			continue
+		}
+		if pl := getMonth(ts.UTC().Format("2006-01")); pl != nil {
+			pl.Laws++
 		}
 	}
 

@@ -73,6 +73,7 @@ type AssociateResult struct {
 	SurveyPeriods            []SurveyPeriodLine     `json:"survey_periods,omitempty"`
 	SurveyInventory          *SurveyInventory       `json:"survey_inventory,omitempty"`
 	HarvestAgeSec            *int                   `json:"harvest_age_sec,omitempty"`
+	NotSearchedFederation    string                 `json:"not_searched_federation,omitempty"`
 	LexicalMatchedSIDs       map[string]bool        `json:"-"`
 	SlotCardProvenances      []string               `json:"-"`
 	PremiseMirrorProvenances []string               `json:"-"`
@@ -363,7 +364,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	var recallView *EffectiveRecallView
 	var cardSearch CardSearchResult
 	if !peerForbidsSessionsEarly && opts.Layer != "grain" && len(mergedFacets) > 0 {
-		rv, rvErr := LoadEffectiveRecallView(h, cfg, DefaultDeltaMaxBytes)
+		rv, rvErr := LoadEffectiveRecallViewWithPolicy(h, cfg, DefaultDeltaMaxBytes, policy)
 		if rvErr != nil {
 			return AssociateResult{}, rvErr
 		}
@@ -433,11 +434,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 
 	// Build compact integer-indexed heterogeneous graph (zero full-session scan).
 	// T2: Always pass fold.Canonical so graph node keying matches index.go's canonical set.
-	// Collect cached per-turn SpanClasses from catalog / SBTI03 turn_index.bin so degField
-	// and degPaste stay strictly separated from the very first diffusion hop (P0.3).
-	var spanClassByRef map[string]SpanClass
+	// Lock 3 B4 + S10: Check span completeness & graph cache BEFORE reading all turn spans
+	// from SBTI03, and include spans=%t in graphKey so incomplete span graphs never poison cache.
 	turnIdxFresh := false
 	hasAllCatSpans := false
+	var freshTurnReader *TurnIndexReader
 	if cat != nil && len(cat.Sessions) > 0 {
 		hasAllCatSpans = true
 		for _, se := range cat.Sessions {
@@ -448,10 +449,29 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 		if tr, fresh := openFreshTurnIndex(h, cfg.EntityID, cat.SessionsDigest, cat.GovDigest); fresh {
 			turnIdxFresh = true
-			if !hasAllCatSpans {
-				spanClassByRef = tr.ReadAllSpanClasses()
-			}
-			_ = tr.Close()
+			freshTurnReader = tr
+		}
+	}
+	if freshTurnReader != nil {
+		defer func() { _ = freshTurnReader.Close() }()
+	}
+
+	graphKey := ""
+	if idx.EntityID != "" && idx.LedgerHead != "" && s.policyOverride == nil {
+		graphKey = fmt.Sprintf("spans=%t|%s|%s|%s|%s|%s|%s|%s",
+			turnIdxFresh || hasAllCatSpans, SpanClassifierVersion, idx.EntityID,
+			idx.LedgerHead, idx.LawsHead, idx.SessionsDigest, idx.GovDigest, s.BlocklistPath)
+	}
+	var graph *splatGraph
+	if graphKey != "" {
+		splatGraphMemMu.RLock()
+		graph = splatGraphMem[graphKey]
+		splatGraphMemMu.RUnlock()
+	}
+	var spanClassByRef map[string]SpanClass
+	if (graph == nil || trace != nil) && cat != nil && len(cat.Sessions) > 0 {
+		if freshTurnReader != nil && !hasAllCatSpans {
+			spanClassByRef = freshTurnReader.ReadAllSpanClasses()
 		}
 		if spanClassByRef == nil {
 			spanClassByRef = make(map[string]SpanClass, idx.Stats.IndexedTurns)
@@ -462,17 +482,6 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				spanClassByRef[ref] = SpanClass(rawCls)
 			}
 		}
-	}
-
-	graphKey := ""
-	if idx.EntityID != "" && idx.LedgerHead != "" && s.policyOverride == nil {
-		graphKey = SpanClassifierVersion + "|" + idx.EntityID + "|" + idx.LedgerHead + "|" + idx.LawsHead + "|" + idx.SessionsDigest + "|" + idx.GovDigest + "|" + s.BlocklistPath
-	}
-	var graph *splatGraph
-	if graphKey != "" {
-		splatGraphMemMu.RLock()
-		graph = splatGraphMem[graphKey]
-		splatGraphMemMu.RUnlock()
 	}
 	if graph == nil {
 		graph = buildSplatGraphWithSpans(idx, fold.Canonical, superseded, laws, func(s string) string {
@@ -848,7 +857,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	cueSeedIndex := map[string]int{} // (cueRaw + \x00 + nodeID) -> index in seeds
 
 	addOrBoostSeed := func(cueRaw string, sd splatSeed, allowUpgrade bool) {
-		key := fmt.Sprintf("%s\x00%d", cueRaw, sd.nodeID)
+		key := fmt.Sprintf("%d\x00%s\x00%d", sd.facetIdx, cueRaw, sd.nodeID)
 		if idxPos, exists := cueSeedIndex[key]; exists {
 			if allowUpgrade && sd.energy > seeds[idxPos].energy {
 				seeds[idxPos].energy = sd.energy
@@ -857,6 +866,12 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 		cueSeedIndex[key] = len(seeds)
 		seeds = append(seeds, sd)
+	}
+	lexChannelKey := func(facetIdx int, ref string) string {
+		if facetIdx > 0 {
+			return fmt.Sprintf("lex:f%d:%s", facetIdx, ref)
+		}
+		return "lex:" + ref
 	}
 
 	loadedTurns := map[string]sessionTurnLoc{}
@@ -1000,6 +1015,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		if loadedTurnBadDigest[ref] || tl.turn.Damaged {
 			return false, 0, "bad-digest", false
 		}
+		sigTrusted := false
 		if hasPubKeys && excludeLowTrust {
 			if !sessionTurnSigTrusted(h.Root(), cfg, tl.turn) {
 				if tl.turn.Sig != "" {
@@ -1007,6 +1023,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				}
 				return false, 0, "low-trust", false
 			}
+			sigTrusted = true
 		}
 		cls, ok := loadedTurnClass[ref]
 		if !ok {
@@ -1020,7 +1037,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			markTraceSession(ref, StageAdmitted)
 			return true, 1.0, "", false
 		case SpanAssistant:
-			if excludeLowTrust {
+			// Ruling 1B: when len(pubkeys)>0, validly controller-signed assistant turns
+			// stay admitted; when len(pubkeys)==0, unsigned assistant turns are withheld under excludeLowTrust.
+			if excludeLowTrust && !sigTrusted {
 				return false, 0, "low-trust", false
 			}
 			markTraceSession(ref, StageAdmitted)
@@ -1029,7 +1048,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			if !isExactAnchor {
 				return false, 0, "", true
 			}
-			if excludeLowTrust {
+			if excludeLowTrust && !sigTrusted {
 				return false, 0, "", true
 			}
 			markTraceSession(ref, StageAdmitted)
@@ -1266,7 +1285,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					continue
 				}
 				addOrBoostSeed(pc.raw, splatSeed{
-					channelKey: "lex:" + ref,
+					channelKey: lexChannelKey(cueFacetIdx[ci], ref),
 					nodeID:     nid,
 					energy:     norm,
 					cueRaw:     pc.raw,
@@ -1296,7 +1315,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					continue
 				}
 				addOrBoostSeed(pc.raw, splatSeed{
-					channelKey: "lex:" + ref,
+					channelKey: lexChannelKey(cueFacetIdx[ci], ref),
 					nodeID:     nid,
 					energy:     norm,
 					cueRaw:     pc.raw,
@@ -1414,7 +1433,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 								directSessionScore[ref] = pm.Score
 							}
 							addOrBoostSeed(pc.raw, splatSeed{
-								channelKey: "lex:" + ref,
+								channelKey: lexChannelKey(cueFacetIdx[ci], ref),
 								nodeID:     nid,
 								energy:     norm,
 								cueRaw:     pc.raw,
@@ -1502,7 +1521,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					continue
 				}
 				addOrBoostSeed(pc.raw, splatSeed{
-					channelKey: "lex:" + ref,
+					channelKey: lexChannelKey(cueFacetIdx[ci], ref),
 					nodeID:     nid,
 					energy:     norm,
 					cueRaw:     pc.raw,
@@ -1532,7 +1551,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					continue
 				}
 				addOrBoostSeed(pc.raw, splatSeed{
-					channelKey: "lex:" + ref,
+					channelKey: lexChannelKey(cueFacetIdx[ci], ref),
 					nodeID:     nid,
 					energy:     norm,
 					cueRaw:     pc.raw,
@@ -1619,7 +1638,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					}
 					recordNode(ref, "sessions", DispFolded, "")
 					addOrBoostSeed(pc.raw, splatSeed{
-						channelKey: "lex:" + ref,
+						channelKey: lexChannelKey(cueFacetIdx[ci], ref),
 						nodeID:     nid,
 						energy:     norm,
 						cueRaw:     pc.raw,
@@ -2014,7 +2033,13 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				recordNode(fe.ref, "curated", DispSuperseded, "")
 				continue
 			}
-			recordNode(fe.ref, "curated", DispFolded, "")
+			// Lock 3 B3 / C2: Any superseded "state" entry is accounted as DispSuperseded
+			// even if its damped score falls below MinAssociationScore.
+			if cand.Superseded && cand.TemporalLaw != "grain" {
+				recordNode(fe.ref, "curated", DispSuperseded, "")
+			} else {
+				recordNode(fe.ref, "curated", DispFolded, "")
+			}
 			if rf, ok := directEntryRF[fe.id]; ok && rf.Eligible {
 				cand.IntentDirect = true
 				cand.ExactTier = rf.ExactTier
@@ -2212,27 +2237,40 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				if maxSessionSplat > 0 {
 					splatNorm := candidates[idxPos].Score / maxSessionSplat
 					if sc.NormScore > splatNorm {
-						candidates[idxPos].Score = math.Round(sc.NormScore*scaleRef*1000) / 1000
+						// Lock 3 B1: never lower an existing splat candidate's score on card merge.
+						if ns := math.Round(sc.NormScore*scaleRef*1000) / 1000; ns > candidates[idxPos].Score {
+							candidates[idxPos].Score = ns
+						}
 					}
 				}
 				continue
 			}
 			// Do not bypass SNR quiet gate for pure stopword noise or corpus-wide black-hole hubs.
 			if allTokensStopwords || allTokensBlackHole {
+				recordNode("session:"+sc.Card.SID, "sessions", DispFolded, "")
 				continue
 			}
-			// Respect explicit S1-5 SID-open budget override when configured in tests.
-			if opts.maxUniqueSIDOpens > 0 {
-				if _, already := openedSIDs[sc.Card.SID]; !already && len(openedSIDs) >= maxAssociateOpenedSIDs {
+			// Lock 3 S5: Unconditionally enforce the request-wide 512 unique SID cap across card opens.
+			if _, already := openedSIDs[sc.Card.SID]; !already {
+				if len(openedSIDs) >= maxAssociateOpenedSIDs {
+					recordNode("session:"+sc.Card.SID, "sessions", DispFolded, "")
 					continue
 				}
 			}
 			// Guard against weak incidental 1-token noise on unrelated queries while
 			// admitting genuine paraphrase, CJK-bigram, cross-lingual facet, and delta hits.
 			if maxR < 0.25 && sc.DistinctFacets < 2 {
+				recordNode("session:"+sc.Card.SID, "sessions", DispFolded, "")
 				continue
 			}
-			// Pick best matching verified owner span (falling back to Title / First).
+			// Lock 3 S4: Under excludeLowTrust, require actual owner turns & owner locators
+			// (never fall back to a non-owner Title span).
+			if excludeLowTrust && sc.Card.OwnerTurns == 0 {
+				recordNode("session:"+sc.Card.SID, "sessions", DispWithheld, "low-trust")
+				continue
+			}
+			openedSIDs[sc.Card.SID] = struct{}{}
+			// Pick best matching verified owner span (falling back to Title only when !excludeLowTrust).
 			var bestLoc *SpanLoc
 			var bestTxt string
 			var bestTurn SessionTurn
@@ -2240,7 +2278,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			badDigest := false
 			unsignedRejected := false
 			checkLoc := func(loc SpanLoc) {
-				txt, turn, err := ReadVerifiedSpan(h, cfg, loc)
+				txt, turn, err := ReadVerifiedSpanForSID(h, cfg, sc.Card.SID, loc)
 				if err != nil {
 					badDigest = true
 					return
@@ -2280,19 +2318,22 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			if bestLoc == nil && sc.Card.First != nil {
 				checkLoc(*sc.Card.First)
 			}
-			if bestLoc == nil && sc.Card.Title != nil {
+			if bestLoc == nil && !excludeLowTrust && sc.Card.Title != nil {
 				checkLoc(*sc.Card.Title)
 			}
 			if bestLoc == nil {
 				if badDigest {
 					recordNode("session:"+sc.Card.SID, "sessions", DispWithheld, "bad-digest")
-				} else if unsignedRejected {
+				} else if unsignedRejected || excludeLowTrust {
 					recordNode("session:"+sc.Card.SID, "sessions", DispWithheld, "low-trust")
+				} else {
+					recordNode("session:"+sc.Card.SID, "sessions", DispFolded, "")
 				}
 				continue
 			}
 			rt := redactTurnForRead(bestTurn, policy)
 			if !matchesScopeFilter(rt.Scope, opts.Scope) || !matchesModelFilter(rt.Model, opts.Model) || !matchesRoleFilter(rt.ActorRole, opts.Role) {
+				recordNode("session:"+sc.Card.SID, "sessions", DispFolded, "")
 				continue
 			}
 			ref := bestTurn.Ref()
@@ -2311,6 +2352,16 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			cardScore := max(MinAssociationScore+0.5, scaleRef*sc.NormScore)
 			if maxSessionSplat > 0 && sc.NormScore < 0.35 {
 				cardScore = MinAssociationScore + 3.0*sc.NormScore
+			}
+			// Lock 3 S2: Populate MatchedCues strictly from facets with positive match (FacetR[fi] > 0).
+			var matchedCues []string
+			for fi, rv := range sc.FacetR {
+				if rv > 0 && fi < len(mergedFacets) && len(mergedFacets[fi]) > 0 {
+					matchedCues = append(matchedCues, mergedFacets[fi][0])
+				}
+			}
+			if len(matchedCues) == 0 && len(cleanCues) > 0 {
+				matchedCues = cleanCues[:1]
 			}
 			candidates = append(candidates, AssociationCandidate{
 				Kind:        "session",
@@ -2331,14 +2382,14 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				Score:       math.Round(cardScore*1000) / 1000,
 				Hop:         1,
 				Channels:    max(1, sc.DistinctFacets),
-				MatchedCues: cleanCues[:min(len(cleanCues), 2)],
+				MatchedCues: matchedCues,
 				Via:         []string{"recall-card"},
 			})
 		}
 	}
 
-	// Record all lexically/splat-matched session IDs BEFORE injecting alias edges
-	// so MCP's alias creation ring buffer creates aliases ONLY for genuinely unmatched opens (P3.4).
+	// Lock 3 S3: Record lexically/splat-matched session IDs strictly from surviving candidates
+	// (NOT skipped/withheld/filtered cardSearch.Cards) BEFORE injecting alias edges.
 	lexicalMatchedSIDs := map[string]bool{}
 	for _, c := range candidates {
 		if c.Kind == "session" {
@@ -2346,9 +2397,6 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				lexicalMatchedSIDs[sr.SessionID] = true
 			}
 		}
-	}
-	for _, sc := range cardSearch.Cards {
-		lexicalMatchedSIDs[sc.Card.SID] = true
 	}
 
 	// Step 4.6 (P3.4): Inject matched alias edges strictly post-diffusion (zero relay,
@@ -2375,18 +2423,26 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				continue
 			}
 			card := recallView.Cards[docID]
+			// Lock 3 S4: Under excludeLowTrust, require actual owner turns & owner locators.
+			if excludeLowTrust && card.OwnerTurns == 0 {
+				recordNode("session:"+edge.SID, "sessions", DispWithheld, "low-trust")
+				continue
+			}
 			var loc *SpanLoc
 			if card.First != nil {
 				loc = card.First
 			} else if len(card.Owner) > 0 {
 				loc = &card.Owner[0]
-			} else if card.Title != nil {
+			} else if !excludeLowTrust && card.Title != nil {
 				loc = card.Title
 			}
 			if loc == nil {
+				if excludeLowTrust {
+					recordNode("session:"+edge.SID, "sessions", DispWithheld, "low-trust")
+				}
 				continue
 			}
-			txt, turn, vErr := ReadVerifiedSpan(h, cfg, *loc)
+			txt, turn, vErr := ReadVerifiedSpanForSID(h, cfg, edge.SID, *loc)
 			if vErr != nil {
 				recordNode("session:"+edge.SID, "sessions", DispWithheld, "bad-digest")
 				continue
@@ -2396,6 +2452,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				continue
 			}
 			rt := redactTurnForRead(turn, policy)
+			// Lock 3 B2: Honor scope/model/role filters on alias-injected session candidates.
+			if !matchesScopeFilter(rt.Scope, opts.Scope) || !matchesModelFilter(rt.Model, opts.Model) || !matchesRoleFilter(rt.ActorRole, opts.Role) {
+				recordNode(turn.Ref(), "sessions", DispFolded, "")
+				continue
+			}
 			ref := turn.Ref()
 			recordNode(ref, "sessions", DispFolded, "")
 			tag := ""
@@ -2502,6 +2563,106 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 	}
 
+	// Step 6.2 (Lock 3 B3 / C2): Shared global-fold supersession pre-pass BEFORE mode
+	// branch (covers BOTH locate and survey). Never supersedes "grain" entries.
+	// Resolves active successor from fold.Canonical, filters via entryFilteredOut,
+	// pulls successor in at predecessor's rank if absent, marks predecessor DispSuperseded.
+	if len(filtered) > 0 && len(fold.SupersededSet) > 0 {
+		directSuccessor := make(map[string]EntryV3)
+		for _, e := range fold.Canonical {
+			if e.Erased || e.Supersedes == "" {
+				continue
+			}
+			prev, exists := directSuccessor[e.Supersedes]
+			if !exists || e.RecordedAt > prev.RecordedAt || (e.RecordedAt == prev.RecordedAt && e.ID > prev.ID) {
+				directSuccessor[e.Supersedes] = e
+			}
+		}
+		resolveActiveSuccessor := func(oldID string) (EntryV3, bool) {
+			cur := oldID
+			seen := map[string]bool{cur: true}
+			for hop := 0; hop < 32; hop++ {
+				nxt, ok := directSuccessor[cur]
+				if !ok || seen[nxt.ID] {
+					return EntryV3{}, false
+				}
+				seen[nxt.ID] = true
+				if !superseded[nxt.ID] && !nxt.Erased {
+					return nxt, true
+				}
+				cur = nxt.ID
+			}
+			return EntryV3{}, false
+		}
+		presentEntryIDs := map[string]bool{}
+		for _, c := range filtered {
+			if c.Kind == "entry" {
+				presentEntryIDs[c.ID] = true
+			}
+		}
+		resolvedFiltered := make([]AssociationCandidate, 0, len(filtered))
+		for _, c := range filtered {
+			if c.Kind == "entry" && c.TemporalLaw != "grain" && c.Superseded {
+				recordNode(c.Ref, "curated", DispSuperseded, "")
+				if succ, ok := resolveActiveSuccessor(c.ID); ok && !presentEntryIDs[succ.ID] {
+					if !entryFilteredOutStructural(succ) {
+						if excludeLowTrust && isLowTrustEntry(succ) {
+							recordNode("entry:"+entryNodeRef(succ, multiSeal), "curated", DispWithheld, "low-trust")
+						} else {
+							presentEntryIDs[succ.ID] = true
+							succRef := "entry:" + entryNodeRef(succ, multiSeal)
+							recordNode(succRef, "curated", DispFolded, "")
+							redBody := policy.Redact(succ.Body).Text
+							prov := succ.Provenance
+							if prov == "" {
+								prov = succ.SourceType
+							}
+							ts := succ.EventTime.Time
+							if ts == "" {
+								ts = succ.RecordedAt
+							}
+							var sRefs []string
+							for _, er := range succ.EvidenceRefs {
+								if strings.HasPrefix(er, "session:") {
+									sRefs = append(sRefs, er)
+								}
+							}
+							succCand := AssociationCandidate{
+								Kind:         "entry",
+								ID:           succ.ID,
+								Ref:          succRef,
+								EntryKind:    succ.Kind,
+								TemporalLaw:  succ.EffectiveTemporalLaw(),
+								Topic:        succ.Topic,
+								Scope:        succ.Scope,
+								SourceType:   succ.SourceType,
+								Provenance:   prov,
+								ActorRole:    succ.ActorRole,
+								Model:        succ.Model,
+								Harness:      succ.Harness,
+								Title:        policy.Redact(succ.Title).Text,
+								Timestamp:    ts,
+								Contested:    fold.ContestedSet[succ.ID],
+								EvidenceRefs: succ.EvidenceRefs,
+								SessionRefs:  sRefs,
+								Snippet:      ExtractSnippet(redBody, qForSnippet, c.MatchedAnchors, 200),
+								Score:        c.Score,
+								Hop:          c.Hop,
+								Channels:     c.Channels,
+								MatchedCues:  c.MatchedCues,
+								Via:          []string{"supersedes:" + c.ID},
+							}
+							resolvedFiltered = append(resolvedFiltered, succCand)
+						}
+					}
+				}
+				continue
+			}
+			resolvedFiltered = append(resolvedFiltered, c)
+		}
+		filtered = resolvedFiltered
+	}
+
 	// Step 6.5 (P3.3): Deterministic locate/survey/auto mode decision (zero keyword/language heuristics).
 	totalSessions := 0
 	if recallView != nil {
@@ -2572,6 +2733,17 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	for _, sc := range groupScoreMap {
 		groupScores = append(groupScores, sc)
 	}
+	// Lock 3 S9: Sort groupScores descending deterministically before DecideRecallMode.
+	slices.SortFunc(groupScores, func(a, b float64) int {
+		qa, qb := quantizeScore(a), quantizeScore(b)
+		if qa != qb {
+			if qa > qb {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
 	effMode, modeChrome := DecideRecallMode(reqMode, resolvedSeedIsHub, groupScores)
 
 	res := AssociateResult{
@@ -2908,7 +3080,12 @@ func selectAssociationCompositorV14(
 		if capB.IsZero() || capB.Fits(EstimateTokens(blk), len(blk)) {
 			return blk, false, 0
 		}
-		clipped, was, om := ClipToBudget(strings.TrimRight(blk, "\n"), capB, ref)
+		// Lock 3 S7: Reserve 1 byte for trailing '\n' before calling ClipToBudget.
+		innerCap := capB
+		if innerCap.Bytes > 1 {
+			innerCap.Bytes--
+		}
+		clipped, was, om := ClipToBudget(strings.TrimRight(blk, "\n"), innerCap, ref)
 		return clipped + "\n", was, om
 	}
 
@@ -3090,44 +3267,57 @@ func selectAssociationCompositorV14(
 		}
 	}
 
-	placements, _ := Compose(compCands, nil, itemBudget)
-
 	type picked struct {
 		idx   int
 		level int
 	}
 	var chosen []picked
-	for i, pl := range placements {
-		if pl.Disp == DispSuperseded {
-			supersededRefs = append(supersededRefs, filtered[i].Ref)
-			continue
-		}
-		if pl.Disp == DispShown && pl.Level >= 0 {
-			chosen = append(chosen, picked{idx: i, level: min(pl.Level, 2)})
-		}
-	}
-	// Honor explicit limit by prioritizing items the compositor promoted to higher
-	// levels (L2 > L1 > L0, so non-occluded novel items are never chopped behind
-	// occluded L0 duplicates), then restore deterministic rank order for display.
-	if limit > 0 && len(chosen) > limit {
-		slices.SortFunc(chosen, func(a, b picked) int {
-			if a.level != b.level {
-				if a.level > b.level {
-					return -1
-				}
-				return 1
-			}
-			return a.idx - b.idx
-		})
-		chosen = chosen[:limit]
-	}
-	slices.SortFunc(chosen, func(a, b picked) int { return a.idx - b.idx })
-	// Fallback: if itemBudget was tighter than even a single L0 item, guarantee top-1 clipped item.
-	if len(chosen) == 0 && len(filtered) > 0 {
+	// Lock 3 B5: When limit == 1, preserve S1-5 top-non-superseded guarantee directly at L2
+	// without allowing Compose's breadth pass to swap in a different item.
+	if limit == 1 {
 		for i := range filtered {
-			if placements[i].Disp != DispSuperseded {
+			if compCands[i].Kind == "state" && compCands[i].SupersededBy != "" {
+				supersededRefs = append(supersededRefs, filtered[i].Ref)
+				continue
+			}
+			if len(chosen) == 0 {
 				chosen = append(chosen, picked{idx: i, level: 2})
-				break
+			}
+		}
+	} else {
+		placements, _ := composeWithLimit(compCands, nil, itemBudget, limit)
+		for i, pl := range placements {
+			if pl.Disp == DispSuperseded {
+				supersededRefs = append(supersededRefs, filtered[i].Ref)
+				continue
+			}
+			if pl.Disp == DispShown && pl.Level >= 0 {
+				chosen = append(chosen, picked{idx: i, level: min(pl.Level, 2)})
+			}
+		}
+		// Honor explicit limit by prioritizing items the compositor promoted to higher
+		// levels (L2 > L1 > L0, so non-occluded novel items are never chopped behind
+		// occluded L0 duplicates), then restore deterministic rank order for display.
+		if limit > 0 && len(chosen) > limit {
+			slices.SortFunc(chosen, func(a, b picked) int {
+				if a.level != b.level {
+					if a.level > b.level {
+						return -1
+					}
+					return 1
+				}
+				return a.idx - b.idx
+			})
+			chosen = chosen[:limit]
+		}
+		slices.SortFunc(chosen, func(a, b picked) int { return a.idx - b.idx })
+		// Fallback: if itemBudget was tighter than even a single L0 item, guarantee top-1 clipped item.
+		if len(chosen) == 0 && len(filtered) > 0 {
+			for i := range filtered {
+				if placements[i].Disp != DispSuperseded {
+					chosen = append(chosen, picked{idx: i, level: 2})
+					break
+				}
 			}
 		}
 	}

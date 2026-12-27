@@ -40,8 +40,8 @@ func (c SpanClass) String() string {
 // Span locates one classified slice inside a SessionTurn.
 // Part >= 0 indexes ContentObj["content_parts"]; Part == -1 refers to the plain Content string.
 type Span struct {
-	Part       int       // content_parts index; -1 = plain content string
-	Start, End int       // byte offsets in that part's text
+	Part       int // content_parts index; -1 = plain content string
+	Start, End int // byte offsets in that part's text
 	Class      SpanClass
 	Reason     string // ASCII code: "role","fence","log","echo",...
 }
@@ -74,6 +74,44 @@ func NewEchoWindow() *EchoWindow {
 	}
 }
 
+const maxEchoShinglesPerTurn = 16384
+
+// shingles5RuneAll computes distinct 5-rune FNV-1a hashes for echo detection without
+// the 512-hash sketch truncation (P1-3), bounded per turn to prevent unbounded memory.
+func shingles5RuneAll(text string, maxKeep int) []uint64 {
+	norm := NormalizeForShingles(text)
+	if norm == "" {
+		return nil
+	}
+	runes := []rune(norm)
+	if len(runes) < shingleWindowRunes {
+		return []uint64{fnv1a64String(norm)}
+	}
+	nWin := len(runes) - shingleWindowRunes + 1
+	capHint := nWin
+	if maxKeep > 0 && capHint > maxKeep {
+		capHint = maxKeep
+	}
+	seen := make(map[uint64]struct{}, capHint)
+	var buf [64]byte
+	for i := 0; i <= len(runes)-shingleWindowRunes; i++ {
+		if maxKeep > 0 && len(seen) >= maxKeep {
+			break
+		}
+		h := fnv.New64a()
+		for j := 0; j < shingleWindowRunes; j++ {
+			n := utf8.EncodeRune(buf[:], runes[i+j])
+			_, _ = h.Write(buf[:n])
+		}
+		seen[h.Sum64()] = struct{}{}
+	}
+	out := make([]uint64, 0, len(seen))
+	for v := range seen {
+		out = append(out, v)
+	}
+	return out
+}
+
 // RecordTurn appends assistant and tool spans from t into the sliding echo window.
 func (w *EchoWindow) RecordTurn(t *SessionTurn, spans []Span) {
 	if w == nil || t == nil {
@@ -94,7 +132,11 @@ func (w *EchoWindow) RecordTurn(t *SessionTurn, spans []Span) {
 		if strings.TrimSpace(txt) == "" {
 			continue
 		}
-		for _, h := range Shingles5Rune(txt) {
+		rem := maxEchoShinglesPerTurn - len(turnSet)
+		if rem <= 0 {
+			break
+		}
+		for _, h := range shingles5RuneAll(txt, rem) {
 			turnSet[h] = struct{}{}
 		}
 	}
@@ -116,12 +158,12 @@ func (w *EchoWindow) RecordTurn(t *SessionTurn, spans []Span) {
 	}
 }
 
-// OverlapRatio returns the fraction of text's 5-rune shingles present in the window.
+// OverlapRatio returns the fraction of text's 5-rune shingles present in the window (P1-3).
 func (w *EchoWindow) OverlapRatio(text string) float64 {
 	if w == nil || len(w.counts) == 0 {
 		return 0
 	}
-	sh := Shingles5Rune(text)
+	sh := shingles5RuneAll(text, maxEchoShinglesPerTurn)
 	if len(sh) == 0 {
 		return 0
 	}
@@ -223,6 +265,20 @@ func partKindAndText(raw any) (partType string, text string, ok bool) {
 		return "", "", false
 	}
 	return partType, text, true
+}
+
+// hasInvalidContentParts reports whether ContentObj contains a "content_parts" key
+// whose value is NOT a valid JSON array (P2: fail closed to SpanPaste instead of falling back).
+func hasInvalidContentParts(t *SessionTurn) bool {
+	if t == nil || t.ContentObj == nil {
+		return false
+	}
+	raw, exists := t.ContentObj["content_parts"]
+	if !exists || raw == nil {
+		return false
+	}
+	_, isSlice := raw.([]any)
+	return !isSlice
 }
 
 func contentPartsSlice(t *SessionTurn) []any {
@@ -386,6 +442,12 @@ func ClassifyTurn(t *SessionTurn, echo *EchoWindow) []Span {
 
 	// Rule 4: Role user/human/owner -> segment text parts; tool results/attachments -> SpanTool; unknown -> SpanPaste.
 	if isUserRole {
+		if hasInvalidContentParts(t) {
+			if t.Content != "" {
+				return []Span{{Part: -1, Start: 0, End: len(t.Content), Class: SpanPaste, Reason: "invalid-content-parts"}}
+			}
+			return []Span{{Part: -1, Start: 0, End: 0, Class: SpanPaste, Reason: "invalid-content-parts"}}
+		}
 		var out []Span
 		if len(parts) > 0 {
 			for idx, raw := range parts {
@@ -451,45 +513,105 @@ var harnessTagNames = []string{
 	"function_results",
 }
 
+// untrustedContentHarnessTags carry arbitrary untrusted payloads that may contain forged
+// closing tags; match with strings.LastIndex so a forged early closer cannot escape (P1-1).
+var untrustedContentHarnessTags = map[string]bool{
+	"pasted_content":       true,
+	"tool_result":          true,
+	"function_results":     true,
+	"local-command-stdout": true,
+}
+
+// asciiLower folds ONLY ASCII 'A'..'Z' to 'a'..'z', strictly preserving byte length
+// and byte offsets across all UTF-8 inputs (fixes P0-1 Kelvin K / Turkish İ / Ⱥ drift).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 32
+		}
+	}
+	return string(b)
+}
+
+func extractEnvelopeNonce(header string) string {
+	idx := strings.Index(header, "nonce=")
+	if idx < 0 {
+		return ""
+	}
+	rest := header[idx+len("nonce="):]
+	end := 0
+	for end < len(rest) {
+		c := rest[end]
+		if c == ' ' || c == '\t' || c == '>' || c == '\n' || c == '\r' {
+			break
+		}
+		end++
+	}
+	return rest[:end]
+}
+
 // findHarnessRegions locates all spotlighting envelopes and harness tag regions
-// in s. Unclosed regions extend to len(s).
+// in s in O(N) time with byte-offset-safe ASCII folding (P0-1, P1-1, P2).
+// Unclosed regions extend to len(s).
 func findHarnessRegions(s string) []byteRange {
 	var out []byteRange
-	low := strings.ToLower(s)
+	low := asciiLower(s)
 	n := len(s)
 	pos := 0
+
+	// Per-tag next-match cache avoids O(N*K) quadratic rescans on tag-heavy inputs.
+	nextEnv := -2
+	nextTag := make([]int, len(harnessTagNames))
+	for i := range nextTag {
+		nextTag[i] = -2
+	}
+
+	findNextTag := func(ti, from int) int {
+		needle := "<" + harnessTagNames[ti]
+		searchFrom := from
+		for searchFrom < n {
+			rel := strings.Index(low[searchFrom:], needle)
+			if rel < 0 {
+				return -1
+			}
+			cand := searchFrom + rel
+			after := cand + len(needle)
+			if after < n {
+				c := low[after]
+				if c == '>' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/' {
+					return cand
+				}
+			}
+			searchFrom = cand + len(needle)
+		}
+		return -1
+	}
+
 	for pos < n {
-		// Find earliest opening marker from pos.
 		bestStart := -1
 		bestKind := ""
 		bestTag := ""
 
-		if idx := strings.Index(s[pos:], "<<<SULA-BIO-DATA"); idx >= 0 {
-			bestStart = pos + idx
+		if nextEnv == -2 || (nextEnv >= 0 && nextEnv < pos) {
+			if rel := strings.Index(s[pos:], "<<<SULA-BIO-DATA"); rel >= 0 {
+				nextEnv = pos + rel
+			} else {
+				nextEnv = -1
+			}
+		}
+		if nextEnv >= 0 {
+			bestStart = nextEnv
 			bestKind = "envelope"
 		}
-		for _, tag := range harnessTagNames {
-			needle := "<" + tag
-			searchFrom := pos
-			for searchFrom < n {
-				rel := strings.Index(low[searchFrom:], needle)
-				if rel < 0 {
-					break
-				}
-				cand := searchFrom + rel
-				after := cand + len(needle)
-				if after < n {
-					c := low[after]
-					if c == '>' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/' {
-						if bestStart < 0 || cand < bestStart {
-							bestStart = cand
-							bestKind = "tag"
-							bestTag = tag
-						}
-						break
-					}
-				}
-				searchFrom = cand + len(needle)
+		for ti, tag := range harnessTagNames {
+			if nextTag[ti] == -2 || (nextTag[ti] >= 0 && nextTag[ti] < pos) {
+				nextTag[ti] = findNextTag(ti, pos)
+			}
+			if cand := nextTag[ti]; cand >= 0 && (bestStart < 0 || cand < bestStart) {
+				bestStart = cand
+				bestKind = "tag"
+				bestTag = tag
 			}
 		}
 		if bestStart < 0 {
@@ -498,22 +620,44 @@ func findHarnessRegions(s string) []byteRange {
 
 		var regionEnd int
 		if bestKind == "envelope" {
+			// P1-1: Require closer's nonce to match opener's nonce (when opener carries one).
+			openHdrEnd := n
+			if gt := strings.Index(s[bestStart:], ">>>"); gt >= 0 {
+				openHdrEnd = bestStart + gt + 3
+			}
+			openNonce := extractEnvelopeNonce(s[bestStart:openHdrEnd])
 			closeNeedle := "<<<END-SULA-BIO-DATA"
-			if cRel := strings.Index(s[bestStart+len("<<<SULA-BIO-DATA"):], closeNeedle); cRel >= 0 {
-				closeStart := bestStart + len("<<<SULA-BIO-DATA") + cRel
-				if gtRel := strings.Index(s[closeStart:], ">>>"); gtRel >= 0 {
-					regionEnd = closeStart + gtRel + 3
-				} else {
-					regionEnd = n
+			searchFrom := openHdrEnd
+			regionEnd = n
+			for searchFrom < n {
+				cRel := strings.Index(s[searchFrom:], closeNeedle)
+				if cRel < 0 {
+					break
 				}
-			} else {
-				regionEnd = n
+				closeStart := searchFrom + cRel
+				gtRel := strings.Index(s[closeStart:], ">>>")
+				if gtRel < 0 {
+					break
+				}
+				closeEnd := closeStart + gtRel + 3
+				if openNonce == "" || extractEnvelopeNonce(s[closeStart:closeEnd]) == openNonce {
+					regionEnd = closeEnd
+					break
+				}
+				searchFrom = closeEnd
 			}
 		} else {
 			closeTag := "</" + bestTag + ">"
 			if gtRel := strings.IndexByte(s[bestStart:], '>'); gtRel >= 0 {
 				bodyStart := bestStart + gtRel + 1
-				if cRel := strings.Index(low[bodyStart:], closeTag); cRel >= 0 {
+				var cRel int
+				if untrustedContentHarnessTags[bestTag] {
+					// P1-1: LastIndex defeats forged closing tags inside untrusted payloads.
+					cRel = strings.LastIndex(low[bodyStart:], closeTag)
+				} else {
+					cRel = strings.Index(low[bodyStart:], closeTag)
+				}
+				if cRel >= 0 {
 					regionEnd = bodyStart + cRel + len(closeTag)
 				} else {
 					regionEnd = n
@@ -529,12 +673,36 @@ func findHarnessRegions(s string) []byteRange {
 	return out
 }
 
-// findFencedRegions locates markdown fenced code blocks (``` or ~~~) inside s[base..end].
-// Unclosed fences extend to end.
-func findFencedRegions(s string, base, end int) []byteRange {
+func offsetInRanges(pos int, ranges []byteRange) (int, bool) {
+	for i, r := range ranges {
+		if pos >= r.start && pos < r.end {
+			return i, true
+		}
+		if r.start > pos {
+			break
+		}
+	}
+	return -1, false
+}
+
+// findFencedRegionsFull locates markdown fenced code blocks (``` or ~~~) across the
+// full text in a single pass, ignoring fence openers that lie inside harness regions
+// so a harness tag inside a code fence never breaks the open fence (P1-2).
+func findFencedRegionsFull(s string, harness []byteRange) []byteRange {
 	var out []byteRange
-	pos := base
+	end := len(s)
+	pos := 0
 	for pos < end {
+		if hi, inside := offsetInRanges(pos, harness); inside {
+			// Advance to the next line after the harness region ends.
+			pos = harness[hi].end
+			if nlRel := strings.IndexByte(s[pos:end], '\n'); nlRel >= 0 {
+				pos += nlRel + 1
+			} else {
+				pos = end
+			}
+			continue
+		}
 		lineStart := pos
 		nlRel := strings.IndexByte(s[pos:end], '\n')
 		var lineEnd, nextPos int
@@ -549,7 +717,7 @@ func findFencedRegions(s string, base, end int) []byteRange {
 		fenceChar, fenceLen := parseFenceMarker(trimmed)
 		if fenceChar != 0 {
 			blockStart := lineStart
-			blockEnd := end // unclosed extends to end of segment
+			blockEnd := end // unclosed extends to end of text
 			scan := nextPos
 			for scan < end {
 				clStart := scan
@@ -579,6 +747,34 @@ func findFencedRegions(s string, base, end int) []byteRange {
 	return out
 }
 
+// mergePasteRanges merges sorted/unsorted harness + fence ranges into sorted disjoint ranges.
+func mergePasteRanges(a, b []byteRange) []byteRange {
+	all := make([]byteRange, 0, len(a)+len(b))
+	all = append(all, a...)
+	all = append(all, b...)
+	if len(all) <= 1 {
+		return all
+	}
+	slices.SortFunc(all, func(x, y byteRange) int {
+		if x.start != y.start {
+			return x.start - y.start
+		}
+		return y.end - x.end
+	})
+	merged := []byteRange{all[0]}
+	for _, r := range all[1:] {
+		last := &merged[len(merged)-1]
+		if r.start <= last.end {
+			if r.end > last.end {
+				last.end = r.end
+			}
+			continue
+		}
+		merged = append(merged, r)
+	}
+	return merged
+}
+
 func parseFenceMarker(trimmed string) (byte, int) {
 	if len(trimmed) < 3 {
 		return 0, 0
@@ -603,40 +799,25 @@ func segmentOwnerText(partIdx int, text string, echo *EchoWindow) []Span {
 	}
 	var spans []Span
 
-	// Step 1: Harness regions.
+	// Step 1 & Step 2 (P1-2): Compute harness regions, then parse fences over the full
+	// text ignoring openers inside harness regions, merge both sets, and segment only
+	// the complement into paragraphs.
 	harness := findHarnessRegions(text)
-	// Walk gaps between harness regions and apply Step 2 (fences) + Step 3 (paragraphs).
+	fences := findFencedRegionsFull(text, harness)
+	excluded := mergePasteRanges(harness, fences)
+
 	cur := 0
-	for _, hr := range harness {
-		if hr.start > cur {
-			spans = append(spans, segmentAfterHarness(partIdx, text, cur, hr.start, echo)...)
+	for _, ex := range excluded {
+		if ex.start > cur {
+			spans = append(spans, segmentParagraphs(partIdx, text, cur, ex.start, echo)...)
 		}
-		if hr.end > hr.start {
-			spans = append(spans, Span{Part: partIdx, Start: hr.start, End: hr.end, Class: SpanPaste, Reason: hr.reason})
+		if ex.end > ex.start {
+			spans = append(spans, Span{Part: partIdx, Start: ex.start, End: ex.end, Class: SpanPaste, Reason: ex.reason})
 		}
-		cur = hr.end
+		cur = ex.end
 	}
 	if cur < len(text) {
-		spans = append(spans, segmentAfterHarness(partIdx, text, cur, len(text), echo)...)
-	}
-	return spans
-}
-
-func segmentAfterHarness(partIdx int, text string, base, end int, echo *EchoWindow) []Span {
-	var spans []Span
-	fences := findFencedRegions(text, base, end)
-	cur := base
-	for _, fr := range fences {
-		if fr.start > cur {
-			spans = append(spans, segmentParagraphs(partIdx, text, cur, fr.start, echo)...)
-		}
-		if fr.end > fr.start {
-			spans = append(spans, Span{Part: partIdx, Start: fr.start, End: fr.end, Class: SpanPaste, Reason: fr.reason})
-		}
-		cur = fr.end
-	}
-	if cur < end {
-		spans = append(spans, segmentParagraphs(partIdx, text, cur, end, echo)...)
+		spans = append(spans, segmentParagraphs(partIdx, text, cur, len(text), echo)...)
 	}
 	return spans
 }
