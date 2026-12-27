@@ -1,0 +1,1616 @@
+[
+  {
+    "id": "topic-00",
+    "slice": "topic",
+    "cues": [
+      "CobaltRing",
+      "backoff jitter"
+    ],
+    "target_sid": "sess-rep-00"
+  },
+  {
+    "id": "topic-01",
+    "slice": "topic",
+    "cues": [
+      "VesperQueue",
+      "dead letter"
+    ],
+    "target_sid": "sess-rep-01"
+  },
+  {
+    "id": "topic-02",
+    "slice": "topic",
+    "cues": [
+      "TundraCache",
+      "write-through"
+    ],
+    "target_sid": "sess-rep-02"
+  },
+  {
+    "id": "topic-03",
+    "slice": "topic",
+    "cues": [
+      "HelixRouter",
+      "canary weight"
+    ],
+    "target_sid": "sess-rep-03"
+  },
+  {
+    "id": "topic-04",
+    "slice": "topic",
+    "cues": [
+      "BasaltStore",
+      "wal compaction"
+    ],
+    "target_sid": "sess-rep-04"
+  },
+  {
+    "id": "topic-05",
+    "slice": "topic",
+    "cues": [
+      "QuasarProxy",
+      "tls stapling"
+    ],
+    "target_sid": "sess-rep-05"
+  },
+  {
+    "id": "topic-06",
+    "slice": "topic",
+    "cues": [
+      "SaffronMesh",
+      "split brain"
+    ],
+    "target_sid": "sess-rep-06"
+  },
+  {
+    "id": "topic-07",
+    "slice": "topic",
+    "cues": [
+      "OnyxLedger",
+      "merkle proof"
+    ],
+    "target_sid": "sess-rep-07"
+  },
+  {
+    "id": "topic-08",
+    "slice": "topic",
+    "cues": [
+      "KestrelSync",
+      "clock skew"
+    ],
+    "target_sid": "sess-rep-08"
+  },
+  {
+    "id": "topic-09",
+    "slice": "topic",
+    "cues": [
+      "LichenBuild",
+      "hermetic sandbox"
+    ],
+    "target_sid": "sess-rep-09"
+  },
+  {
+    "id": "topic-10",
+    "slice": "topic",
+    "cues": [
+      "PrismTrace",
+      "tail sampling"
+    ],
+    "target_sid": "sess-rep-10"
+  },
+  {
+    "id": "topic-11",
+    "slice": "topic",
+    "cues": [
+      "FossilFS",
+      "inode quota"
+    ],
+    "target_sid": "sess-rep-11"
+  },
+  {
+    "id": "topic-12",
+    "slice": "topic",
+    "cues": [
+      "ZephyrBus",
+      "backpressure"
+    ],
+    "target_sid": "sess-rep-12"
+  },
+  {
+    "id": "topic-13",
+    "slice": "topic",
+    "cues": [
+      "CinderAuth",
+      "key rotation"
+    ],
+    "target_sid": "sess-rep-13"
+  },
+  {
+    "id": "topic-14",
+    "slice": "topic",
+    "cues": [
+      "青铜网关",
+      "限流令牌桶"
+    ],
+    "target_sid": "sess-rep-14"
+  },
+  {
+    "id": "topic-15",
+    "slice": "topic",
+    "cues": [
+      "霜降索引",
+      "倒排压缩"
+    ],
+    "target_sid": "sess-rep-15"
+  },
+  {
+    "id": "topic-16",
+    "slice": "topic",
+    "cues": [
+      "松烟调度",
+      "抢占优先级"
+    ],
+    "target_sid": "sess-rep-16"
+  },
+  {
+    "id": "topic-17",
+    "slice": "topic",
+    "cues": [
+      "赤陶备份",
+      "冷热分层"
+    ],
+    "target_sid": "sess-rep-17"
+  },
+  {
+    "id": "topic-18",
+    "slice": "topic",
+    "cues": [
+      "墨玉鉴权",
+      "短效凭证"
+    ],
+    "target_sid": "sess-rep-18"
+  },
+  {
+    "id": "topic-19",
+    "slice": "topic",
+    "cues": [
+      "云母监控",
+      "告警收敛"
+    ],
+    "target_sid": "sess-rep-19"
+  },
+  {
+    "id": "topic-20",
+    "slice": "topic",
+    "cues": [
+      "琥珀流水线",
+      "幂等重放"
+    ],
+    "target_sid": "sess-rep-20"
+  },
+  {
+    "id": "topic-21",
+    "slice": "topic",
+    "cues": [
+      "琉璃渲染",
+      "离屏合成"
+    ],
+    "target_sid": "sess-rep-21"
+  },
+  {
+    "id": "topic-22",
+    "slice": "topic",
+    "cues": [
+      "白桦配置",
+      "灰度回滚"
+    ],
+    "target_sid": "sess-rep-22"
+  },
+  {
+    "id": "topic-23",
+    "slice": "topic",
+    "cues": [
+      "寒铁存储",
+      "纠删码校验"
+    ],
+    "target_sid": "sess-rep-23"
+  },
+  {
+    "id": "topic-24",
+    "slice": "topic",
+    "cues": [
+      "朱砂日志",
+      "结构化脱敏"
+    ],
+    "target_sid": "sess-rep-24"
+  },
+  {
+    "id": "topic-25",
+    "slice": "topic",
+    "cues": [
+      "沧海同步",
+      "增量断点续传"
+    ],
+    "target_sid": "sess-rep-25"
+  },
+  {
+    "id": "topic-26",
+    "slice": "topic",
+    "cues": [
+      "翠竹沙箱",
+      "只读挂载"
+    ],
+    "target_sid": "sess-rep-26"
+  },
+  {
+    "id": "topic-27",
+    "slice": "topic",
+    "cues": [
+      "BorealCodec",
+      "帧内压缩"
+    ],
+    "target_sid": "sess-rep-27"
+  },
+  {
+    "id": "topic-28",
+    "slice": "topic",
+    "cues": [
+      "GneissDB",
+      "只读副本"
+    ],
+    "target_sid": "sess-rep-28"
+  },
+  {
+    "id": "topic-29",
+    "slice": "topic",
+    "cues": [
+      "SolarisRPC",
+      "连接池预热"
+    ],
+    "target_sid": "sess-rep-29"
+  },
+  {
+    "id": "topic-30",
+    "slice": "topic",
+    "cues": [
+      "AlabasterUI",
+      "暗色对比度"
+    ],
+    "target_sid": "sess-rep-30"
+  },
+  {
+    "id": "topic-31",
+    "slice": "topic",
+    "cues": [
+      "GraniteKV",
+      "布隆过滤器"
+    ],
+    "target_sid": "sess-rep-31"
+  },
+  {
+    "id": "topic-32",
+    "slice": "topic",
+    "cues": [
+      "NimbusCron",
+      "错峰抖动"
+    ],
+    "target_sid": "sess-rep-32"
+  },
+  {
+    "id": "topic-33",
+    "slice": "topic",
+    "cues": [
+      "TopazLint",
+      "静态门禁"
+    ],
+    "target_sid": "sess-rep-33"
+  },
+  {
+    "id": "topic-34",
+    "slice": "topic",
+    "cues": [
+      "VelvetStream",
+      "零拷贝转发"
+    ],
+    "target_sid": "sess-rep-34"
+  },
+  {
+    "id": "topic-35",
+    "slice": "topic",
+    "cues": [
+      "CorundumLock",
+      "租约续期"
+    ],
+    "target_sid": "sess-rep-35"
+  },
+  {
+    "id": "topic-36",
+    "slice": "topic",
+    "cues": [
+      "BerylIndex",
+      "前缀树裁剪"
+    ],
+    "target_sid": "sess-rep-36"
+  },
+  {
+    "id": "topic-37",
+    "slice": "topic",
+    "cues": [
+      "OchreIngest",
+      "乱序水位线"
+    ],
+    "target_sid": "sess-rep-37"
+  },
+  {
+    "id": "topic-38",
+    "slice": "topic",
+    "cues": [
+      "FlintArchive",
+      "冷存校验和"
+    ],
+    "target_sid": "sess-rep-38"
+  },
+  {
+    "id": "topic-39",
+    "slice": "topic",
+    "cues": [
+      "AetherMesh",
+      "熔断半开探针"
+    ],
+    "target_sid": "sess-rep-39"
+  },
+  {
+    "id": "para-00",
+    "slice": "paraphrase",
+    "cues": [
+      "exponential retry spacing",
+      "CobaltRing"
+    ],
+    "target_sid": "sess-rep-00"
+  },
+  {
+    "id": "para-01",
+    "slice": "paraphrase",
+    "cues": [
+      "failed job quarantine",
+      "VesperQueue"
+    ],
+    "target_sid": "sess-rep-01"
+  },
+  {
+    "id": "para-02",
+    "slice": "paraphrase",
+    "cues": [
+      "synchronous cache flush",
+      "TundraCache"
+    ],
+    "target_sid": "sess-rep-02"
+  },
+  {
+    "id": "para-03",
+    "slice": "paraphrase",
+    "cues": [
+      "gradual traffic split",
+      "HelixRouter"
+    ],
+    "target_sid": "sess-rep-03"
+  },
+  {
+    "id": "para-04",
+    "slice": "paraphrase",
+    "cues": [
+      "log segment merge",
+      "BasaltStore"
+    ],
+    "target_sid": "sess-rep-04"
+  },
+  {
+    "id": "para-05",
+    "slice": "paraphrase",
+    "cues": [
+      "ocsp certificate cache",
+      "QuasarProxy"
+    ],
+    "target_sid": "sess-rep-05"
+  },
+  {
+    "id": "para-06",
+    "slice": "paraphrase",
+    "cues": [
+      "quorum partition fencing",
+      "SaffronMesh"
+    ],
+    "target_sid": "sess-rep-06"
+  },
+  {
+    "id": "para-07",
+    "slice": "paraphrase",
+    "cues": [
+      "cryptographic inclusion check",
+      "OnyxLedger"
+    ],
+    "target_sid": "sess-rep-07"
+  },
+  {
+    "id": "para-08",
+    "slice": "paraphrase",
+    "cues": [
+      "monotonic drift guard",
+      "KestrelSync"
+    ],
+    "target_sid": "sess-rep-08"
+  },
+  {
+    "id": "para-09",
+    "slice": "paraphrase",
+    "cues": [
+      "reproducible compile isolation",
+      "LichenBuild"
+    ],
+    "target_sid": "sess-rep-09"
+  },
+  {
+    "id": "para-10",
+    "slice": "paraphrase",
+    "cues": [
+      "error-biased span retention",
+      "PrismTrace"
+    ],
+    "target_sid": "sess-rep-10"
+  },
+  {
+    "id": "para-11",
+    "slice": "paraphrase",
+    "cues": [
+      "filesystem entry ceiling",
+      "FossilFS"
+    ],
+    "target_sid": "sess-rep-11"
+  },
+  {
+    "id": "para-12",
+    "slice": "paraphrase",
+    "cues": [
+      "consumer flow throttle",
+      "ZephyrBus"
+    ],
+    "target_sid": "sess-rep-12"
+  },
+  {
+    "id": "para-13",
+    "slice": "paraphrase",
+    "cues": [
+      "periodic signing rollover",
+      "CinderAuth"
+    ],
+    "target_sid": "sess-rep-13"
+  },
+  {
+    "id": "para-14",
+    "slice": "paraphrase",
+    "cues": [
+      "青铜网关并发平滑控制"
+    ],
+    "target_sid": "sess-rep-14"
+  },
+  {
+    "id": "para-15",
+    "slice": "paraphrase",
+    "cues": [
+      "霜降索引位图编码优化"
+    ],
+    "target_sid": "sess-rep-15"
+  },
+  {
+    "id": "para-16",
+    "slice": "paraphrase",
+    "cues": [
+      "松烟调度高优队列插队"
+    ],
+    "target_sid": "sess-rep-16"
+  },
+  {
+    "id": "para-17",
+    "slice": "paraphrase",
+    "cues": [
+      "赤陶备份归档降本策略"
+    ],
+    "target_sid": "sess-rep-17"
+  },
+  {
+    "id": "para-18",
+    "slice": "paraphrase",
+    "cues": [
+      "墨玉鉴权临时令牌续签"
+    ],
+    "target_sid": "sess-rep-18"
+  },
+  {
+    "id": "para-19",
+    "slice": "paraphrase",
+    "cues": [
+      "云母监控风暴静默规则"
+    ],
+    "target_sid": "sess-rep-19"
+  },
+  {
+    "id": "para-20",
+    "slice": "paraphrase",
+    "cues": [
+      "琥珀流水线防重复消费"
+    ],
+    "target_sid": "sess-rep-20"
+  },
+  {
+    "id": "para-21",
+    "slice": "paraphrase",
+    "cues": [
+      "琉璃渲染帧缓冲加速"
+    ],
+    "target_sid": "sess-rep-21"
+  },
+  {
+    "id": "para-22",
+    "slice": "paraphrase",
+    "cues": [
+      "白桦配置异常秒级切回"
+    ],
+    "target_sid": "sess-rep-22"
+  },
+  {
+    "id": "para-23",
+    "slice": "paraphrase",
+    "cues": [
+      "寒铁存储坏块自愈校验"
+    ],
+    "target_sid": "sess-rep-23"
+  },
+  {
+    "id": "para-24",
+    "slice": "paraphrase",
+    "cues": [
+      "朱砂日志敏感字段掩码"
+    ],
+    "target_sid": "sess-rep-24"
+  },
+  {
+    "id": "para-25",
+    "slice": "paraphrase",
+    "cues": [
+      "沧海同步大文件分片续传"
+    ],
+    "target_sid": "sess-rep-25"
+  },
+  {
+    "id": "para-26",
+    "slice": "paraphrase",
+    "cues": [
+      "翠竹沙箱禁止写入宿主"
+    ],
+    "target_sid": "sess-rep-26"
+  },
+  {
+    "id": "para-27",
+    "slice": "paraphrase",
+    "cues": [
+      "BorealCodec 视频关键帧体积"
+    ],
+    "target_sid": "sess-rep-27"
+  },
+  {
+    "id": "para-28",
+    "slice": "paraphrase",
+    "cues": [
+      "GneissDB 备库延迟治理"
+    ],
+    "target_sid": "sess-rep-28"
+  },
+  {
+    "id": "para-29",
+    "slice": "paraphrase",
+    "cues": [
+      "SolarisRPC 启动握手优化"
+    ],
+    "target_sid": "sess-rep-29"
+  },
+  {
+    "id": "para-30",
+    "slice": "paraphrase",
+    "cues": [
+      "AlabasterUI 无障碍色彩核对"
+    ],
+    "target_sid": "sess-rep-30"
+  },
+  {
+    "id": "para-31",
+    "slice": "paraphrase",
+    "cues": [
+      "GraniteKV 穿透点查加速"
+    ],
+    "target_sid": "sess-rep-31"
+  },
+  {
+    "id": "para-32",
+    "slice": "paraphrase",
+    "cues": [
+      "NimbusCron 整点尖峰打散"
+    ],
+    "target_sid": "sess-rep-32"
+  },
+  {
+    "id": "para-33",
+    "slice": "paraphrase",
+    "cues": [
+      "TopazLint 提交前规则拦截"
+    ],
+    "target_sid": "sess-rep-33"
+  },
+  {
+    "id": "para-34",
+    "slice": "paraphrase",
+    "cues": [
+      "VelvetStream 内核直传优化"
+    ],
+    "target_sid": "sess-rep-34"
+  },
+  {
+    "id": "para-35",
+    "slice": "paraphrase",
+    "cues": [
+      "CorundumLock 分布式锁防过期"
+    ],
+    "target_sid": "sess-rep-35"
+  },
+  {
+    "id": "para-36",
+    "slice": "paraphrase",
+    "cues": [
+      "BerylIndex 字典内存收敛"
+    ],
+    "target_sid": "sess-rep-36"
+  },
+  {
+    "id": "para-37",
+    "slice": "paraphrase",
+    "cues": [
+      "OchreIngest 迟到事件窗口"
+    ],
+    "target_sid": "sess-rep-37"
+  },
+  {
+    "id": "para-38",
+    "slice": "paraphrase",
+    "cues": [
+      "FlintArchive 定期位衰减巡检"
+    ],
+    "target_sid": "sess-rep-38"
+  },
+  {
+    "id": "para-39",
+    "slice": "paraphrase",
+    "cues": [
+      "AetherMesh 故障恢复探测"
+    ],
+    "target_sid": "sess-rep-39"
+  },
+  {
+    "id": "xraw-00",
+    "slice": "xling_raw",
+    "cues": [
+      "钴环退避抖动"
+    ],
+    "target_sid": "sess-rep-00"
+  },
+  {
+    "id": "xraw-01",
+    "slice": "xling_raw",
+    "cues": [
+      "晚星队列死信"
+    ],
+    "target_sid": "sess-rep-01"
+  },
+  {
+    "id": "xraw-02",
+    "slice": "xling_raw",
+    "cues": [
+      "苔原缓存直写"
+    ],
+    "target_sid": "sess-rep-02"
+  },
+  {
+    "id": "xraw-03",
+    "slice": "xling_raw",
+    "cues": [
+      "螺旋路由灰度权重"
+    ],
+    "target_sid": "sess-rep-03"
+  },
+  {
+    "id": "xraw-04",
+    "slice": "xling_raw",
+    "cues": [
+      "玄武存储日志压缩"
+    ],
+    "target_sid": "sess-rep-04"
+  },
+  {
+    "id": "xraw-05",
+    "slice": "xling_raw",
+    "cues": [
+      "类星体代理证书装订"
+    ],
+    "target_sid": "sess-rep-05"
+  },
+  {
+    "id": "xraw-06",
+    "slice": "xling_raw",
+    "cues": [
+      "藏红花网格脑裂"
+    ],
+    "target_sid": "sess-rep-06"
+  },
+  {
+    "id": "xraw-07",
+    "slice": "xling_raw",
+    "cues": [
+      "缟玛瑙账本默克尔证明"
+    ],
+    "target_sid": "sess-rep-07"
+  },
+  {
+    "id": "xraw-08",
+    "slice": "xling_raw",
+    "cues": [
+      "红隼同步时钟偏移"
+    ],
+    "target_sid": "sess-rep-08"
+  },
+  {
+    "id": "xraw-09",
+    "slice": "xling_raw",
+    "cues": [
+      "地衣构建密封沙箱"
+    ],
+    "target_sid": "sess-rep-09"
+  },
+  {
+    "id": "xraw-10",
+    "slice": "xling_raw",
+    "cues": [
+      "棱镜追踪尾部采样"
+    ],
+    "target_sid": "sess-rep-10"
+  },
+  {
+    "id": "xraw-11",
+    "slice": "xling_raw",
+    "cues": [
+      "化石文件系统节点配额"
+    ],
+    "target_sid": "sess-rep-11"
+  },
+  {
+    "id": "xraw-12",
+    "slice": "xling_raw",
+    "cues": [
+      "西风总线背压"
+    ],
+    "target_sid": "sess-rep-12"
+  },
+  {
+    "id": "xraw-13",
+    "slice": "xling_raw",
+    "cues": [
+      "余烬认证密钥轮换"
+    ],
+    "target_sid": "sess-rep-13"
+  },
+  {
+    "id": "xraw-14",
+    "slice": "xling_raw",
+    "cues": [
+      "bronze gateway token bucket"
+    ],
+    "target_sid": "sess-rep-14"
+  },
+  {
+    "id": "xraw-15",
+    "slice": "xling_raw",
+    "cues": [
+      "frost index posting compression"
+    ],
+    "target_sid": "sess-rep-15"
+  },
+  {
+    "id": "xraw-16",
+    "slice": "xling_raw",
+    "cues": [
+      "pine scheduler preemption priority"
+    ],
+    "target_sid": "sess-rep-16"
+  },
+  {
+    "id": "xraw-17",
+    "slice": "xling_raw",
+    "cues": [
+      "terracotta backup tiered storage"
+    ],
+    "target_sid": "sess-rep-17"
+  },
+  {
+    "id": "xraw-18",
+    "slice": "xling_raw",
+    "cues": [
+      "jade auth short-lived token"
+    ],
+    "target_sid": "sess-rep-18"
+  },
+  {
+    "id": "xraw-19",
+    "slice": "xling_raw",
+    "cues": [
+      "mica monitor alert deduplication"
+    ],
+    "target_sid": "sess-rep-19"
+  },
+  {
+    "id": "xraw-20",
+    "slice": "xling_raw",
+    "cues": [
+      "amber pipeline idempotent replay"
+    ],
+    "target_sid": "sess-rep-20"
+  },
+  {
+    "id": "xraw-21",
+    "slice": "xling_raw",
+    "cues": [
+      "glaze renderer offscreen compositing"
+    ],
+    "target_sid": "sess-rep-21"
+  },
+  {
+    "id": "xraw-22",
+    "slice": "xling_raw",
+    "cues": [
+      "birch config canary rollback"
+    ],
+    "target_sid": "sess-rep-22"
+  },
+  {
+    "id": "xraw-23",
+    "slice": "xling_raw",
+    "cues": [
+      "iron storage erasure coding"
+    ],
+    "target_sid": "sess-rep-23"
+  },
+  {
+    "id": "xraw-24",
+    "slice": "xling_raw",
+    "cues": [
+      "cinnabar log structured redaction"
+    ],
+    "target_sid": "sess-rep-24"
+  },
+  {
+    "id": "xraw-25",
+    "slice": "xling_raw",
+    "cues": [
+      "ocean sync resumable delta"
+    ],
+    "target_sid": "sess-rep-25"
+  },
+  {
+    "id": "xraw-26",
+    "slice": "xling_raw",
+    "cues": [
+      "bamboo sandbox readonly mount"
+    ],
+    "target_sid": "sess-rep-26"
+  },
+  {
+    "id": "xraw-27",
+    "slice": "xling_raw",
+    "cues": [
+      "BorealCodec intraframe compression"
+    ],
+    "target_sid": "sess-rep-27"
+  },
+  {
+    "id": "xraw-28",
+    "slice": "xling_raw",
+    "cues": [
+      "GneissDB read replica lag"
+    ],
+    "target_sid": "sess-rep-28"
+  },
+  {
+    "id": "xraw-29",
+    "slice": "xling_raw",
+    "cues": [
+      "SolarisRPC pool warmup"
+    ],
+    "target_sid": "sess-rep-29"
+  },
+  {
+    "id": "xraw-30",
+    "slice": "xling_raw",
+    "cues": [
+      "AlabasterUI dark contrast"
+    ],
+    "target_sid": "sess-rep-30"
+  },
+  {
+    "id": "xraw-31",
+    "slice": "xling_raw",
+    "cues": [
+      "GraniteKV bloom filter"
+    ],
+    "target_sid": "sess-rep-31"
+  },
+  {
+    "id": "xraw-32",
+    "slice": "xling_raw",
+    "cues": [
+      "NimbusCron staggered jitter"
+    ],
+    "target_sid": "sess-rep-32"
+  },
+  {
+    "id": "xraw-33",
+    "slice": "xling_raw",
+    "cues": [
+      "TopazLint static gate"
+    ],
+    "target_sid": "sess-rep-33"
+  },
+  {
+    "id": "xraw-34",
+    "slice": "xling_raw",
+    "cues": [
+      "VelvetStream zero-copy relay"
+    ],
+    "target_sid": "sess-rep-34"
+  },
+  {
+    "id": "xraw-35",
+    "slice": "xling_raw",
+    "cues": [
+      "CorundumLock lease renewal"
+    ],
+    "target_sid": "sess-rep-35"
+  },
+  {
+    "id": "xraw-36",
+    "slice": "xling_raw",
+    "cues": [
+      "BerylIndex trie pruning"
+    ],
+    "target_sid": "sess-rep-36"
+  },
+  {
+    "id": "xraw-37",
+    "slice": "xling_raw",
+    "cues": [
+      "OchreIngest watermark window"
+    ],
+    "target_sid": "sess-rep-37"
+  },
+  {
+    "id": "xraw-38",
+    "slice": "xling_raw",
+    "cues": [
+      "FlintArchive bitrot checksum"
+    ],
+    "target_sid": "sess-rep-38"
+  },
+  {
+    "id": "xraw-39",
+    "slice": "xling_raw",
+    "cues": [
+      "AetherMesh circuit breaker probe"
+    ],
+    "target_sid": "sess-rep-39"
+  },
+  {
+    "id": "xfac-00",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "CobaltRing",
+        "钴环"
+      ],
+      [
+        "backoff jitter",
+        "退避抖动"
+      ]
+    ],
+    "target_sid": "sess-rep-00"
+  },
+  {
+    "id": "xfac-01",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "VesperQueue",
+        "晚星队列"
+      ],
+      [
+        "dead letter",
+        "死信"
+      ]
+    ],
+    "target_sid": "sess-rep-01"
+  },
+  {
+    "id": "xfac-02",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "TundraCache",
+        "苔原缓存"
+      ],
+      [
+        "write-through",
+        "直写"
+      ]
+    ],
+    "target_sid": "sess-rep-02"
+  },
+  {
+    "id": "xfac-03",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "HelixRouter",
+        "螺旋路由"
+      ],
+      [
+        "canary weight",
+        "灰度权重"
+      ]
+    ],
+    "target_sid": "sess-rep-03"
+  },
+  {
+    "id": "xfac-04",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "BasaltStore",
+        "玄武存储"
+      ],
+      [
+        "wal compaction",
+        "日志压缩"
+      ]
+    ],
+    "target_sid": "sess-rep-04"
+  },
+  {
+    "id": "xfac-05",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "QuasarProxy",
+        "类星体代理"
+      ],
+      [
+        "tls stapling",
+        "证书装订"
+      ]
+    ],
+    "target_sid": "sess-rep-05"
+  },
+  {
+    "id": "xfac-06",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "SaffronMesh",
+        "藏红花网格"
+      ],
+      [
+        "split brain",
+        "脑裂"
+      ]
+    ],
+    "target_sid": "sess-rep-06"
+  },
+  {
+    "id": "xfac-07",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "OnyxLedger",
+        "缟玛瑙账本"
+      ],
+      [
+        "merkle proof",
+        "默克尔证明"
+      ]
+    ],
+    "target_sid": "sess-rep-07"
+  },
+  {
+    "id": "xfac-08",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "KestrelSync",
+        "红隼同步"
+      ],
+      [
+        "clock skew",
+        "时钟偏移"
+      ]
+    ],
+    "target_sid": "sess-rep-08"
+  },
+  {
+    "id": "xfac-09",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "LichenBuild",
+        "地衣构建"
+      ],
+      [
+        "hermetic sandbox",
+        "密封沙箱"
+      ]
+    ],
+    "target_sid": "sess-rep-09"
+  },
+  {
+    "id": "xfac-10",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "PrismTrace",
+        "棱镜追踪"
+      ],
+      [
+        "tail sampling",
+        "尾部采样"
+      ]
+    ],
+    "target_sid": "sess-rep-10"
+  },
+  {
+    "id": "xfac-11",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "FossilFS",
+        "化石文件系统"
+      ],
+      [
+        "inode quota",
+        "节点配额"
+      ]
+    ],
+    "target_sid": "sess-rep-11"
+  },
+  {
+    "id": "xfac-12",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "ZephyrBus",
+        "西风总线"
+      ],
+      [
+        "backpressure",
+        "背压"
+      ]
+    ],
+    "target_sid": "sess-rep-12"
+  },
+  {
+    "id": "xfac-13",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "CinderAuth",
+        "余烬认证"
+      ],
+      [
+        "key rotation",
+        "密钥轮换"
+      ]
+    ],
+    "target_sid": "sess-rep-13"
+  },
+  {
+    "id": "xfac-14",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "青铜网关",
+        "bronze gateway"
+      ],
+      [
+        "限流令牌桶",
+        "token bucket"
+      ]
+    ],
+    "target_sid": "sess-rep-14"
+  },
+  {
+    "id": "xfac-15",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "霜降索引",
+        "frost index"
+      ],
+      [
+        "倒排压缩",
+        "posting compression"
+      ]
+    ],
+    "target_sid": "sess-rep-15"
+  },
+  {
+    "id": "xfac-16",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "松烟调度",
+        "pine scheduler"
+      ],
+      [
+        "抢占优先级",
+        "preemption priority"
+      ]
+    ],
+    "target_sid": "sess-rep-16"
+  },
+  {
+    "id": "xfac-17",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "赤陶备份",
+        "terracotta backup"
+      ],
+      [
+        "冷热分层",
+        "tiered storage"
+      ]
+    ],
+    "target_sid": "sess-rep-17"
+  },
+  {
+    "id": "xfac-18",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "墨玉鉴权",
+        "jade auth"
+      ],
+      [
+        "短效凭证",
+        "short-lived token"
+      ]
+    ],
+    "target_sid": "sess-rep-18"
+  },
+  {
+    "id": "xfac-19",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "云母监控",
+        "mica monitor"
+      ],
+      [
+        "告警收敛",
+        "alert deduplication"
+      ]
+    ],
+    "target_sid": "sess-rep-19"
+  },
+  {
+    "id": "xfac-20",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "琥珀流水线",
+        "amber pipeline"
+      ],
+      [
+        "幂等重放",
+        "idempotent replay"
+      ]
+    ],
+    "target_sid": "sess-rep-20"
+  },
+  {
+    "id": "xfac-21",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "琉璃渲染",
+        "glaze renderer"
+      ],
+      [
+        "离屏合成",
+        "offscreen compositing"
+      ]
+    ],
+    "target_sid": "sess-rep-21"
+  },
+  {
+    "id": "xfac-22",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "白桦配置",
+        "birch config"
+      ],
+      [
+        "灰度回滚",
+        "canary rollback"
+      ]
+    ],
+    "target_sid": "sess-rep-22"
+  },
+  {
+    "id": "xfac-23",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "寒铁存储",
+        "iron storage"
+      ],
+      [
+        "纠删码校验",
+        "erasure coding"
+      ]
+    ],
+    "target_sid": "sess-rep-23"
+  },
+  {
+    "id": "xfac-24",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "朱砂日志",
+        "cinnabar log"
+      ],
+      [
+        "结构化脱敏",
+        "structured redaction"
+      ]
+    ],
+    "target_sid": "sess-rep-24"
+  },
+  {
+    "id": "xfac-25",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "沧海同步",
+        "ocean sync"
+      ],
+      [
+        "增量断点续传",
+        "resumable delta"
+      ]
+    ],
+    "target_sid": "sess-rep-25"
+  },
+  {
+    "id": "xfac-26",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "翠竹沙箱",
+        "bamboo sandbox"
+      ],
+      [
+        "只读挂载",
+        "readonly mount"
+      ]
+    ],
+    "target_sid": "sess-rep-26"
+  },
+  {
+    "id": "xfac-27",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "BorealCodec",
+        "北风编解码"
+      ],
+      [
+        "帧内压缩",
+        "intraframe compression"
+      ]
+    ],
+    "target_sid": "sess-rep-27"
+  },
+  {
+    "id": "xfac-28",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "GneissDB",
+        "片麻库"
+      ],
+      [
+        "只读副本",
+        "read replica"
+      ]
+    ],
+    "target_sid": "sess-rep-28"
+  },
+  {
+    "id": "xfac-29",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "SolarisRPC",
+        "日冕通信"
+      ],
+      [
+        "连接池预热",
+        "pool warmup"
+      ]
+    ],
+    "target_sid": "sess-rep-29"
+  },
+  {
+    "id": "xfac-30",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "AlabasterUI",
+        "雪花界面"
+      ],
+      [
+        "暗色对比度",
+        "dark contrast"
+      ]
+    ],
+    "target_sid": "sess-rep-30"
+  },
+  {
+    "id": "xfac-31",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "GraniteKV",
+        "花岗键值"
+      ],
+      [
+        "布隆过滤器",
+        "bloom filter"
+      ]
+    ],
+    "target_sid": "sess-rep-31"
+  },
+  {
+    "id": "xfac-32",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "NimbusCron",
+        "雨云定时"
+      ],
+      [
+        "错峰抖动",
+        "staggered jitter"
+      ]
+    ],
+    "target_sid": "sess-rep-32"
+  },
+  {
+    "id": "xfac-33",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "TopazLint",
+        "黄玉检查"
+      ],
+      [
+        "静态门禁",
+        "static gate"
+      ]
+    ],
+    "target_sid": "sess-rep-33"
+  },
+  {
+    "id": "xfac-34",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "VelvetStream",
+        "天鹅绒流"
+      ],
+      [
+        "零拷贝转发",
+        "zero-copy relay"
+      ]
+    ],
+    "target_sid": "sess-rep-34"
+  },
+  {
+    "id": "xfac-35",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "CorundumLock",
+        "刚玉锁"
+      ],
+      [
+        "租约续期",
+        "lease renewal"
+      ]
+    ],
+    "target_sid": "sess-rep-35"
+  },
+  {
+    "id": "xfac-36",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "BerylIndex",
+        "绿柱索引"
+      ],
+      [
+        "前缀树裁剪",
+        "trie pruning"
+      ]
+    ],
+    "target_sid": "sess-rep-36"
+  },
+  {
+    "id": "xfac-37",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "OchreIngest",
+        "赭石接入"
+      ],
+      [
+        "乱序水位线",
+        "watermark window"
+      ]
+    ],
+    "target_sid": "sess-rep-37"
+  },
+  {
+    "id": "xfac-38",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "FlintArchive",
+        "燧石归档"
+      ],
+      [
+        "冷存校验和",
+        "bitrot checksum"
+      ]
+    ],
+    "target_sid": "sess-rep-38"
+  },
+  {
+    "id": "xfac-39",
+    "slice": "xling_facets",
+    "facets": [
+      [
+        "AetherMesh",
+        "以太网格"
+      ],
+      [
+        "熔断半开探针",
+        "circuit breaker probe"
+      ]
+    ],
+    "target_sid": "sess-rep-39"
+  }
+]

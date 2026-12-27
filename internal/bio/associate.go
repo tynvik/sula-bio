@@ -34,11 +34,12 @@ type AssociateOptions struct {
 	Limit             int        `json:"limit,omitempty"`
 	BudgetBytes       int        `json:"budget_bytes,omitempty"`
 	BudgetTokens      int        `json:"budget_tokens,omitempty"`
-	IncludeLowTrust   bool       `json:"include_low_trust,omitempty"`
-	ExcludeLowTrust   bool       `json:"-"`
-	PeerScope         *PeerScope `json:"-"`
-	maxUniqueSIDOpens int        // package-internal test override; <= 0 defaults to 512
-	testLoopEvents    *[]string  // package-internal test hook; nil in production
+	IncludeLowTrust   bool        `json:"include_low_trust,omitempty"`
+	ExcludeLowTrust   bool        `json:"-"`
+	PeerScope         *PeerScope  `json:"-"`
+	StageTrace        *StageTrace `json:"-"`
+	maxUniqueSIDOpens int         // package-internal test override; <= 0 defaults to 512
+	testLoopEvents    *[]string   // package-internal test hook; nil in production
 }
 
 // AssociateResult returns high-signal associations or explicit quiet silence.
@@ -365,6 +366,19 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		lawByID[r.ID] = r
 	}
 
+	trace := opts.StageTrace
+	if trace == nil {
+		trace = StageTraceFromContext(ctx)
+	}
+	markTraceSession := func(ref string, st RecallStage) {
+		if trace == nil {
+			return
+		}
+		if sr, ok := ParseSessionRef(ref); ok && sr.SessionID != "" {
+			trace.Mark(sr.SessionID, st)
+		}
+	}
+
 	// Build compact integer-indexed heterogeneous graph (zero full-session scan).
 	// T2: Always pass fold.Canonical so graph node keying matches index.go's canonical set.
 	// Collect cached per-turn SpanClasses from catalog / SBTI03 turn_index.bin so degField
@@ -489,6 +503,42 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	excludeLowTrust := opts.ExcludeLowTrust && !opts.IncludeLowTrust
 	peerForbidsSessions := opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed()
 
+	if trace != nil && cat != nil {
+		for _, se := range cat.Sessions {
+			if se.TurnCount <= 0 {
+				continue
+			}
+			trace.Mark(se.SessionID, StageIndexed)
+			if peerForbidsSessions || opts.Layer == "grain" {
+				continue
+			}
+			if !hasPubKeys {
+				admittedAny := false
+				if len(se.TurnSpanClasses) > 0 {
+					for _, rawCls := range se.TurnSpanClasses {
+						cls := SpanClass(rawCls)
+						if cls == SpanOwner || (!excludeLowTrust && (cls == SpanAssistant || cls == SpanTool || cls == SpanPaste)) {
+							admittedAny = true
+							break
+						}
+					}
+				} else if spanClassByRef != nil {
+					for seq := 1; seq <= se.TurnCount; seq++ {
+						if cls, ok := spanClassByRef[formatSessionTurnRef(se.SessionID, seq)]; ok {
+							if cls == SpanOwner || (!excludeLowTrust && (cls == SpanAssistant || cls == SpanTool || cls == SpanPaste)) {
+								admittedAny = true
+								break
+							}
+						}
+					}
+				}
+				if admittedAny {
+					trace.Mark(se.SessionID, StageAdmitted)
+				}
+			}
+		}
+	}
+
 	// P0.3 Interim scan when turn_index.bin is stale (and session_catalog lacks fresh
 	// TurnSpanClasses, e.g. pre-v1.4 cache without incremental delta catalog spans):
 	// open sessions newest first, up to 64 sessions or 8 MiB, and report the remainder
@@ -541,6 +591,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	recordNode := func(ref, plane string, disp Disposition, reason string) {
 		if ref == "" {
 			return
+		}
+		if plane == "sessions" {
+			markTraceSession(ref, StageActivated)
 		}
 		if _, exists := nodePlane[ref]; !exists {
 			nodePlane[ref] = plane
@@ -894,11 +947,13 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 		switch cls {
 		case SpanOwner:
+			markTraceSession(ref, StageAdmitted)
 			return true, 1.0, "", false
 		case SpanAssistant:
 			if excludeLowTrust {
 				return false, 0, "low-trust", false
 			}
+			markTraceSession(ref, StageAdmitted)
 			return true, 0.35, "", false
 		default: // SpanTool, SpanPaste
 			if !isExactAnchor {
@@ -907,6 +962,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			if excludeLowTrust {
 				return false, 0, "", true
 			}
+			markTraceSession(ref, StageAdmitted)
 			return true, 0.50, "", false
 		}
 	}
@@ -2073,6 +2129,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	selected, text := selectAssociationBudgetedV14(filtered, limit, effBudget)
 	for _, it := range selected {
 		recordNode(it.Ref, "", DispShown, "")
+		if it.Kind == "session" {
+			markTraceSession(it.Ref, StageRendered)
+		}
 	}
 	cons, warnings, cErr := buildConservation()
 	if cErr != nil {
