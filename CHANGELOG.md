@@ -2,6 +2,10 @@
 
 All notable changes to **Sula Bio** (`sula-bio`) are documented in this file.
 
+## [Unreleased]
+
+- **Conversation index lookup after moving `brain/` (`internal/capture/agy_meta.go`)**: When only the Antigravity `brain/` directory was moved to another volume and linked back, workspace and title metadata is read from the original app data dir that links to it, so conversations captured through the real path keep their project attribution.
+
 ## [v1.3.2] (Standard Edition 1.0, `release_seq=15`) — 2026-12-27
 
 Published stable cut superseding the unpublished `v1.3.1` tag (`37eb349`). Includes all `v1.3.1` near-field, `near-cross`, Portrait v2 cache, `turn_index.bin` harvest refresh / bounded MCP memory, and folded `v1.2.2` damage-isolation & recovery improvements, plus Windows `-race` near-probe spatial deduplication and post-scan-cache timeout hardening (`a89786f`). The data format is unchanged.
