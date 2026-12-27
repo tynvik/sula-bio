@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tynvik/sula-bio/internal/store"
 )
@@ -186,42 +187,25 @@ func ComputeErasuresDigest(h *store.Home) string {
 	return hex.EncodeToString(hasher.Sum(nil))
 }
 
-// ComputeVoiceHintsDigest returns the SHA-256 hex digest of voice-hints.jsonl
-// (or "" when the file does not exist) so base generations invalidate when hints change (P2-11).
-func ComputeVoiceHintsDigest(recallDir string) string {
+// LoadVoiceHintsWithDigest reads PrivateRoot/local/recall-v1/voice-hints.jsonl in a
+// single file read and returns both the parsed demote-only hints map and its exact
+// SHA-256 hex digest ("" when missing) so digest and hints never skew (Lock 3 R2 P2).
+func LoadVoiceHintsWithDigest(recallDir string) (map[string]map[int]string, string) {
 	if recallDir == "" {
-		return ""
+		return nil, ""
 	}
 	p := filepath.Join(recallDir, RecallVoiceHints)
 	st, err := os.Lstat(p)
 	if err != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
-		return ""
+		return nil, ""
 	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
-		return ""
+		return nil, ""
 	}
-	return sha256HexBytes(raw)
-}
-
-// LoadVoiceHints reads PrivateRoot/local/recall-v1/voice-hints.jsonl strictly read-only.
-// Missing file is not an error (P2.1). Hints only demote SpanOwner -> SpanAssistant.
-func LoadVoiceHints(recallDir string) map[string]map[int]string {
-	if recallDir == "" {
-		return nil
-	}
-	p := filepath.Join(recallDir, RecallVoiceHints)
-	st, err := os.Lstat(p)
-	if err != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
-		return nil
-	}
-	f, err := os.Open(p)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
+	dig := sha256HexBytes(raw)
 	out := make(map[string]map[int]string)
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 0, 16*1024), 1<<20)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
@@ -242,7 +226,21 @@ func LoadVoiceHints(recallDir string) map[string]map[int]string {
 		}
 		m[vh.Turn] = "dispatched"
 	}
-	return out
+	return out, dig
+}
+
+// ComputeVoiceHintsDigest returns the SHA-256 hex digest of voice-hints.jsonl
+// (or "" when the file does not exist) so base generations invalidate when hints change (P2-11).
+func ComputeVoiceHintsDigest(recallDir string) string {
+	_, dig := LoadVoiceHintsWithDigest(recallDir)
+	return dig
+}
+
+// LoadVoiceHints reads PrivateRoot/local/recall-v1/voice-hints.jsonl strictly read-only.
+// Missing file is not an error (P2.1). Hints only demote SpanOwner -> SpanAssistant.
+func LoadVoiceHints(recallDir string) map[string]map[int]string {
+	hints, _ := LoadVoiceHintsWithDigest(recallDir)
+	return hints
 }
 
 // AppendVoiceHints writes demote-only voice hints to PrivateRoot/local/recall-v1/voice-hints.jsonl.
@@ -743,8 +741,7 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 	if err != nil {
 		return nil, err
 	}
-	hints := LoadVoiceHints(recallDir)
-	voiceHintsDigest := ComputeVoiceHintsDigest(recallDir)
+	hints, voiceHintsDigest := LoadVoiceHintsWithDigest(recallDir)
 
 	sessionsDir := sessionsDirPath(h)
 	rels, err := discoverSessionRelFiles(sessionsDir)
@@ -958,13 +955,18 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 			return err
 		}
 		_ = fsyncFile(recallDir)
-		// P1-3 & P2-15: Delete older gen-* directories and stale CURRENT.tmp.* files
-		// under lock AFTER CURRENT rename so concurrent builders cannot sweep a live gen.
+		// P1-3 & P2-15: Delete older gen-* directories, stale CURRENT.tmp.* files, and
+		// abandoned .staging-* directories older than 10 minutes under lock AFTER CURRENT rename.
 		if entries, rErr := os.ReadDir(recallDir); rErr == nil {
+			staleCutoff := time.Now().Add(-10 * time.Minute)
 			for _, e := range entries {
 				name := e.Name()
 				if e.IsDir() && strings.HasPrefix(name, "gen-") && name != genName {
 					_ = os.RemoveAll(filepath.Join(recallDir, name))
+				} else if e.IsDir() && strings.HasPrefix(name, ".staging-") {
+					if info, iErr := e.Info(); iErr == nil && info.ModTime().Before(staleCutoff) {
+						_ = os.RemoveAll(filepath.Join(recallDir, name))
+					}
 				} else if !e.IsDir() && strings.HasPrefix(name, RecallCurrentFile+".tmp.") {
 					_ = os.Remove(filepath.Join(recallDir, name))
 				}

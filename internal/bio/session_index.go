@@ -929,9 +929,13 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 		se.TurnCount = len(ps.Turns)
 		se.HeadSHA = ps.HeadSHA
 		turnAnchors := map[int][]string{}
+		const maxCatalogTurnSeq = 1_000_000
 		maxSeq := len(ps.Turns)
+		if maxSeq > maxCatalogTurnSeq {
+			maxSeq = maxCatalogTurnSeq
+		}
 		for _, t := range ps.Turns {
-			if t.TurnSeq > maxSeq {
+			if t.TurnSeq > maxSeq && t.TurnSeq <= maxCatalogTurnSeq {
 				maxSeq = t.TurnSeq
 			}
 		}
@@ -1628,13 +1632,14 @@ func loadSessionMetaIfFresh(h *store.Home, cfg ConfigV3) (*SessionCatalog, bool)
 	if len(diskFiles) == 0 {
 		return &SessionCatalog{
 			CatalogVersion: SessionCatalogVersion,
+			Classifier:     SpanClassifierVersion,
 			EntityID:       cfg.EntityID,
 			SessionsDigest: SessionsDigest(nil),
 			GovDigest:      govDigest,
 		}, true
 	}
 	mc, mErr := readCachedSessionMeta(h)
-	if mErr != nil || mc.CatalogVersion != SessionCatalogVersion || mc.EntityID != cfg.EntityID || mc.GovDigest != govDigest || len(mc.Sessions) != len(diskFiles) {
+	if mErr != nil || mc.CatalogVersion != SessionCatalogVersion || mc.Classifier != SpanClassifierVersion || mc.EntityID != cfg.EntityID || mc.GovDigest != govDigest || len(mc.Sessions) != len(diskFiles) {
 		return nil, false
 	}
 	now := time.Now().UTC()
@@ -1651,6 +1656,7 @@ func loadSessionMetaIfFresh(h *store.Home, cfg ConfigV3) (*SessionCatalog, bool)
 	}
 	return &SessionCatalog{
 		CatalogVersion: mc.CatalogVersion,
+		Classifier:     mc.Classifier,
 		EntityID:       mc.EntityID,
 		SessionsDigest: mc.SessionsDigest,
 		GovDigest:      mc.GovDigest,

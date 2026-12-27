@@ -20,8 +20,8 @@ const (
 	SpanOwner
 )
 
-// SpanClassifierVersion identifies the deterministic Phase 0 span classifier ruleset.
-const SpanClassifierVersion = "span-class@1"
+// SpanClassifierVersion identifies the deterministic span classifier ruleset.
+const SpanClassifierVersion = "span-class@1.1"
 
 // String returns the canonical ASCII label for a SpanClass.
 func (c SpanClass) String() string {
@@ -113,6 +113,8 @@ func shingles5RuneAll(text string, maxKeep int) []uint64 {
 }
 
 // RecordTurn appends assistant and tool spans from t into the sliding echo window.
+// Lock 3 R2-P1-2: SpanAssistant and SpanTool have independent budgets (maxEchoShinglesPerTurn each)
+// so a large tool output can never starve subsequent SpanAssistant text in the same turn.
 func (w *EchoWindow) RecordTurn(t *SessionTurn, spans []Span) {
 	if w == nil || t == nil {
 		return
@@ -124,22 +126,34 @@ func (w *EchoWindow) RecordTurn(t *SessionTurn, spans []Span) {
 		w.counts = make(map[uint64]int, 256)
 	}
 	turnSet := make(map[uint64]struct{})
-	for _, sp := range spans {
-		if sp.Class != SpanAssistant && sp.Class != SpanTool {
-			continue
-		}
-		txt := SpanText(t, sp)
-		if strings.TrimSpace(txt) == "" {
-			continue
-		}
-		rem := maxEchoShinglesPerTurn - len(turnSet)
-		if rem <= 0 {
-			break
-		}
-		for _, h := range shingles5RuneAll(txt, rem) {
-			turnSet[h] = struct{}{}
+	asstAdded := 0
+	toolAdded := 0
+	recordClass := func(targetClass SpanClass, added *int) {
+		for _, sp := range spans {
+			if sp.Class != targetClass {
+				continue
+			}
+			txt := SpanText(t, sp)
+			if strings.TrimSpace(txt) == "" {
+				continue
+			}
+			rem := maxEchoShinglesPerTurn - *added
+			if rem <= 0 {
+				continue
+			}
+			for _, h := range shingles5RuneAll(txt, rem) {
+				if _, exists := turnSet[h]; !exists {
+					turnSet[h] = struct{}{}
+					(*added)++
+					if *added >= maxEchoShinglesPerTurn {
+						break
+					}
+				}
+			}
 		}
 	}
+	recordClass(SpanAssistant, &asstAdded)
+	recordClass(SpanTool, &toolAdded)
 	if len(w.turns) >= w.maxSize {
 		evict := w.turns[0]
 		copy(w.turns, w.turns[1:])
@@ -687,13 +701,17 @@ func offsetInRanges(pos int, ranges []byteRange) (int, bool) {
 
 // findFencedRegionsFull locates markdown fenced code blocks (``` or ~~~) across the
 // full text in a single pass, ignoring fence openers that lie inside harness regions
-// so a harness tag inside a code fence never breaks the open fence (P1-2).
+// so a harness tag inside a code fence never breaks the open fence (P1-2 / Lock 3 P2 moving cursor).
 func findFencedRegionsFull(s string, harness []byteRange) []byteRange {
 	var out []byteRange
 	end := len(s)
 	pos := 0
+	hi := 0
 	for pos < end {
-		if hi, inside := offsetInRanges(pos, harness); inside {
+		for hi < len(harness) && harness[hi].end <= pos {
+			hi++
+		}
+		if hi < len(harness) && pos >= harness[hi].start && pos < harness[hi].end {
 			// Advance to the next line after the harness region ends.
 			pos = harness[hi].end
 			if nlRel := strings.IndexByte(s[pos:end], '\n'); nlRel >= 0 {

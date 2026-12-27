@@ -195,6 +195,9 @@ func RecordAliasEdge(h *store.Home, cue, sid, mcpSessionID string, now time.Time
 		return AliasEdge{}, err
 	}
 	lockPath := filepath.Join(dir, ".edges.lock")
+	var lockRnd [8]byte
+	_, _ = rand.Read(lockRnd[:])
+	lockOwnerTok := hex.EncodeToString(lockRnd[:])
 	var lf *os.File
 	var lockErr error
 	for attempt := 0; attempt < 40; attempt++ {
@@ -211,8 +214,14 @@ func RecordAliasEdge(h *store.Home, cue, sid, mcpSessionID string, now time.Time
 	if lockErr != nil {
 		return AliasEdge{}, fmt.Errorf("acquire alias-v1 lock: %w", lockErr)
 	}
+	_, _ = lf.WriteString(lockOwnerTok)
 	_ = lf.Close()
-	defer func() { _ = os.Remove(lockPath) }()
+	defer func() {
+		// Lock 3 R2 P2: Verify lockfile owner token before removing to avoid deleting another holder's lock.
+		if raw, rErr := os.ReadFile(lockPath); rErr == nil && strings.TrimSpace(string(raw)) == lockOwnerTok {
+			_ = os.Remove(lockPath)
+		}
+	}()
 
 	if hasPurgeInProgressMarker(h) {
 		return AliasEdge{}, fail(ErrPurgeIncomplete, "unfinished purge in progress")
@@ -285,6 +294,11 @@ func RecordAliasEdge(h *store.Home, cue, sid, mcpSessionID string, now time.Time
 	if err := writeFileFsync(tmp, buf.Bytes()); err != nil {
 		_ = os.Remove(tmp)
 		return AliasEdge{}, err
+	}
+	// Lock 3 R2 P2: Re-check purge_in_progress right before final rename.
+	if hasPurgeInProgressMarker(h) {
+		_ = os.Remove(tmp)
+		return AliasEdge{}, fail(ErrPurgeIncomplete, "unfinished purge in progress")
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		_ = os.Remove(tmp)

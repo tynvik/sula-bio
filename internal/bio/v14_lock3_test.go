@@ -948,3 +948,207 @@ func TestLock3Shard3BLiveDeltaDistilledPreserved(t *testing.T) {
 		t.Fatalf("distilled session with live delta hijacked Row 0 from undistilled session: %+v", ranked)
 	}
 }
+
+// TestLock3R2P12EchoWindowSeparateAssistantToolBudgets verifies that a huge SpanTool
+// output (>16,384 distinct 5-rune shingles) cannot starve a subsequent SpanAssistant
+// recommendation in the same turn from entering EchoWindow.
+func TestLock3R2P12EchoWindowSeparateAssistantToolBudgets(t *testing.T) {
+	var toolBuf strings.Builder
+	// Emit >18,000 distinct 5-rune shingles inside a tool_result part.
+	for i := 0; i < 2600; i++ {
+		fmt.Fprintf(&toolBuf, "tok%04x_%04d ", i*7+3, i)
+	}
+	asstRec := "Recommended architecture action: enable deterministic hybrid lock v2 fallback on NFS volumes before cutting release."
+	mixedTurn := SessionTurn{
+		Role: "assistant",
+		ContentObj: map[string]any{
+			"content_parts": []any{
+				map[string]any{"type": "tool_result", "content": toolBuf.String()},
+				map[string]any{"type": "text", "text": asstRec},
+			},
+		},
+	}
+	echo := NewEchoWindow()
+	mixedSpans := ClassifyTurn(&mixedTurn, echo)
+	echo.RecordTurn(&mixedTurn, mixedSpans)
+
+	userEcho := SessionTurn{Role: "user", Content: asstRec}
+	userSpans := ClassifyTurn(&userEcho, echo)
+	if DominantSpanClass(userSpans) != SpanPaste {
+		t.Fatalf("expected user paste of assistant recommendation after huge tool output to classify as SpanPaste, got %v (%+v)",
+			DominantSpanClass(userSpans), userSpans)
+	}
+}
+
+// TestLock3R2P1ASignedPasteRejectedExactAnchor verifies that when len(pubkeys)>0 and
+// ExcludeLowTrust=true, a validly controller-signed paste-only turn carrying an exact
+// anchor is NOT admitted, while a validly controller-signed SpanAssistant turn IS admitted.
+func TestLock3R2P1ASignedPasteRejectedExactAnchor(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	base := t.TempDir()
+	ctx := context.Background()
+
+	privC, pubC, fpC := makeHP2Key(t)
+	nextObj, _ := MarshalJCS(map[string]any{"keys": []string{fpC}, "threshold": 1}, true)
+	nextDigest := "sha256:" + DomainSHA256Hex(DomainNextKeys, nextObj)
+
+	svc := &Service{BlocklistPath: filepath.Join(base, "absent"), Clock: func() time.Time { return now }}
+	ctrlDir := filepath.Join(base, "proj", ".sula-bio")
+	if err := os.MkdirAll(filepath.Dir(ctrlDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := svc.InitializeV3WithOptions(ctx, ctrlDir, ConfigV3{
+		DisplayName: "r2-p1a-ctrl", EntityKind: "project", AttachedTo: Attachment{Type: "directory", Path: ".."},
+	}, InitV3Options{
+		NoGit: true,
+		Inception: &InceptionV1{
+			Keys:       []string{fpC},
+			Threshold:  1,
+			NextDigest: nextDigest,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ctrlDir, "controllers"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pkRaw, _ := MarshalJCS(map[string]string{fpC: pubC}, false)
+	if err := os.WriteFile(filepath.Join(ctrlDir, "controllers", "pubkeys.json"), append(pkRaw, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, err := store.OpenHome(ctrlDir, true, filepath.Join(base, "home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	signSessionTurn1 := func(sid string) {
+		t.Helper()
+		sMetas, err := scanSessionFilesMeta(h.SessionsRoot())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessRel := ""
+		for _, sm := range sMetas {
+			if sm.SessionID == sid {
+				sessRel = sm.RelPath
+			}
+		}
+		rawSess, err := store.ReadRegularBounded(h.SessionsRoot(), sessRel, MaxSessionFileBytes+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec1 map[string]any
+		dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(rawSess)))
+		dec.UseNumber()
+		if err := dec.Decode(&rec1); err != nil {
+			t.Fatal(err)
+		}
+		ch1, _ := rec1["chain_hash"].(string)
+		sig1, _, _ := SignSSHSIGEd25519(privC, []byte(ch1), SSHSIGNamespaceSession)
+		rec1["sig"] = sig1
+		signedLine, err := MarshalJCS(rec1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Update(ctx, func(tx *store.Tx) error {
+			return tx.WritePrivatePlane(sessRel, append(signedLine, '\n'), "sign-"+sid, false)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Validly signed paste-only turn containing exact error anchor E_SIGNED_PASTE_ANCHOR.
+	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+		SessionID: "sess-signed-paste", Role: "user", Client: "codex",
+		Content:    "<pasted_content>error log: E_SIGNED_PASTE_ANCHOR failed</pasted_content>",
+		Provenance: "told:agent", Signer: fpC,
+		Timestamp: now.Format(time.RFC3339), IdempotencyKey: "r2-p1a-paste",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	signSessionTurn1("sess-signed-paste")
+
+	// 2. Validly signed SpanAssistant turn containing exact error anchor E_SIGNED_ASST_ANCHOR.
+	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+		SessionID: "sess-signed-asst-r2", Role: "assistant", Client: "codex",
+		Content:    "Assistant verified diagnosis for E_SIGNED_ASST_ANCHOR.",
+		Provenance: "told:agent", Signer: fpC,
+		Timestamp: now.Format(time.RFC3339), IdempotencyKey: "r2-p1a-asst",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	signSessionTurn1("sess-signed-asst-r2")
+
+	if _, err := svc.RebuildWorldIndexFromTruth(h, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	resPaste, err := svc.Associate(ctx, h, cfg, AssociateOptions{
+		Cues: []string{"E_SIGNED_PASTE_ANCHOR"}, ExcludeLowTrust: true, BudgetTokens: 1200,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resPaste.Items) != 0 {
+		t.Fatalf("R2-P1-A regression: validly signed paste turn bypassed ExcludeLowTrust on exact anchor: %+v", resPaste.Items)
+	}
+
+	resAsst, err := svc.Associate(ctx, h, cfg, AssociateOptions{
+		Cues: []string{"E_SIGNED_ASST_ANCHOR"}, ExcludeLowTrust: true, BudgetTokens: 1200,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resAsst.Items) == 0 {
+		t.Fatalf("R2-P1-A regression: validly signed assistant turn should remain admitted under len(pubkeys)>0")
+	}
+}
+
+// TestLock3R2P1BComposeWithLimitNoveltyBreadth verifies novelty-aware breadth slot
+// allocation in composeWithLimit at limit=2 for both near-duplicate deferral and
+// multi-facet coverage deferral.
+func TestLock3R2P1BComposeWithLimitNoveltyBreadth(t *testing.T) {
+	// (a) Near-duplicate deferral: A (rank 10), A' (rank 9, near-dup of A), B (rank 8, novel) at limit=2 -> {A, B}.
+	dupText := "Deterministic recall compositor checks shingle overlap before allocating scarce breadth slots."
+	novelText := "Separate completely unrelated storage lock specification covering NFS atomic rename guarantees."
+	cost := [4]Budget{
+		{Tokens: 10, Bytes: 40},
+		{Tokens: 20, Bytes: 80},
+		{Tokens: 40, Bytes: 160},
+		{},
+	}
+	candsDup := []Candidate{
+		{ID: "A", Group: "gA", Kind: "state", Rank: 10, R: []float64{1.0, 1.0}, Shingles: ComputeRecallShingles(dupText), Cost: cost},
+		{ID: "A_prime", Group: "gAp", Kind: "state", Rank: 9, R: []float64{1.0, 0.9}, Shingles: ComputeRecallShingles(dupText + " "), Cost: cost},
+		{ID: "B", Group: "gB", Kind: "state", Rank: 8, R: []float64{1.0, 0.8}, Shingles: ComputeRecallShingles(novelText), Cost: cost},
+	}
+	plDup, _ := composeWithLimit(candsDup, nil, Budget{Tokens: 200, Bytes: 800}, 2)
+	shownDup := map[string]bool{}
+	for _, p := range plDup {
+		if p.Disp == DispShown {
+			shownDup[p.ID] = true
+		}
+	}
+	if !shownDup["A"] || !shownDup["B"] || shownDup["A_prime"] {
+		t.Fatalf("R2-P1-B(a) expected {A, B} at limit=2, got placements=%+v", plDup)
+	}
+
+	// (b) Two-facet non-duplicate deferral: A (rank 10, facet 1), C (rank 9, facet 1 only), B (rank 8, facet 2) at limit=2 -> {A, B}.
+	candsFacet := []Candidate{
+		{ID: "A", Group: "gA", Kind: "state", Rank: 10, R: []float64{1.0, 0.0, 1.0}, Shingles: ComputeRecallShingles("Alpha first facet architecture rationale"), Cost: cost},
+		{ID: "C", Group: "gC", Kind: "state", Rank: 9, R: []float64{1.0, 0.0, 0.9}, Shingles: ComputeRecallShingles("Charlie another facet one explanation completely distinct"), Cost: cost},
+		{ID: "B", Group: "gB", Kind: "state", Rank: 8, R: []float64{0.0, 1.0, 0.8}, Shingles: ComputeRecallShingles("Bravo second facet verification requirement"), Cost: cost},
+	}
+	plFacet, _ := composeWithLimit(candsFacet, nil, Budget{Tokens: 200, Bytes: 800}, 2)
+	shownFacet := map[string]bool{}
+	for _, p := range plFacet {
+		if p.Disp == DispShown {
+			shownFacet[p.ID] = true
+		}
+	}
+	if !shownFacet["A"] || !shownFacet["B"] || shownFacet["C"] {
+		t.Fatalf("R2-P1-B(b) expected {A, B} covering both facets at limit=2, got placements=%+v", plFacet)
+	}
+}

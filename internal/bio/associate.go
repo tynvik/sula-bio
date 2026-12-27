@@ -1048,7 +1048,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			if !isExactAnchor {
 				return false, 0, "", true
 			}
-			if excludeLowTrust && !sigTrusted {
+			// Lock 3 R2-P1-A: Paste/tool spans stay strictly excluded under excludeLowTrust
+			// even if the surrounding session turn carries a controller signature.
+			if excludeLowTrust {
 				return false, 0, "", true
 			}
 			markTraceSession(ref, StageAdmitted)

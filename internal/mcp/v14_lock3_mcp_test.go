@@ -217,3 +217,76 @@ func TestLock3Shard1P17FederatedSlotCardsAndNearCross(t *testing.T) {
 		t.Fatalf("expected VocabHint to be enveloped with '| ' prefix:\n%s", quietOut)
 	}
 }
+
+// TestLock3R2P11WorkspaceLockCommaSplitOnlyAssociate verifies R2-P1-1:
+// (a) single-entity tools (bio_recall) do NOT split on ',' so sibling paths like
+//
+//	/w/proj,old and /w/proj,x/../victim are rejected when locked to /w/proj;
+//
+// (b) a workspace whose own name contains a comma (/w/a,b) succeeds for bio_recall;
+// (c) bio_associate still splits on ',' and rejects outside paths in /w/proj,/other.
+func TestLock3R2P11WorkspaceLockCommaSplitOnlyAssociate(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(tmp, "cfg")
+	wDir := filepath.Join(tmp, "w")
+	proj := filepath.Join(wDir, "proj")
+	projOld := filepath.Join(wDir, "proj,old")
+	victim := filepath.Join(wDir, "victim")
+	commaWS := filepath.Join(wDir, "a,b")
+	for _, d := range []string{home, cfgDir, proj, projOld, victim, commaWS} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc := &bio.Service{BlocklistPath: filepath.Join(tmp, "absent"), Clock: func() time.Time { return now }}
+	ctx := context.Background()
+	for _, pair := range []struct{ dir, name string }{
+		{proj, "proj"},
+		{projOld, "proj-old"},
+		{victim, "victim"},
+		{commaWS, "comma-ws"},
+	} {
+		if _, err := svc.InitializeV3WithOptions(ctx, filepath.Join(pair.dir, ".sula-bio"), bio.ConfigV3{
+			DisplayName: pair.name, EntityKind: "project", AttachedTo: bio.Attachment{Type: "directory", Path: ".."},
+		}, bio.InitV3Options{NoGit: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// (a) Locked to /w/proj: bio_recall with /w/proj,old and /w/proj,x/../victim MUST be rejected.
+	sessProj, err := route.OpenSession(route.SessionOptions{
+		WorkspaceCWD: proj, UserHome: home, UserConfig: cfgDir, SystemRoot: filepath.Join(tmp, "no-sys"), Profile: route.Core,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engProj := &Engine{Bio: svc, Session: sessProj, HostConfigDir: cfgDir, WorkspaceLocked: true}
+	for _, badSel := range []string{projOld, filepath.Join(wDir, "proj,x", "..", "victim")} {
+		raw, _ := json.Marshal(map[string]any{"entity": badSel, "query": "test"})
+		if _, err := engProj.Call(ctx, "bio_recall", raw); err == nil || !strings.Contains(err.Error(), "workspace is locked") {
+			t.Fatalf("R2-P1-1(a): bio_recall with %q must be rejected under locked /w/proj, got err=%v", badSel, err)
+		}
+	}
+
+	// (c) bio_associate with comma-separated /w/proj,/w/victim still splits and rejects /w/victim.
+	assocRaw, _ := json.Marshal(map[string]any{"entity": proj + "," + victim, "cues": []string{"test"}})
+	if _, err := engProj.Call(ctx, "bio_associate", assocRaw); err == nil || !strings.Contains(err.Error(), "workspace is locked") {
+		t.Fatalf("R2-P1-1(c): bio_associate with comma selector escaping locked workspace must fail, got err=%v", err)
+	}
+
+	// (b) Locked to /w/a,b: bio_recall with /w/a,b MUST succeed.
+	sessComma, err := route.OpenSession(route.SessionOptions{
+		WorkspaceCWD: commaWS, UserHome: home, UserConfig: cfgDir, SystemRoot: filepath.Join(tmp, "no-sys"), Profile: route.Core,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engComma := &Engine{Bio: svc, Session: sessComma, HostConfigDir: cfgDir, WorkspaceLocked: true}
+	okRaw, _ := json.Marshal(map[string]any{"entity": commaWS, "query": "test"})
+	if _, err := engComma.Call(ctx, "bio_recall", okRaw); err != nil {
+		t.Fatalf("R2-P1-1(b): bio_recall on locked comma-named workspace %q must succeed, got err=%v", commaWS, err)
+	}
+}

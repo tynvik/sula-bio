@@ -1038,6 +1038,7 @@ func buildSessionCatalogFromRecordsStrict(h *store.Home, cfg ConfigV3, records [
 	}
 	return &SessionCatalog{
 		CatalogVersion: SessionCatalogVersion,
+		Classifier:     SpanClassifierVersion,
 		EntityID:       cfg.EntityID,
 		GovDigest:      govDig,
 		SessionsDigest: SessionsDigestFromCatalog(sessions),
@@ -1069,9 +1070,13 @@ func buildCatalogEntryFromParsed(
 		}
 	}
 	turnAnchors := map[int][]string{}
+	const maxCatalogTurnSeq = 1_000_000
 	maxSeq := len(ps.Turns)
+	if maxSeq > maxCatalogTurnSeq {
+		maxSeq = maxCatalogTurnSeq
+	}
 	for _, t := range ps.Turns {
-		if t.TurnSeq > maxSeq {
+		if t.TurnSeq > maxSeq && t.TurnSeq <= maxCatalogTurnSeq {
 			maxSeq = t.TurnSeq
 		}
 	}
@@ -1394,6 +1399,7 @@ func applySessionDeltasToCatalog(h *store.Home, cfg ConfigV3, base *SessionCatal
 	}
 	return &SessionCatalog{
 		CatalogVersion: base.CatalogVersion,
+		Classifier:     firstNonEmptyString(base.Classifier, SpanClassifierVersion),
 		EntityID:       base.EntityID,
 		GovDigest:      base.GovDigest,
 		SessionsDigest: SessionsDigestFromCatalog(newSessions),

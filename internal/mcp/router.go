@@ -1519,7 +1519,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}, nil
 	}
 	if e.WorkspaceLocked {
-		if err := checkWorkspaceLockedSelector(sess, common.Entity); err != nil {
+		if err := checkWorkspaceLockedSelector(sess, common.Entity, spec.Name == "bio_associate"); err != nil {
 			return nil, err
 		}
 	}
@@ -2658,26 +2658,40 @@ func spotlightEntityErrors(nonce string, errs []bio.WorldEntityError) []bio.Worl
 	return out
 }
 
-func checkWorkspaceLockedSelector(sess *route.Session, sel string) error {
-	if strings.TrimSpace(sel) == "" {
+func checkWorkspaceLockedPath(sess *route.Session, lockedDir, tok string) error {
+	if tok == "" || !route.IsPathSelector(tok) {
+		return nil
+	}
+	lp, rErr := route.ResolvePathLedger(tok, sess.Options().WorkspaceCWD, sess.Options().UserHome)
+	if rErr != nil {
+		return domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
+	}
+	targetDir := lp
+	if filepath.Base(filepath.Clean(lp)) == ".sula-bio" {
+		targetDir = filepath.Dir(filepath.Clean(lp))
+	}
+	if lockedDir != "" && !store.IsSameOrDescendant(lockedDir, store.CanonicalPath(targetDir)) {
+		return domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
+	}
+	return nil
+}
+
+// checkWorkspaceLockedSelector validates entity path selectors against --workspace.
+// Lock 3 R2-P1-1: Split on ',' ONLY when allowCommaSplit is true (bio_associate);
+// single-entity tools validate the whole unsplit selector so sibling paths containing
+// commas cannot bypass the lock and locked workspaces whose name contains a comma work.
+func checkWorkspaceLockedSelector(sess *route.Session, sel string, allowCommaSplit bool) error {
+	trimmed := strings.TrimSpace(sel)
+	if trimmed == "" {
 		return nil
 	}
 	lockedDir := store.CanonicalPath(sess.Options().WorkspaceCWD)
+	if !allowCommaSplit {
+		return checkWorkspaceLockedPath(sess, lockedDir, trimmed)
+	}
 	for _, rawTok := range strings.Split(sel, ",") {
-		tok := strings.TrimSpace(rawTok)
-		if tok == "" || !route.IsPathSelector(tok) {
-			continue
-		}
-		lp, rErr := route.ResolvePathLedger(tok, sess.Options().WorkspaceCWD, sess.Options().UserHome)
-		if rErr != nil {
-			return domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
-		}
-		targetDir := lp
-		if filepath.Base(filepath.Clean(lp)) == ".sula-bio" {
-			targetDir = filepath.Dir(filepath.Clean(lp))
-		}
-		if lockedDir != "" && !store.IsSameOrDescendant(lockedDir, store.CanonicalPath(targetDir)) {
-			return domainError(bio.ErrTenantIsolation, "workspace is locked (--workspace); cross-directory path access outside locked workspace is forbidden")
+		if err := checkWorkspaceLockedPath(sess, lockedDir, strings.TrimSpace(rawTok)); err != nil {
+			return err
 		}
 	}
 	return nil

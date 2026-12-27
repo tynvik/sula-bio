@@ -834,6 +834,7 @@ func FormatNearPortraitLinesWithResidual(
 			Provenance: "sessions/",
 			SourceType: "session",
 			Trusted:    false,
+			SessionID:  c.SessionID,
 		})
 		used += cost
 		shownCount++

@@ -152,36 +152,6 @@ func composeWithLimit(c []Candidate, w []float64, b Budget, maxPlaced int) ([]Pl
 		}
 		return strings.Compare(c[a.idx].ID, c[b.idx].ID)
 	})
-	breadthMax := 8
-	if maxPlaced > 0 && maxPlaced < breadthMax {
-		breadthMax = maxPlaced
-	}
-	if len(groups) > breadthMax {
-		groups = groups[:breadthMax]
-	}
-
-	placedCount := 0
-	for _, gb := range groups {
-		idx := gb.idx
-		// Try L1 first, then L0, within both 40% breadthCap and total item budget b.
-		placed := false
-		for _, lvl := range []int{1, 0} {
-			cost := c[idx].Cost[lvl]
-			if lvl > 0 && cost.IsZero() {
-				continue
-			}
-			nextUsed := budgetAdd(used, cost)
-			if breadthCap.Fits(nextUsed.Tokens, nextUsed.Bytes) && b.Fits(nextUsed.Tokens, nextUsed.Bytes) {
-				placedLevel[idx] = lvl
-				used = nextUsed
-				placedCount++
-				placed = true
-				break
-			}
-		}
-		_ = placed
-	}
-
 	// Precompute pairwise shingle Jaccard >= 0.6 lazily on demand (symmetric).
 	type pairKey struct{ a, b int }
 	rhoCache := map[pairKey]float64{}
@@ -206,6 +176,93 @@ func composeWithLimit(c []Candidate, w []float64, b Budget, maxPlaced int) ([]Pl
 		}
 		rhoCache[pk] = jac
 		return jac
+	}
+
+	breadthMax := 8
+	if maxPlaced > 0 && maxPlaced < breadthMax {
+		breadthMax = maxPlaced
+	}
+
+	// Lock 3 R2-P1-B: Novelty-aware breadth slot allocation (keeps maxPlaced budget
+	// protection without letting near-duplicates or redundant single-facet items crowd
+	// out novel / uncovered-facet groups before backfill).
+	numExplicitFacets := 0
+	if numFacets > 1 {
+		numExplicitFacets = numFacets - 1
+	}
+	coveredExplicitFacets := make([]bool, numExplicitFacets)
+	addsNewExplicitFacet := func(idx int) bool {
+		for f := 0; f < numExplicitFacets; f++ {
+			if weights[f] > 0 && f < len(c[idx].R) && c[idx].R[f] > 0 && !coveredExplicitFacets[f] {
+				return true
+			}
+		}
+		return false
+	}
+
+	placedCount := 0
+	var selectedBreadth []int
+	isNearDupOfBreadth := func(idx int) bool {
+		for _, prevIdx := range selectedBreadth {
+			if getRho(idx, prevIdx) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	anyLaterAddsNewFacet := func(startPos int) bool {
+		for k := startPos + 1; k < len(groups); k++ {
+			candIdx := groups[k].idx
+			if addsNewExplicitFacet(candIdx) && !isNearDupOfBreadth(candIdx) {
+				return true
+			}
+		}
+		return false
+	}
+	tryPlaceBreadth := func(idx int) bool {
+		for _, lvl := range []int{1, 0} {
+			cost := c[idx].Cost[lvl]
+			if lvl > 0 && cost.IsZero() {
+				continue
+			}
+			nextUsed := budgetAdd(used, cost)
+			if breadthCap.Fits(nextUsed.Tokens, nextUsed.Bytes) && b.Fits(nextUsed.Tokens, nextUsed.Bytes) {
+				placedLevel[idx] = lvl
+				used = nextUsed
+				placedCount++
+				selectedBreadth = append(selectedBreadth, idx)
+				for f := 0; f < numExplicitFacets; f++ {
+					if f < len(c[idx].R) && c[idx].R[f] > 0 {
+						coveredExplicitFacets[f] = true
+					}
+				}
+				return true
+			}
+		}
+		return false
+	}
+
+	var deferred []groupBest
+	for gi, gb := range groups {
+		if placedCount >= breadthMax {
+			break
+		}
+		if isNearDupOfBreadth(gb.idx) {
+			deferred = append(deferred, gb)
+			continue
+		}
+		if len(selectedBreadth) > 0 && numExplicitFacets > 0 && !addsNewExplicitFacet(gb.idx) && anyLaterAddsNewFacet(gi) {
+			deferred = append(deferred, gb)
+			continue
+		}
+		tryPlaceBreadth(gb.idx)
+	}
+	// Backfill deferred groups in rank order only if breadth slots remain.
+	for _, gb := range deferred {
+		if placedCount >= breadthMax {
+			break
+		}
+		tryPlaceBreadth(gb.idx)
 	}
 
 	// Helper: compute current coverage product prodNot[f] = prod_k (1 - q[L_k] * r_kf).

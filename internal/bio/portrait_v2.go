@@ -34,6 +34,7 @@ type PortraitLine struct {
 	Provenance string `json:"p,omitempty"`
 	SourceType string `json:"st,omitempty"`
 	Trusted    bool   `json:"tr,omitempty"`
+	SessionID  string `json:"sid,omitempty"`
 }
 
 // PortraitV2 holds the structured, pre-selected old-hand intuition portrait (<= 750 tokens).
@@ -398,30 +399,40 @@ func (s *Service) BuildPortraitV2WithNear(
 
 	commNear, detour14d, presentedCounts, _ := ScanCommittedNearSessionsV14(h, cfg, entries, policy, now, excludeSessionID)
 	rankedTop, allMerged := MergeAndRankNearSessions(commNear, nearProbe.Sessions, excludeSessionID, now)
-	// Lock 3 P1-2: Filter allMerged by 14d detour window and ops quota before merging into DetourSessions.
+	// Lock 3 P1-2 & R2 P2: Filter by 14d detour window and apply BOTH ops (8) and non-ops (32)
+	// quotas, adding allMerged FIRST so live-merged session data wins over committed copies.
+	const (
+		detourMaxOps    = 8
+		detourMaxNonOps = 32
+	)
 	cutoff14d := now.Add(-NearDetourWindowDuration)
-	detourSeen := make(map[string]bool, len(detour14d))
+	detourSeen := make(map[string]bool, len(detour14d)+len(allMerged))
 	detourOps := 0
-	detourMerged := make([]NearSessionCandidate, 0, len(detour14d)+len(allMerged))
-	for _, d := range detour14d {
-		detourSeen[d.SessionID] = true
-		if IsOpsScope(d.Scope) {
-			detourOps++
-		}
-		detourMerged = append(detourMerged, d)
-	}
-	for _, c := range allMerged {
-		if detourSeen[c.SessionID] || c.LastTurnAt.IsZero() || c.LastTurnAt.Before(cutoff14d) {
-			continue
+	detourNonOps := 0
+	detourMerged := make([]NearSessionCandidate, 0, min(len(detour14d)+len(allMerged), detourMaxOps+detourMaxNonOps))
+	addDetour := func(c NearSessionCandidate) {
+		if c.SessionID == "" || detourSeen[c.SessionID] || c.LastTurnAt.IsZero() || c.LastTurnAt.Before(cutoff14d) {
+			return
 		}
 		if IsOpsScope(c.Scope) {
-			if detourOps >= 8 {
-				continue
+			if detourOps >= detourMaxOps {
+				return
 			}
 			detourOps++
+		} else {
+			if detourNonOps >= detourMaxNonOps {
+				return
+			}
+			detourNonOps++
 		}
 		detourSeen[c.SessionID] = true
 		detourMerged = append(detourMerged, c)
+	}
+	for _, c := range allMerged {
+		addDetour(c)
+	}
+	for _, d := range detour14d {
+		addDetour(d)
 	}
 	mergedNear := NearFieldSnapshot{
 		Watermarks:               nearProbe.Watermarks,
@@ -1427,7 +1438,8 @@ func AssemblePortraitV2WithNearAndCards(
 		if len(allNear) == 0 {
 			return
 		}
-		shownSessRows := 0
+		shownIDs := make(map[string]bool, 5)
+		shownFallbackCount := 0
 		resIdx := -1
 		lastNearIdx := -1
 		for i, ln := range pv.Lines {
@@ -1436,13 +1448,18 @@ func AssemblePortraitV2WithNearAndCards(
 				if isResidualLine(ln) {
 					resIdx = i
 				} else if !ln.Trusted {
-					shownSessRows++
+					if ln.SessionID != "" {
+						shownIDs[ln.SessionID] = true
+					} else {
+						shownFallbackCount++
+					}
 				}
 			}
 		}
-		shownIDs := make(map[string]bool, shownSessRows)
-		for i := 0; i < shownSessRows && i < len(near.Sessions); i++ {
-			shownIDs[near.Sessions[i].SessionID] = true
+		if len(shownIDs) == 0 && shownFallbackCount > 0 {
+			for i := 0; i < shownFallbackCount && i < len(near.Sessions); i++ {
+				shownIDs[near.Sessions[i].SessionID] = true
+			}
 		}
 		moreCount := 0
 		undistMore := 0
