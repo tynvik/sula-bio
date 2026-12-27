@@ -19,9 +19,9 @@ type toolSpec struct {
 // to keep tools/list schema overhead <= 4.2 KiB (4,304 B) while exposing
 // all v1.1 capabilities (Portrait v2, Slot Gravity, Shape@1, Ore Distill, Amend).
 var coreTools = []toolSpec{
-	{"bio_describe", false, nil, []string{"entity", "cwd", "mode", "budget_bytes"}, "Entity Portrait v2 (laws, hot slots, traps, tensions)."},
-	{"bio_associate", false, nil, []string{"entity", "cwd", "cues", "shape", "layer", "scope", "limit", "budget_tokens", "include_low_trust"}, "Associate cues or Shape@1 slugs."},
-	{"bio_recall", false, nil, []string{"entity", "cwd", "id", "query", "ore", "topic", "layer", "scope", "include_superseded", "include_sessions", "limit", "cursor", "budget_bytes"}, "Search entries/sessions or ore distill packet; entity=\"*\" merges tenant."},
+	{"bio_describe", false, nil, []string{"entity", "cwd", "mode"}, "Entity Portrait v2 (laws, hot slots, traps, tensions)."},
+	{"bio_associate", false, nil, []string{"entity", "cwd", "cues", "facets", "shape", "layer", "scope", "limit", "budget_tokens", "include_low_trust"}, "Associate cues or Shape@1 slugs."},
+	{"bio_recall", false, nil, []string{"entity", "cwd", "id", "query", "ore", "topic", "layer", "scope", "include_superseded", "include_sessions", "limit", "cursor"}, "Search entries/sessions or ore distill packet; entity=\"*\" merges tenant."},
 	{"bio_trace", false, []string{"target"}, []string{"entity", "cwd", "target", "context_turns"}, "Trace entry:<id>, law:<id>, or session:<id>#turn:<n>."},
 	{"bio_record", true, []string{"entity", "idempotency_key"}, []string{"entity", "cwd", "kind", "source_type", "topic", "title", "body", "subject_key", "supersedes", "evidence_refs", "temporal_law", "review_at", "tags", "scope", "shape", "valid_from", "quote", "amend", "idempotency_key"}, "Record entry or amend target."},
 	{"bio_laws", false, nil, []string{"entity", "cwd", "scopes"}, "Standing laws and laws_head."},
@@ -34,7 +34,7 @@ var fullTools = []toolSpec{
 	{"bio_live", false, nil, []string{"entity", "cwd", "workspace"}, "Live observer sample including transient fields; never writes."},
 	{"bio_laws", false, nil, []string{"entity", "cwd", "workspace", "scopes", "budget_bytes"}, "Standing laws (core always included) and the exact laws_head."},
 	{"bio_world", false, nil, []string{"entity", "cwd", "workspace", "format", "limit", "topic", "subject", "subject_prefix", "layer", "scope", "model", "role", "due_within", "due_before", "due_only", "views", "as_of", "deadline_ms", "budget_bytes", "cursor"}, "Folded current world state of an entity or group (@peers or *; supports multi-view projections via views/as_of/deadline_ms; default format=text; format=json enforces limit<=200)."},
-	{"bio_associate", false, nil, []string{"entity", "cwd", "workspace", "cues", "expand", "shape", "layer", "scope", "model", "role", "limit", "budget_bytes", "budget_tokens", "include_low_trust"}, "Anchor-triggered precision association for file paths, symbols, error codes, topics, or Shape@1 slugs (quiet when no strong signal)."},
+	{"bio_associate", false, nil, []string{"entity", "cwd", "workspace", "cues", "facets", "expand", "shape", "layer", "scope", "model", "role", "limit", "budget_bytes", "budget_tokens", "include_low_trust"}, "Anchor-triggered precision association for file paths, symbols, error codes, topics, or Shape@1 slugs (quiet when no strong signal)."},
 	{"bio_recall", false, nil, []string{"entity", "cwd", "workspace", "id", "query", "ore", "topic", "kinds", "source_types", "layer", "scope", "model", "role", "since", "until", "axis", "via_laws", "include_superseded", "include_observations", "include_sessions", "session_limit", "limit", "cursor", "budget_bytes"}, "Search the ledger with snapshot cursors, session hints, or ore distillation packets; entity \"*\" merges same-tenant entities."},
 	{"bio_session_show", false, nil, []string{"entity", "cwd", "workspace", "session_id", "from_turn", "to_turn", "limit"}, "List sessions or read turns from a session log."},
 	{"bio_session_search", false, []string{"query"}, []string{"entity", "cwd", "workspace", "query", "session_id", "role", "actor_role", "model", "scope", "topic", "since", "until", "limit", "context_turns"}, "Search session transcripts with bilingual precision ranking and bounded context windows; entity \"*\" searches same-tenant entities."},
@@ -138,7 +138,7 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 			if spec.Name == "guard_answer" {
 				kind = "integer"
 			}
-		case "tags", "concepts", "expand", "parents", "evidence_refs", "scopes", "kinds", "source_types", "signals", "views", "additional_parents", "conflicts_with", "resolves", "source_refs", "cues", "shape":
+		case "tags", "concepts", "expand", "parents", "evidence_refs", "scopes", "kinds", "source_types", "signals", "views", "additional_parents", "conflicts_with", "resolves", "source_refs", "cues", "facets", "shape":
 			kind = "array"
 		case "via_laws", "include_superseded", "include_observations", "include_sessions", "include_low_trust", "suggest_sessions", "due_only", "apply", "flush_volatile", "claims_human_origin":
 			kind = "boolean"
@@ -146,6 +146,9 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 		shape := map[string]any{"type": kind}
 		if kind == "array" {
 			shape["items"] = map[string]any{"type": "string"}
+		}
+		if field == "facets" {
+			shape["items"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 		}
 		if field == "signals" || field == "views" {
 			shape["items"] = map[string]any{"type": "object"}
@@ -361,15 +364,20 @@ func registryDefinitions(profile route.Profile) []map[string]any {
 	return defs
 }
 
-func checkFields(raw json.RawMessage, fields []string) bool {
+func checkFields(toolName string, raw json.RawMessage, fields []string) bool {
 	var provided map[string]json.RawMessage
 	if json.Unmarshal(raw, &provided) != nil || provided == nil {
 		return false
 	}
 	for key := range provided {
-		if !slices.Contains(fields, key) {
-			return false
+		if slices.Contains(fields, key) {
+			continue
 		}
+		// P0.6 step 1: keep decoding budget_bytes on core tools even when omitted from tools/list.
+		if key == "budget_bytes" && (toolName == "bio_describe" || toolName == "bio_associate" || toolName == "bio_recall") {
+			continue
+		}
+		return false
 	}
 	return true
 }

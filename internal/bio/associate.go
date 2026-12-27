@@ -24,16 +24,17 @@ const (
 
 // AssociateOptions configures an anchor-triggered precision association query.
 type AssociateOptions struct {
-	Cues              []string   `json:"cues"`
-	Expand            []string   `json:"expand,omitempty"`
-	Shape             []string   `json:"shape,omitempty"` // v1.1 Shape@1 structural query primitives
-	Layer             string     `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
-	Scope             string     `json:"scope,omitempty"`
-	Model             string     `json:"model,omitempty"`
-	Role              string     `json:"role,omitempty"`
-	Limit             int        `json:"limit,omitempty"`
-	BudgetBytes       int        `json:"budget_bytes,omitempty"`
-	BudgetTokens      int        `json:"budget_tokens,omitempty"`
+	Cues              []string    `json:"cues"`
+	Facets            [][]string  `json:"facets,omitempty"` // P2.5: 2D facets (<=6 facets, <=8 alts, <=128 runes/alt)
+	Expand            []string    `json:"expand,omitempty"`
+	Shape             []string    `json:"shape,omitempty"` // v1.1 Shape@1 structural query primitives
+	Layer             string      `json:"layer,omitempty"` // "" | "all" | "state" | "grain"
+	Scope             string      `json:"scope,omitempty"`
+	Model             string      `json:"model,omitempty"`
+	Role              string      `json:"role,omitempty"`
+	Limit             int         `json:"limit,omitempty"`
+	BudgetBytes       int         `json:"budget_bytes,omitempty"`
+	BudgetTokens      int         `json:"budget_tokens,omitempty"`
 	IncludeLowTrust   bool        `json:"include_low_trust,omitempty"`
 	ExcludeLowTrust   bool        `json:"-"`
 	PeerScope         *PeerScope  `json:"-"`
@@ -63,6 +64,9 @@ type AssociateResult struct {
 	PasteSpans               int                    `json:"paste_spans,omitempty"`
 	NotSearchedSessions      int                    `json:"not_searched_sessions,omitempty"`
 	NotSearchedReason        string                 `json:"not_searched_reason,omitempty"`
+	FacetCounts              []int                  `json:"facet_counts,omitempty"`
+	RelatedTerms             []string               `json:"related_terms,omitempty"`
+	DeltaStats               *DeltaStats            `json:"delta_stats,omitempty"`
 	HarvestAgeSec            *int                   `json:"harvest_age_sec,omitempty"`
 	SlotCardProvenances      []string               `json:"-"`
 	PremiseMirrorProvenances []string               `json:"-"`
@@ -244,10 +248,22 @@ func sortedSetKeys(m map[string]bool) []string {
 // with a strict SNR quiet gate and anti-crowding budget protection.
 // When allowWriteCache is false (readonly/guard mode), it performs zero disk writes.
 func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, opts AssociateOptions, allowWriteCache bool) (AssociateResult, error) {
+	rawCues := slices.Concat(opts.Cues, opts.Expand)
+	mergedFacets, fErr := ValidateAndMergeFacets(opts.Facets, rawCues)
+	if fErr != nil {
+		return AssociateResult{}, fErr
+	}
+	hasExplicitFacets := len(opts.Facets) > 0
 	var cleanCues []string
-	for _, c := range slices.Concat(opts.Cues, opts.Expand) {
-		if t := strings.TrimSpace(c); t != "" {
-			cleanCues = append(cleanCues, t)
+	var cueFacetIdx []int // 1-based facet ordinal when explicit facets used; 0 for legacy cues
+	for fi, f := range mergedFacets {
+		for _, alt := range f {
+			cleanCues = append(cleanCues, alt)
+			if hasExplicitFacets {
+				cueFacetIdx = append(cueFacetIdx, fi+1)
+			} else {
+				cueFacetIdx = append(cueFacetIdx, 0)
+			}
 		}
 	}
 	var explicitQueryShape ShapeCode
@@ -259,10 +275,14 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 	}
 	if len(cleanCues) == 0 && explicitQueryShape.IsEmpty() {
-		return AssociateResult{}, fail("E_INVALID_REQUEST", "at least one cue or shape is required for associate")
+		return AssociateResult{}, fail("E_INVALID_REQUEST", "at least one cue, facet, or shape is required for associate")
 	}
-	if len(cleanCues) > 16 {
-		return AssociateResult{}, fail("E_BUDGET", "associate accepts at most 16 cues")
+	maxCues := 16
+	if hasExplicitFacets {
+		maxCues = MaxRecallFacets * MaxFacetAlternatives
+	}
+	if len(cleanCues) > maxCues {
+		return AssociateResult{}, fail("E_BUDGET", fmt.Sprintf("associate accepts at most %d cues", maxCues))
 	}
 	limit := opts.Limit
 	if limit <= 0 {
@@ -326,12 +346,32 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return AssociateResult{}, err
 	}
 
+	// P2.1-P2.3: Read-only base recall-v1 + byte-offset delta overlay for session cards.
+	// Queries NEVER write the base index (P2.3 step 8).
+	excludeLowTrustEarly := opts.ExcludeLowTrust && !opts.IncludeLowTrust
+	peerForbidsSessionsEarly := opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed()
+	var recallView *EffectiveRecallView
+	var cardSearch CardSearchResult
+	if !peerForbidsSessionsEarly && opts.Layer != "grain" && len(mergedFacets) > 0 {
+		rv, rvErr := LoadEffectiveRecallView(h, cfg, DefaultDeltaMaxBytes)
+		if rvErr != nil {
+			return AssociateResult{}, rvErr
+		}
+		recallView = rv
+		cardSearch = ScoreRecallCards(recallView, mergedFacets, excludeLowTrustEarly)
+	}
+
 	if combinedPlan.EmptyAfterStrip && explicitQueryShape.IsEmpty() {
 		hints := NearestConceptHints(cleanCues, entries, 8)
 		cons := &Conservation{}
 		text := "no strong associations (quiet)\n"
 		if len(hints) > 0 {
 			text = fmt.Sprintf("no strong associations (quiet)\nvocab_hint: %s\n", strings.Join(hints, ", "))
+		}
+		var deltaPtr *DeltaStats
+		if recallView != nil {
+			d := recallView.Delta
+			deltaPtr = &d
 		}
 		return AssociateResult{
 			EntityID:     cfg.EntityID,
@@ -343,6 +383,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			TotalMatched: 0,
 			Items:        []AssociationCandidate{},
 			Conservation: cons,
+			FacetCounts:  cardSearch.FacetCounts,
+			DeltaStats:   deltaPtr,
 			Text:         text,
 		}, nil
 	}
@@ -502,6 +544,24 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	}
 	excludeLowTrust := opts.ExcludeLowTrust && !opts.IncludeLowTrust
 	peerForbidsSessions := opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed()
+
+	if trace != nil && recallView != nil {
+		for _, c := range recallView.Cards {
+			if c.Turns <= 0 {
+				continue
+			}
+			trace.Mark(c.SID, StageIndexed)
+			if peerForbidsSessions || opts.Layer == "grain" {
+				continue
+			}
+			if !hasPubKeys && (c.OwnerTurns > 0 || !excludeLowTrust) {
+				trace.Mark(c.SID, StageAdmitted)
+			}
+		}
+		for _, sc := range cardSearch.Cards {
+			trace.Mark(sc.Card.SID, StageActivated)
+		}
+	}
 
 	if trace != nil && cat != nil {
 		for _, se := range cat.Sessions {
@@ -994,7 +1054,15 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			}
 			chKey = "anchor:term:" + v
 		}
-		scaledField := weight * directAnchorHubScale(anchor, max(1, effDegField))
+		fIdx := 0
+		if cueIdx >= 0 && cueIdx < len(cueFacetIdx) {
+			fIdx = cueFacetIdx[cueIdx]
+		}
+		isExplicit := strings.HasPrefix(anchor, "subject:") ||
+			strings.HasPrefix(cueRaw, "entry:") ||
+			strings.HasPrefix(cueRaw, "law:") ||
+			strings.HasPrefix(cueRaw, "session:")
+		scaledField := splatSeedMassWithExplicit(anchor, max(1, effDegField), isExplicit, weight)
 		scaledPaste := weight * directAnchorHubScale(anchor, max(1, effDegPaste))
 		if scaledField < splatMinPropagateEnergy && scaledPaste < splatMinPropagateEnergy {
 			return nil
@@ -1033,6 +1101,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					energy:     scaledField,
 					cueRaw:     cueRaw,
 					rootAnchor: anchor,
+					facetIdx:   fIdx,
+					explicit:   isExplicit,
 				}, true)
 			case NodeKindEntry:
 				if scaledField < splatMinPropagateEnergy {
@@ -1064,6 +1134,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					energy:     eWeight,
 					cueRaw:     cueRaw,
 					rootAnchor: anchor,
+					facetIdx:   fIdx,
+					explicit:   isExplicit,
 				}, true)
 			case NodeKindSession:
 				if restrictSessionsByPlan || opts.Layer == "grain" || peerForbidsSessions {
@@ -1112,6 +1184,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					energy:     sWeight,
 					cueRaw:     cueRaw,
 					rootAnchor: anchor,
+					facetIdx:   fIdx,
+					explicit:   isExplicit,
 				}, true)
 			}
 		}
@@ -1186,6 +1260,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					nodeID:     nid,
 					energy:     norm,
 					cueRaw:     pc.raw,
+					facetIdx:   cueFacetIdx[ci],
 					isLexical:  true,
 				}, true)
 			}
@@ -1215,6 +1290,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					nodeID:     nid,
 					energy:     norm,
 					cueRaw:     pc.raw,
+					facetIdx:   cueFacetIdx[ci],
 					isLexical:  true,
 				}, true)
 			}
@@ -1332,6 +1408,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 								nodeID:     nid,
 								energy:     norm,
 								cueRaw:     pc.raw,
+								facetIdx:   cueFacetIdx[ci],
 								isLexical:  true,
 							}, exactPhrase)
 							seeded++
@@ -1419,6 +1496,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					nodeID:     nid,
 					energy:     norm,
 					cueRaw:     pc.raw,
+					facetIdx:   cueFacetIdx[ci],
 					isLexical:  true,
 				}, m.ExactPhraseHit)
 			}
@@ -1448,6 +1526,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					nodeID:     nid,
 					energy:     norm,
 					cueRaw:     pc.raw,
+					facetIdx:   cueFacetIdx[ci],
 					isLexical:  true,
 				}, m.ExactPhraseHit)
 			}
@@ -1534,6 +1613,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 						nodeID:     nid,
 						energy:     norm,
 						cueRaw:     pc.raw,
+						facetIdx:   cueFacetIdx[ci],
 						isLexical:  true,
 					}, m.ExactPhraseHit)
 				}
@@ -1742,7 +1822,13 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return cons, warnings, nil
 	}
 
-	if len(seeds) == 0 {
+	var deltaStatsPtr *DeltaStats
+	if recallView != nil {
+		d := recallView.Delta
+		deltaStatsPtr = &d
+	}
+
+	if len(seeds) == 0 && len(cardSearch.Cards) == 0 {
 		cons, warnings, cErr := buildConservation()
 		if cErr != nil {
 			return AssociateResult{}, cErr
@@ -1766,12 +1852,17 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			PasteSpans:          len(pasteSpansSet),
 			NotSearchedSessions: notSearchedSessions,
 			NotSearchedReason:   notSearchedReason,
+			FacetCounts:         cardSearch.FacetCounts,
+			DeltaStats:          deltaStatsPtr,
 			Text:                text,
 		}, nil
 	}
 
 	// Step 3: Anisotropic multi-hop damped diffusion + coherent wavefront superposition.
-	field := graph.runSplatDiffusion(seeds, s.now())
+	var field map[int32]*splatFieldEntry
+	if len(seeds) > 0 {
+		field = graph.runSplatDiffusion(seeds, s.now())
+	}
 
 	// Pre-filter and load only top winning session turns from disk (avoiding full-corpus I/O).
 	var sessionFieldEntries []*splatFieldEntry
@@ -2026,6 +2117,195 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		candidates = append(candidates, cand)
 	}
 
+	// Step 4.5 (P2.2/C7): Merge scored recall-v1 + byte-offset delta SessionCards with splat candidates.
+	// Normalize session cards against the session-plane scale (never inflating routine sessions above
+	// curated causal entries), respect S1-5 SID open caps and black-hole hub suppression, and verify
+	// every card span from canonical JSONL before rendering (C7).
+	cardBySID := make(map[string]ScoredRecallCard, len(cardSearch.Cards))
+	if len(cardSearch.Cards) > 0 && opts.Layer != "grain" && !peerForbidsSessions {
+		maxCuratedScore := 0.0
+		maxSessionSplat := 0.0
+		existingSIDIdx := map[string]int{}
+		for i, c := range candidates {
+			if c.Kind == "session" {
+				if c.Score > maxSessionSplat {
+					maxSessionSplat = c.Score
+				}
+				if sr, ok := ParseSessionRef(c.Ref); ok && sr.SessionID != "" {
+					if prev, dup := existingSIDIdx[sr.SessionID]; !dup || c.Score > candidates[prev].Score {
+						existingSIDIdx[sr.SessionID] = i
+					}
+				}
+			} else if c.Score > maxCuratedScore {
+				maxCuratedScore = c.Score
+			}
+		}
+		scaleRef := maxSessionSplat
+		if scaleRef <= 0 {
+			scaleRef = 12.0
+		}
+		if maxCuratedScore > 0 && scaleRef > maxCuratedScore*0.72 {
+			scaleRef = maxCuratedScore * 0.72
+		}
+		queryTokSet := map[string]bool{}
+		allTokensBlackHole := true
+		allTokensStopwords := true
+		for _, f := range mergedFacets {
+			for _, alt := range f {
+				for _, tok := range TokenizeRecallUnique(alt) {
+					queryTokSet[tok] = true
+					if !assocStopwords[tok] {
+						allTokensStopwords = false
+					}
+					isBlackHole := lexCombinedDegField[tok] > 650 ||
+						(recallView != nil && len(recallView.Cards) >= 10 && cardSearch.IDF[tok] > 0 && cardSearch.IDF[tok] < 0.15)
+					if !isBlackHole {
+						allTokensBlackHole = false
+					}
+				}
+			}
+		}
+		if len(queryTokSet) == 0 {
+			allTokensBlackHole = false
+			allTokensStopwords = false
+		}
+		for _, sc := range cardSearch.Cards {
+			cardBySID[sc.Card.SID] = sc
+			maxR := 0.0
+			for _, rv := range sc.FacetR {
+				if rv > maxR {
+					maxR = rv
+				}
+			}
+			if idxPos, exists := existingSIDIdx[sc.Card.SID]; exists {
+				if maxSessionSplat > 0 {
+					splatNorm := candidates[idxPos].Score / maxSessionSplat
+					if sc.NormScore > splatNorm {
+						candidates[idxPos].Score = math.Round(sc.NormScore*scaleRef*1000) / 1000
+					}
+				}
+				continue
+			}
+			// Do not bypass SNR quiet gate for pure stopword noise or corpus-wide black-hole hubs.
+			if allTokensStopwords || allTokensBlackHole {
+				continue
+			}
+			// Respect explicit S1-5 SID-open budget override when configured in tests.
+			if opts.maxUniqueSIDOpens > 0 {
+				if _, already := openedSIDs[sc.Card.SID]; !already && len(openedSIDs) >= maxAssociateOpenedSIDs {
+					continue
+				}
+			}
+			// Guard against weak incidental 1-token noise on unrelated queries while
+			// admitting genuine paraphrase, CJK-bigram, cross-lingual facet, and delta hits.
+			if maxR < 0.25 && sc.DistinctFacets < 2 {
+				continue
+			}
+			// Pick best matching verified owner span (falling back to Title / First).
+			var bestLoc *SpanLoc
+			var bestTxt string
+			var bestTurn SessionTurn
+			bestOverlap := -1
+			badDigest := false
+			unsignedRejected := false
+			checkLoc := func(loc SpanLoc) {
+				txt, turn, err := ReadVerifiedSpan(h, cfg, loc)
+				if err != nil {
+					badDigest = true
+					return
+				}
+				if hasPubKeys && excludeLowTrust && !sessionTurnSigTrusted(h.Root(), cfg, turn) {
+					unsignedRejected = true
+					return
+				}
+				overlap := 0
+				for _, tok := range TokenizeRecallUnique(txt) {
+					if queryTokSet[tok] {
+						overlap++
+					}
+				}
+				if bestLoc == nil || overlap > bestOverlap {
+					cp := loc
+					bestLoc = &cp
+					bestTxt = txt
+					bestTurn = turn
+					bestOverlap = overlap
+				}
+			}
+			// Inspect up to 16 candidate owner spans (plus First/Last/Title) to find the sharpest match.
+			ownerCount := len(sc.Card.Owner)
+			if ownerCount <= 16 {
+				for _, loc := range sc.Card.Owner {
+					checkLoc(loc)
+				}
+			} else {
+				for i := 0; i < 8; i++ {
+					checkLoc(sc.Card.Owner[i])
+				}
+				for i := ownerCount - 8; i < ownerCount; i++ {
+					checkLoc(sc.Card.Owner[i])
+				}
+			}
+			if bestLoc == nil && sc.Card.First != nil {
+				checkLoc(*sc.Card.First)
+			}
+			if bestLoc == nil && sc.Card.Title != nil {
+				checkLoc(*sc.Card.Title)
+			}
+			if bestLoc == nil {
+				if badDigest {
+					recordNode("session:"+sc.Card.SID, "sessions", DispWithheld, "bad-digest")
+				} else if unsignedRejected {
+					recordNode("session:"+sc.Card.SID, "sessions", DispWithheld, "low-trust")
+				}
+				continue
+			}
+			rt := redactTurnForRead(bestTurn, policy)
+			if !matchesScopeFilter(rt.Scope, opts.Scope) || !matchesModelFilter(rt.Model, opts.Model) || !matchesRoleFilter(rt.ActorRole, opts.Role) {
+				continue
+			}
+			ref := bestTurn.Ref()
+			recordNode(ref, "sessions", DispFolded, "")
+			markTraceSession(ref, StageAdmitted)
+			markTraceSession(ref, StageActivated)
+			tag := ""
+			if !linkedSessions[sc.Card.SID] {
+				tag = "undistilled"
+			}
+			redTxt := policy.Redact(bestTxt).Text
+			snip := ExtractSnippet(redTxt, qForSnippet, nil, 400)
+			if snip == "" {
+				snip = clipRunesWithEllipsis(redTxt, 200)
+			}
+			cardScore := max(MinAssociationScore+0.5, scaleRef*sc.NormScore)
+			if maxSessionSplat > 0 && sc.NormScore < 0.35 {
+				cardScore = MinAssociationScore + 3.0*sc.NormScore
+			}
+			candidates = append(candidates, AssociationCandidate{
+				Kind:        "session",
+				ID:          ref,
+				Ref:         ref,
+				Title:       policy.Redact(bestTurn.Title).Text,
+				Topic:       bestTurn.Topic,
+				Scope:       rt.Scope,
+				SourceType:  rt.Role,
+				ActorRole:   rt.ActorRole,
+				Model:       rt.Model,
+				Harness:     rt.Harness,
+				Machine:     rt.Machine,
+				Timestamp:   rt.Timestamp,
+				SpanClass:   SpanOwner,
+				SpanTag:     tag,
+				Snippet:     snip,
+				Score:       math.Round(cardScore*1000) / 1000,
+				Hop:         1,
+				Channels:    max(1, sc.DistinctFacets),
+				MatchedCues: cleanCues[:min(len(cleanCues), 2)],
+				Via:         []string{"recall-card"},
+			})
+		}
+	}
+
 	// Step 5: Pluggable reranker.
 	reranker := s.Reranker
 	if reranker == nil {
@@ -2107,6 +2387,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		PasteSpans:          len(pasteSpansSet),
 		NotSearchedSessions: notSearchedSessions,
 		NotSearchedReason:   notSearchedReason,
+		FacetCounts:         cardSearch.FacetCounts,
+		RelatedTerms:        cardSearch.RelatedTerms,
+		DeltaStats:          deltaStatsPtr,
 	}
 	if res.Quiet {
 		cons, warnings, cErr := buildConservation()
@@ -2124,9 +2407,15 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return res, nil
 	}
 
-	// Step 7: P0.4 token/byte budgeted selection with 25% item cap, clip markers,
-	// 65% curated contention reservation, and 15% session floor (unused flows both ways).
-	selected, text := selectAssociationBudgetedV14(filtered, limit, effBudget)
+	// Step 7 (P2.4/C2/C3): Transmittance coverage compositor (replaces Phase 0 65% curated reservation).
+	selected, supRefs, text := selectAssociationCompositorV14(
+		filtered, limit, effBudget, mergedFacets, cardBySID, entryByNodeRef,
+		fold, amend, hasPubKeys, excludeLowTrust, h, cfg, linkedSessions,
+		s.now(), cardSearch.IDF, func(v string) string { return policy.Redact(v).Text },
+	)
+	for _, sref := range supRefs {
+		recordNode(sref, "curated", DispSuperseded, "")
+	}
 	for _, it := range selected {
 		recordNode(it.Ref, "", DispShown, "")
 		if it.Kind == "session" {
@@ -2297,173 +2586,355 @@ func isCuratedCandidate(c AssociationCandidate) bool {
 	return false
 }
 
-func selectAssociationBudgetedV14(filtered []AssociationCandidate, limit int, totalBudget Budget) ([]AssociationCandidate, string) {
+// selectAssociationCompositorV14 runs the P2.4 transmittance coverage compositor
+// (with C2 global-fold state supersession and C3 L2+ shingle occlusion), replacing
+// the Phase 0 65% curated reservation while preserving the 25% item cap and clip markers.
+func selectAssociationCompositorV14(
+	filtered []AssociationCandidate,
+	limit int,
+	totalBudget Budget,
+	facets [][]string,
+	cardBySID map[string]ScoredRecallCard,
+	entryByNodeRef map[string]EntryV3,
+	fold FoldResult,
+	amend AmendOverlay,
+	hasPubKeys, excludeLowTrust bool,
+	h *store.Home,
+	cfg ConfigV3,
+	linkedSessions map[string]bool,
+	now time.Time,
+	idfByTerm map[string]float64,
+	redactFn func(string) string,
+) (selected []AssociationCandidate, supersededRefs []string, renderedText string) {
+	if len(filtered) == 0 {
+		return nil, nil, ""
+	}
 	if totalBudget.IsZero() {
 		totalBudget = Budget{Bytes: DefaultAssocBudget}
 	}
-	// Reserve chrome budget when token-budgeted (or large byte budget); preserve exact legacy byte ceiling.
 	itemBudget := totalBudget
 	if totalBudget.Tokens > 0 {
 		itemBudget = totalBudget.ItemBudget()
 	}
 	itemCap := totalBudget.ItemCap()
 
-	// Pre-clip every candidate's snippet and rendered block strictly within 25% ItemCap (P0.4).
-	prepared := make([]AssociationCandidate, len(filtered))
-	blocks := make([]string, len(filtered))
-	blockToks := make([]int, len(filtered))
+	// Map session ID -> highest-ranked citing entry's group (P2.4 step 2).
+	sidToEntryGroup := map[string]string{}
+	entryGroupOf := func(c AssociationCandidate) string {
+		if c.Kind == "entry" {
+			if e, ok := entryByNodeRef[c.ID]; ok {
+				if sk := EffectiveSubjectKey(e, amend); sk != "" {
+					return "subj:" + sk
+				}
+			}
+			return "entry:" + c.ID
+		}
+		if c.Kind == "law" {
+			return c.Ref
+		}
+		if sr, ok := ParseSessionRef(c.Ref); ok && sr.SessionID != "" {
+			if g, ok := sidToEntryGroup[sr.SessionID]; ok {
+				return g
+			}
+			return "session:" + sr.SessionID
+		}
+		return c.Ref
+	}
+	for _, c := range filtered {
+		if c.Kind != "entry" {
+			continue
+		}
+		g := entryGroupOf(c)
+		for _, er := range c.EvidenceRefs {
+			if sr, ok := ParseSessionRef(er); ok && sr.SessionID != "" {
+				if _, exists := sidToEntryGroup[sr.SessionID]; !exists {
+					sidToEntryGroup[sr.SessionID] = g
+				}
+			}
+		}
+	}
+
+	// Precompute facet tokens for computing r_if on curated entries & laws.
+	fCount := len(facets)
+	facetAltToks := make([][][]string, fCount)
+	for fi, f := range facets {
+		facetAltToks[fi] = make([][]string, len(f))
+		for ai, alt := range f {
+			facetAltToks[fi][ai] = TokenizeRecallUnique(alt)
+		}
+	}
+
+	maxRank := 0.0
+	for _, c := range filtered {
+		if c.Score > maxRank {
+			maxRank = c.Score
+		}
+	}
+	if maxRank <= 0 {
+		maxRank = 1.0
+	}
+
+	// Build L0, L1, L2 blocks for each candidate, enforcing the 25% ItemCap on every level.
+	type levelRender struct {
+		cand   AssociationCandidate
+		blocks [3]string
+	}
+	renders := make([]levelRender, len(filtered))
+	compCands := make([]Candidate, len(filtered))
+
+	clipBlock := func(blk, ref string, capB Budget) (string, bool, int) {
+		if capB.IsZero() || capB.Fits(EstimateTokens(blk), len(blk)) {
+			return blk, false, 0
+		}
+		clipped, was, om := ClipToBudget(strings.TrimRight(blk, "\n"), capB, ref)
+		return clipped + "\n", was, om
+	}
+
 	for i, orig := range filtered {
 		c := orig
-		if !itemCap.IsZero() {
-			// Apply 25% item cap to rendered block (and clip Snippet if needed so JSON/MCP renderers obey cap too).
-			blk := formatAssociationItem(c)
-			if !itemCap.Fits(EstimateTokens(blk), len(blk)) {
-				// First clip Snippet inside itemCap minus header overhead.
-				if c.Snippet != "" {
-					hdrOnly := c
-					hdrOnly.Snippet = ""
-					hdrBlk := formatAssociationItem(hdrOnly)
-					snipCap := Budget{}
-					if itemCap.Tokens > 0 {
-						snipCap.Tokens = max(8, itemCap.Tokens-EstimateTokens(hdrBlk)-2)
-					}
-					if itemCap.Bytes > 0 {
-						snipCap.Bytes = max(32, itemCap.Bytes-len(hdrBlk)-4)
-					}
-					clippedSnip, wasClipped, omitted := ClipToBudget(c.Snippet, snipCap, c.Ref)
-					if wasClipped {
-						c.Snippet = clippedSnip
-						c.Clipped = true
-						c.OmittedTokens = omitted
-					}
+		// Prepare L2 block (full formatted association item within itemCap).
+		l2Cand := c
+		l2Blk := formatAssociationItem(l2Cand)
+		if !itemCap.IsZero() && !itemCap.Fits(EstimateTokens(l2Blk), len(l2Blk)) {
+			if l2Cand.Snippet != "" {
+				hdrOnly := l2Cand
+				hdrOnly.Snippet = ""
+				hdrBlk := formatAssociationItem(hdrOnly)
+				snipCap := Budget{}
+				if itemCap.Tokens > 0 {
+					snipCap.Tokens = max(8, itemCap.Tokens-EstimateTokens(hdrBlk)-2)
 				}
-				blk = formatAssociationItem(c)
-				if !itemCap.Fits(EstimateTokens(blk), len(blk)) {
-					clippedBlk, wasClipped, omitted := ClipToBudget(strings.TrimRight(blk, "\n"), itemCap, c.Ref)
-					blk = clippedBlk + "\n"
-					if wasClipped {
-						c.Clipped = true
-						if omitted > c.OmittedTokens {
-							c.OmittedTokens = omitted
+				if itemCap.Bytes > 0 {
+					snipCap.Bytes = max(32, itemCap.Bytes-len(hdrBlk)-4)
+				}
+				clippedSnip, wasClipped, omitted := ClipToBudget(l2Cand.Snippet, snipCap, l2Cand.Ref)
+				if wasClipped {
+					l2Cand.Snippet = clippedSnip
+					l2Cand.Clipped = true
+					l2Cand.OmittedTokens = omitted
+				}
+			}
+			l2Blk = formatAssociationItem(l2Cand)
+			var was bool
+			var om int
+			l2Blk, was, om = clipBlock(l2Blk, l2Cand.Ref, itemCap)
+			if was {
+				l2Cand.Clipped = true
+				if om > l2Cand.OmittedTokens {
+					l2Cand.OmittedTokens = om
+				}
+			}
+		}
+
+		// Prepare real compact P2.2 L0 (<= 40 tok: handle + subject/date or session card L0)
+		// and L1 (<= 90 tok: single compact line without multi-line via bloat).
+		l0Cap := Budget{Tokens: 40}
+		l1Cap := Budget{Tokens: 90}
+		if itemCap.Tokens > 0 {
+			l0Cap.Tokens = min(l0Cap.Tokens, itemCap.Tokens)
+			l1Cap.Tokens = min(l1Cap.Tokens, itemCap.Tokens)
+		}
+		if itemCap.Bytes > 0 {
+			l0Cap.Bytes = min(160, itemCap.Bytes)
+			l1Cap.Bytes = min(360, itemCap.Bytes)
+		}
+
+		// Compact L0 line per P2.2 table: handle + subject/date (entry/law) or card L0 (session).
+		var rawL0 string
+		switch l2Cand.Kind {
+		case "session":
+			if h != nil {
+				if sr, ok := ParseSessionRef(l2Cand.Ref); ok && sr.SessionID != "" {
+					if sc, ok := cardBySID[sr.SessionID]; ok {
+						if cardL0, err := RenderSessionCardLevel(h, cfg, sc.Card, 0, linkedSessions[sr.SessionID], nil, now, idfByTerm, redactFn); err == nil && cardL0 != "" {
+							rawL0 = "- " + cardL0 + "\n"
 						}
 					}
 				}
 			}
-			blocks[i] = blk
+			if rawL0 == "" {
+				tag := l2Cand.SpanTag
+				if tag == "" {
+					tag = "session"
+				}
+				rawL0 = fmt.Sprintf("- %s [%s]\n", l2Cand.Ref, tag)
+			}
+		case "law":
+			rawL0 = fmt.Sprintf("- %s [%s]\n", l2Cand.Ref, l2Cand.Scope)
+		default:
+			date := l2Cand.Timestamp
+			if len(date) > 10 {
+				date = date[:10]
+			}
+			shortID := l2Cand.ID
+			if len(shortID) > 14 {
+				shortID = shortID[:14]
+			}
+			subj := l2Cand.Topic
+			if e, ok := entryByNodeRef[l2Cand.ID]; ok {
+				if sk := EffectiveSubjectKey(e, amend); sk != "" {
+					subj = sk
+				}
+			}
+			rawL0 = fmt.Sprintf("- entry:%s [%s %s]\n", shortID, subj, date)
+		}
+		l0Blk, _, _ := clipBlock(rawL0, l2Cand.Ref, l0Cap)
+
+		// Compact L1 line: handle + title/first-line summary (<= 90 tok).
+		l1Title := strings.TrimSpace(strings.ReplaceAll(l2Cand.Title, "\n", " "))
+		if l1Title == "" {
+			l1Title = clipRunesWithEllipsis(l2Cand.Snippet, 60)
 		} else {
-			blocks[i] = formatAssociationItem(c)
+			l1Title = clipRunesWithEllipsis(l1Title, 60)
 		}
-		blockToks[i] = EstimateTokens(blocks[i])
-		prepared[i] = c
-	}
-
-	var curated []int
-	var others []int
-	for i, c := range prepared {
-		if isCuratedCandidate(c) {
-			curated = append(curated, i)
+		l1First := clipRunesWithEllipsis(l2Cand.Snippet, 70)
+		var rawL1 string
+		if l1First != "" && l1First != l1Title {
+			rawL1 = fmt.Sprintf("- %s [%s %.1f] %s — %s\n", l2Cand.Ref, l2Cand.Kind, l2Cand.Score, l1Title, l1First)
 		} else {
-			others = append(others, i)
+			rawL1 = fmt.Sprintf("- %s [%s %.1f] %s\n", l2Cand.Ref, l2Cand.Kind, l2Cand.Score, l1Title)
+		}
+		l1Blk, _, _ := clipBlock(rawL1, l2Cand.Ref, l1Cap)
+
+		renders[i] = levelRender{
+			cand:   l2Cand,
+			blocks: [3]string{l0Blk, l1Blk, l2Blk},
+		}
+
+		// Compute R = [r_i0, ..., r_i(F-1), fieldMass].
+		rVec := make([]float64, fCount+1)
+		if l2Cand.Kind == "session" {
+			if sr, ok := ParseSessionRef(l2Cand.Ref); ok {
+				if sc, ok := cardBySID[sr.SessionID]; ok && len(sc.FacetR) == fCount {
+					copy(rVec, sc.FacetR)
+				}
+			}
+		}
+		// Fill any zero facet coverage via recall-tok@1 overlap on title+snippet (entries, laws, or splat sessions).
+		docTokSet := map[string]bool{}
+		for _, tok := range TokenizeRecallUnique(l2Cand.Title + " " + l2Cand.Snippet) {
+			docTokSet[tok] = true
+		}
+		for fi := 0; fi < fCount; fi++ {
+			if rVec[fi] > 0 {
+				continue
+			}
+			bestR := 0.0
+			for _, toks := range facetAltToks[fi] {
+				if len(toks) == 0 {
+					continue
+				}
+				hit := 0
+				for _, tok := range toks {
+					if docTokSet[tok] {
+						hit++
+					}
+				}
+				if r := float64(hit) / float64(len(toks)); r > bestR {
+					bestR = r
+				}
+			}
+			rVec[fi] = bestR
+		}
+		rVec[fCount] = min(1.0, max(0.05, l2Cand.Score/maxRank))
+
+		kind := "state"
+		supBy := ""
+		switch l2Cand.Kind {
+		case "session":
+			kind = "session"
+		case "entry":
+			if l2Cand.TemporalLaw == "grain" {
+				kind = "grain"
+			} else if l2Cand.Superseded {
+				// C2: only superseded "state" entries carry SupersededBy; never "grain".
+				supBy = "superseded"
+			}
+		}
+
+		c0 := Budget{Tokens: max(1, EstimateTokens(l0Blk)), Bytes: len(l0Blk)}
+		c1 := Budget{Tokens: max(c0.Tokens, EstimateTokens(l1Blk)), Bytes: max(c0.Bytes, len(l1Blk))}
+		c2 := Budget{Tokens: max(c1.Tokens, EstimateTokens(l2Blk)), Bytes: max(c1.Bytes, len(l2Blk))}
+
+		compCands[i] = Candidate{
+			ID:           l2Cand.Ref,
+			Group:        entryGroupOf(l2Cand),
+			Kind:         kind,
+			Rank:         l2Cand.Score,
+			R:            rVec,
+			SupersededBy: supBy,
+			Shingles:     ComputeRecallShingles(firstNonEmptyString(l2Cand.Snippet, l2Cand.Title)),
+			Cost:         [4]Budget{c0, c1, c2, {}},
 		}
 	}
 
-	var chosenIdx []int
-	usedToks := 0
-	usedBytes := 0
-	chosen := map[int]bool{}
+	placements, _ := Compose(compCands, nil, itemBudget)
 
-	tryAdd := func(idx int, capB Budget) bool {
-		if chosen[idx] || len(chosenIdx) >= limit {
-			return false
-		}
-		bt := blockToks[idx]
-		bb := len(blocks[idx])
-		if len(chosenIdx) > 0 && !capB.Fits(usedToks+bt, usedBytes+bb) {
-			return false
-		}
-		if len(chosenIdx) == 0 && !itemBudget.Fits(bt, bb) {
-			// Still allow first item (already capped to <= 25% of totalBudget).
-		}
-		chosen[idx] = true
-		chosenIdx = append(chosenIdx, idx)
-		usedToks += bt
-		usedBytes += bb
-		return true
+	type picked struct {
+		idx   int
+		level int
 	}
-
-	// P0.4: 65% curated reservation applies ONLY under contention; sessions get a 15% floor
-	// whenever at least one session is activated; unused share flows both ways.
-	if limit > 1 && len(curated) > 0 && len(others) > 0 {
-		curatedShare := Budget{
-			Tokens: (itemBudget.Tokens * 65) / 100,
-			Bytes:  (itemBudget.Bytes * 65) / 100,
+	var chosen []picked
+	for i, pl := range placements {
+		if pl.Disp == DispSuperseded {
+			supersededRefs = append(supersededRefs, filtered[i].Ref)
+			continue
 		}
-		sessFloor := Budget{
-			Tokens: (itemBudget.Tokens * 15) / 100,
-			Bytes:  (itemBudget.Bytes * 15) / 100,
+		if pl.Disp == DispShown && pl.Level >= 0 {
+			chosen = append(chosen, picked{idx: i, level: min(pl.Level, 2)})
 		}
-		// Pass 1: curated up to 65% (at least 1 curated item).
-		curatedSlots := min(len(curated), max(1, (limit*3+4)/5))
-		addedCurated := 0
-		for _, idx := range curated {
-			if addedCurated >= curatedSlots {
+	}
+	// Honor explicit limit by prioritizing items the compositor promoted to higher
+	// levels (L2 > L1 > L0, so non-occluded novel items are never chopped behind
+	// occluded L0 duplicates), then restore deterministic rank order for display.
+	if limit > 0 && len(chosen) > limit {
+		slices.SortFunc(chosen, func(a, b picked) int {
+			if a.level != b.level {
+				if a.level > b.level {
+					return -1
+				}
+				return 1
+			}
+			return a.idx - b.idx
+		})
+		chosen = chosen[:limit]
+	}
+	slices.SortFunc(chosen, func(a, b picked) int { return a.idx - b.idx })
+	// Fallback: if itemBudget was tighter than even a single L0 item, guarantee top-1 clipped item.
+	if len(chosen) == 0 && len(filtered) > 0 {
+		for i := range filtered {
+			if placements[i].Disp != DispSuperseded {
+				chosen = append(chosen, picked{idx: i, level: 2})
 				break
 			}
-			capB := curatedShare
-			if addedCurated == 0 {
-				capB = itemBudget
-			}
-			if tryAdd(idx, capB) {
-				addedCurated++
-			}
-		}
-		// Pass 2: session floor >= 15% (at least 1 session item if it fits in itemBudget).
-		sessUsedToks, sessUsedBytes := 0, 0
-		addedSess := 0
-		for _, idx := range others {
-			if len(chosenIdx) >= limit {
-				break
-			}
-			if addedSess > 0 && !sessFloor.Fits(sessUsedToks+blockToks[idx], sessUsedBytes+len(blocks[idx])) {
-				break
-			}
-			if tryAdd(idx, itemBudget) {
-				sessUsedToks += blockToks[idx]
-				sessUsedBytes += len(blocks[idx])
-				addedSess++
-			}
-		}
-		// Pass 3: unused share flows both ways in rank order.
-		for i := range prepared {
-			if len(chosenIdx) >= limit {
-				break
-			}
-			tryAdd(i, itemBudget)
-		}
-	} else {
-		for i := range prepared {
-			if len(chosenIdx) >= limit {
-				break
-			}
-			tryAdd(i, itemBudget)
 		}
 	}
 
-	// Preserve deterministic rank order among selected items.
-	slices.Sort(chosenIdx)
-	items := make([]AssociationCandidate, 0, len(chosenIdx))
-	var rendered strings.Builder
-	for _, idx := range chosenIdx {
-		item := prepared[idx]
-		block := blocks[idx]
-		if len(items) == 0 && totalBudget.Bytes > 0 && len(block) > totalBudget.Bytes {
-			clipped, _, _ := ClipToBudget(strings.TrimRight(block, "\n"), totalBudget, item.Ref)
-			block = clipped + "\n"
+	items := make([]AssociationCandidate, 0, len(chosen))
+	var out strings.Builder
+	for _, ch := range chosen {
+		it := renders[ch.idx].cand
+		it.CardLevel = ch.level
+		blk := renders[ch.idx].blocks[ch.level]
+		if ch.level == 0 {
+			it.Snippet = ""
+		} else if ch.level == 1 && it.Snippet != "" {
+			it.Snippet = clipRunesWithEllipsis(it.Snippet, 90)
 		}
-		rendered.WriteString(block)
-		items = append(items, item)
+		it.CardText = strings.TrimRight(blk, "\n")
+		if len(items) == 0 && totalBudget.Bytes > 0 && len(blk) > totalBudget.Bytes {
+			clipped, _, _ := ClipToBudget(strings.TrimRight(blk, "\n"), totalBudget, it.Ref)
+			blk = clipped + "\n"
+		}
+		out.WriteString(blk)
+		items = append(items, it)
 	}
-	return items, rendered.String()
+	return items, supersededRefs, out.String()
+}
+
+func selectAssociationBudgetedV14(filtered []AssociationCandidate, limit int, totalBudget Budget) ([]AssociationCandidate, string) {
+	items, _, txt := selectAssociationCompositorV14(filtered, limit, totalBudget, nil, nil, nil, FoldResult{}, AmendOverlay{}, false, false, nil, ConfigV3{}, nil, time.Time{}, nil, nil)
+	return items, txt
 }
 
 func selectAssociationBudgeted(filtered []AssociationCandidate, limit, budget int) ([]AssociationCandidate, string) {

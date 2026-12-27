@@ -54,16 +54,29 @@ type RecallHit struct {
 	EntityHasCtrl  bool       `json:"-"`
 }
 
+// SessionDrillResult holds P2.6 explicit session drill-down output from bio_recall.
+// Tool and paste spans appear ONLY through explicit #turn:<n> or #turn:<a>-<b> requests,
+// and every drill-down payload is always rendered inside a Spotlighting envelope.
+type SessionDrillResult struct {
+	Mode       string `json:"mode"` // "card" | "turn" | "range"
+	SessionID  string `json:"session_id"`
+	FromTurn   int    `json:"from_turn,omitempty"`
+	ToTurn     int    `json:"to_turn,omitempty"`
+	Provenance string `json:"provenance,omitempty"`
+	Text       string `json:"text"`
+}
+
 type RecallPage struct {
-	Entries                  []RecallHit        `json:"entries"`
-	Cursor                   string             `json:"cursor,omitempty"`
-	LedgerHead               string             `json:"ledger_head"`
-	LawsHead                 string             `json:"laws_head"`
-	SessionHitsCount         int                `json:"session_hits_count,omitempty"`
-	SessionHints             []SessionHint      `json:"session_hints,omitempty"`
-	SessionHits              []SessionSearchHit `json:"session_hits,omitempty"`
-	Distill                  *DistillPacket     `json:"distill,omitempty"`
-	SlotCards                []string           `json:"slot_cards,omitempty"`
+	Entries                  []RecallHit         `json:"entries"`
+	Cursor                   string              `json:"cursor,omitempty"`
+	LedgerHead               string              `json:"ledger_head"`
+	LawsHead                 string              `json:"laws_head"`
+	SessionHitsCount         int                 `json:"session_hits_count,omitempty"`
+	SessionHints             []SessionHint       `json:"session_hints,omitempty"`
+	SessionHits              []SessionSearchHit  `json:"session_hits,omitempty"`
+	Distill                  *DistillPacket      `json:"distill,omitempty"`
+	SessionDrill             *SessionDrillResult `json:"session_drill,omitempty"`
+	SlotCards                []string            `json:"slot_cards,omitempty"`
 	PremiseMirrors           []string           `json:"premise_mirrors,omitempty"`
 	Hitchhike                string             `json:"hitchhike,omitempty"`
 	Errors                   []WorldEntityError `json:"errors,omitempty"`
@@ -736,6 +749,9 @@ func (s *Service) RecallV3(h *store.Home, cfg ConfigV3, query RecallOptions) (Re
 }
 
 func (s *Service) RecallV3Cached(h *store.Home, cfg ConfigV3, query RecallOptions, allowWriteCache bool) (RecallPage, error) {
+	if strings.HasPrefix(strings.TrimSpace(query.ID), "session:") {
+		return s.recallSessionDrill(h, cfg, query)
+	}
 	if strings.TrimSpace(query.Ore) != "" {
 		if query.PeerScope != nil && (!query.PeerScope.SessionsAllowed() || query.PeerScope.IsRestricted()) {
 			return RecallPage{}, fail(ErrPeerScopeDenied, "peer scope forbids ore session distillation")
@@ -1680,4 +1696,204 @@ func RebuildViews(h *store.Home, cfg ConfigV3, check bool) error {
 
 func EntryMarkdown(e EntryV3) string {
 	return fmt.Sprintf("# %s\n\n%s\n\n%s", e.Title, SourcePrefix(e), e.Body)
+}
+
+// ParseSessionDrillID parses the P2.6 bio_recall session drill-down grammar:
+//
+//	session:<sid>              -> mode "card" (L1 + owner-turn list)
+//	session:<sid>#turn:<n>     -> mode "turn" (L3, one turn)
+//	session:<sid>#turn:<a>-<b> -> mode "range" (L3, at most 20 turns)
+func ParseSessionDrillID(raw string) (mode, sid string, fromTurn, toTurn int, err error) {
+	s := strings.TrimSpace(raw)
+	rest, ok := strings.CutPrefix(s, "session:")
+	if !ok || strings.TrimSpace(rest) == "" {
+		return "", "", 0, 0, fail(ErrInvalidInput, "invalid session drill-down handle")
+	}
+	if idx := strings.Index(rest, "#"); idx < 0 {
+		sid = strings.TrimSpace(rest)
+		if sid == "" || strings.ContainsAny(sid, " \t\r\n/\\") {
+			return "", "", 0, 0, fail(ErrInvalidInput, "invalid session ID")
+		}
+		return "card", sid, 0, 0, nil
+	} else {
+		sid = strings.TrimSpace(rest[:idx])
+		frag := strings.TrimSpace(rest[idx+1:])
+		if sid == "" || strings.ContainsAny(sid, " \t\r\n/\\") {
+			return "", "", 0, 0, fail(ErrInvalidInput, "invalid session ID")
+		}
+		turnSpec, hasTurn := strings.CutPrefix(frag, "turn:")
+		if !hasTurn || turnSpec == "" {
+			return "", "", 0, 0, fail(ErrInvalidInput, "expected #turn:<n> or #turn:<a>-<b>")
+		}
+		if dash := strings.IndexByte(turnSpec, '-'); dash >= 0 {
+			a, e1 := parsePositiveIntStrict(turnSpec[:dash])
+			b, e2 := parsePositiveIntStrict(turnSpec[dash+1:])
+			if e1 != nil || e2 != nil || a <= 0 || b < a {
+				return "", "", 0, 0, fail(ErrInvalidInput, "invalid turn range; expected #turn:<a>-<b> with 1 <= a <= b")
+			}
+			if b-a+1 > 20 {
+				return "", "", 0, 0, fail(ErrInvalidInput, "turn range exceeds maximum of 20 turns")
+			}
+			return "range", sid, a, b, nil
+		}
+		n, e1 := parsePositiveIntStrict(turnSpec)
+		if e1 != nil || n <= 0 {
+			return "", "", 0, 0, fail(ErrInvalidInput, "invalid turn number; expected positive integer")
+		}
+		return "turn", sid, n, n, nil
+	}
+}
+
+func parsePositiveIntStrict(s string) (int, error) {
+	if s == "" || len(s) > 9 {
+		return 0, errors.New("invalid int")
+	}
+	v := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, errors.New("non-digit")
+		}
+		v = v*10 + int(c-'0')
+	}
+	if v <= 0 {
+		return 0, errors.New("must be > 0")
+	}
+	return v, nil
+}
+
+// recallSessionDrill executes P2.6 drill-down directly inside bio_recall's ID parameter.
+func (s *Service) recallSessionDrill(h *store.Home, cfg ConfigV3, query RecallOptions) (RecallPage, error) {
+	if query.PeerScope != nil && !query.PeerScope.SessionsAllowed() {
+		return RecallPage{}, fail(ErrPeerScopeDenied, "peer scope forbids session drill-down")
+	}
+	if hasPurgeInProgressMarker(h) {
+		return RecallPage{}, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading")
+	}
+	mode, sid, fromTurn, toTurn, err := ParseSessionDrillID(query.ID)
+	if err != nil {
+		return RecallPage{}, err
+	}
+	policy, err := s.PolicyFor(h)
+	if err != nil {
+		return RecallPage{}, err
+	}
+	redactFn := func(v string) string { return policy.Redact(v).Text }
+
+	if mode == "card" {
+		view, vErr := LoadEffectiveRecallView(h, cfg, DefaultDeltaMaxBytes)
+		if vErr != nil {
+			return RecallPage{}, vErr
+		}
+		docID, ok := view.BySID[sid]
+		if !ok {
+			return RecallPage{}, fail(ErrEntityNotFound, fmt.Sprintf("session %s not found", sid))
+		}
+		card := view.Cards[docID]
+		entries, _ := LoadEntriesCataloged(h, cfg, false)
+		distilled := false
+		for _, e := range entries {
+			if e.Erased {
+				continue
+			}
+			for _, ref := range e.EvidenceRefs {
+				if sr, ok := ParseSessionRef(ref); ok && sr.SessionID == sid {
+					distilled = true
+					break
+				}
+			}
+			if distilled {
+				break
+			}
+		}
+		l1, rErr := RenderSessionCardLevel(h, cfg, card, 1, distilled, nil, s.now(), nil, redactFn)
+		if rErr != nil {
+			return RecallPage{}, fail(ErrSessionCorrupt, "session card failed canonical digest verification")
+		}
+		var b strings.Builder
+		b.WriteString(l1)
+		b.WriteByte('\n')
+		// Owner-turn list (re-read and digest-verified from canonical JSONL; tool/paste excluded).
+		seenTurns := map[int]bool{}
+		for _, loc := range card.Owner {
+			txt, _, err := ReadVerifiedSpan(h, cfg, loc)
+			if err != nil {
+				continue
+			}
+			clean := clipRunesWithEllipsis(redactFn(txt), 140)
+			if clean == "" {
+				continue
+			}
+			if !seenTurns[loc.Turn] {
+				seenTurns[loc.Turn] = true
+				fmt.Fprintf(&b, "- session:%s#turn:%d %s\n", sid, loc.Turn, clean)
+			} else {
+				fmt.Fprintf(&b, "  %s\n", clean)
+			}
+		}
+		return RecallPage{
+			Entries: []RecallHit{},
+			SessionDrill: &SessionDrillResult{
+				Mode:       mode,
+				SessionID:  sid,
+				Provenance: "sessions/",
+				Text:       strings.TrimRight(b.String(), "\n"),
+			},
+		}, nil
+	}
+
+	// L3 explicit turn or range drill-down (tool/paste spans appear ONLY here, always enveloped).
+	_, _, raw, found, fErr := findSessionFile(h.SessionsRoot(), sid)
+	if fErr != nil {
+		return RecallPage{}, fErr
+	}
+	if !found {
+		return RecallPage{}, fail(ErrEntityNotFound, fmt.Sprintf("session %s not found", sid))
+	}
+	vOpts, voErr := sessionVerifyOptsForConfigStrict(h, cfg)
+	if voErr != nil {
+		return RecallPage{}, voErr
+	}
+	parsed, pErr := ParseSessionFileWithOptions(raw, cfg.EntityID, sid, vOpts)
+	if pErr != nil {
+		return RecallPage{}, pErr
+	}
+	var b strings.Builder
+	matched := 0
+	for _, t := range parsed.Turns {
+		if t.TurnSeq < fromTurn || t.TurnSeq > toTurn {
+			continue
+		}
+		if t.Erased {
+			fmt.Fprintf(&b, "[session:%s#turn:%d erased]\n", sid, t.TurnSeq)
+			matched++
+			continue
+		}
+		rt := redactTurnForRead(t, policy)
+		header := fmt.Sprintf("[session:%s#turn:%d role=%s ts=%s]", sid, rt.TurnSeq, rt.Role, rt.Timestamp)
+		if rt.Title != "" {
+			header += " " + strings.ReplaceAll(rt.Title, "\n", " ")
+		}
+		b.WriteString(header)
+		b.WriteByte('\n')
+		if strings.TrimSpace(rt.Content) != "" {
+			b.WriteString(rt.Content)
+			b.WriteByte('\n')
+		}
+		matched++
+	}
+	if matched == 0 {
+		return RecallPage{}, fail(ErrEntityNotFound, fmt.Sprintf("session %s turns %d..%d not found", sid, fromTurn, toTurn))
+	}
+	return RecallPage{
+		Entries: []RecallHit{},
+		SessionDrill: &SessionDrillResult{
+			Mode:       mode,
+			SessionID:  sid,
+			FromTurn:   fromTurn,
+			ToTurn:     toTurn,
+			Provenance: "sessions/",
+			Text:       strings.TrimRight(b.String(), "\n"),
+		},
+	}, nil
 }

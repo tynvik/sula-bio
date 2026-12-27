@@ -411,6 +411,7 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 				}
 				if cfg, cErr := bio.OpenConfig(h); cErr == nil && cfg.EntityID == ent.EntityID {
 					_, _ = svc.EnsureTurnIndexFresh(attrCtx, h, cfg)
+					_, _ = svc.BuildRecallIndex(attrCtx, h, cfg)
 				}
 				h.Close()
 			}

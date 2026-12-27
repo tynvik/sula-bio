@@ -219,15 +219,24 @@ func TestV111PureEnglishWireChromeAndCoreSchema(t *testing.T) {
 			Withheld:   2,
 			WithheldBy: map[string]int{"low-trust": 2},
 		},
+		FacetCounts:         []int{12, 0},
 		Warnings:            []bio.PlaneWarning{{Plane: "sessions", Filter: "exclude_low_trust", Items: 2, Hint: "set include_low_trust=true"}},
 		PasteSpans:          3,
 		NotSearchedSessions: 5,
 		NotSearchedReason:   "index-stale",
-		HarvestAgeSec:       &sampleAge,
+		DeltaStats: &bio.DeltaStats{
+			BadLines:     2,
+			DeltaCapped:  true,
+			SkippedFiles: 3,
+			SkippedBytes: 4096,
+		},
+		HarvestAgeSec: &sampleAge,
 	})
 	for _, cl := range sampleChrome {
-		assertNoCJK("v14.p0.chrome", cl)
+		assertNoCJK("v14.p2.chrome", cl)
 	}
+	assertNoCJK("v14.p2.fed.none", route.FormatNotSearchedFederation(nil))
+	assertNoCJK("v14.p2.fed.list", route.FormatNotSearchedFederation([]string{"alpha", "beta", "中文vault"}))
 	var manyNear []bio.NearSessionCandidate
 	for i := 0; i < 7; i++ {
 		manyNear = append(manyNear, bio.NearSessionCandidate{

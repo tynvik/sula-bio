@@ -1202,6 +1202,13 @@ func (s *Service) Purge(ctx context.Context, h *store.Home, expected string, in 
 		return res, err
 	}
 
+	// P2.1: Drop any cached in-memory recall-v1 index for h and rebuild recall-v1/
+	// cleanly after Purge commits so live servers immediately observe zero purged residue.
+	InvalidateRecallIndexCache(h)
+	if cfgPost, cErr := OpenConfig(h); cErr == nil {
+		_, _ = s.BuildRecallIndex(ctx, h, cfgPost)
+	}
+
 	// 4. Git history check (SPEC-1.0 §5.5.5) — warn only, NEVER rewrite Git history.
 	if len(purgedSharedPaths) > 0 {
 		gs := h.GitState()
@@ -2191,6 +2198,13 @@ func clearDerivedCachesDirWithTx(tx *store.Tx, dir string) (int, error) {
 			return cleared, fail(ErrFSUnsafe, fmt.Sprintf("symbolic link rejected inside derived cache directory: %s", name))
 		}
 		if e.IsDir() {
+			// P2.1: Safely wipe derived cache subdirectories (e.g. recall-v1/, alias-v1/)
+			// while rejecting any symbolic link anywhere inside them with E_FS_UNSAFE.
+			subCleared, sErr := clearCacheSubdirSafe(filepath.Join(dir, name))
+			cleared += subCleared
+			if sErr != nil {
+				return cleared, sErr
+			}
 			continue
 		}
 		lst, lErr := root.Lstat(name)
@@ -2227,6 +2241,62 @@ func clearDerivedCachesDirWithTx(tx *store.Tx, dir string) (int, error) {
 		cleared++
 	}
 	return cleared, firstErr
+}
+
+// clearCacheSubdirSafe recursively deletes a derived cache subdirectory (such as
+// PrivateRoot/local/recall-v1/) while rejecting any symlink anywhere inside it
+// with E_FS_UNSAFE (P2.1).
+func clearCacheSubdirSafe(subDir string) (int, error) {
+	st, err := os.Lstat(subDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return 0, fail(ErrFSUnsafe, fmt.Sprintf("symbolic link rejected inside derived cache directory: %s", filepath.Base(subDir)))
+	}
+	if !st.IsDir() {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(subDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	cleared := 0
+	for _, e := range entries {
+		p := filepath.Join(subDir, e.Name())
+		lst, lErr := os.Lstat(p)
+		if errors.Is(lErr, os.ErrNotExist) {
+			continue
+		}
+		if lErr != nil {
+			return cleared, lErr
+		}
+		if lst.Mode()&os.ModeSymlink != 0 {
+			return cleared, fail(ErrFSUnsafe, fmt.Sprintf("symbolic link rejected inside derived cache subtree: %s", e.Name()))
+		}
+		if lst.IsDir() {
+			n, sErr := clearCacheSubdirSafe(p)
+			cleared += n
+			if sErr != nil {
+				return cleared, sErr
+			}
+			continue
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return cleared, err
+		}
+		cleared++
+	}
+	if err := os.Remove(subDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return cleared, err
+	}
+	return cleared, nil
 }
 
 func scrubCursorsDir(dir string) (int, error) {

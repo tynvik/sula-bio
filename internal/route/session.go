@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -2241,4 +2242,195 @@ func (s *Session) bind(ctx context.Context, handle string, write bool) (*store.H
 	bound.FSType = h.Caps().FSType
 	bound.LockMode = h.Caps().LockMode()
 	return h, bound.BoundEntity, nil
+}
+
+// AssociateFederationTarget represents one visible vault selected for federated bio_associate (P2.7).
+type AssociateFederationTarget struct {
+	Handle string
+	Quota  int // percentage share (e.g. 75, 25, or 100)
+}
+
+// AssociateFederationPlan holds the pre-resolved, zero-oracle visibility plan for federated bio_associate (P2.7).
+type AssociateFederationPlan struct {
+	Targets            []AssociateFederationTarget
+	VisibleNotSearched []string // strictly visible, non-hidden entities not in Targets
+}
+
+var safeFedNameRe = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,64}$`)
+
+// FormatNotSearchedFederation renders the constant P2.7/C6 federation disclosure line.
+// The trailing sentence is constant on every federated response so hidden vaults never leak.
+func FormatNotSearchedFederation(visibleUnsearched []string) string {
+	if len(visibleUnsearched) == 0 {
+		return "NOT SEARCHED: none listed; unlisted vaults are never reported."
+	}
+	clean := make([]string, 0, len(visibleUnsearched))
+	for _, name := range visibleUnsearched {
+		if safeFedNameRe.MatchString(name) {
+			clean = append(clean, name)
+		} else {
+			clean = append(clean, strconv.QuoteToASCII(name))
+		}
+	}
+	slices.Sort(clean)
+	clean = slices.Compact(clean)
+	return "NOT SEARCHED: " + strings.Join(clean, ", ") + "; unlisted vaults are never reported."
+}
+
+// isEntryHiddenForImplicit checks visibility BEFORE opening any index, allocating quota,
+// or computing statistics (P2.7). Sensitive vaults and unreadable visibility files are
+// treated as hidden unless explicitly named.
+func (s *Session) isEntryHiddenForImplicit(ent binding) bool {
+	if ent.Hidden || ent.RootPath == "" {
+		return true
+	}
+	h, err := store.OpenHome(ent.RootPath, false, s.opts.UserHome)
+	if err != nil {
+		return true
+	}
+	defer h.Close()
+	if bio.IsHidden(h) {
+		return true
+	}
+	cfg, err := bio.OpenConfig(h)
+	if err != nil {
+		return true
+	}
+	return cfg.Hidden
+}
+
+// ResolveAssociateFederation resolves visibility and budget quotas for federated bio_associate
+// BEFORE opening any index, allocating quota, or computing statistics (P2.7):
+//   - Default scope (entity == ""): @here (75%) + visible distinct @host (25%).
+//     Implicit @host inclusion does NOT count as naming it; a hidden or identical @host
+//     is omitted identically to having no @host (@here gets 100%).
+//   - Explicit multi-entity ("@peers" or comma-separated handles): peers join ONLY when named.
+func (s *Session) ResolveAssociateFederation(ctx context.Context, entity string) (AssociateFederationPlan, error) {
+	plan := AssociateFederationPlan{}
+	sel := strings.TrimSpace(entity)
+
+	searchedRoots := map[string]bool{}
+	searchedEIDs := map[string]bool{}
+	searchedHandles := map[string]bool{}
+
+	markSearched := func(ent binding) {
+		if ent.RootPath != "" {
+			searchedRoots[store.CanonicalPath(ent.RootPath)] = true
+		}
+		if ent.EntityID != "" {
+			searchedEIDs[ent.EntityID] = true
+		}
+		searchedHandles[ent.Handle] = true
+	}
+
+	if sel == "" {
+		// Default scope: @here + visible non-identical @host (75% / 25%).
+		hereIdx, hasHere := s.handles["@here"]
+		hostIdx, hasHost := s.handles["@host"]
+
+		var hereEnt, hostEnt binding
+		if hasHere {
+			hereEnt = s.entries[hereIdx]
+		}
+		hostVisible := false
+		if hasHost {
+			hostEnt = s.entries[hostIdx]
+			sameAsHere := hasHere && ((hereEnt.EntityID != "" && hereEnt.EntityID == hostEnt.EntityID) ||
+				(hereEnt.RootPath != "" && hostEnt.RootPath != "" && store.SamePath(hereEnt.RootPath, hostEnt.RootPath)))
+			// Implicit @host inclusion does NOT count as naming it: check hidden/unreadable visibility first.
+			if !sameAsHere && !s.isEntryHiddenForImplicit(hostEnt) {
+				hostVisible = true
+			}
+		}
+
+		if hasHere && hostVisible {
+			plan.Targets = []AssociateFederationTarget{
+				{Handle: "@here", Quota: 75},
+				{Handle: "@host", Quota: 25},
+			}
+			markSearched(hereEnt)
+			markSearched(hostEnt)
+		} else if hasHere {
+			plan.Targets = []AssociateFederationTarget{
+				{Handle: "@here", Quota: 100},
+			}
+			markSearched(hereEnt)
+		} else if hostVisible {
+			plan.Targets = []AssociateFederationTarget{
+				{Handle: "@host", Quota: 100},
+			}
+			markSearched(hostEnt)
+		} else {
+			return plan, routeError(bio.ErrEntityNotFound, "no visible entity bound for default associate scope")
+		}
+	} else if sel == "@peers" {
+		peers, _, err := s.ResolvePeersGroupCtx(ctx, s.opts.DeferHydrate)
+		if err != nil {
+			return plan, err
+		}
+		if len(peers) == 0 {
+			return plan, routeError(bio.ErrEntityNotFound, "no authorized peers available")
+		}
+		share := max(1, 100/len(peers))
+		for i, p := range peers {
+			q := share
+			if i == 0 {
+				q = 100 - share*(len(peers)-1)
+			}
+			plan.Targets = append(plan.Targets, AssociateFederationTarget{Handle: p.Handle, Quota: q})
+			searchedHandles[p.Handle] = true
+			if p.RootPath != "" {
+				searchedRoots[store.CanonicalPath(p.RootPath)] = true
+			}
+			if p.EntityID != "" {
+				searchedEIDs[p.EntityID] = true
+			}
+		}
+	} else {
+		// Comma-separated explicit entity list (e.g. "@here,alpha").
+		parts := strings.Split(sel, ",")
+		var handles []string
+		for _, p := range parts {
+			h := strings.TrimSpace(p)
+			if h != "" && !slices.Contains(handles, h) {
+				handles = append(handles, h)
+			}
+		}
+		if len(handles) == 0 {
+			return plan, routeError(bio.ErrEntityNotFound, "no entities specified")
+		}
+		share := max(1, 100/len(handles))
+		for i, hName := range handles {
+			q := share
+			if i == 0 {
+				q = 100 - share*(len(handles)-1)
+			}
+			plan.Targets = append(plan.Targets, AssociateFederationTarget{Handle: hName, Quota: q})
+			searchedHandles[hName] = true
+			if idx, ok := s.handles[hName]; ok {
+				markSearched(s.entries[idx])
+			}
+		}
+	}
+
+	// Collect strictly visible, non-hidden unsearched entities in session for NOT SEARCHED line.
+	// Hidden vaults (including hidden @host) are NEVER listed or counted (P2.7 / C6).
+	for _, ent := range s.entries {
+		if searchedHandles[ent.Handle] {
+			continue
+		}
+		if ent.EntityID != "" && searchedEIDs[ent.EntityID] {
+			continue
+		}
+		if ent.RootPath != "" && searchedRoots[store.CanonicalPath(ent.RootPath)] {
+			continue
+		}
+		if s.isEntryHiddenForImplicit(ent) {
+			continue
+		}
+		plan.VisibleNotSearched = append(plan.VisibleNotSearched, ent.Handle)
+	}
+	slices.Sort(plan.VisibleNotSearched)
+	plan.VisibleNotSearched = slices.Compact(plan.VisibleNotSearched)
+	return plan, nil
 }

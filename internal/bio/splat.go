@@ -54,6 +54,16 @@ func NormalizedHubFactor(degree int) float64 {
 // high-degree generic topics or ubiquitous filenames from acting as black holes
 // while preserving direct lookups on specific symbols/files/errors/terms even
 // in 50k+ turn ledgers where active concepts recur across dozens of sessions.
+// splatSeedMassWithExplicit computes direct seed energy for a node (P2.5):
+// an explicit seed keeps full weight (bypassing directAnchorHubScale), while
+// its outflow in runSplatDiffusion still takes HubPenalty (NormalizedHubFactor).
+func splatSeedMassWithExplicit(anchor string, degree int, explicitSeed bool, weight float64) float64 {
+	if explicitSeed {
+		return weight
+	}
+	return weight * directAnchorHubScale(anchor, max(1, degree))
+}
+
 func directAnchorHubScale(anchor string, degree int) float64 {
 	if degree <= 2 {
 		return 1.0
@@ -127,17 +137,18 @@ type splatDirectEdge struct {
 }
 
 type splatNodeMeta struct {
-	kind        uint8 // NodeKindLaw | NodeKindEntry | NodeKindSession
-	entryKind   string
-	temporalLaw string
-	superseded  bool
-	secondhand  bool // C6: cites only other entries with no direct session/human root (0.7x)
-	canRelay    bool
-	spanClass   SpanClass
-	isPaste     bool
-	timestamp   time.Time
-	label       string
-	evRoots     []string // C6: independent reachable root session/entry IDs
+	kind         uint8 // NodeKindLaw | NodeKindEntry | NodeKindSession
+	entryKind    string
+	temporalLaw  string
+	superseded   bool
+	secondhand   bool // C6: cites only other entries with no direct session/human root (0.7x)
+	canRelay     bool
+	explicitSeed bool // P2.5: explicit seed keeps full seed mass; outflow still takes HubPenalty
+	spanClass    SpanClass
+	isPaste      bool
+	timestamp    time.Time
+	label        string
+	evRoots      []string // C6: independent reachable root session/entry IDs
 }
 
 type sessionNodeSpan struct {
@@ -168,6 +179,8 @@ type splatSeed struct {
 	energy       float64
 	cueRaw       string
 	rootAnchor   string
+	facetIdx     int  // >= 0 when originating from a 2D facet (P2.5 coherence counts distinct facets only)
+	explicit     bool // P2.5: explicit seed keeps full seed mass (no directAnchorHubScale)
 	isLexical    bool
 	isStructural bool
 }
@@ -179,6 +192,7 @@ type splatChannelHit struct {
 	path         string
 	cueRaw       string
 	rootAnchor   string
+	facetIdx     int
 	isLexical    bool
 	isStructural bool
 	sourceRoots  []string // C6: independent root session/entry IDs backing this wavefront channel
@@ -1013,6 +1027,7 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 				path:         ws.path,
 				cueRaw:       repSeed.cueRaw,
 				rootAnchor:   repSeed.rootAnchor,
+				facetIdx:     repSeed.facetIdx,
 				isLexical:    repSeed.isLexical,
 				isStructural: repSeed.isStructural,
 				sourceRoots:  chRoots,
@@ -1040,6 +1055,10 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 		sigChannels := 0
 		indepChannels := 0
 		seenRoots := map[string]bool{}
+		seenFacets := map[int]bool{}
+		facetCues := map[string]bool{}
+		facetAnchors := map[string]bool{}
+		usedFacets := false
 		allReachableRoots := map[string]bool{}
 		for _, rt := range g.nodes[nid].evRoots {
 			allReachableRoots[rt] = true
@@ -1050,14 +1069,34 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 		seenPaths := map[string]bool{}
 
 		for _, h := range hits {
-			sumEnergy += h.energy
+			// P2.5: Synonyms within the same facet (facetIdx >= 1) never add coherent
+			// superposition mass, extra independent channel counts, or rerank multi-cue
+			// bonuses — take only the winning hit per facet (hits are sorted by energy desc).
+			sameFacetDup := false
+			if h.facetIdx > 0 {
+				usedFacets = true
+				if seenFacets[h.facetIdx] {
+					sameFacetDup = true
+				} else {
+					seenFacets[h.facetIdx] = true
+					if h.cueRaw != "" {
+						facetCues[h.cueRaw] = true
+					}
+					if h.rootAnchor != "" {
+						facetAnchors[h.rootAnchor] = true
+					}
+				}
+			}
+			if !sameFacetDup {
+				sumEnergy += h.energy
+			}
 			if h.hop < minAnyHop {
 				minAnyHop = h.hop
 			}
 			for _, rt := range h.sourceRoots {
 				allReachableRoots[rt] = true
 			}
-			if h.energy >= splatChannelEpsilon {
+			if !sameFacetDup && h.energy >= splatChannelEpsilon {
 				sigChannels++
 				if h.hop < minSigHop {
 					minSigHop = h.hop
@@ -1075,7 +1114,7 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 						}
 					}
 				}
-				// Distinct cue/anchor channels without shared session roots count as independent.
+				// Distinct facet/cue channels without shared session roots count as independent.
 				if !hasSessionRoot || disjoint {
 					indepChannels++
 					for _, rt := range h.sourceRoots {
@@ -1111,6 +1150,13 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 		directE := directByNode[nid]
 		diffusedE := max(0.0, sumEnergy-directE)
 
+		matchedAnchors := sortedSetKeys(anchorsByNode[nid])
+		matchedCues := sortedSetKeys(cuesByNode[nid])
+		if usedFacets {
+			matchedAnchors = sortedSetKeys(facetAnchors)
+			matchedCues = sortedSetKeys(facetCues)
+		}
+
 		out[nid] = &splatFieldEntry{
 			nodeID:           nid,
 			ref:              node.CanonicalRef(),
@@ -1124,8 +1170,8 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 			independentRoots: len(allReachableRoots),
 			viaPaths:         viaPaths,
 			viaTags:          sortedSetKeys(viaTagsByNode[nid]),
-			matchedAnchors:   sortedSetKeys(anchorsByNode[nid]),
-			matchedCues:      sortedSetKeys(cuesByNode[nid]),
+			matchedAnchors:   matchedAnchors,
+			matchedCues:      matchedCues,
 			causalLinks:      causalLinksByNode[nid],
 		}
 	}

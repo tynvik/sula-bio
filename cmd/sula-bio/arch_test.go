@@ -360,3 +360,95 @@ func TestArchNoFilterBeforeFold(t *testing.T) {
 		}
 	}
 }
+
+// TestArchRecallPlaneIsolatedFromFold (P2.9 / Spec 0.3):
+// Verifies via Go AST inspection that global Fold code (FoldEntriesV4, FoldEntriesMeta,
+// fold_rev.go, fold_rev1_folddiff.go) references ZERO recall-plane symbols introduced in v1.4
+// (SessionCard, BuildCard, MergeCard, RecallIndex, RecallManifest, ReadSessionDelta,
+// DeltaOverlay, Compose, ScoreRecallCards, TokenizeRecall, ClassifyTurn, SpanClass,
+// Conservation, EstimateTokens, StageTrace, Associate).
+func TestArchRecallPlaneIsolatedFromFold(t *testing.T) {
+	_, testPath, _, _ := runtime.Caller(0)
+	bioDir := filepath.Join(filepath.Dir(testPath), "..", "..", "internal", "bio")
+
+	forbidden := map[string]bool{
+		"SessionCard":             true,
+		"BuildCard":               true,
+		"MergeCard":               true,
+		"SpanLoc":                 true,
+		"AnchorTF":                true,
+		"ReadVerifiedSpan":        true,
+		"RenderSessionCardLevel":  true,
+		"RecallIndex":             true,
+		"RecallManifest":          true,
+		"BuildRecallIndex":        true,
+		"LoadRecallIndex":         true,
+		"ReadSessionDelta":        true,
+		"DeltaOverlay":            true,
+		"DeltaStats":              true,
+		"LoadEffectiveRecallView": true,
+		"Compose":                 true,
+		"Candidate":               true,
+		"Placement":               true,
+		"ScoreRecallCards":        true,
+		"ValidateAndMergeFacets":  true,
+		"TokenizeRecall":          true,
+		"NormalizeRecallText":     true,
+		"ComputeRecallShingles":   true,
+		"ClassifyTurn":            true,
+		"SpanClass":               true,
+		"SpanOwner":               true,
+		"SpanAssistant":           true,
+		"SpanTool":                true,
+		"SpanPaste":               true,
+		"Conservation":            true,
+		"Disposition":             true,
+		"EstimateTokens":          true,
+		"StageTrace":              true,
+		"RecallStage":             true,
+		"Associate":               true,
+		"AssociateOptions":        true,
+	}
+
+	foldFiles := []string{"fold_rev.go", "fold_rev1_folddiff.go", "entries_status.go"}
+	fset := token.NewFileSet()
+	checkNode := func(fileLabel string, node ast.Node) {
+		ast.Inspect(node, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && forbidden[id.Name] {
+				pos := fset.Position(id.Pos())
+				t.Errorf("recall-plane isolation violation: %s:%d references forbidden symbol %q", fileLabel, pos.Line, id.Name)
+			}
+			return true
+		})
+	}
+
+	for _, name := range foldFiles {
+		full := filepath.Join(bioDir, name)
+		af, err := parser.ParseFile(fset, full, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		checkNode(name, af)
+	}
+
+	// Also inspect FoldEntriesV4 directly in entry_v4.go.
+	entryV4Path := filepath.Join(bioDir, "entry_v4.go")
+	af, err := parser.ParseFile(fset, entryV4Path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse entry_v4.go: %v", err)
+	}
+	foundFoldV4 := false
+	for _, decl := range af.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Name == nil {
+			continue
+		}
+		if strings.HasPrefix(fd.Name.Name, "FoldEntries") {
+			foundFoldV4 = true
+			checkNode("entry_v4.go:"+fd.Name.Name, fd)
+		}
+	}
+	if !foundFoldV4 {
+		t.Fatalf("expected FoldEntriesV4 declaration in entry_v4.go")
+	}
+}

@@ -45,6 +45,8 @@ type AssociationCandidate struct {
 	TimeBasis      TimeSource `json:"time_basis,omitempty"`
 	SpanClass      SpanClass  `json:"-"`
 	SpanTag        string     `json:"span_tag,omitempty"` // "undistilled" | "assistant" | "tool" | "paste"
+	CardLevel      int        `json:"card_level,omitempty"`
+	CardText       string     `json:"-"`
 	Clipped        bool       `json:"clipped,omitempty"`
 	OmittedTokens  int        `json:"omitted_tokens,omitempty"`
 	CausalLinks    int        `json:"-"`

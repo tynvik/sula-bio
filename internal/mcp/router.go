@@ -1328,7 +1328,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if json.Unmarshal(raw, &args) != nil || args == nil {
 			return nil, domainError("E_INVALID_REQUEST", "invalid arguments")
 		}
-		if !checkFields(raw, spec.Fields) {
+		if !checkFields(spec.Name, raw, spec.Fields) {
 			return nil, domainError("E_INVALID_REQUEST", "invalid tool arguments")
 		}
 		args["action"] = json.RawMessage(`"add"`)
@@ -1350,7 +1350,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 	if write && e.Profile() == route.Readonly {
 		return nil, domainError("E_PROFILE_FORBIDDEN", "profile is read-only")
 	}
-	if !checkFields(raw, spec.Fields) {
+	if !checkFields(spec.Name, raw, spec.Fields) {
 		return nil, domainError("E_INVALID_REQUEST", "invalid tool arguments")
 	}
 	cs, err := e.resolveCallSession(common.CWD, common.Workspace)
@@ -1432,13 +1432,18 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 				return witnessGroup(e.worldMultiView(ctx, cs, common.Entity, raw))
 			}
 			return witnessGroup(e.worldAll(ctx, cs, common.Entity, raw))
+		case "bio_associate":
+			return witnessGroup(e.associateFederated(ctx, cs, common.Entity, raw))
 		case "bio_recall":
 			return witnessGroup(e.recallAll(ctx, cs, common.Entity, raw))
 		case "bio_session_search":
 			return witnessGroup(e.sessionSearchAll(ctx, cs, common.Entity, raw))
 		default:
-			return nil, domainError("E_ENTITY_NOT_FOUND", "\"*\" and \"@peers\" are only valid for bio_world, bio_recall, and bio_session_search")
+			return nil, domainError("E_ENTITY_NOT_FOUND", "\"*\" and \"@peers\" are only valid for bio_world, bio_associate, bio_recall, and bio_session_search")
 		}
+	}
+	if spec.Name == "bio_associate" && (common.Entity == "" || strings.Contains(common.Entity, ",")) {
+		return e.associateFederated(ctx, cs, common.Entity, raw)
 	}
 	if e.WorkspaceLocked && route.IsPathSelector(common.Entity) {
 		lockedDir := store.CanonicalPath(sess.Options().WorkspaceCWD)
@@ -1778,6 +1783,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if e.Profile() == route.Core {
 			hitch := e.takeHitchhike(page.Hitchhike)
 			return renderCoreRecall(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, page, filter, origSeals, effectiveBudget, hitch), nil
+		}
+		if page.SessionDrill != nil {
+			return map[string]any{"session_drill": page.SessionDrill, "text": WrapSpotlighting(nonce, sessionProvenance(bound.RoleKind), cfg.EntityID, prefixEnvelopeLines(page.SessionDrill.Text)), "refresh": refresh}, nil
 		}
 		if page.Distill != nil {
 			return map[string]any{"distill": page.Distill, "text": WrapSpotlighting(nonce, "sessions/", cfg.EntityID, page.Distill.Text), "refresh": refresh}, nil
@@ -2542,6 +2550,203 @@ func spotlightEntityErrors(nonce string, errs []bio.WorldEntityError) []bio.Worl
 		out[i] = cp
 	}
 	return out
+}
+
+// associateFederated executes P2.7 federated bio_associate (@here+@host 75%/25% default,
+// unused budget redistributed @here first then @host, zero-oracle hidden vault isolation,
+// and constant NOT SEARCHED disclosure line).
+func (e *Engine) associateFederated(ctx context.Context, cs callSession, selector string, raw []byte) (any, error) {
+	var opts bio.AssociateOptions
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		return nil, err
+	}
+	if opts.BudgetTokens < 0 {
+		return nil, domainError(bio.ErrBudget, "budget_tokens must be >= 0")
+	}
+	if opts.BudgetTokens == 0 && opts.BudgetBytes == 0 {
+		opts.BudgetTokens = bio.DefaultMCPAssocBudgetTokens
+	} else if opts.BudgetTokens > 0 {
+		opts.BudgetTokens = min(bio.MaxAssocBudgetTokens, max(bio.MinAssocBudgetTokens, opts.BudgetTokens))
+	}
+	opts.ExcludeLowTrust = !opts.IncludeLowTrust
+
+	// Resolve visibility BEFORE opening any index, allocating quota, or computing statistics (P2.7).
+	plan, err := cs.sess.ResolveAssociateFederation(ctx, selector)
+	if err != nil {
+		return nil, err
+	}
+	notSearchedLine := route.FormatNotSearchedFederation(plan.VisibleNotSearched)
+	effBudget := bio.Budget{Tokens: opts.BudgetTokens, Bytes: opts.BudgetBytes}
+
+	type openedTarget struct {
+		handle string
+		quota  int
+		h      *store.Home
+		bound  route.BoundEntity
+		cfg    bio.ConfigV3
+		hasCtr bool
+	}
+	var opened []openedTarget
+	defer func() {
+		for _, ot := range opened {
+			if ot.h != nil {
+				ot.h.Close()
+			}
+		}
+	}()
+	for _, tgt := range plan.Targets {
+		h, bound, bErr := cs.sess.BindReadCtx(ctx, tgt.Handle)
+		if bErr != nil {
+			// If an implicit @host failed to open, treat it as absent rather than leaking.
+			if selector == "" && tgt.Handle == "@host" {
+				continue
+			}
+			return nil, bErr
+		}
+		cfg, cErr := bio.OpenConfig(h)
+		if cErr != nil {
+			h.Close()
+			if selector == "" && tgt.Handle == "@host" {
+				continue
+			}
+			return nil, cErr
+		}
+		opened = append(opened, openedTarget{
+			handle: tgt.Handle,
+			quota:  tgt.Quota,
+			h:      h,
+			bound:  bound,
+			cfg:    cfg,
+			hasCtr: len(cfg.ActiveControllers()) > 0,
+		})
+	}
+	if len(opened) == 0 {
+		return nil, domainError(bio.ErrEntityNotFound, "no visible entities available for associate")
+	}
+	if len(opened) == 1 {
+		opened[0].quota = 100
+	}
+
+	totalItemBudget := effBudget
+	if effBudget.Tokens > 0 {
+		totalItemBudget = effBudget.ItemBudget()
+	}
+
+	runOne := func(ot openedTarget, shareBudget bio.Budget) (bio.AssociateResult, error) {
+		o := opts
+		o.PeerScope = ot.bound.PeerScope
+		if shareBudget.Tokens > 0 {
+			o.BudgetTokens = min(bio.MaxAssocBudgetTokens, max(bio.MinAssocBudgetTokens, shareBudget.Tokens))
+		}
+		if shareBudget.Bytes > 0 {
+			o.BudgetBytes = shareBudget.Bytes
+		}
+		res, aErr := e.Bio.Associate(ctx, ot.h, ot.cfg, o, e.allowCacheWrite(ot.bound))
+		if aErr != nil {
+			return bio.AssociateResult{}, aErr
+		}
+		if ageSec, ok := e.readHarvestAgeSec(ot.cfg.EntityID); ok {
+			res.HarvestAgeSec = &ageSec
+		}
+		return res, nil
+	}
+
+	shares := make([]bio.Budget, len(opened))
+	results := make([]bio.AssociateResult, len(opened))
+	for i, ot := range opened {
+		if len(opened) == 1 {
+			shares[i] = effBudget
+		} else {
+			shares[i] = bio.Budget{
+				Tokens: (totalItemBudget.Tokens*ot.quota)/100 + 120,
+				Bytes:  (totalItemBudget.Bytes * ot.quota) / 100,
+			}
+			if effBudget.Tokens > 0 && shares[i].Tokens < bio.MinAssocBudgetTokens {
+				shares[i].Tokens = bio.MinAssocBudgetTokens
+			}
+		}
+		res, rErr := runOne(ot, shares[i])
+		if rErr != nil {
+			return nil, rErr
+		}
+		results[i] = res
+	}
+
+	// P2.7: Redistribute unused item budget to @here first, then @host second.
+	if len(opened) >= 2 && effBudget.Tokens > 0 {
+		unusedTotal := 0
+		usedByTarget := make([]int, len(opened))
+		for i := range opened {
+			used := bio.EstimateTokens(results[i].Text)
+			usedByTarget[i] = used
+			alloc := (totalItemBudget.Tokens * opened[i].quota) / 100
+			if alloc > used {
+				unusedTotal += alloc - used
+			}
+		}
+		for i := range opened {
+			if unusedTotal <= 20 {
+				break
+			}
+			if results[i].Conservation != nil && results[i].Conservation.Folded > 0 {
+				boosted := shares[i]
+				boosted.Tokens = min(effBudget.Tokens, shares[i].Tokens+unusedTotal)
+				if boosted.Tokens > shares[i].Tokens {
+					if r2, rErr := runOne(opened[i], boosted); rErr == nil {
+						deltaUsed := max(0, bio.EstimateTokens(r2.Text)-usedByTarget[i])
+						results[i] = r2
+						unusedTotal = max(0, unusedTotal-deltaUsed)
+					}
+				}
+			}
+		}
+	}
+
+	nonce, err := GenerateSpotlightingNonce()
+	if err != nil {
+		return nil, err
+	}
+	slicesOut := make([]federatedAssociateSlice, len(opened))
+	var hitch string
+	for i, ot := range opened {
+		slicesOut[i] = federatedAssociateSlice{
+			Handle:   ot.handle,
+			EntityID: ot.cfg.EntityID,
+			RoleKind: ot.bound.RoleKind,
+			HasCtrl:  ot.hasCtr,
+			Result:   results[i],
+		}
+		if hitch == "" && results[i].Hitchhike != "" {
+			hitch = e.takeHitchhike(results[i].Hitchhike)
+		}
+	}
+
+	if e.Profile() == route.Core {
+		e.emitTrace("bio_associate", selector, "ok", "core-federated")
+		return renderCoreAssociateFederated(nonce, slicesOut, notSearchedLine, effBudget, hitch), nil
+	}
+	// Full profile federated response: preserve single bio.AssociateResult when only one entity ran.
+	if len(opened) == 1 && selector == "" {
+		res := results[0]
+		spotlightAssociateResult(nonce, opened[0].cfg.EntityID, opened[0].bound.RoleKind, opened[0].hasCtr, &res)
+		if res.Hitchhike != "" {
+			res.Hitchhike = hitch
+		}
+		return res, nil
+	}
+	outEntities := make([]map[string]any, 0, len(opened))
+	for i, ot := range opened {
+		res := results[i]
+		spotlightAssociateResult(nonce, ot.cfg.EntityID, ot.bound.RoleKind, ot.hasCtr, &res)
+		outEntities = append(outEntities, map[string]any{
+			"handle": ot.handle,
+			"result": res,
+		})
+	}
+	return map[string]any{
+		"entities":     outEntities,
+		"not_searched": notSearchedLine,
+	}, nil
 }
 
 func (e *Engine) recallAll(ctx context.Context, cs callSession, selector string, raw []byte) (any, error) {

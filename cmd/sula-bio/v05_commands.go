@@ -386,8 +386,28 @@ func (c *cli) cmdAssociate(args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	res := out.(bio.AssociateResult)
-	return humanText{res.Text, res}, nil
+	if res, ok := out.(bio.AssociateResult); ok {
+		return humanText{res.Text, res}, nil
+	}
+	if m, ok := out.(map[string]any); ok {
+		var txt strings.Builder
+		if ents, ok := m["entities"].([]map[string]any); ok {
+			for _, ent := range ents {
+				if r, ok := ent["result"].(bio.AssociateResult); ok {
+					if h, _ := ent["handle"].(string); h != "" && len(ents) > 1 {
+						fmt.Fprintf(&txt, "=== %s ===\n", h)
+					}
+					txt.WriteString(r.Text)
+				}
+			}
+		}
+		if ns, ok := m["not_searched"].(string); ok && ns != "" {
+			txt.WriteString(ns)
+			txt.WriteByte('\n')
+		}
+		return humanText{txt.String(), m}, nil
+	}
+	return out, nil
 }
 
 func (c *cli) cmdIndex(args []string) (any, error) {

@@ -421,17 +421,17 @@ func TestRecallReplayGates(t *testing.T) {
 		}
 		rep.N++
 
-		// Phase 1: flatten Facets to cues per P1.3 ("facets flattened to cues").
-		cues := append([]string(nil), c.Cues...)
-		for _, f := range c.Facets {
-			cues = append(cues, f...)
+		// Phase 2 onward (P1.3/P2.5): pass real 2D facets when present; legacy cues otherwise.
+		payload := map[string]any{"entity": "@here"}
+		if len(c.Facets) > 0 {
+			payload["facets"] = c.Facets
+		}
+		if len(c.Cues) > 0 {
+			payload["cues"] = c.Cues
 		}
 		trace := bio.NewStageTrace()
 		callCtx := bio.WithStageTrace(context.Background(), trace)
-		reqBytes, _ := json.Marshal(map[string]any{
-			"entity": "@here",
-			"cues":   cues,
-		})
+		reqBytes, _ := json.Marshal(payload)
 		resAny, err := eng.Call(callCtx, "bio_associate", reqBytes)
 		if err != nil {
 			t.Fatalf("case %s (%s): MCP bio_associate failed: %v", c.ID, c.Slice, err)
@@ -470,9 +470,19 @@ func TestRecallReplayGates(t *testing.T) {
 		t.Log(rep.String())
 	}
 
-	// Phase 1 hard gate (P1.3): topic >= 0.90.
-	if got := reports["topic"].EndToEndRecall(); got < 0.90 {
-		t.Fatalf("Phase 1 topic gate FAILED: Rend/N=%.4f < 0.90 (%s)", got, reports["topic"].String())
+	// Phase 2 onward hard gates (P1.3):
+	//   topic >= 0.95
+	//   paraphrase >= 0.80 and >= Phase 1 baseline (0.4500)
+	//   xling_facets >= 0.80 (using real 2D facets)
+	//   xling_raw: report only
+	if got := reports["topic"].EndToEndRecall(); got < 0.95 {
+		t.Fatalf("Phase 2 topic gate FAILED: Rend/N=%.4f < 0.95 (%s)", got, reports["topic"].String())
+	}
+	if got := reports["paraphrase"].EndToEndRecall(); got < 0.80 || got < 0.4500 {
+		t.Fatalf("Phase 2 paraphrase gate FAILED: Rend/N=%.4f < 0.80 (%s)", got, reports["paraphrase"].String())
+	}
+	if got := reports["xling_facets"].EndToEndRecall(); got < 0.80 {
+		t.Fatalf("Phase 2 xling_facets gate FAILED: Rend/N=%.4f < 0.80 (%s)", got, reports["xling_facets"].String())
 	}
 }
 

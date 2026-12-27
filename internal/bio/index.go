@@ -1115,13 +1115,21 @@ func (s *Service) loadOrBuildWorldIndexFast(
 // RebuildWorldIndex acquires the ledger write lock (h.Update) and rebuilds both
 // the session catalog and world index under an active fenced transaction (B1).
 func (s *Service) RebuildWorldIndex(h *store.Home, cfg ConfigV3) (WorldIndex, error) {
-	return s.compactIndexLocked(context.Background(), h, cfg, false)
+	idx, err := s.compactIndexLocked(context.Background(), h, cfg, false)
+	if err == nil {
+		_, _ = s.BuildRecallIndex(context.Background(), h, cfg)
+	}
+	return idx, err
 }
 
 // RebuildWorldIndexFromTruth acquires the ledger write lock (h.Update), bypasses
 // any stale or corrupt derived catalog, and rebuilds from raw verified truth (B1).
 func (s *Service) RebuildWorldIndexFromTruth(h *store.Home, cfg ConfigV3) (WorldIndex, error) {
-	return s.compactIndexLocked(context.Background(), h, cfg, true)
+	idx, err := s.compactIndexLocked(context.Background(), h, cfg, true)
+	if err == nil {
+		_, _ = s.BuildRecallIndex(context.Background(), h, cfg)
+	}
+	return idx, err
 }
 
 func readCachedWorldIndexHeader(h *store.Home) (WorldIndex, error) {
