@@ -65,6 +65,10 @@ type Engine struct {
 	witnessProcStart       int64
 	witnessBirths          map[string]witnessBirthEntry // key: p|g|ib
 	witnessedRootDirs      map[string]bool
+	MCPProcessID           string // optional override for multi-process alias tests (defaults to random per-process ID)
+	aliasMu                sync.Mutex
+	toolCallSeq            int64
+	recentAssoc            []recentAssocRecord
 	worldGateOnce          sync.Once
 	worldGate              *worldGate
 	WorldWallTimeout       time.Duration                                      // optional override for multi-view wall budget (default 8s MCP / 30s CLI)
@@ -77,6 +81,106 @@ type Engine struct {
 type witnessBirthEntry struct {
 	obs          capture.WitnessObsRecord
 	gitCommonDir string
+}
+
+type recentAssocRecord struct {
+	callSeq         int64
+	at              time.Time
+	entityID        string
+	facetsFirstAlts []string
+	matchedSIDs     map[string]bool
+}
+
+func (e *Engine) ensureMCPProcessID() string {
+	e.aliasMu.Lock()
+	defer e.aliasMu.Unlock()
+	if e.MCPProcessID == "" {
+		e.MCPProcessID = capture.NewMCPSessionID()
+	}
+	return e.MCPProcessID
+}
+
+func (e *Engine) nextToolCallSeq() int64 {
+	e.aliasMu.Lock()
+	defer e.aliasMu.Unlock()
+	e.toolCallSeq++
+	return e.toolCallSeq
+}
+
+func (e *Engine) recordAssociateForAliases(entityID string, opts bio.AssociateOptions, res bio.AssociateResult) {
+	if entityID == "" {
+		return
+	}
+	var firstAlts []string
+	if len(opts.Facets) > 0 {
+		for _, f := range opts.Facets {
+			if len(f) > 0 && strings.TrimSpace(f[0]) != "" {
+				firstAlts = append(firstAlts, strings.TrimSpace(f[0]))
+			}
+		}
+	}
+	for _, c := range opts.Cues {
+		if t := strings.TrimSpace(c); t != "" {
+			firstAlts = append(firstAlts, t)
+		}
+	}
+	if len(firstAlts) == 0 {
+		return
+	}
+	matched := make(map[string]bool, len(res.LexicalMatchedSIDs))
+	for k, v := range res.LexicalMatchedSIDs {
+		matched[k] = v
+	}
+	e.aliasMu.Lock()
+	defer e.aliasMu.Unlock()
+	e.recentAssoc = append(e.recentAssoc, recentAssocRecord{
+		callSeq:         e.toolCallSeq,
+		at:              e.now(),
+		entityID:        entityID,
+		facetsFirstAlts: firstAlts,
+		matchedSIDs:     matched,
+	})
+	if len(e.recentAssoc) > 8 {
+		e.recentAssoc = e.recentAssoc[len(e.recentAssoc)-8:]
+	}
+}
+
+// maybeCreateAliasEdgesOnRecall implements P3.4 alias creation:
+// creates 1 edge per facet (using its first alternative) when bio_recall opens a session
+// within 5 tool calls and 10 minutes of a bio_associate in the same MCP process where that
+// session had no lexical match for the cues. Stored strictly in the vault owning the session.
+func (e *Engine) maybeCreateAliasEdgesOnRecall(h *store.Home, bound route.BoundEntity, entityID, sid string) {
+	if h == nil || entityID == "" || sid == "" || !e.allowCacheWrite(bound) {
+		return
+	}
+	now := e.now()
+	procID := e.ensureMCPProcessID()
+	e.aliasMu.Lock()
+	curSeq := e.toolCallSeq
+	var cuesToBind []string
+	for i := len(e.recentAssoc) - 1; i >= 0; i-- {
+		rec := e.recentAssoc[i]
+		// Strictly same owning vault (never write a hidden vault's edge elsewhere, P3.4).
+		if rec.entityID != entityID {
+			continue
+		}
+		if curSeq-rec.callSeq > 5 {
+			continue
+		}
+		if now.Sub(rec.at) > 10*time.Minute {
+			continue
+		}
+		if rec.matchedSIDs[sid] {
+			// Session already had a lexical match: do NOT create an alias edge!
+			break
+		}
+		cuesToBind = append(cuesToBind, rec.facetsFirstAlts...)
+		break
+	}
+	e.aliasMu.Unlock()
+	for _, cue := range cuesToBind {
+		_, _ = bio.RecordAliasEdge(h, cue, sid, procID, now)
+	}
 }
 
 const maxSessionHitchhikes = 3
@@ -1310,6 +1414,7 @@ func readOpenArchaeology(h *store.Home) []string {
 
 // Call executes one tool after the profile registry admits it.
 func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ any, retErr error) {
+	e.nextToolCallSeq()
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
 	}
@@ -1715,6 +1820,7 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if err != nil {
 			return nil, err
 		}
+		e.recordAssociateForAliases(cfg.EntityID, opts, res)
 		// C1: Disclose harvest_age=<s>s strictly read-only from host spool health.json if present.
 		if ageSec, ok := e.readHarvestAgeSec(cfg.EntityID); ok {
 			res.HarvestAgeSec = &ageSec
@@ -1759,6 +1865,9 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		page, err := e.Bio.RecallV3Cached(h, cfg, fetchFilter, e.allowCacheWrite(bound))
 		if err != nil {
 			return nil, err
+		}
+		if page.SessionDrill != nil {
+			e.maybeCreateAliasEdgesOnRecall(h, bound, cfg.EntityID, page.SessionDrill.SessionID)
 		}
 		includeSeal := filter.ID != ""
 		origSeals := make([]string, len(page.Entries))
@@ -2648,6 +2757,7 @@ func (e *Engine) associateFederated(ctx context.Context, cs callSession, selecto
 		if ageSec, ok := e.readHarvestAgeSec(ot.cfg.EntityID); ok {
 			res.HarvestAgeSec = &ageSec
 		}
+		e.recordAssociateForAliases(ot.cfg.EntityID, o, res)
 		return res, nil
 	}
 

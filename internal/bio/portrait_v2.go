@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	PortraitCacheVersion  = "sula-bio/portrait-v2@6"
+	PortraitCacheVersion  = "sula-bio/portrait-v2@7"
 	PortraitCacheFileName = "portrait.cache"
 	maxPortraitCacheBytes = 1 << 20
 
@@ -409,7 +409,13 @@ func (s *Service) BuildPortraitV2WithNear(
 		Fingerprint:              nearProbe.Fingerprint,
 	}
 
-	pv := AssemblePortraitV2WithNear(cfg, entries, laws, &sessOverview, ore, cat, mergedNear, liveCompact, hostNote, policy, now, tokenBudget)
+	// Load read-only recall-v1 + delta cards for P3.2 Thread Map (zero disk writes).
+	var threadCards []SessionCard
+	if rv, rvErr := LoadEffectiveRecallView(h, cfg, DefaultDeltaMaxBytes); rvErr == nil && rv != nil {
+		threadCards = rv.Cards
+	}
+
+	pv := AssemblePortraitV2WithNearAndCards(cfg, entries, laws, &sessOverview, ore, cat, mergedNear, threadCards, liveCompact, hostNote, policy, now, tokenBudget)
 	pv.Fingerprint = fp
 	pv.BuiltAtNano = now.UnixNano()
 	if allowWriteCache && canCache && !racy && fp != "" {
@@ -477,6 +483,25 @@ func AssemblePortraitV2WithNear(
 	ore OreState,
 	cat *SessionCatalog,
 	near NearFieldSnapshot,
+	liveCompact string,
+	hostNote string,
+	policy redact.Policy,
+	now time.Time,
+	tokenBudget int,
+) PortraitV2 {
+	return AssemblePortraitV2WithNearAndCards(cfg, entries, laws, sessions, ore, cat, near, nil, liveCompact, hostNote, policy, now, tokenBudget)
+}
+
+// AssemblePortraitV2WithNearAndCards constructs PortraitV2 with v1.3 ◉ Near and P3.2 THREADS.
+func AssemblePortraitV2WithNearAndCards(
+	cfg ConfigV3,
+	entries []EntryV4,
+	laws LawLedger,
+	sessions *SessionOverview,
+	ore OreState,
+	cat *SessionCatalog,
+	near NearFieldSnapshot,
+	cards []SessionCard,
 	liveCompact string,
 	hostNote string,
 	policy redact.Policy,
@@ -842,6 +867,19 @@ func AssemblePortraitV2WithNear(
 	for _, nl := range nearLines {
 		lines = append(lines, nl)
 		used += EstimateConservativeTokens(nl.Text) + 1
+	}
+
+	// 2d. THREADS (P3.2 computed thread map: <= 6 lines & <= 160 tokens, enveloped keys/handles + mandatory residual)
+	var allThreads []Thread
+	if len(cards) > 0 {
+		allThreads = BuildThreadMapWithContext(cards, cat, entries, amend, now)
+		if len(allThreads) > 0 && budgetLeft() >= 16 {
+			thLines := FormatThreadPortraitLines(allThreads, red, now, min(MaxPortraitThreadTokens, budgetLeft()))
+			for _, tl := range thLines {
+				lines = append(lines, tl)
+				used += EstimateConservativeTokens(tl.Text) + 1
+			}
+		}
 	}
 
 	// Scope guard: when ledger holds non-ops personal entries, operational (ops/ops:*) entries
@@ -1316,10 +1354,65 @@ func AssemblePortraitV2WithNear(
 	}
 	rendered := pv.RenderPlain()
 	pv.EstimatedToks = EstimateConservativeTokens(rendered)
-	// Final hard safety trim: NEVER exceed HardPortraitTokenCeiling (800 tokens).
-	for pv.EstimatedToks > HardPortraitTokenCeiling && len(pv.Lines) > 1 {
-		pv.Lines = pv.Lines[:len(pv.Lines)-1]
-		pv.EstimatedToks = EstimateConservativeTokens(pv.RenderPlain())
+	// P3.2 strict overflow ceiling enforcement (750 default, 800 hard):
+	// On overflow, drop THREADS lines from the bottom first (updating the mandatory residual line),
+	// then Near lines from the bottom, then other non-law/non-residual lines.
+	// NEVER drop residual lines (THREADS +..., NEAR +...) or § Laws content.
+	ceiling := min(HardPortraitTokenCeiling, max(tokenBudget, DefaultPortraitTokenBudget))
+	isResidualLine := func(ln PortraitLine) bool {
+		return strings.HasPrefix(ln.Text, "THREADS +") || strings.HasPrefix(ln.Text, "NEAR +")
+	}
+	updateThreadResidual := func() {
+		if len(allThreads) == 0 {
+			return
+		}
+		shown := 0
+		resIdx := -1
+		for i, ln := range pv.Lines {
+			if ln.Section == "THREADS" {
+				if isResidualLine(ln) {
+					resIdx = i
+				} else {
+					shown++
+				}
+			}
+		}
+		if resIdx >= 0 {
+			remSess, remUndist := 0, 0
+			for i := shown; i < len(allThreads); i++ {
+				remSess += allThreads[i].Sessions
+				remUndist += allThreads[i].Undistilled
+			}
+			pv.Lines[resIdx].Text = FormatThreadResidualLine(len(allThreads)-shown, remSess, remUndist)
+		}
+	}
+	dropLastMatching := func(pred func(PortraitLine) bool) bool {
+		for i := len(pv.Lines) - 1; i >= 0; i-- {
+			if pred(pv.Lines[i]) {
+				pv.Lines = append(pv.Lines[:i], pv.Lines[i+1:]...)
+				return true
+			}
+		}
+		return false
+	}
+	for pv.EstimatedToks > ceiling && len(pv.Lines) > 1 {
+		// 1. Drop thread lines from the bottom (keeping residual intact & updated).
+		if dropLastMatching(func(ln PortraitLine) bool { return ln.Section == "THREADS" && !isResidualLine(ln) }) {
+			updateThreadResidual()
+			pv.EstimatedToks = EstimateConservativeTokens(pv.RenderPlain())
+			continue
+		}
+		// 2. Drop Near lines from the bottom (keeping residual intact).
+		if dropLastMatching(func(ln PortraitLine) bool { return ln.Section == "◉ Near" && !isResidualLine(ln) }) {
+			pv.EstimatedToks = EstimateConservativeTokens(pv.RenderPlain())
+			continue
+		}
+		// 3. Drop other non-law, non-residual lines from the bottom.
+		if dropLastMatching(func(ln PortraitLine) bool { return ln.Section != "§ Laws" && !isResidualLine(ln) }) {
+			pv.EstimatedToks = EstimateConservativeTokens(pv.RenderPlain())
+			continue
+		}
+		break
 	}
 	return pv
 }

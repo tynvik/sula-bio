@@ -108,6 +108,7 @@ type TraceResult struct {
 	Session           *SessionSummary        `json:"session,omitempty"`
 	SessionTurns      []SessionContextTurn   `json:"session_turns,omitempty"`
 	DerivedEntries    []TraceEntrySummary    `json:"derived_entries,omitempty"`
+	AliasEdge         *AliasEdge             `json:"alias_edge,omitempty"`
 }
 
 // Trace resolves an entry:<id>/k-<id>, law:<id>/L-<id>, or session:<id>[#turn:<seq>[-<end>]]
@@ -144,6 +145,25 @@ func (s *Service) TraceCached(h *store.Home, cfg ConfigV3, opts TraceOptions, al
 	}
 	laws, lawErr := ReadLawsTolerant(h, cfg)
 
+	if strings.HasPrefix(target, "alias:") {
+		if opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed() {
+			return TraceResult{}, fail(ErrPeerScopeDenied, "peer scope forbids tracing alias edges")
+		}
+		edge, found, aErr := LookupAliasEdge(h, target, s.now())
+		if aErr != nil {
+			return TraceResult{}, aErr
+		}
+		if !found {
+			return TraceResult{}, fail(ErrEntityNotFound, fmt.Sprintf("alias edge %s not found", target))
+		}
+		edge.Cue = policy.Redact(edge.Cue).Text
+		return TraceResult{
+			Direction: "alias",
+			Target:    "alias:" + edge.ID,
+			EntityID:  cfg.EntityID,
+			AliasEdge: &edge,
+		}, nil
+	}
 	if strings.HasPrefix(target, "session:") {
 		if opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed() {
 			return TraceResult{}, fail(ErrPeerScopeDenied, "peer scope forbids tracing session transcripts")

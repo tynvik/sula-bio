@@ -121,11 +121,20 @@ func prefixEnvelopeLines(s string) string {
 
 func formatAssociateChromeLines(res bio.AssociateResult) []string {
 	var chrome []string
+	if res.ModeChrome != "" {
+		chrome = append(chrome, res.ModeChrome)
+	}
 	if res.Conservation != nil {
 		chrome = append(chrome, res.Conservation.FormatLedgerLine())
 	}
 	if fc := bio.FormatFacetsChrome(res.FacetCounts); fc != "" {
 		chrome = append(chrome, fc)
+	}
+	for _, p := range res.SurveyPeriods {
+		chrome = append(chrome, p.FormatChrome())
+	}
+	if res.SurveyInventory != nil {
+		chrome = append(chrome, res.SurveyInventory.FormatChrome())
 	}
 	for _, w := range res.Warnings {
 		chrome = append(chrome, w.FormatLine())
@@ -238,6 +247,12 @@ func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio
 			}
 			if it.SpanTag != "" {
 				meta += " " + it.SpanTag
+			}
+			for _, v := range it.Via {
+				if strings.HasPrefix(v, "alias:") {
+					meta += " via=" + v
+					break
+				}
 			}
 			title := strings.TrimSpace(strings.ReplaceAll(it.Title, "\n", " "))
 			snip := strings.TrimSpace(strings.ReplaceAll(it.Snippet, "\n", " "))
@@ -679,6 +694,11 @@ func renderCoreTrace(nonce, entityID, roleKind string, cfg bio.ConfigV3, entries
 		}
 		writeSummary("Related entries", res.RelatedEntries)
 		writeSessionEv()
+	case "alias":
+		w.writeTrusted("# Trace alias: " + res.Target)
+		if res.AliasEdge != nil {
+			w.writeUntrusted(sessProv, entityID, prefixEnvelopeLines(bio.FormatAliasEdgeAudit(*res.AliasEdge)))
+		}
 	default:
 		w.writeTrusted("# Trace session: " + res.Target)
 		for _, t := range res.SessionTurns {
@@ -776,6 +796,12 @@ func renderCoreAssociateFederated(
 			}
 			if it.SpanTag != "" {
 				meta += " " + it.SpanTag
+			}
+			for _, v := range it.Via {
+				if strings.HasPrefix(v, "alias:") {
+					meta += " via=" + v
+					break
+				}
 			}
 			title := strings.TrimSpace(strings.ReplaceAll(it.Title, "\n", " "))
 			snip := strings.TrimSpace(strings.ReplaceAll(it.Snippet, "\n", " "))
@@ -878,14 +904,23 @@ func renderCoreAssociateFederated(
 	if hitchhike != "" {
 		w.writeTrusted(hitchhike)
 	}
-	// One LEDGER line per searched entity (P2.7) + warnings/facets/delta/harvest_age.
+	// One LEDGER line per searched entity (P2.7) + MODE/PERIOD/OPEN/warnings/facets/delta/harvest_age.
 	for _, sl := range slicesIn {
+		if sl.Result.ModeChrome != "" {
+			w.writeTrusted(sl.Result.ModeChrome)
+		}
 		if sl.Result.Conservation != nil {
 			lLine := sl.Result.Conservation.FormatLedgerLine()
 			w.writeTrusted("LEDGER " + sl.Handle + strings.TrimPrefix(lLine, "LEDGER"))
 		}
 		if fc := bio.FormatFacetsChrome(sl.Result.FacetCounts); fc != "" {
 			w.writeTrusted(fc)
+		}
+		for _, p := range sl.Result.SurveyPeriods {
+			w.writeTrusted(p.FormatChrome())
+		}
+		if sl.Result.SurveyInventory != nil {
+			w.writeTrusted(sl.Result.SurveyInventory.FormatChrome())
 		}
 		for _, warn := range sl.Result.Warnings {
 			w.writeTrusted(warn.FormatLine())

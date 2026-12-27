@@ -230,11 +230,21 @@ func TestV111PureEnglishWireChromeAndCoreSchema(t *testing.T) {
 			SkippedFiles: 3,
 			SkippedBytes: 4096,
 		},
+		ModeChrome: "MODE survey (auto: all-hub)",
+		SurveyPeriods: []bio.SurveyPeriodLine{
+			{Month: "2026-12", Sessions: 12, OwnerTurns: 230, Entries: 4, Laws: 1},
+		},
+		SurveyInventory: &bio.SurveyInventory{
+			Undistilled: 37,
+			OldestDate:  "2026-03-02",
+			Proposals:   2,
+		},
 		HarvestAgeSec: &sampleAge,
 	})
 	for _, cl := range sampleChrome {
-		assertNoCJK("v14.p2.chrome", cl)
+		assertNoCJK("v14.p3.chrome", cl)
 	}
+	assertNoCJK("v14.p3.thread.residual", bio.FormatThreadResidualLine(4, 15, 9))
 	assertNoCJK("v14.p2.fed.none", route.FormatNotSearchedFederation(nil))
 	assertNoCJK("v14.p2.fed.list", route.FormatNotSearchedFederation([]string{"alpha", "beta", "中文vault"}))
 	var manyNear []bio.NearSessionCandidate
