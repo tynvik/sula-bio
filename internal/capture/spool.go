@@ -120,7 +120,7 @@ func collectPathProofHashes(resolved, userHome string) ([]string, string, string
 		}
 		gs := store.InspectGitWorktreeState(probe)
 		if gs.IsGit && gs.GitCommonDir != "" {
-			gitHash = pathMatchHash(gs.GitCommonDir)
+			gitHash = pathMatchHash(store.CanonicalPath(gs.GitCommonDir))
 		}
 		if linkDir, _, found := route.FindWorkspaceLink(probe, userHome); found {
 			if link, _, err := route.VerifyWorkspaceLink(linkDir, userHome); err == nil && link.EntityID != "" {

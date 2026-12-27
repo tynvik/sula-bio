@@ -19,7 +19,9 @@ import (
 func runNearHarvestParity(t *testing.T, name string, build func(t *testing.T, base string, svc *bio.Service) (aEID, aL, gEID, gL, aRoot, gRoot, cwd string, touched []string)) {
 	t.Run(name, func(t *testing.T) {
 		ctx := context.Background()
-		now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		// Anchor synthetic clock after git worktree creation so real reflog birth
+		// timestamps (logs/HEAD) never appear newer than the turn timestamp.
+		now := time.Now().UTC().Truncate(time.Second).Add(5 * time.Minute)
 		svc := &bio.Service{Clock: func() time.Time { return now }}
 		base := t.TempDir()
 		home, cfg, data := filepath.Join(base, "home"), filepath.Join(base, "config"), filepath.Join(base, "data")
@@ -141,5 +143,98 @@ func TestV13DiscoveryKeepsProjectsNamedLikeBulkDirs(t *testing.T) {
 	}
 	if checked != len(want) {
 		t.Fatalf("checked %d adapters, want %d", checked, len(want))
+	}
+}
+
+func TestV13SymlinkedWorktreePathProofCrossTenantConflict(t *testing.T) {
+	runNearHarvestParity(t, "symlinked_worktree_cwd", func(t *testing.T, base string, svc *bio.Service) (string, string, string, string, string, string, string, []string) {
+		r := filepath.Join(base, "repo")
+		initCommittedRepo(t, r)
+		wt := filepath.Join(base, "wtB")
+		runGitHelper(t, r, "worktree", "add", "-q", "-b", "b", wt)
+		wtLink := filepath.Join(base, "wtB-link")
+		if err := os.Symlink(wt, wtLink); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		g := filepath.Join(base, "globex")
+		aE, aL := initTestEntity(t, svc, r, "acme", "acme", false)
+		gE, gL := initTestEntity(t, svc, g, "globex", "globex", true)
+		return aE, aL, gE, gL, r, g, wtLink, []string{filepath.Join(g, "p.md")}
+	})
+}
+
+func TestV13DiscoverEntitiesIsolatedConfigSkipsHostUserConfigDir(t *testing.T) {
+	base := t.TempDir()
+	fakeHostHome := filepath.Join(base, "fake-host-home")
+	if err := os.MkdirAll(fakeHostHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHostHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(fakeHostHome, ".config"))
+	t.Setenv("APPDATA", filepath.Join(fakeHostHome, "AppData", "Roaming"))
+	t.Setenv("SULA_BIO_CONFIG", "")
+
+	hostUserConfig, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("os.UserConfigDir: %v", err)
+	}
+	hostRegDir := filepath.Join(hostUserConfig, "sula-bio")
+	if err := os.MkdirAll(hostRegDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &bio.Service{}
+	decoyRoot := filepath.Join(base, "host-decoy")
+	decoyEID, decoyLedger := initTestEntity(t, svc, decoyRoot, "host-decoy", "host-tenant", true)
+	regsRaw, _ := json.Marshal(map[string]route.Registration{
+		"host-decoy": {EntityID: decoyEID, Path: decoyLedger},
+	})
+	if err := os.WriteFile(filepath.Join(hostRegDir, "registry.json"), regsRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	isoHome := filepath.Join(base, "iso-home")
+	isoCfg := filepath.Join(base, "iso-cfg")
+	for _, d := range []string{isoHome, isoCfg} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Explicit HostConfigDir + UserHome (eager & lazy) must never read host os.UserConfigDir().
+	for _, lazy := range []bool{false, true} {
+		cat := DiscoverEntities(DiscoverOptions{
+			UserHome:      isoHome,
+			HostConfigDir: isoCfg,
+			LazyRegistry:  lazy,
+		})
+		if _, leaked := cat.ByID[decoyEID]; leaked {
+			t.Fatalf("lazy=%v leaked host os.UserConfigDir() entity %s into ByID", lazy, decoyEID)
+		}
+		if len(cat.lazyRegistry) != 0 {
+			t.Fatalf("lazy=%v leaked host os.UserConfigDir() into lazyRegistry: %+v", lazy, cat.lazyRegistry)
+		}
+	}
+
+	// 2. Explicit HostConfigDir alone or UserHome alone must also skip host os.UserConfigDir().
+	if cat := DiscoverEntities(DiscoverOptions{HostConfigDir: isoCfg}); len(cat.ByID) != 0 {
+		t.Fatalf("HostConfigDir-only isolation leaked host registry: %+v", cat.ByID)
+	}
+	if cat := DiscoverEntities(DiscoverOptions{UserHome: isoHome}); len(cat.ByID) != 0 {
+		t.Fatalf("UserHome-only isolation leaked host registry: %+v", cat.ByID)
+	}
+
+	// 3. Explicit UserConfig still loads from UserConfig/sula-bio/registry.json.
+	if cat := DiscoverEntities(DiscoverOptions{
+		UserHome:      isoHome,
+		HostConfigDir: isoCfg,
+		UserConfig:    hostUserConfig,
+	}); cat.ByID[decoyEID].EntityID != decoyEID {
+		t.Fatalf("explicit UserConfig failed to load expected entity %s", decoyEID)
+	}
+
+	// 4. Default (non-isolated) DiscoverOptions{} still falls back to os.UserConfigDir().
+	if cat := DiscoverEntities(DiscoverOptions{}); cat.ByID[decoyEID].EntityID != decoyEID {
+		t.Fatalf("default DiscoverOptions{} failed to load host os.UserConfigDir() entity %s", decoyEID)
 	}
 }

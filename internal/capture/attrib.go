@@ -142,6 +142,7 @@ type EntityCatalog struct {
 // witness.idx.json/witness.jsonl (read-only), active workspaces, explicit session
 // ledgers, and @host without mutating any ledger or file.
 func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
+	explicitIsolation := opts.HostConfigDir != "" || opts.UserHome != ""
 	if opts.UserHome == "" {
 		if uh, err := os.UserHomeDir(); err == nil {
 			opts.UserHome = uh
@@ -150,7 +151,7 @@ func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 	if opts.HostConfigDir == "" {
 		opts.HostConfigDir = store.DefaultConfigDir(opts.UserHome)
 	}
-	if opts.UserConfig == "" {
+	if opts.UserConfig == "" && !explicitIsolation {
 		if uc, err := os.UserConfigDir(); err == nil {
 			opts.UserConfig = uc
 		}
@@ -172,10 +173,11 @@ func DiscoverEntities(opts DiscoverOptions) *EntityCatalog {
 	}
 
 	// 3. Registered entities from registry.json (both HostConfigDir and UserConfig/sula-bio).
-	regDirs := dedupeStrings([]string{
-		opts.HostConfigDir,
-		filepath.Join(opts.UserConfig, "sula-bio"),
-	})
+	regDirCandidates := []string{opts.HostConfigDir}
+	if opts.UserConfig != "" {
+		regDirCandidates = append(regDirCandidates, filepath.Join(opts.UserConfig, "sula-bio"))
+	}
+	regDirs := dedupeStrings(regDirCandidates)
 	for _, dir := range regDirs {
 		if dir == "" {
 			continue
@@ -487,8 +489,9 @@ func (c *EntityCatalog) discoverFromPath(p string) (linkedEID string, linkPath s
 	// 3. Check Git worktree common-dir -> main repo checkout (.sula-bio in parent of .git).
 	gs := store.InspectGitWorktreeState(dir)
 	if gs.IsGit && gs.GitCommonDir != "" {
-		if filepath.Base(gs.GitCommonDir) == ".git" {
-			mainRepo := filepath.Dir(gs.GitCommonDir)
+		canonCommon := store.CanonicalPath(gs.GitCommonDir)
+		if filepath.Base(canonCommon) == ".git" {
+			mainRepo := filepath.Dir(canonCommon)
 			mainLedger := filepath.Join(mainRepo, ".sula-bio")
 			if st, err := os.Lstat(mainLedger); err == nil && st.IsDir() {
 				if _, ok := c.addLedgerPath(mainLedger, false); ok {
