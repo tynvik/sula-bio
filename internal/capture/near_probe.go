@@ -177,8 +177,6 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 	if timeout <= 0 {
 		timeout = NearProbeTimeout
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 
 	var snap bio.NearFieldSnapshot
 	sp, err := ResolveSpoolPaths(opts.HostDataDir, opts.UserHome)
@@ -192,6 +190,12 @@ func ProbeNearFieldReadOnly(ctx context.Context, opts NearProbeOptions) bio.Near
 	if scanCache == nil {
 		return snap
 	}
+
+	// Start the probe budget after adapter scan cache construction so callers
+	// without a pre-built ScanCache match the MCP path and one-time adapter
+	// discovery/PATH probes do not starve tail reading on slower filesystems.
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	cutoff72h := now.Add(-bio.NearWindowDuration)
 	fpHasher := sha256.New()

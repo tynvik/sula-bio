@@ -950,6 +950,7 @@ func TestV13NearProbeLazyHostLinksPerformanceAndTenantIsolation(t *testing.T) {
 		HostConfigDir: cfgDir,
 		HostDataDir:   dataDir,
 		Now:           now,
+		Timeout:       10 * time.Second,
 	})
 	probeCleanDur := time.Since(tProbeClean0)
 	if store.WriteCount() != writesBefore {
@@ -1011,10 +1012,11 @@ func TestV13NearProbeLazyHostLinksPerformanceAndTenantIsolation(t *testing.T) {
 		HostConfigDir: cfgDir,
 		HostDataDir:   dataDir,
 		Now:           now,
+		Timeout:       10 * time.Second,
 	})
 	probeConflictDur := time.Since(tProbeConflict0)
 	if len(acmeSnap.Sessions) != 1 || acmeSnap.Sessions[0].SessionID != "claude-acme-linked-clean" {
-		t.Fatalf("TENANT LEAK via lazy links.json to acme: expected only acme-linked-clean, got %+v", acmeSnap.Sessions)
+		t.Fatalf("TENANT LEAK via lazy links.json to acme: expected only acme-linked-clean, got %+v (watermarks=%+v)", acmeSnap.Sessions, acmeSnap.Watermarks)
 	}
 
 	globexSnap := ProbeNearFieldReadOnly(ctx, NearProbeOptions{
@@ -1025,6 +1027,7 @@ func TestV13NearProbeLazyHostLinksPerformanceAndTenantIsolation(t *testing.T) {
 		HostConfigDir: cfgDir,
 		HostDataDir:   dataDir,
 		Now:           now,
+		Timeout:       10 * time.Second,
 	})
 	if len(globexSnap.Sessions) != 0 {
 		t.Fatalf("TENANT LEAK via lazy links.json to globex: expected 0 sessions, got %+v", globexSnap.Sessions)
@@ -1044,7 +1047,13 @@ func TestV13NearProbeLazyHostLinksPerformanceAndTenantIsolation(t *testing.T) {
 	if len(cat.ByID) != 2 {
 		t.Fatalf("expected exactly 2 materialized ledgers (acme + globex, 22 peers untouched), got %d", len(cat.ByID))
 	}
+	if len(cat.lazyGitByRoot) != 0 {
+		t.Fatalf("expected 0 git worktree walks for non-Git turn, got %d", len(cat.lazyGitByRoot))
+	}
+	if len(cat.lazyCanonByRoot) > len(peers)+2 {
+		t.Fatalf("expected deduplicated lazy canon cache (<= %d unique roots), got %d", len(peers)+2, len(cat.lazyCanonByRoot))
+	}
 
-	t.Logf("LAZY LINKS.JSON (60 links -> 24 ledgers): discover=%v | probe_clean=%v | probe_with_conflicts=%v | materialized=%d/24",
-		discDur, probeCleanDur, probeConflictDur, len(cat.ByID))
+	t.Logf("LAZY LINKS.JSON (60 links -> 24 ledgers): discover=%v | probe_clean=%v | probe_with_conflicts=%v | materialized=%d/24 | canon_cached=%d | git_walks=%d",
+		discDur, probeCleanDur, probeConflictDur, len(cat.ByID), len(cat.lazyCanonByRoot), len(cat.lazyGitByRoot))
 }

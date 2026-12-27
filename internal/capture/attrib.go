@@ -90,26 +90,6 @@ type lazyRegEntry struct {
 	verifyTargetID string
 	isHostTarget   bool
 	loaded         bool
-
-	spatialResolved bool
-	canonRoot       string // canonical entityRoot, resolved on first use
-	gitHash         string // pathMatchHash of entityRoot's git common dir, "" outside Git
-}
-
-// resolveSpatial computes the deferred ledger's canonical root and git common
-// dir hash (pure filesystem, no ledger open) exactly as loadCandidate would.
-func (e *lazyRegEntry) resolveSpatial() {
-	if e.spatialResolved {
-		return
-	}
-	e.spatialResolved = true
-	if e.entityRoot == "" {
-		return
-	}
-	e.canonRoot = store.CanonicalPath(e.entityRoot)
-	if gs := store.InspectGitWorktreeState(e.entityRoot); gs.IsGit && gs.GitCommonDir != "" {
-		e.gitHash = pathMatchHash(store.CanonicalPath(gs.GitCommonDir))
-	}
 }
 
 type cachedCandidateLoad struct {
@@ -136,6 +116,47 @@ type EntityCatalog struct {
 	discoverCache   map[string]discoverResult
 	loadedByPath    map[string]cachedCandidateLoad
 	lazyRegistry    []lazyRegEntry
+	lazyCanonByRoot map[string]string
+	lazyGitByRoot   map[string]string
+}
+
+// resolveLazyCanonRoot returns the cached canonical path for a deferred ledger's
+// entityRoot, deduplicating CanonicalPath syscalls across multiple host links
+// targeting the same ledger.
+func (c *EntityCatalog) resolveLazyCanonRoot(entityRoot string) string {
+	if entityRoot == "" {
+		return ""
+	}
+	if c.lazyCanonByRoot == nil {
+		c.lazyCanonByRoot = make(map[string]string, 16)
+	}
+	if canon, ok := c.lazyCanonByRoot[entityRoot]; ok {
+		return canon
+	}
+	canon := store.CanonicalPath(entityRoot)
+	c.lazyCanonByRoot[entityRoot] = canon
+	return canon
+}
+
+// resolveLazyGitHash returns the cached canonical git common dir hash for a
+// deferred ledger's entityRoot (pure filesystem, no ledger open), deduplicated
+// per root and only invoked when the turn itself references a Git repository.
+func (c *EntityCatalog) resolveLazyGitHash(entityRoot string) string {
+	if entityRoot == "" {
+		return ""
+	}
+	if c.lazyGitByRoot == nil {
+		c.lazyGitByRoot = make(map[string]string, 16)
+	}
+	if gh, ok := c.lazyGitByRoot[entityRoot]; ok {
+		return gh
+	}
+	gh := ""
+	if gs := store.InspectGitWorktreeState(entityRoot); gs.IsGit && gs.GitCommonDir != "" {
+		gh = pathMatchHash(store.CanonicalPath(gs.GitCommonDir))
+	}
+	c.lazyGitByRoot[entityRoot] = gh
+	return gh
 }
 
 // DiscoverEntities builds an EntityCatalog from registry.json, host links.json,
@@ -592,9 +613,15 @@ func (c *EntityCatalog) materializeLazyRegistryForTurn(
 		if !match && (matchesPath(entry.anchorPath) || matchesPath(entry.entityRoot)) {
 			match = true
 		}
-		if !match && !entry.isHostTarget {
-			entry.resolveSpatial()
-			match = (entry.gitHash != "" && turnGitHashes[entry.gitHash]) || matchesPath(entry.canonRoot)
+		if !match && !entry.isHostTarget && entry.entityRoot != "" {
+			if len(turnGitHashes) > 0 {
+				if gh := c.resolveLazyGitHash(entry.entityRoot); gh != "" && turnGitHashes[gh] {
+					match = true
+				}
+			}
+			if !match && matchesPath(c.resolveLazyCanonRoot(entry.entityRoot)) {
+				match = true
+			}
 		}
 		if match {
 			entry.loaded = true
