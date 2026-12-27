@@ -25,6 +25,7 @@ type WorldOptions struct {
 	DueOnly                bool       `json:"due_only,omitempty"`
 	Cursor                 string     `json:"cursor,omitempty"`
 	BudgetBytes            int        `json:"budget_bytes,omitempty"`
+	StateLimit             int        `json:"-"` // optional caller cap for state claims window (e.g. bio_world json limit)
 	PeerScope              *PeerScope `json:"-"`
 	AllowSessionCacheWrite bool       `json:"-"` // opt-in for non-peer full-world session catalog warming; strictly false for peers
 }
@@ -161,6 +162,8 @@ type WorldSnapshot struct {
 	Text              string                   `json:"text,omitempty"`
 	GrainOffset       int                      `json:"-"`
 	TotalGrain        int                      `json:"-"`
+	StateOffset       int                      `json:"-"`
+	TotalState        int                      `json:"-"`
 }
 
 // WorldSectionCursor represents a single-entity wc1: pagination cursor.
@@ -545,16 +548,18 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 		}
 		titleA, _ := NormalizeInvisibleUnicode(policy.Redact(ea.Title).Text)
 		titleB, _ := NormalizeInvisibleUnicode(policy.Redact(eb.Title).Text)
+		redSubj, _ := NormalizeInvisibleUnicode(policy.Redact(subj).Text)
+		redKey, _ := NormalizeInvisibleUnicode(policy.Redact(grp.Key).Text)
 		contested = append(contested, WorldConflict{
 			Reason:            string(grp.Reason),
-			Key:               grp.Key,
+			Key:               redKey,
 			EntryA:            ea.ID,
 			TitleA:            titleA,
 			EntryB:            eb.ID,
 			TitleB:            titleB,
 			Entries:           activeIDs,
 			Topic:             ea.Topic,
-			Subject:           subj,
+			Subject:           redSubj,
 			CounterpartHidden: grp.CounterpartHidden,
 		})
 		for _, a := range activeIDs {
@@ -647,42 +652,39 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 	}
 
 	// Fold active non-observation state & grain entries + count hot anchors directly in O(N).
-	byTopic := map[string][]WorldClaim{}
+	// Lazy redaction: keep raw active state entries grouped by topic and redact/materialize
+	// strictly the active cursor/budget window (matching grain's O(window) redaction bound).
+	byTopicRaw := map[string][]EntryV4{}
 	var grainRaw []EntryV4
 	anchorCounts := map[string]int{}
+	uniqueSubjectCount := map[string]int{}
 	hasFilter := hasContentFilter
+	smallActive := len(fold.ActiveEntries) <= 1500
+	totalState := 0
 
 	for _, e := range fold.ActiveEntries {
+		law := e.EffectiveTemporalLaw()
+		effKey := EffectiveSubjectKey(e, amend)
+		if law == "state" && !fold.ContestedSet[e.ID] && effKey != "" {
+			uniqueSubjectCount[effKey]++
+		}
 		if !entryMatchesFilters(e) {
 			continue
 		}
-		law := e.EffectiveTemporalLaw()
-		effKey := EffectiveSubjectKey(e, amend)
-		// Lightweight high-signal anchor/concept extraction (fast even at 7,000+ grain entries).
-		var sigAnchors []string
+		// Lightweight high-signal anchor/concept extraction (fast even at 30,000+ active entries).
 		for _, c := range e.Concepts {
-			a := "concept:" + c
-			anchorCounts[a]++
-			if len(sigAnchors) < 6 {
-				sigAnchors = append(sigAnchors, a)
-			}
+			anchorCounts["concept:"+c]++
 		}
 		for _, a := range e.Anchors {
 			anchorCounts[a]++
-			if len(sigAnchors) < 6 {
-				sigAnchors = append(sigAnchors, a)
-			}
 		}
 		if effKey != "" {
 			anchorCounts["subject:"+effKey]++
 		}
-		if len(fold.ActiveEntries) <= 1500 {
+		if smallActive {
 			for _, a := range ExtractEntryAnchors(e) {
 				if isHighSignalAnchor(a) {
 					anchorCounts[a]++
-					if len(sigAnchors) < 6 && !slices.Contains(sigAnchors, a) {
-						sigAnchors = append(sigAnchors, a)
-					}
 				}
 			}
 		}
@@ -692,38 +694,149 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 			grainRaw = append(grainRaw, e)
 			continue
 		}
-		title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
-		summary, _ := NormalizeInvisibleUnicode(policy.Redact(firstSummaryLine(e.Body)).Text)
-		confs := unique(conflictMap[e.ID])
-		claim := WorldClaim{
-			ID:           e.ID,
-			Kind:         e.Kind,
-			TemporalLaw:  law,
-			Topic:        e.Topic,
-			SubjectKey:   effKey,
-			Title:        title,
-			Summary:      summary,
-			SourceType:   e.SourceType,
-			Provenance:   e.Provenance,
-			EventTime:    e.EventTime.Time,
-			RecordedAt:   e.RecordedAt,
-			ReviewAt:     e.ReviewAt,
-			ActorRole:    e.ActorRole,
-			Model:        e.Model,
-			Harness:      e.Harness,
-			Scope:        e.Scope,
-			Concepts:     e.Concepts,
-			Revisions:    scoped.VisibleRevisions(e.ID),
-			Contested:    fold.ContestedSet[e.ID],
-			Conflicts:    confs,
-			Anchors:      sigAnchors,
-			EvidenceRefs: scoped.FilterEvidenceRefs(e.EvidenceRefs),
-		}
 		t := e.Topic
 		if t == "" {
 			t = "unsorted"
 		}
-		byTopic[t] = append(byTopic[t], claim)
+		byTopicRaw[t] = append(byTopicRaw[t], e)
+		totalState++
+	}
+
+	redactSlice := func(items []string) []string {
+		if len(items) == 0 {
+			return items
+		}
+		out := make([]string, len(items))
+		for i, v := range items {
+			out[i], _ = NormalizeInvisibleUnicode(policy.Redact(v).Text)
+		}
+		return out
+	}
+
+	buildSigAnchors := func(e EntryV4) []string {
+		var sigAnchors []string
+		for _, c := range e.Concepts {
+			if len(sigAnchors) < 6 {
+				sigAnchors = append(sigAnchors, "concept:"+c)
+			}
+		}
+		for _, a := range e.Anchors {
+			if len(sigAnchors) < 6 {
+				sigAnchors = append(sigAnchors, a)
+			}
+		}
+		if smallActive {
+			for _, a := range ExtractEntryAnchors(e) {
+				if isHighSignalAnchor(a) {
+					if len(sigAnchors) < 6 && !slices.Contains(sigAnchors, a) {
+						sigAnchors = append(sigAnchors, a)
+					}
+				}
+			}
+		}
+		return redactSlice(sigAnchors)
+	}
+
+	// Order topics identically by (-total_count, topic), then sort & redact ONLY the
+	// active cursor/budget window of state claims (never O(N) regex over 30k hidden items).
+	type rawTopicBucket struct {
+		topic   string
+		entries []EntryV4
+	}
+	topicBuckets := make([]rawTopicBucket, 0, len(byTopicRaw))
+	for t, list := range byTopicRaw {
+		topicBuckets = append(topicBuckets, rawTopicBucket{topic: t, entries: list})
+	}
+	slices.SortFunc(topicBuckets, func(a, b rawTopicBucket) int {
+		if len(a.entries) != len(b.entries) {
+			return len(b.entries) - len(a.entries)
+		}
+		return strings.Compare(a.topic, b.topic)
+	})
+
+	stateStart := 0
+	if hasCur && parsedCur.Section == "state" && parsedCur.Offset > 0 {
+		stateStart = min(parsedCur.Offset, totalState)
+	}
+	effBudget := opts.BudgetBytes
+	if effBudget <= 0 {
+		effBudget = 4096
+	}
+	stateWindow := max(200, effBudget/24+64)
+	if opts.StateLimit > 0 {
+		stateWindow = max(opts.StateLimit, 200)
+	}
+	stateWindowEnd := min(totalState, stateStart+stateWindow)
+
+	topics := make([]WorldTopicState, 0, len(topicBuckets))
+	stateCursorPos := 0
+	for _, tb := range topicBuckets {
+		bucketStart := stateCursorPos
+		bucketEnd := bucketStart + len(tb.entries)
+		stateCursorPos = bucketEnd
+
+		winLo := max(0, stateStart-bucketStart)
+		winHi := min(len(tb.entries), stateWindowEnd-bucketStart)
+		if winLo >= winHi {
+			continue
+		}
+
+		slices.SortFunc(tb.entries, func(a, b EntryV4) int {
+			aKey := EffectiveSubjectKey(a, amend)
+			bKey := EffectiveSubjectKey(b, amend)
+			aSlotted := aKey != "" && uniqueSubjectCount[aKey] == 1 && !fold.ContestedSet[a.ID]
+			bSlotted := bKey != "" && uniqueSubjectCount[bKey] == 1 && !fold.ContestedSet[b.ID]
+			if aSlotted != bSlotted {
+				if aSlotted {
+					return -1
+				}
+				return 1
+			}
+			ra, rb := worldKindRank(a.Kind), worldKindRank(b.Kind)
+			if ra != rb {
+				return ra - rb
+			}
+			return fastCompareEntriesEvent(a, b)
+		})
+
+		claims := make([]WorldClaim, 0, winHi-winLo)
+		for i := winLo; i < winHi; i++ {
+			e := tb.entries[i]
+			effKey := EffectiveSubjectKey(e, amend)
+			title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
+			summary, _ := NormalizeInvisibleUnicode(policy.Redact(firstSummaryLine(e.Body)).Text)
+			redKey, _ := NormalizeInvisibleUnicode(policy.Redact(effKey).Text)
+			confs := unique(conflictMap[e.ID])
+			claims = append(claims, WorldClaim{
+				ID:           e.ID,
+				Kind:         e.Kind,
+				TemporalLaw:  e.EffectiveTemporalLaw(),
+				Topic:        e.Topic,
+				SubjectKey:   redKey,
+				Title:        title,
+				Summary:      summary,
+				SourceType:   e.SourceType,
+				Provenance:   e.Provenance,
+				EventTime:    e.EventTime.Time,
+				RecordedAt:   e.RecordedAt,
+				ReviewAt:     e.ReviewAt,
+				ActorRole:    policy.Redact(e.ActorRole).Text,
+				Model:        policy.Redact(e.Model).Text,
+				Harness:      policy.Redact(e.Harness).Text,
+				Scope:        e.Scope,
+				Concepts:     redactSlice(e.Concepts),
+				Revisions:    scoped.VisibleRevisions(e.ID),
+				Contested:    fold.ContestedSet[e.ID],
+				Conflicts:    confs,
+				Anchors:      buildSigAnchors(e),
+				EvidenceRefs: scoped.FilterEvidenceRefs(e.EvidenceRefs),
+			})
+		}
+		topics = append(topics, WorldTopicState{
+			Topic:      tb.topic,
+			Claims:     claims,
+			TotalCount: len(tb.entries),
+		})
 	}
 
 	// Sort raw grain entries in O(N log N) using fast UTC string comparison (zero time.Parse for RFC3339 Z)
@@ -743,18 +856,23 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 	if hasCur && parsedCur.Section == "grain" && parsedCur.Offset > 0 {
 		grainStart = min(parsedCur.Offset, len(grainRaw))
 	}
-	grainWindowEnd := min(len(grainRaw), grainStart+200)
+	grainWindow := 200
+	if opts.StateLimit > 0 {
+		grainWindow = max(opts.StateLimit, 200)
+	}
+	grainWindowEnd := min(len(grainRaw), grainStart+grainWindow)
 	grainClaims := make([]WorldClaim, 0, grainWindowEnd-grainStart)
 	for i := grainStart; i < grainWindowEnd; i++ {
 		e := grainRaw[i]
 		title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
 		summary, _ := NormalizeInvisibleUnicode(policy.Redact(firstSummaryLine(e.Body)).Text)
+		redKey, _ := NormalizeInvisibleUnicode(policy.Redact(EffectiveSubjectKey(e, amend)).Text)
 		grainClaims = append(grainClaims, WorldClaim{
 			ID:           e.ID,
 			Kind:         e.Kind,
 			TemporalLaw:  "grain",
 			Topic:        e.Topic,
-			SubjectKey:   EffectiveSubjectKey(e, amend),
+			SubjectKey:   redKey,
 			Title:        title,
 			Summary:      summary,
 			SourceType:   e.SourceType,
@@ -762,55 +880,16 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 			EventTime:    e.EventTime.Time,
 			RecordedAt:   e.RecordedAt,
 			ReviewAt:     e.ReviewAt,
-			ActorRole:    e.ActorRole,
-			Model:        e.Model,
-			Harness:      e.Harness,
+			ActorRole:    policy.Redact(e.ActorRole).Text,
+			Model:        policy.Redact(e.Model).Text,
+			Harness:      policy.Redact(e.Harness).Text,
 			Scope:        e.Scope,
-			Concepts:     e.Concepts,
+			Concepts:     redactSlice(e.Concepts),
 			Revisions:    1,
 			Contested:    fold.ContestedSet[e.ID],
 			EvidenceRefs: scoped.FilterEvidenceRefs(e.EvidenceRefs),
 		})
 	}
-
-	uniqueSubjectCount := map[string]int{}
-	for _, e := range fold.ActiveEntries {
-		if e.EffectiveTemporalLaw() == "state" && !fold.ContestedSet[e.ID] {
-			if sk := EffectiveSubjectKey(e, amend); sk != "" {
-				uniqueSubjectCount[sk]++
-			}
-		}
-	}
-
-	topics := make([]WorldTopicState, 0, len(byTopic))
-	for t, claims := range byTopic {
-		slices.SortFunc(claims, func(a, b WorldClaim) int {
-			aSlotted := a.SubjectKey != "" && uniqueSubjectCount[a.SubjectKey] == 1 && !a.Contested
-			bSlotted := b.SubjectKey != "" && uniqueSubjectCount[b.SubjectKey] == 1 && !b.Contested
-			if aSlotted != bSlotted {
-				if aSlotted {
-					return -1
-				}
-				return 1
-			}
-			ra, rb := worldKindRank(a.Kind), worldKindRank(b.Kind)
-			if ra != rb {
-				return ra - rb
-			}
-			return CompareEntries(byID[a.ID], byID[b.ID], "event")
-		})
-		topics = append(topics, WorldTopicState{
-			Topic:      t,
-			Claims:     claims,
-			TotalCount: len(claims),
-		})
-	}
-	slices.SortFunc(topics, func(a, b WorldTopicState) int {
-		if a.TotalCount != b.TotalCount {
-			return b.TotalCount - a.TotalCount
-		}
-		return strings.Compare(a.Topic, b.Topic)
-	})
 
 	// Recent sessions via disposable session catalog (suppressed when PeerScope forbids sessions).
 	// Session cache writes only occur when caller explicitly opts in for non-peer writable ledgers.
@@ -851,6 +930,9 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 	if len(hot) > 10 {
 		hot = hot[:10]
 	}
+	for i := range hot {
+		hot[i].Anchor, _ = NormalizeInvisibleUnicode(policy.Redact(hot[i].Anchor).Text)
+	}
 
 	snap := WorldSnapshot{
 		EntityID:      cfg.EntityID,
@@ -879,6 +961,8 @@ func (s *Service) WorldFromLedger(ctx context.Context, h *store.Home, cfg Config
 		IdentityBanner: idBanner,
 		GrainOffset:    grainStart,
 		TotalGrain:     len(grainRaw),
+		StateOffset:    stateStart,
+		TotalState:     totalState,
 	}
 	snap.Text, snap.Cursors, snap.Truncated = renderWorldWaterfall(snap, opts.BudgetBytes, opts.Cursor)
 	return snap, entries, laws, nil
@@ -1084,10 +1168,17 @@ func renderWorldWaterfall(w WorldSnapshot, budget int, cursorTok string) (string
 			} else {
 				totalLines = baseOffset + len(sec.lines)
 			}
+		} else if sec.name == "state" {
+			baseOffset = w.StateOffset
+			if w.TotalState > totalLines+baseOffset {
+				totalLines = w.TotalState
+			} else {
+				totalLines = baseOffset + len(sec.lines)
+			}
 		}
 		start := 0
 		if hasCur && cur.Section == sec.name {
-			if sec.name == "grain" {
+			if sec.name == "grain" || sec.name == "state" {
 				start = max(0, cur.Offset-baseOffset)
 			} else {
 				start = cur.Offset

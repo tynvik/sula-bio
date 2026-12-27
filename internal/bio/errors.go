@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/tynvik/sula-bio/internal/redact"
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
@@ -114,19 +115,48 @@ func detail(code, message, key string, value any) *Error {
 	return e
 }
 
+func sanitizeErrorPayload(e *Error) *Error {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	if cp.Message != "" {
+		cp.Message = redact.Redact(cp.Message).Text
+	}
+	if len(cp.Detail) > 0 {
+		det := make(map[string]any, len(cp.Detail))
+		for k, v := range cp.Detail {
+			switch tv := v.(type) {
+			case string:
+				det[k] = redact.Redact(tv).Text
+			case []string:
+				out := make([]string, len(tv))
+				for i, s := range tv {
+					out[i] = redact.Redact(s).Text
+				}
+				det[k] = out
+			default:
+				det[k] = v
+			}
+		}
+		cp.Detail = det
+	}
+	return &cp
+}
+
 func ErrorPayload(err error) *Error {
 	if err == nil {
 		return &Error{OK: true}
 	}
 	var bioErr *Error
 	if errors.As(err, &bioErr) {
-		return bioErr
+		return sanitizeErrorPayload(bioErr)
 	}
 	var commit *store.CommitUnknownError
 	if errors.As(err, &commit) {
-		return &Error{Code: ErrCommitUnknown, Message: "Retry with the same operation key", Detail: map[string]any{
+		return sanitizeErrorPayload(&Error{Code: ErrCommitUnknown, Message: "Retry with the same operation key", Detail: map[string]any{
 			"entity_id": commit.EntityID, "op_key": commit.OpKey, "path": commit.Path,
-		}}
+		}})
 	}
 	var detached *store.DetachedHeadError
 	if errors.As(err, &detached) {
@@ -149,15 +179,15 @@ func ErrorPayload(err error) *Error {
 		if detached.InProgressOp != "" {
 			det["in_progress_op"] = detached.InProgressOp
 		}
-		return &Error{Code: ErrDetachedHead, Message: detached.Error(), Detail: det}
+		return sanitizeErrorPayload(&Error{Code: ErrDetachedHead, Message: detached.Error(), Detail: det})
 	}
 	var storeErr *store.Error
 	if errors.As(err, &storeErr) {
-		return fail(storeErr.Code, storeErr.Message)
+		return sanitizeErrorPayload(fail(storeErr.Code, storeErr.Message))
 	}
 	msg := err.Error()
 	if code, message, ok := strings.Cut(msg, ": "); ok && strings.HasPrefix(code, "E_") {
-		return fail(code, message)
+		return sanitizeErrorPayload(fail(code, message))
 	}
-	return fail(ErrInvalidRequest, msg)
+	return sanitizeErrorPayload(fail(ErrInvalidRequest, msg))
 }

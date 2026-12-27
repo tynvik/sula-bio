@@ -999,11 +999,31 @@ func (s *Service) recall(h *store.Home, cfg ConfigV3, entries []EntryV3, laws La
 		return RecallPage{}, errors.New("entry ID prefix is ambiguous")
 	}
 	take := min(query.Limit, len(hits))
+	redactStrSlice := func(items []string) []string {
+		if len(items) == 0 {
+			return items
+		}
+		out := make([]string, len(items))
+		for j, v := range items {
+			out[j] = policy.Redact(v).Text
+		}
+		return out
+	}
 	for i := 0; i < take; i++ {
 		hit := hits[i]
 		hit.Title = policy.Redact(hit.Title).Text
 		hit.Actor = policy.Redact(hit.Actor).Text
 		hit.Body = policy.Redact(hit.Body).Text
+		if hit.SubjectKey != "" {
+			hit.SubjectKey = policy.Redact(hit.SubjectKey).Text
+		}
+		hit.Tags = redactStrSlice(hit.Tags)
+		hit.Concepts = redactStrSlice(hit.Concepts)
+		hit.Anchors = redactStrSlice(hit.Anchors)
+		hit.MatchedTerms = redactStrSlice(hit.MatchedTerms)
+		if hit.MatchedVia != "" {
+			hit.MatchedVia = policy.Redact(hit.MatchedVia).Text
+		}
 		if query.Budget > 0 {
 			tentative := page
 			tentative.Entries = append(slices.Clone(page.Entries), hit)
@@ -1303,7 +1323,7 @@ func DescribeWithNow(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host
 	}
 	fold := FoldEntriesV4(entries)
 	sorted := slices.Clone(fold.Canonical)
-	slices.SortFunc(sorted, func(a, b EntryV4) int { return CompareEntries(a, b, "event") })
+	slices.SortFunc(sorted, fastCompareEntriesEvent)
 	superseded := fold.SupersededSet
 	var recent strings.Builder
 	recent.WriteString("## Recent\n")
@@ -1359,7 +1379,7 @@ func DescribeWithNow(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host
 	if pending >= 0 {
 		fmt.Fprintf(&active, "pending proposals: %d · contested: %d\n", pending, contested)
 	}
-	if topConcepts := ActiveTopConcepts(entries, 24); len(topConcepts) > 0 {
+	if topConcepts := activeTopConceptsFromFold(fold, 24); len(topConcepts) > 0 {
 		slugs := make([]string, len(topConcepts))
 		for i, cc := range topConcepts {
 			slugs[i] = cc.Concept
@@ -1478,7 +1498,7 @@ func DescribeFull(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host st
 	}
 	fold := FoldEntriesV4(entries)
 	sorted := slices.Clone(fold.Canonical)
-	slices.SortFunc(sorted, func(a, b EntryV4) int { return CompareEntries(a, b, "event") })
+	slices.SortFunc(sorted, fastCompareEntriesEvent)
 	superseded := fold.SupersededSet
 
 	var header strings.Builder
@@ -1580,7 +1600,7 @@ func DescribeFull(cfg ConfigV3, entries []EntryV3, laws LawLedger, live, host st
 		}
 		state.WriteString("\n")
 	}
-	if topConcepts := ActiveTopConcepts(entries, 24); len(topConcepts) > 0 {
+	if topConcepts := activeTopConceptsFromFold(fold, 24); len(topConcepts) > 0 {
 		slugs := make([]string, len(topConcepts))
 		for i, cc := range topConcepts {
 			slugs[i] = cc.Concept

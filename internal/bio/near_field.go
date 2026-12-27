@@ -1023,9 +1023,33 @@ func ComputeNearCrossCollisions(
 			}
 			return strings.Compare(a, b)
 		})
-		topMissing := make([]string, 0, min(2, len(missing)))
-		for _, m := range missing[:min(2, len(missing))] {
-			topMissing = append(topMissing, cleanAnchorDisplay(m))
+		topMissing := make([]string, 0, 2)
+		var fallbackMissing []string
+		for _, m := range missing {
+			disp := cleanAnchorDisplay(m)
+			redDisp := red(disp)
+			if strings.Contains(redDisp, "[REDACTED:") {
+				if len(fallbackMissing) < 2 {
+					fallbackMissing = append(fallbackMissing, redDisp)
+				}
+				continue
+			}
+			topMissing = append(topMissing, redDisp)
+			if len(topMissing) >= 2 {
+				break
+			}
+		}
+		if len(topMissing) == 0 {
+			topMissing = fallbackMissing
+		}
+		redShared := make([]string, len(shared))
+		for i, s := range shared {
+			redShared[i] = red(s)
+		}
+		missCap := min(3, len(missing))
+		redMissing := make([]string, missCap)
+		for i := 0; i < missCap; i++ {
+			redMissing[i] = red(missing[i])
 		}
 		shortSID := bestSID
 		if len(shortSID) > 10 {
@@ -1040,8 +1064,8 @@ func ComputeNearCrossCollisions(
 			Kind:           kindHint,
 			Score:          score,
 			Overlap:        c,
-			SharedAnchors:  shared,
-			MissingAnchors: missing[:min(3, len(missing))],
+			SharedAnchors:  redShared,
+			MissingAnchors: redMissing,
 			NearSessionID:  bestSID,
 			Text:           txt,
 			Provenance:     prov,

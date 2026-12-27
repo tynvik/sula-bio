@@ -48,10 +48,22 @@ func DetectTensions(
 	cat *SessionCatalog,
 	now time.Time,
 ) TensionReport {
+	return detectTensionsWithFold(entityID, FoldEntriesV4(entries), laws, amend, slots, shapes, cat, now)
+}
+
+func detectTensionsWithFold(
+	entityID string,
+	fold FoldResult,
+	laws LawLedger,
+	amend AmendOverlay,
+	slots *SlotIndex,
+	shapes *ShapeIndex,
+	cat *SessionCatalog,
+	now time.Time,
+) TensionReport {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	fold := FoldEntriesV4(entries)
 	if shapes == nil {
 		shapes = BuildShapeIndex(entityID, fold.Canonical, amend.ShapeByTarget)
 	}

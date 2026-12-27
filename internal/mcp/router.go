@@ -1094,7 +1094,7 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		return nil, err
 	}
 	pending := 0
-	if list, err := bio.EnumerateProposals(h.Root(), cfg); err == nil {
+	if list, err := bio.EnumerateProposalsWithEntries(h.Root(), cfg, entries); err == nil {
 		for _, pr := range list {
 			if pr.Status == "pending" {
 				pending++
@@ -1512,6 +1512,13 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 		args.WorldOptions.PeerScope = bound.PeerScope
 		args.WorldOptions.AllowSessionCacheWrite = allowCache
+		if format == "json" {
+			limit := args.Limit
+			if limit == 0 {
+				limit = 200
+			}
+			args.WorldOptions.StateLimit = limit
+		}
 		snap, entries, laws, err := e.Bio.WorldFromLedger(ctx, h, cfg, led, args.WorldOptions)
 		if err != nil {
 			return nil, err
@@ -2170,10 +2177,16 @@ func capWorldClaimsWithCursor(snap *bio.WorldSnapshot, limit int, cursorTok stri
 	}
 	cur, hasCur := bio.DecodeWorldCursor(cursorTok)
 
-	// Flatten state claims count so offset & continuation cursors are exact.
+	// Flatten state claims count so offset & continuation cursors are exact even when
+	// WorldFromLedger materialized a bounded cursor window (StateOffset/TotalState).
 	totalState := 0
 	for _, ts := range snap.Topics {
 		totalState += len(ts.Claims)
+	}
+	if snap.TotalState > snap.StateOffset+totalState {
+		totalState = snap.TotalState
+	} else if snap.StateOffset+totalState > totalState {
+		totalState = snap.StateOffset + totalState
 	}
 	totalGrain := snap.TotalGrain
 	if totalGrain < snap.GrainOffset+len(snap.Grain) {
@@ -2216,7 +2229,7 @@ func capWorldClaimsWithCursor(snap *bio.WorldSnapshot, limit int, cursorTok stri
 
 	if hasCur && cur.Section == "state" {
 		snap.Grain = nil
-		skip := cur.Offset
+		skip := max(0, cur.Offset-snap.StateOffset)
 		remaining := limit
 		keptTopics := make([]bio.WorldTopicState, 0, len(snap.Topics))
 		keptCount := 0
@@ -2239,7 +2252,7 @@ func capWorldClaimsWithCursor(snap *bio.WorldSnapshot, limit int, cursorTok stri
 			keptTopics = append(keptTopics, ts)
 		}
 		snap.Topics = keptTopics
-		nextOff := cur.Offset + keptCount
+		nextOff := max(cur.Offset, snap.StateOffset) + keptCount
 		if nextOff < totalState {
 			setTrunc("state", totalState-nextOff, nextOff)
 		} else if snap.Truncated != nil {
@@ -2268,8 +2281,8 @@ func capWorldClaimsWithCursor(snap *bio.WorldSnapshot, limit int, cursorTok stri
 		keptTopics = append(keptTopics, ts)
 	}
 	snap.Topics = keptTopics
-	if keptState < totalState {
-		setTrunc("state", totalState-keptState, keptState)
+	if snap.StateOffset+keptState < totalState {
+		setTrunc("state", totalState-(snap.StateOffset+keptState), snap.StateOffset+keptState)
 	}
 	if remaining <= 0 {
 		snap.Grain = nil

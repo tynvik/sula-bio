@@ -728,7 +728,7 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 
 	// 5. Active topics, grain, and focus hot anchors (shared projection logic)
 	if want[PartActive] || want[PartGrain] || want[PartFocus] {
-		byTopic := map[string][]WorldClaim{}
+		byTopicRaw := map[string][]EntryV4{}
 		var grainRaw []EntryV4
 		anchorCounts := map[string]int{}
 		uniqueSubjectCount := map[string]int{}
@@ -742,9 +742,8 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 			if law == "state" && effKey != "" && !fold.ContestedSet[e.ID] {
 				uniqueSubjectCount[effKey]++
 			}
-			var sigAnchors []string
-			if want[PartFocus] || want[PartActive] {
-				sigAnchors = collectSigAnchors(e, effKey, anchorCounts)
+			if want[PartFocus] {
+				_ = collectSigAnchors(e, effKey, anchorCounts)
 			}
 			if law == "grain" {
 				if want[PartGrain] {
@@ -755,19 +754,23 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 			if !want[PartActive] {
 				continue
 			}
-			claim := buildWorldClaimForView(
-				e, amend, conflictMap[e.ID], b.scoped.VisibleRevisions(e.ID),
-				fold.ContestedSet[e.ID], sigAnchors, b.scoped.FilterEvidenceRefs, b.policy,
-			)
 			t := e.Topic
 			if t == "" {
 				t = "unsorted"
 			}
-			byTopic[t] = append(byTopic[t], claim)
+			byTopicRaw[t] = append(byTopicRaw[t], e)
 		}
 
 		if want[PartActive] {
-			res.Topics = sortWorldTopics(byTopic, b.scoped.byID, uniqueSubjectCount)
+			var sTrunc bool
+			res.Topics, sTrunc = projectStateTopicsForView(
+				byTopicRaw, amend, conflictMap, fold.ContestedSet, uniqueSubjectCount,
+				func(e EntryV4) int { return b.scoped.VisibleRevisions(e.ID) },
+				b.scoped.FilterEvidenceRefs, effLimit, b.policy,
+			)
+			if sTrunc {
+				res.Truncated = true
+			}
 		}
 
 		if want[PartGrain] && len(grainRaw) > 0 {
@@ -793,6 +796,9 @@ func (b *WorldBase) Project(ctx context.Context, v WorldViewSpec, asOf WorldAsOf
 			})
 			if len(hot) > 10 {
 				hot = hot[:10]
+			}
+			for i := range hot {
+				hot[i].Anchor, _ = NormalizeInvisibleUnicode(b.policy.Redact(hot[i].Anchor).Text)
 			}
 			res.Focus = &WorldFocus{HotAnchors: hot}
 		}
@@ -1007,6 +1013,15 @@ func buildWorldClaimForView(
 ) WorldClaim {
 	title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
 	summary, _ := NormalizeInvisibleUnicode(policy.Redact(firstSummaryLine(e.Body)).Text)
+	redKey, _ := NormalizeInvisibleUnicode(policy.Redact(EffectiveSubjectKey(e, amend)).Text)
+	redConcepts := slices.Clone(e.Concepts)
+	for i := range redConcepts {
+		redConcepts[i], _ = NormalizeInvisibleUnicode(policy.Redact(redConcepts[i]).Text)
+	}
+	redAnchors := slices.Clone(sigAnchors)
+	for i := range redAnchors {
+		redAnchors[i], _ = NormalizeInvisibleUnicode(policy.Redact(redAnchors[i]).Text)
+	}
 	confs := unique(conflictIDs)
 	evRefs := e.EvidenceRefs
 	if filterEvidence != nil {
@@ -1017,7 +1032,7 @@ func buildWorldClaimForView(
 		Kind:         e.Kind,
 		TemporalLaw:  e.EffectiveTemporalLaw(),
 		Topic:        e.Topic,
-		SubjectKey:   EffectiveSubjectKey(e, amend),
+		SubjectKey:   redKey,
 		Title:        title,
 		Summary:      summary,
 		SourceType:   e.SourceType,
@@ -1025,17 +1040,101 @@ func buildWorldClaimForView(
 		EventTime:    e.EventTime.Time,
 		RecordedAt:   e.RecordedAt,
 		ReviewAt:     e.ReviewAt,
-		ActorRole:    e.ActorRole,
-		Model:        e.Model,
-		Harness:      e.Harness,
+		ActorRole:    policy.Redact(e.ActorRole).Text,
+		Model:        policy.Redact(e.Model).Text,
+		Harness:      policy.Redact(e.Harness).Text,
 		Scope:        e.Scope,
-		Concepts:     slices.Clone(e.Concepts),
+		Concepts:     redConcepts,
 		Revisions:    revisions,
 		Contested:    contested,
 		Conflicts:    confs,
-		Anchors:      sigAnchors,
+		Anchors:      redAnchors,
 		EvidenceRefs: slices.Clone(evRefs),
 	}
+}
+
+func projectStateTopicsForView(
+	byTopicRaw map[string][]EntryV4,
+	amend AmendOverlay,
+	conflictMap map[string][]string,
+	contestedSet map[string]bool,
+	uniqueSubjectCount map[string]int,
+	revisionsFn func(EntryV4) int,
+	filterEvidence func([]string) []string,
+	effLimit int,
+	policy redact.Policy,
+) ([]WorldTopicState, bool) {
+	type rawTopic struct {
+		topic   string
+		entries []EntryV4
+	}
+	buckets := make([]rawTopic, 0, len(byTopicRaw))
+	for t, list := range byTopicRaw {
+		buckets = append(buckets, rawTopic{topic: t, entries: list})
+	}
+	slices.SortFunc(buckets, func(a, b rawTopic) int {
+		if len(a.entries) != len(b.entries) {
+			return len(b.entries) - len(a.entries)
+		}
+		return strings.Compare(a.topic, b.topic)
+	})
+
+	lim := effLimit
+	if lim <= 0 {
+		lim = MaxWorldViewLimit
+	}
+	rem := lim
+	truncated := false
+	topics := make([]WorldTopicState, 0, len(buckets))
+	for _, bk := range buckets {
+		if rem <= 0 {
+			truncated = true
+			break
+		}
+		slices.SortFunc(bk.entries, func(a, b EntryV4) int {
+			aKey := EffectiveSubjectKey(a, amend)
+			bKey := EffectiveSubjectKey(b, amend)
+			aSlotted := aKey != "" && uniqueSubjectCount[aKey] == 1 && !contestedSet[a.ID]
+			bSlotted := bKey != "" && uniqueSubjectCount[bKey] == 1 && !contestedSet[b.ID]
+			if aSlotted != bSlotted {
+				if aSlotted {
+					return -1
+				}
+				return 1
+			}
+			ra, rb := worldKindRank(a.Kind), worldKindRank(b.Kind)
+			if ra != rb {
+				return ra - rb
+			}
+			return fastCompareEntriesEvent(a, b)
+		})
+		take := len(bk.entries)
+		if take > rem {
+			take = rem
+			truncated = true
+		}
+		claims := make([]WorldClaim, 0, take)
+		for i := 0; i < take; i++ {
+			e := bk.entries[i]
+			effKey := EffectiveSubjectKey(e, amend)
+			sigAnchors := collectSigAnchors(e, effKey, nil)
+			revs := 1
+			if revisionsFn != nil {
+				revs = revisionsFn(e)
+			}
+			claims = append(claims, buildWorldClaimForView(
+				e, amend, conflictMap[e.ID], revs,
+				contestedSet[e.ID], sigAnchors, filterEvidence, policy,
+			))
+		}
+		rem -= len(claims)
+		topics = append(topics, WorldTopicState{
+			Topic:      bk.topic,
+			Claims:     claims,
+			TotalCount: len(bk.entries),
+		})
+	}
+	return topics, truncated
 }
 
 func sortWorldTopics(byTopic map[string][]WorldClaim, byID map[string]EntryV4, uniqueSubjectCount map[string]int) []WorldTopicState {
@@ -1106,6 +1205,11 @@ func projectGrainForView(
 		e := grainRaw[i]
 		title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
 		summary, _ := NormalizeInvisibleUnicode(policy.Redact(firstSummaryLine(e.Body)).Text)
+		redKey, _ := NormalizeInvisibleUnicode(policy.Redact(EffectiveSubjectKey(e, amend)).Text)
+		redConcepts := slices.Clone(e.Concepts)
+		for j := range redConcepts {
+			redConcepts[j], _ = NormalizeInvisibleUnicode(policy.Redact(redConcepts[j]).Text)
+		}
 		evRefs := e.EvidenceRefs
 		if filterEvidence != nil {
 			evRefs = filterEvidence(evRefs)
@@ -1115,7 +1219,7 @@ func projectGrainForView(
 			Kind:         e.Kind,
 			TemporalLaw:  "grain",
 			Topic:        e.Topic,
-			SubjectKey:   EffectiveSubjectKey(e, amend),
+			SubjectKey:   redKey,
 			Title:        title,
 			Summary:      summary,
 			SourceType:   e.SourceType,
@@ -1123,11 +1227,11 @@ func projectGrainForView(
 			EventTime:    e.EventTime.Time,
 			RecordedAt:   e.RecordedAt,
 			ReviewAt:     e.ReviewAt,
-			ActorRole:    e.ActorRole,
-			Model:        e.Model,
-			Harness:      e.Harness,
+			ActorRole:    policy.Redact(e.ActorRole).Text,
+			Model:        policy.Redact(e.Model).Text,
+			Harness:      policy.Redact(e.Harness).Text,
 			Scope:        e.Scope,
-			Concepts:     slices.Clone(e.Concepts),
+			Concepts:     redConcepts,
 			Revisions:    1,
 			Contested:    contestedSet[e.ID],
 			EvidenceRefs: slices.Clone(evRefs),

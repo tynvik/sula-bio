@@ -411,30 +411,72 @@ func spotlightDescribeEntries(nonce, entityID, roleKind string, hasCtrl bool, en
 	copy(out, entries)
 
 	// When a ledger has many entries, Describe/DescribeFull only renders titles
-	// from recent entries (top 20), due reviews (ReviewAt != ""), and grain/ethos
-	// entries. Restricting regex redaction + Spotlighting wrapping to a strict
-	// superset of those entries avoids O(N) regex work across thousands of titles.
+	// from recent entries (top 20 by event time), due reviews (ReviewAt != "",
+	// top 8 earliest), ethos (top 6 by event time), and grain (top 6 by event
+	// time). Restricting regex redaction + Spotlighting wrapping to a strict
+	// bounded superset avoids O(N) regex work across 30k+ state/grain titles.
 	var need map[int]bool
 	if len(entries) > 64 {
-		need = make(map[int]bool, 64)
+		need = make(map[int]bool, 128)
 		type recIdx struct {
 			i  int
 			ts string
 		}
-		ranked := make([]recIdx, 0, len(entries))
-		for i, e := range entries {
-			if e.ReviewAt != "" || e.Kind == "ethos" || e.EffectiveTemporalLaw() == "grain" {
-				need[i] = true
+		rankKey := func(e bio.EntryV3) string {
+			if e.EventTime.Precision != "unknown" && e.EventTime.Time != "" {
+				return e.EventTime.Time
 			}
-			if e.Kind != "observation" {
-				ranked = append(ranked, recIdx{i: i, ts: e.RecordedAt})
+			return e.RecordedAt
+		}
+		ranked := make([]recIdx, 0, len(entries))
+		var ethosRanked []recIdx
+		var grainRanked []recIdx
+		var dueRanked []recIdx
+		for i, e := range entries {
+			if e.Erased || e.Kind == "observation" {
+				continue
+			}
+			rk := rankKey(e)
+			ranked = append(ranked, recIdx{i: i, ts: rk})
+			if e.ReviewAt != "" {
+				dueRanked = append(dueRanked, recIdx{i: i, ts: e.ReviewAt})
+			}
+			if e.EffectiveTemporalLaw() == "grain" {
+				if e.Kind == "ethos" {
+					ethosRanked = append(ethosRanked, recIdx{i: i, ts: rk})
+				} else {
+					grainRanked = append(grainRanked, recIdx{i: i, ts: rk})
+				}
 			}
 		}
-		slices.SortFunc(ranked, func(a, b recIdx) int {
-			return strings.Compare(b.ts, a.ts)
-		})
-		for k := 0; k < min(48, len(ranked)); k++ {
-			need[ranked[k].i] = true
+		markTopDesc := func(list []recIdx, capN int) {
+			if len(list) > capN {
+				slices.SortFunc(list, func(a, b recIdx) int {
+					if n := strings.Compare(b.ts, a.ts); n != 0 {
+						return n
+					}
+					return strings.Compare(entries[a.i].ID, entries[b.i].ID)
+				})
+				list = list[:capN]
+			}
+			for _, item := range list {
+				need[item.i] = true
+			}
+		}
+		markTopDesc(ranked, 64)
+		markTopDesc(ethosRanked, 32)
+		markTopDesc(grainRanked, 32)
+		if len(dueRanked) > 64 {
+			slices.SortFunc(dueRanked, func(a, b recIdx) int {
+				if n := strings.Compare(a.ts, b.ts); n != 0 {
+					return n
+				}
+				return strings.Compare(entries[a.i].ID, entries[b.i].ID)
+			})
+			dueRanked = dueRanked[:64]
+		}
+		for _, item := range dueRanked {
+			need[item.i] = true
 		}
 	}
 
@@ -1088,27 +1130,48 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 		rawSessLabels[i] = bio.LimitUTF8(lbl, 64)
 	}
 
-	// Track anchors/concepts/subjects originating from untrusted entries so
-	// own-ledger Focus.HotAnchors never repeats untrusted data unwrapped (P1-12).
+	// Track anchors/concepts/subjects originating from untrusted entries ONLY for
+	// anchors actually present in Focus.HotAnchors (<= 10 items) so own-ledger
+	// Focus.HotAnchors never repeats untrusted data unwrapped (P1-12) without
+	// allocating an O(N) anchor map across 30k entries.
 	untrustedAnchorProv := map[string]string{}
-	for _, e := range entries {
-		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+	hotNeed := make(map[string]bool, len(snap.Focus.HotAnchors))
+	for _, ha := range snap.Focus.HotAnchors {
+		hotNeed[ha.Anchor] = true
+	}
+	if len(hotNeed) > 0 {
+		for _, e := range entries {
+			if !IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+				continue
+			}
 			prov := effectiveEntryProvenance(e, roleKind)
 			for _, c := range e.Concepts {
 				if c != "" {
-					untrustedAnchorProv["concept:"+c] = prov
+					k := "concept:" + c
+					if hotNeed[k] {
+						untrustedAnchorProv[k] = prov
+					}
 				}
 			}
 			for _, a := range e.Anchors {
-				if a != "" {
+				if a != "" && hotNeed[a] {
 					untrustedAnchorProv[a] = prov
 				}
 			}
 			if e.SubjectKey != "" {
-				untrustedAnchorProv["subject:"+e.SubjectKey] = prov
+				k := "subject:" + e.SubjectKey
+				if hotNeed[k] {
+					untrustedAnchorProv[k] = prov
+				}
 			}
 			if e.KeyGiven != "" {
-				untrustedAnchorProv["subject:"+e.KeyGiven] = prov
+				k := "subject:" + e.KeyGiven
+				if hotNeed[k] {
+					untrustedAnchorProv[k] = prov
+				}
+			}
+			if len(untrustedAnchorProv) == len(hotNeed) {
+				break
 			}
 		}
 	}
@@ -1566,27 +1629,52 @@ func spotlightWorldMultiViewEntity(nonce, entityID, roleKind string, cfg bio.Con
 		return "", false
 	}
 
-	// Track anchors/concepts/subjects originating from untrusted entries so
-	// own-ledger Focus.HotAnchors never repeats untrusted data unwrapped (P1-12).
+	// Track anchors/concepts/subjects originating from untrusted entries ONLY for
+	// anchors actually present in Focus.HotAnchors across ev.Views so own-ledger
+	// Focus.HotAnchors never repeats untrusted data unwrapped (P1-12) without
+	// allocating an O(N) anchor map across 30k entries.
 	untrustedAnchorProv := map[string]string{}
-	for _, e := range entries {
-		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+	hotNeed := map[string]bool{}
+	for _, vw := range ev.Views {
+		if vw.Focus != nil {
+			for _, ha := range vw.Focus.HotAnchors {
+				hotNeed[ha.Anchor] = true
+			}
+		}
+	}
+	if len(hotNeed) > 0 {
+		for _, e := range entries {
+			if !IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+				continue
+			}
 			prov := effectiveEntryProvenance(e, roleKind)
 			for _, c := range e.Concepts {
 				if c != "" {
-					untrustedAnchorProv["concept:"+c] = prov
+					k := "concept:" + c
+					if hotNeed[k] {
+						untrustedAnchorProv[k] = prov
+					}
 				}
 			}
 			for _, a := range e.Anchors {
-				if a != "" {
+				if a != "" && hotNeed[a] {
 					untrustedAnchorProv[a] = prov
 				}
 			}
 			if e.SubjectKey != "" {
-				untrustedAnchorProv["subject:"+e.SubjectKey] = prov
+				k := "subject:" + e.SubjectKey
+				if hotNeed[k] {
+					untrustedAnchorProv[k] = prov
+				}
 			}
 			if e.KeyGiven != "" {
-				untrustedAnchorProv["subject:"+e.KeyGiven] = prov
+				k := "subject:" + e.KeyGiven
+				if hotNeed[k] {
+					untrustedAnchorProv[k] = prov
+				}
+			}
+			if len(untrustedAnchorProv) == len(hotNeed) {
+				break
 			}
 		}
 	}

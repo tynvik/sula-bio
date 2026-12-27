@@ -1458,6 +1458,18 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		for i, vp := range fe.viaPaths {
 			redViaPaths[i] = policy.Redact(vp).Text
 		}
+		redMatchedAnchors := make([]string, len(fe.matchedAnchors))
+		for i, ma := range fe.matchedAnchors {
+			redMatchedAnchors[i] = policy.Redact(ma).Text
+		}
+		redMatchedCues := make([]string, len(fe.matchedCues))
+		for i, mc := range fe.matchedCues {
+			redMatchedCues[i] = policy.Redact(mc).Text
+		}
+		redViaTags := make([]string, len(fe.viaTags))
+		for i, vt := range fe.viaTags {
+			redViaTags[i] = policy.Redact(vt).Text
+		}
 		cand := AssociationCandidate{
 			Kind:           fe.kind,
 			ID:             fe.id,
@@ -1467,9 +1479,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			ViaPaths:       redViaPaths,
 			AnchorScore:    fe.directEnergy,
 			GraphScore:     fe.diffusedEnergy,
-			MatchedAnchors: fe.matchedAnchors,
-			MatchedCues:    fe.matchedCues,
-			Via:            fe.viaTags,
+			MatchedAnchors: redMatchedAnchors,
+			MatchedCues:    redMatchedCues,
+			Via:            redViaTags,
 			CausalLinks:    fe.causalLinks,
 		}
 
