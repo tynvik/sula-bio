@@ -20,7 +20,7 @@ type toolSpec struct {
 // all v1.1 capabilities (Portrait v2, Slot Gravity, Shape@1, Ore Distill, Amend).
 var coreTools = []toolSpec{
 	{"bio_describe", false, nil, []string{"entity", "cwd", "mode", "budget_bytes"}, "Entity Portrait v2 (laws, hot slots, traps, tensions)."},
-	{"bio_associate", false, nil, []string{"entity", "cwd", "cues", "shape", "layer", "scope", "limit", "include_low_trust"}, "Associate cues or Shape@1 slugs."},
+	{"bio_associate", false, nil, []string{"entity", "cwd", "cues", "shape", "layer", "scope", "limit", "budget_tokens", "include_low_trust"}, "Associate cues or Shape@1 slugs."},
 	{"bio_recall", false, nil, []string{"entity", "cwd", "id", "query", "ore", "topic", "layer", "scope", "include_superseded", "include_sessions", "limit", "cursor", "budget_bytes"}, "Search entries/sessions or ore distill packet; entity=\"*\" merges tenant."},
 	{"bio_trace", false, []string{"target"}, []string{"entity", "cwd", "target", "context_turns"}, "Trace entry:<id>, law:<id>, or session:<id>#turn:<n>."},
 	{"bio_record", true, []string{"entity", "idempotency_key"}, []string{"entity", "cwd", "kind", "source_type", "topic", "title", "body", "subject_key", "supersedes", "evidence_refs", "temporal_law", "review_at", "tags", "scope", "shape", "valid_from", "quote", "amend", "idempotency_key"}, "Record entry or amend target."},
@@ -34,7 +34,7 @@ var fullTools = []toolSpec{
 	{"bio_live", false, nil, []string{"entity", "cwd", "workspace"}, "Live observer sample including transient fields; never writes."},
 	{"bio_laws", false, nil, []string{"entity", "cwd", "workspace", "scopes", "budget_bytes"}, "Standing laws (core always included) and the exact laws_head."},
 	{"bio_world", false, nil, []string{"entity", "cwd", "workspace", "format", "limit", "topic", "subject", "subject_prefix", "layer", "scope", "model", "role", "due_within", "due_before", "due_only", "views", "as_of", "deadline_ms", "budget_bytes", "cursor"}, "Folded current world state of an entity or group (@peers or *; supports multi-view projections via views/as_of/deadline_ms; default format=text; format=json enforces limit<=200)."},
-	{"bio_associate", false, nil, []string{"entity", "cwd", "workspace", "cues", "expand", "shape", "layer", "scope", "model", "role", "limit", "budget_bytes", "include_low_trust"}, "Anchor-triggered precision association for file paths, symbols, error codes, topics, or Shape@1 slugs (quiet when no strong signal)."},
+	{"bio_associate", false, nil, []string{"entity", "cwd", "workspace", "cues", "expand", "shape", "layer", "scope", "model", "role", "limit", "budget_bytes", "budget_tokens", "include_low_trust"}, "Anchor-triggered precision association for file paths, symbols, error codes, topics, or Shape@1 slugs (quiet when no strong signal)."},
 	{"bio_recall", false, nil, []string{"entity", "cwd", "workspace", "id", "query", "ore", "topic", "kinds", "source_types", "layer", "scope", "model", "role", "since", "until", "axis", "via_laws", "include_superseded", "include_observations", "include_sessions", "session_limit", "limit", "cursor", "budget_bytes"}, "Search the ledger with snapshot cursors, session hints, or ore distillation packets; entity \"*\" merges same-tenant entities."},
 	{"bio_session_show", false, nil, []string{"entity", "cwd", "workspace", "session_id", "from_turn", "to_turn", "limit"}, "List sessions or read turns from a session log."},
 	{"bio_session_search", false, []string{"query"}, []string{"entity", "cwd", "workspace", "query", "session_id", "role", "actor_role", "model", "scope", "topic", "since", "until", "limit", "context_turns"}, "Search session transcripts with bilingual precision ranking and bounded context windows; entity \"*\" searches same-tenant entities."},
@@ -132,7 +132,7 @@ func toolSchema(spec toolSpec, profile route.Profile) map[string]any {
 	for _, field := range spec.Fields {
 		kind := "string"
 		switch field {
-		case "budget_bytes", "limit", "max", "from_turn", "to_turn", "context_turns", "session_limit", "due_within", "deadline_ms", "t", "k", "span", "rel":
+		case "budget_bytes", "budget_tokens", "limit", "max", "from_turn", "to_turn", "context_turns", "session_limit", "due_within", "deadline_ms", "t", "k", "span", "rel":
 			kind = "integer"
 		case "scope":
 			if spec.Name == "guard_answer" {

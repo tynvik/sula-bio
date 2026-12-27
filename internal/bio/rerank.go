@@ -43,6 +43,10 @@ type AssociationCandidate struct {
 	EvidenceRefs   []string   `json:"evidence_refs,omitempty"`
 	SessionRefs    []string   `json:"session_refs,omitempty"`
 	TimeBasis      TimeSource `json:"time_basis,omitempty"`
+	SpanClass      SpanClass  `json:"-"`
+	SpanTag        string     `json:"span_tag,omitempty"` // "undistilled" | "assistant" | "tool" | "paste"
+	Clipped        bool       `json:"clipped,omitempty"`
+	OmittedTokens  int        `json:"omitted_tokens,omitempty"`
 	CausalLinks    int        `json:"-"`
 	IntentDirect   bool       `json:"-"`
 	ExactTier      int        `json:"-"`

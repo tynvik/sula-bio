@@ -1069,9 +1069,11 @@ func buildCatalogEntryFromParsed(
 		}
 	}
 	turnAnchors := map[int][]string{}
+	turnSpanClasses := make([]uint8, len(ps.Turns))
+	echo := NewEchoWindow()
 	modelSet := map[string]bool{}
 	var activeTurns []SessionTurn
-	for _, t := range ps.Turns {
+	for idx, t := range ps.Turns {
 		if se.FirstTS == "" {
 			se.FirstTS = t.Timestamp
 		}
@@ -1079,6 +1081,11 @@ func buildCatalogEntryFromParsed(
 		if t.Erased {
 			se.ErasedSeqs = append(se.ErasedSeqs, t.TurnSeq)
 			continue
+		}
+		spans := ClassifyTurn(&t, echo)
+		echo.RecordTurn(&t, spans)
+		if idx < len(turnSpanClasses) {
+			turnSpanClasses[idx] = uint8(DominantSpanClass(spans))
 		}
 		activeTurns = append(activeTurns, t)
 		if t.Title != "" {
@@ -1114,6 +1121,7 @@ func buildCatalogEntryFromParsed(
 		se.Models = models
 	}
 	se.TurnAnchors = packTurnAnchors(turnAnchors, internAnchor)
+	se.TurnSpanClasses = turnSpanClasses
 	return se, activeTurns
 }
 

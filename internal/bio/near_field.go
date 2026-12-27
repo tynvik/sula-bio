@@ -38,7 +38,7 @@ type NearWatermark struct {
 	LagMinutes int    `json:"lag_minutes,omitempty"`
 }
 
-// NearSessionCandidate summarizes one recent uncommitted (entries=0 or unharvested tail) session.
+// NearSessionCandidate summarizes one recent or undistilled near-field session.
 type NearSessionCandidate struct {
 	SessionID      string             `json:"session_id"`
 	Client         string             `json:"client,omitempty"`
@@ -49,6 +49,7 @@ type NearSessionCandidate struct {
 	LastHumanQuote string             `json:"last_human_quote,omitempty"`
 	Anchors        map[string]float64 `json:"anchors,omitempty"`
 	Uncommitted    bool               `json:"uncommitted,omitempty"`
+	Distilled      bool               `json:"distilled,omitempty"`
 }
 
 // PeerSlotHint carries one read-only state-only peer slot summary for cross-ledger collision checks.
@@ -65,6 +66,7 @@ type PeerSlotHint struct {
 type NearFieldSnapshot struct {
 	Watermarks               []NearWatermark        `json:"watermarks,omitempty"`
 	Sessions                 []NearSessionCandidate `json:"sessions,omitempty"`
+	AllMergedSessions        []NearSessionCandidate `json:"-"`
 	DetourSessions           []NearSessionCandidate `json:"detour_sessions,omitempty"`
 	PresentedNearCrossCounts map[string]int         `json:"presented_near_cross_counts,omitempty"`
 	PeerSlots                []PeerSlotHint         `json:"peer_slots,omitempty"`
@@ -291,20 +293,9 @@ func ScanCommittedNearSessions(
 		return nil, nil, presentedCounts, ""
 	}
 
-	cutoff72h := now.Add(-NearWindowDuration)
 	cutoff14d := now.Add(-NearDetourWindowDuration)
-	cutoff14dNano := cutoff14d.UnixNano()
 
-	var recentFiles []diskSessionFile
-	for _, df := range diskFiles {
-		if df.MtimeNano >= cutoff14dNano {
-			recentFiles = append(recentFiles, df)
-		}
-	}
-	if len(recentFiles) == 0 {
-		return nil, nil, presentedCounts, ""
-	}
-
+	recentFiles := slices.Clone(diskFiles)
 	slices.SortFunc(recentFiles, func(a, b diskSessionFile) int {
 		if a.Month != b.Month {
 			return strings.Compare(b.Month, a.Month)
@@ -347,9 +338,7 @@ func ScanCommittedNearSessions(
 		if !ok || cand.HumanTurns == 0 {
 			continue
 		}
-		if cand.LastTurnAt.Before(cutoff14d) {
-			continue
-		}
+		cand.Distilled = linkedSessions[df.SessionID]
 		if IsOpsScope(cand.Scope) {
 			if opsKept >= maxOpsNearQuota {
 				continue
@@ -362,13 +351,13 @@ func ScanCommittedNearSessions(
 			nonOpsKept++
 		}
 
-		detour14d = append(detour14d, cand)
-		if df.SessionID == excludeSessionID || linkedSessions[df.SessionID] {
+		if !cand.LastTurnAt.Before(cutoff14d) {
+			detour14d = append(detour14d, cand)
+		}
+		if df.SessionID == excludeSessionID {
 			continue
 		}
-		if !cand.LastTurnAt.Before(cutoff72h) {
-			near72h = append(near72h, cand)
-		}
+		near72h = append(near72h, cand)
 	}
 	sum := fpHasher.Sum(nil)
 	return near72h, detour14d, presentedCounts, hex.EncodeToString(sum[:8])
@@ -394,10 +383,13 @@ func summarizeSessionForNear(
 		pendingNC  []string
 	)
 
+	echo := NewEchoWindow()
 	for _, t := range turns {
 		if t.Erased {
 			continue
 		}
+		spans := ClassifyTurn(&t, echo)
+		echo.RecordTurn(&t, spans)
 		if t.Voice == "dispatched" || t.ActorRole == "executor" || t.ActorRole == "guard" {
 			continue
 		}
@@ -424,8 +416,15 @@ func summarizeSessionForNear(
 					assistantSeenAnchors[a] = true
 				}
 			}
-		case "user":
-			clean, ok := CleanHumanUtterance(t.Content)
+		case "user", "human", "owner":
+			if DominantSpanClass(spans) != SpanOwner {
+				continue
+			}
+			ownerTxt := OwnerText(&t, spans)
+			if ownerTxt == "" {
+				continue
+			}
+			clean, ok := CleanHumanUtterance(ownerTxt)
 			if !ok {
 				continue
 			}
@@ -510,8 +509,30 @@ func parseTurnTimeOrZero(primary, fallback string) time.Time {
 	return time.Time{}
 }
 
-// MergeAndRankNearSessions merges committed 72h unlinked sessions with in-memory unharvested
-// adapter deltas, scoring by 2^(-Δt/12h) * log2(1 + humanTurns) and capping ops at 1 row.
+// NearSalience computes windowless P0.5 Near working-memory salience:
+//
+//	age_days = max(0, (now - LastTS) / 86400s)
+//	salience = log2(1 + owner_turns) * (1 + age_days)^(-0.5) * boost
+//	boost    = 2.0 if undistilled (no live entry cites session:<sid>), else 1.0
+func NearSalience(c NearSessionCandidate, now time.Time) float64 {
+	if c.HumanTurns <= 0 {
+		return 0
+	}
+	ageDays := 0.0
+	if !c.LastTurnAt.IsZero() && now.After(c.LastTurnAt) {
+		ageDays = now.Sub(c.LastTurnAt).Hours() / 24.0
+	}
+	boost := 2.0
+	if c.Distilled {
+		boost = 1.0
+	}
+	return math.Log2(1.0+float64(c.HumanTurns)) * math.Pow(1.0+ageDays, -0.5) * boost
+}
+
+// MergeAndRankNearSessions merges committed sessions with in-memory unharvested
+// adapter deltas using windowless P0.5 salience (no 72h cutoff), preserving Row 0
+// recency ONLY for undistilled non-ops sessions with owner_turns > 0, capping ops
+// at 1 row, and returning up to 5 ranked sessions.
 func MergeAndRankNearSessions(
 	committed []NearSessionCandidate,
 	liveDelta []NearSessionCandidate,
@@ -572,28 +593,26 @@ func MergeAndRankNearSessions(
 		}
 	}
 
-	cutoff := now.Add(-NearWindowDuration)
 	type scoredNear struct {
 		cand  NearSessionCandidate
-		score float64
+		score int64
 	}
 	var scored []scoredNear
 	for _, c := range byID {
-		if !c.LastTurnAt.IsZero() && c.LastTurnAt.Before(cutoff) {
-			continue
-		}
-		ageHours := 0.0
-		if !c.LastTurnAt.IsZero() && now.After(c.LastTurnAt) {
-			ageHours = now.Sub(c.LastTurnAt).Hours()
-		}
-		sc := math.Pow(2.0, -ageHours/12.0) * math.Log2(1.0+float64(c.HumanTurns))
-		scored = append(scored, scoredNear{cand: c, score: sc})
+		sc := NearSalience(c, now)
+		scored = append(scored, scoredNear{cand: c, score: int64(math.Round(sc * 1e6))})
 		allMerged = append(allMerged, c)
 	}
 
 	slices.SortFunc(scored, func(a, b scoredNear) int {
-		if math.Abs(a.score-b.score) > 1e-9 {
+		if a.score != b.score {
 			if a.score > b.score {
+				return -1
+			}
+			return 1
+		}
+		if !a.cand.LastTurnAt.Equal(b.cand.LastTurnAt) {
+			if a.cand.LastTurnAt.After(b.cand.LastTurnAt) {
 				return -1
 			}
 			return 1
@@ -611,10 +630,10 @@ func MergeAndRankNearSessions(
 	})
 
 	usedIDs := map[string]bool{}
-	// Row 0 guarantee: if any non-ops session exists, reserve the first slot for the most recent
-	// non-ops session by LastTurnAt so a fresh short turn never loses to an older long thread.
+	// Row 0 guarantee (Ruling 3B): reserve row 0 ONLY for the most recent
+	// undistilled non-ops session with owner_turns > 0.
 	for _, c := range allMerged {
-		if !IsOpsScope(c.Scope) {
+		if !c.Distilled && !IsOpsScope(c.Scope) && c.HumanTurns > 0 {
 			rankedTop = append(rankedTop, c)
 			usedIDs[c.SessionID] = true
 			break
@@ -623,7 +642,7 @@ func MergeAndRankNearSessions(
 
 	opsUsed := 0
 	for _, s := range scored {
-		if len(rankedTop) >= 3 {
+		if len(rankedTop) >= 5 {
 			break
 		}
 		if usedIDs[s.cand.SessionID] {
@@ -642,11 +661,22 @@ func MergeAndRankNearSessions(
 }
 
 // FormatNearPortraitLines renders the ◉ Near block within MaxNearSectionTokens (<= 130 tokens).
-// Synced watermarks stay silent; lagging/unseen watermarks emit one honest header line;
-// session lines carry provenance="sessions/" (Trusted=false) so Spotlighting wraps them automatically.
 func FormatNearPortraitLines(
 	watermarks []NearWatermark,
 	topSessions []NearSessionCandidate,
+	red func(string) string,
+	now time.Time,
+	maxTokens int,
+) []PortraitLine {
+	return FormatNearPortraitLinesWithResidual(watermarks, topSessions, topSessions, red, now, maxTokens)
+}
+
+// FormatNearPortraitLinesWithResidual renders up to 5 ranked Near sessions within
+// maxTokens plus the mandatory P0.5 residual chrome line when unshown sessions remain.
+func FormatNearPortraitLinesWithResidual(
+	watermarks []NearWatermark,
+	topSessions []NearSessionCandidate,
+	allMerged []NearSessionCandidate,
 	red func(string) string,
 	now time.Time,
 	maxTokens int,
@@ -690,9 +720,21 @@ func FormatNearPortraitLines(
 		}
 	}
 
-	// 2. Up to 3 ranked near-field session lines (<= 36 tokens each).
+	// Reserve space for residual line if total merged sessions exceed what can be shown.
+	reserveResidual := 0
+	if len(allMerged) > 0 {
+		reserveResidual = 14
+	}
+	shownIDs := make(map[string]bool, min(5, len(topSessions)))
+	sessionBudget := maxTokens
+	if len(allMerged) > min(5, len(topSessions)) && maxTokens > reserveResidual+16 {
+		sessionBudget = maxTokens - reserveResidual
+	}
+
+	// 2. Up to 5 ranked near-field session lines.
+	shownCount := 0
 	for _, c := range topSessions {
-		if len(out) >= 4 || used+14 > maxTokens {
+		if shownCount >= 5 || used+14 > sessionBudget {
 			break
 		}
 		ageLabel := formatCompactAge(now, c.LastTurnAt)
@@ -700,8 +742,10 @@ func FormatNearPortraitLines(
 		if clientLabel == "" {
 			clientLabel = "local"
 		}
-		stateTag := "unrecorded"
-		if c.Uncommitted {
+		stateTag := "undistilled"
+		if c.Distilled {
+			stateTag = "distilled"
+		} else if c.Uncommitted {
 			stateTag = "live-tail"
 		}
 		if IsOpsScope(c.Scope) {
@@ -718,12 +762,12 @@ func FormatNearPortraitLines(
 		}
 		lineText := fmt.Sprintf(" %s·%s·%dt·%s | %s%q → %s",
 			ageLabel, clientLabel, c.HumanTurns, stateTag, topicOrTitle, quote, shortSID)
-		rem := maxTokens - used
+		rem := sessionBudget - used
 		if EstimateConservativeTokens(lineText)+1 > rem {
 			lineText = truncateTokensConservative(lineText, max(12, rem-2))
 		}
 		cost := EstimateConservativeTokens(lineText) + 1
-		if used+cost > maxTokens {
+		if used+cost > sessionBudget {
 			break
 		}
 		out = append(out, PortraitLine{
@@ -734,6 +778,39 @@ func FormatNearPortraitLines(
 			Trusted:    false,
 		})
 		used += cost
+		shownCount++
+		shownIDs[c.SessionID] = true
+	}
+
+	// 3. Residual chrome line when additional sessions exist beyond shown.
+	moreCount := 0
+	undistilledMore := 0
+	var oldest time.Time
+	for _, c := range allMerged {
+		if shownIDs[c.SessionID] {
+			continue
+		}
+		moreCount++
+		if !c.Distilled {
+			undistilledMore++
+		}
+		if !c.LastTurnAt.IsZero() && (oldest.IsZero() || c.LastTurnAt.Before(oldest)) {
+			oldest = c.LastTurnAt
+		}
+	}
+	if moreCount > 0 {
+		oldestStr := "unknown"
+		if !oldest.IsZero() {
+			oldestStr = oldest.UTC().Format("2006-01-02")
+		}
+		resLine := fmt.Sprintf("NEAR +%d more, undistilled=%d, oldest=%s", moreCount, undistilledMore, oldestStr)
+		out = append(out, PortraitLine{
+			Section:    "◉ Near",
+			Text:       resLine,
+			Provenance: "observed:near",
+			SourceType: "observed",
+			Trusted:    true,
+		})
 	}
 	return out
 }

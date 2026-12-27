@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	PortraitCacheVersion  = "sula-bio/portrait-v2@5"
+	PortraitCacheVersion  = "sula-bio/portrait-v2@6"
 	PortraitCacheFileName = "portrait.cache"
 	maxPortraitCacheBytes = 1 << 20
 
@@ -93,7 +93,7 @@ func ComputePortraitFingerprintWithNear(h *store.Home, cfg ConfigV3, hostNote, n
 	caps := h.Caps()
 	hasher := sha256.New()
 	_, _ = fmt.Fprintf(hasher, "%s|%s|%s|%s|%t|%t|%s|%s|%s|%s\n",
-		PortraitCacheVersion, cfg.EntityID, cfg.DisplayName, cfg.EntityKind, cfg.Hidden, len(cfg.ActiveControllers()) > 0, now.UTC().Format("2006-01-02"), digest([]byte(hostNote)), nearFP, os.Getenv("SULA_BIO_DISABLE_NEAR_CROSS"))
+		PortraitCacheVersion, cfg.EntityID, cfg.DisplayName, cfg.EntityKind, cfg.Hidden, len(cfg.ActiveControllers()) > 0, now.UTC().Format("2006-01-02T15"), digest([]byte(hostNote)), nearFP, os.Getenv("SULA_BIO_DISABLE_NEAR_CROSS"))
 
 	racy := false
 	checkTime := func(mt time.Time) {
@@ -401,6 +401,7 @@ func (s *Service) BuildPortraitV2WithNear(
 	mergedNear := NearFieldSnapshot{
 		Watermarks:               nearProbe.Watermarks,
 		Sessions:                 rankedTop,
+		AllMergedSessions:        allMerged,
 		DetourSessions:           append(detour14d, allMerged...),
 		PresentedNearCrossCounts: presentedCounts,
 		PeerSlots:                nearProbe.PeerSlots,
@@ -836,8 +837,8 @@ func AssemblePortraitV2WithNear(
 		}
 	}
 
-	// 2c. ◉ Near (v1.3 read-time merged 3-state watermarks + <= 3 uncommitted 72h sessions, <= 130 tokens)
-	nearLines := FormatNearPortraitLines(near.Watermarks, near.Sessions, red, now, min(MaxNearSectionTokens, budgetLeft()))
+	// 2c. ◉ Near (v1.4 windowless salience watermarks + <= 5 sessions + residual line, <= 130 tokens)
+	nearLines := FormatNearPortraitLinesWithResidual(near.Watermarks, near.Sessions, near.AllMergedSessions, red, now, min(MaxNearSectionTokens, budgetLeft()))
 	for _, nl := range nearLines {
 		lines = append(lines, nl)
 		used += EstimateConservativeTokens(nl.Text) + 1

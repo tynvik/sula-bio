@@ -443,6 +443,46 @@ func (e *Engine) now() time.Time {
 	return time.Now().UTC()
 }
 
+// readHarvestAgeSec computes seconds since the last host/entity harvest strictly read-only
+// from host spool health.json (C1). Never mutates disk or reads client transcripts.
+func (e *Engine) readHarvestAgeSec(entityID string) (int, bool) {
+	sess := e.session()
+	userHome := ""
+	if sess != nil {
+		userHome = sess.Options().UserHome
+	}
+	if userHome == "" && e.HostDataDir == "" {
+		return 0, false
+	}
+	sp, err := capture.ResolveSpoolPaths(e.HostDataDir, userHome)
+	if err != nil {
+		return 0, false
+	}
+	hs := capture.LoadHealthState(sp)
+	rawTS := ""
+	if entityID != "" && hs.EntityLastProjectedAt != nil {
+		rawTS = hs.EntityLastProjectedAt[entityID]
+	}
+	if rawTS == "" {
+		rawTS = hs.LastHarvestAt
+	}
+	if rawTS == "" {
+		return 0, false
+	}
+	ts, err := time.Parse(time.RFC3339, rawTS)
+	if err != nil {
+		ts, err = time.Parse(time.RFC3339Nano, rawTS)
+		if err != nil {
+			return 0, false
+		}
+	}
+	age := int(e.now().Sub(ts.UTC()).Seconds())
+	if age < 0 {
+		age = 0
+	}
+	return age, true
+}
+
 func (e *Engine) emitTrace(tool, entity, status, summary string) {
 	if e.TraceWriter != nil {
 		e.TraceWriter.Emit(tool, entity, status, summary)
@@ -1653,23 +1693,37 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		if err := json.Unmarshal(raw, &opts); err != nil {
 			return nil, err
 		}
-		// SPEC-1.0 §9.4: Down-rank and exclude low-trust (inferred:*, signal:*, unverified sessions)
-		// from automatic bio_associate injection unless explicitly requested via include_low_trust.
+		// P0.4 MCP budget defaults: neither supplied -> {Tokens: 1200}; only budget_bytes -> {Bytes: n};
+		// both given -> enforce both. Clamp tokens to 200..8000.
+		if opts.BudgetTokens < 0 {
+			return nil, domainError(bio.ErrBudget, "budget_tokens must be >= 0")
+		}
+		if opts.BudgetTokens == 0 && opts.BudgetBytes == 0 {
+			opts.BudgetTokens = bio.DefaultMCPAssocBudgetTokens
+		} else if opts.BudgetTokens > 0 {
+			opts.BudgetTokens = min(bio.MaxAssocBudgetTokens, max(bio.MinAssocBudgetTokens, opts.BudgetTokens))
+		}
+		// SPEC-1.0 §9.4 + P0.3: Exclude low-trust unless explicitly requested via include_low_trust.
 		opts.ExcludeLowTrust = !opts.IncludeLowTrust
 		opts.PeerScope = bound.PeerScope
 		res, err := e.Bio.Associate(ctx, h, cfg, opts, e.allowCacheWrite(bound))
 		if err != nil {
 			return nil, err
 		}
+		// C1: Disclose harvest_age=<s>s strictly read-only from host spool health.json if present.
+		if ageSec, ok := e.readHarvestAgeSec(cfg.EntityID); ok {
+			res.HarvestAgeSec = &ageSec
+		}
 		nonce, err := GenerateSpotlightingNonce()
 		if err != nil {
 			return nil, err
 		}
 		hasCtrl := len(cfg.ActiveControllers()) > 0
+		effBudget := bio.Budget{Tokens: opts.BudgetTokens, Bytes: opts.BudgetBytes}
 		if e.Profile() == route.Core {
 			e.emitTrace("bio_associate", bound.EntityID, "ok", "core")
 			hitch := e.takeHitchhike(res.Hitchhike)
-			return renderCoreAssociate(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, res, hitch), nil
+			return renderCoreAssociate(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, res, effBudget, hitch), nil
 		}
 		if res.Hitchhike != "" {
 			res.Hitchhike = e.takeHitchhike(res.Hitchhike)

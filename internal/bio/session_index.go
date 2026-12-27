@@ -50,9 +50,10 @@ type SessionCatalogEntry struct {
 	Harness     string   `json:"hr,omitempty"`
 	Machine     string   `json:"mc,omitempty"`
 	Models      []string `json:"md,omitempty"`
-	ErasedSeqs  []int    `json:"es,omitempty"`
-	TurnAnchors []int32  `json:"ta,omitempty"`
-	Damaged     int      `json:"dmg,omitempty"` // turns that failed verification and are not indexed
+	ErasedSeqs      []int    `json:"es,omitempty"`
+	TurnAnchors     []int32  `json:"ta,omitempty"`
+	TurnSpanClasses []uint8  `json:"tsc,omitempty"` // index turnSeq-1 -> uint8(SpanClass)
+	Damaged         int      `json:"dmg,omitempty"` // turns that failed verification and are not indexed
 }
 
 // SessionCatalog is a disposable, incrementally maintained derived index of
@@ -491,10 +492,12 @@ func parseSessionFileFast(data []byte, entityID, expectedSessionID string) (Pars
 			ActorRole:      stringField(wire.Env, "actor_role"),
 			Model:          stringField(wire.Env, "model"),
 			Harness:        harness,
+			Voice:          stringField(wire.Env, "voice"),
 			Scope:          stringField(wire.Env, "scope"),
 			ChainHash:      wire.ChainHash,
 			SHA256:         hexHash,
 			Erased:         wire.Erased,
+			ContentObj:     wire.ContentObj,
 		}
 		ps.Turns = append(ps.Turns, turn)
 		ps.Head = wire.ChainHash
@@ -921,9 +924,11 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 		se.TurnCount = len(ps.Turns)
 		se.HeadSHA = ps.HeadSHA
 		turnAnchors := map[int][]string{}
+		turnSpanClasses := make([]uint8, len(ps.Turns))
+		echo := NewEchoWindow()
 		modelSet := map[string]bool{}
 		var activeTurns []SessionTurn
-		for _, t := range ps.Turns {
+		for idx, t := range ps.Turns {
 			if se.FirstTS == "" {
 				se.FirstTS = t.Timestamp
 			}
@@ -931,6 +936,11 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 			if t.Erased {
 				se.ErasedSeqs = append(se.ErasedSeqs, t.TurnSeq)
 				continue
+			}
+			spans := ClassifyTurn(&t, echo)
+			echo.RecordTurn(&t, spans)
+			if idx < len(turnSpanClasses) {
+				turnSpanClasses[idx] = uint8(DominantSpanClass(spans))
 			}
 			activeTurns = append(activeTurns, t)
 			if t.Title != "" {
@@ -966,6 +976,7 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 			se.Models = models
 		}
 		se.TurnAnchors = packTurnAnchors(turnAnchors, internAnchor)
+		se.TurnSpanClasses = turnSpanClasses
 		if toks := extractSessionIndexTokens(activeTurns); len(toks) > 0 {
 			changedTokens[newIdx] = toks
 		}

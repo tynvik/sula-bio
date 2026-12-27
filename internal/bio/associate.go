@@ -33,6 +33,7 @@ type AssociateOptions struct {
 	Role              string     `json:"role,omitempty"`
 	Limit             int        `json:"limit,omitempty"`
 	BudgetBytes       int        `json:"budget_bytes,omitempty"`
+	BudgetTokens      int        `json:"budget_tokens,omitempty"`
 	IncludeLowTrust   bool       `json:"include_low_trust,omitempty"`
 	ExcludeLowTrust   bool       `json:"-"`
 	PeerScope         *PeerScope `json:"-"`
@@ -56,6 +57,12 @@ type AssociateResult struct {
 	NearCrossLines           []string               `json:"near_cross_lines,omitempty"`
 	Hitchhike                string                 `json:"hitchhike,omitempty"`
 	Text                     string                 `json:"text,omitempty"`
+	Conservation             *Conservation          `json:"conservation,omitempty"`
+	Warnings                 []PlaneWarning         `json:"warnings,omitempty"`
+	PasteSpans               int                    `json:"paste_spans,omitempty"`
+	NotSearchedSessions      int                    `json:"not_searched_sessions,omitempty"`
+	NotSearchedReason        string                 `json:"not_searched_reason,omitempty"`
+	HarvestAgeSec            *int                   `json:"harvest_age_sec,omitempty"`
 	SlotCardProvenances      []string               `json:"-"`
 	PremiseMirrorProvenances []string               `json:"-"`
 	MirrorLineProvenance     string                 `json:"-"`
@@ -258,17 +265,31 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	}
 	limit := opts.Limit
 	if limit <= 0 {
-		limit = DefaultAssocLimit
+		if opts.BudgetTokens > 0 {
+			limit = 20
+		} else {
+			limit = DefaultAssocLimit
+		}
 	}
 	if limit > 20 {
 		limit = 20
 	}
-	budget := opts.BudgetBytes
-	if budget <= 0 {
-		budget = DefaultAssocBudget
+	if opts.BudgetTokens < 0 {
+		return AssociateResult{}, fail("E_BUDGET", "associate budget_tokens must be >= 0")
 	}
-	if budget < 256 || budget > 16384 {
+	if opts.BudgetBytes < 0 || (opts.BudgetBytes > 0 && (opts.BudgetBytes < 256 || opts.BudgetBytes > 16384)) {
 		return AssociateResult{}, fail("E_BUDGET", "associate budget_bytes must be 256..16384")
+	}
+	effBudget := Budget{}
+	if opts.BudgetTokens > 0 {
+		effBudget.Tokens = min(MaxAssocBudgetTokens, max(MinAssocBudgetTokens, opts.BudgetTokens))
+	}
+	if opts.BudgetBytes > 0 {
+		effBudget.Bytes = opts.BudgetBytes
+	}
+	if effBudget.IsZero() {
+		// Library default keeps the existing 1536-byte budget so Sula-Bench-HD callers are unaffected (P0.4).
+		effBudget.Bytes = DefaultAssocBudget
 	}
 	if err := validateLayerOption(opts.Layer); err != nil {
 		return AssociateResult{}, err
@@ -306,6 +327,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 
 	if combinedPlan.EmptyAfterStrip && explicitQueryShape.IsEmpty() {
 		hints := NearestConceptHints(cleanCues, entries, 8)
+		cons := &Conservation{}
 		text := "no strong associations (quiet)\n"
 		if len(hints) > 0 {
 			text = fmt.Sprintf("no strong associations (quiet)\nvocab_hint: %s\n", strings.Join(hints, ", "))
@@ -319,6 +341,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			Threshold:    MinAssociationScore,
 			TotalMatched: 0,
 			Items:        []AssociationCandidate{},
+			Conservation: cons,
 			Text:         text,
 		}, nil
 	}
@@ -344,12 +367,40 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 
 	// Build compact integer-indexed heterogeneous graph (zero full-session scan).
 	// T2: Always pass fold.Canonical so graph node keying matches index.go's canonical set.
-	// Cache the read-only *splatGraph (including anchorByLower/lexCombinedDeg/allPathAnchorIDs)
-	// in-process keyed by exact immutable index heads so warm associate calls on 60k-turn
-	// ledgers skip rebuilding 100k+ graph nodes and anchor tables.
+	// Collect cached per-turn SpanClasses from catalog / SBTI03 turn_index.bin so degField
+	// and degPaste stay strictly separated from the very first diffusion hop (P0.3).
+	var spanClassByRef map[string]SpanClass
+	turnIdxFresh := false
+	hasAllCatSpans := false
+	if cat != nil && len(cat.Sessions) > 0 {
+		hasAllCatSpans = true
+		for _, se := range cat.Sessions {
+			if se.TurnCount > 0 && len(se.TurnSpanClasses) < se.TurnCount {
+				hasAllCatSpans = false
+				break
+			}
+		}
+		if tr, fresh := openFreshTurnIndex(h, cfg.EntityID, cat.SessionsDigest, cat.GovDigest); fresh {
+			turnIdxFresh = true
+			if !hasAllCatSpans {
+				spanClassByRef = tr.ReadAllSpanClasses()
+			}
+			_ = tr.Close()
+		}
+		if spanClassByRef == nil {
+			spanClassByRef = make(map[string]SpanClass, idx.Stats.IndexedTurns)
+		}
+		for _, se := range cat.Sessions {
+			for i, rawCls := range se.TurnSpanClasses {
+				ref := formatSessionTurnRef(se.SessionID, i+1)
+				spanClassByRef[ref] = SpanClass(rawCls)
+			}
+		}
+	}
+
 	graphKey := ""
 	if idx.EntityID != "" && idx.LedgerHead != "" && s.policyOverride == nil {
-		graphKey = idx.EntityID + "|" + idx.LedgerHead + "|" + idx.LawsHead + "|" + idx.SessionsDigest + "|" + idx.GovDigest + "|" + s.BlocklistPath
+		graphKey = SpanClassifierVersion + "|" + idx.EntityID + "|" + idx.LedgerHead + "|" + idx.LawsHead + "|" + idx.SessionsDigest + "|" + idx.GovDigest + "|" + s.BlocklistPath
 	}
 	var graph *splatGraph
 	if graphKey != "" {
@@ -358,9 +409,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		splatGraphMemMu.RUnlock()
 	}
 	if graph == nil {
-		graph = buildSplatGraph(idx, fold.Canonical, superseded, laws, func(s string) string {
+		graph = buildSplatGraphWithSpans(idx, fold.Canonical, superseded, laws, func(s string) string {
 			return policy.Redact(s).Text
-		})
+		}, spanClassByRef)
 		if graphKey != "" {
 			splatGraphMemMu.Lock()
 			if len(splatGraphMem) >= 2 {
@@ -371,7 +422,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 	}
 	anchorByLower := graph.anchorByLower
-	lexCombinedDeg := graph.lexCombinedDeg
+	lexCombinedDegField := graph.lexCombinedDegField
+	lexCombinedDegPaste := graph.lexCombinedDegPaste
 	allPathAnchorIDs := graph.allPathAnchorIDs
 
 	// Detect multi-term queries and whether all cues are purely technical
@@ -418,23 +470,100 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return false
 	}
 	hasCtrl := len(cfg.ActiveControllers()) > 0
+	pubkeys := mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(h.Root()))
+	hasPubKeys := len(pubkeys) > 0
+	linkedSessions := map[string]bool{}
 	entryByID := make(map[string]EntryV3, len(fold.Canonical))
 	for _, e := range fold.Canonical {
 		if !e.Erased {
 			if _, ok := entryByID[e.ID]; !ok {
 				entryByID[e.ID] = e
 			}
+			for _, ref := range e.EvidenceRefs {
+				if sr, ok := ParseSessionRef(ref); ok && sr.SessionID != "" {
+					linkedSessions[sr.SessionID] = true
+				}
+			}
 		}
 	}
 	excludeLowTrust := opts.ExcludeLowTrust && !opts.IncludeLowTrust
-	skipUnverifiedSessionOpens := opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed()
-	if !skipUnverifiedSessionOpens && excludeLowTrust && cat != nil && len(cat.Sessions) > 16 {
-		pubkeys := mergePubKeyMaps(cfg.ControllerPubKeys(), loadControllerPubKeys(h.Root()))
-		if len(pubkeys) == 0 {
-			skipUnverifiedSessionOpens = true
+	peerForbidsSessions := opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed()
+
+	// P0.3 Interim scan when turn_index.bin is stale (and session_catalog lacks fresh
+	// TurnSpanClasses, e.g. pre-v1.4 cache without incremental delta catalog spans):
+	// open sessions newest first, up to 64 sessions or 8 MiB, and report the remainder
+	// as NOT SEARCHED.
+	var interimAllowedSIDs map[string]bool
+	notSearchedSessions := 0
+	notSearchedReason := ""
+	if !peerForbidsSessions && opts.Layer != "grain" && cat != nil && !turnIdxFresh && !hasAllCatSpans && len(cat.Sessions) > 64 {
+		const (
+			interimMaxSessions = 64
+			interimMaxBytes    = 8 << 20
+		)
+		ordered := slices.Clone(cat.Sessions)
+		slices.SortFunc(ordered, func(a, b SessionCatalogEntry) int {
+			if a.LastTS != b.LastTS {
+				return strings.Compare(b.LastTS, a.LastTS)
+			}
+			if a.MtimeNano != b.MtimeNano {
+				if a.MtimeNano > b.MtimeNano {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(b.SessionID, a.SessionID)
+		})
+		interimAllowedSIDs = make(map[string]bool, interimMaxSessions)
+		var scannedBytes int64
+		for _, se := range ordered {
+			if len(interimAllowedSIDs) >= interimMaxSessions {
+				break
+			}
+			if len(interimAllowedSIDs) > 0 && scannedBytes+se.Size > interimMaxBytes {
+				break
+			}
+			interimAllowedSIDs[se.SessionID] = true
+			scannedBytes += se.Size
+		}
+		if len(interimAllowedSIDs) < len(cat.Sessions) {
+			notSearchedSessions = len(cat.Sessions) - len(interimAllowedSIDs)
+			notSearchedReason = "index-stale"
 		}
 	}
-	entryFilteredOut := func(e EntryV3) bool {
+
+	// Conservation accounting (P0.5): track every non-erased activated node after global fold
+	// and before trust filtering so Activated = Shown + Folded + Superseded + Withheld is exact.
+	nodeDisp := map[string]Disposition{}
+	nodePlane := map[string]string{}
+	nodeWithholdReason := map[string]string{}
+	pasteSpansSet := map[string]bool{}
+	recordNode := func(ref, plane string, disp Disposition, reason string) {
+		if ref == "" {
+			return
+		}
+		if _, exists := nodePlane[ref]; !exists {
+			nodePlane[ref] = plane
+		}
+		prev := nodeDisp[ref]
+		// Priority: DispShown > DispSuperseded > DispWithheld > DispFolded > DispUnset
+		// (except an explicit bad-digest/withheld before seeding never promotes to Shown).
+		if prev == DispUnset || disp == DispShown || (disp == DispSuperseded && prev != DispShown) || (disp == DispWithheld && prev == DispFolded) {
+			nodeDisp[ref] = disp
+			if disp == DispWithheld {
+				nodeWithholdReason[ref] = reason
+			} else {
+				delete(nodeWithholdReason, ref)
+			}
+		}
+	}
+
+	isLowTrustEntry := func(e EntryV3) bool {
+		prov := e.Provenance
+		return e.SourceType == "inferred" || e.SourceType == "signal" ||
+			strings.HasPrefix(prov, "inferred:") || strings.HasPrefix(prov, "signal:")
+	}
+	entryFilteredOutStructural := func(e EntryV3) bool {
 		if opts.PeerScope != nil && !opts.PeerScope.AllowsEntry(e, EffectiveSubjectKey(e, amend)) {
 			return true
 		}
@@ -448,12 +577,14 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		if law == "grain" && opts.Layer == "" && isPureTechnicalQuery && !ethosBoundToQueriedPath(e) {
 			return true
 		}
-		if excludeLowTrust {
-			prov := e.Provenance
-			if e.SourceType == "inferred" || e.SourceType == "signal" ||
-				strings.HasPrefix(prov, "inferred:") || strings.HasPrefix(prov, "signal:") {
-				return true
-			}
+		return false
+	}
+	entryFilteredOut := func(e EntryV3) bool {
+		if entryFilteredOutStructural(e) {
+			return true
+		}
+		if excludeLowTrust && isLowTrustEntry(e) {
+			return true
 		}
 		return false
 	}
@@ -606,12 +737,15 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	}
 
 	loadedTurns := map[string]sessionTurnLoc{}
+	loadedTurnSpans := map[string][]Span{}
+	loadedTurnClass := map[string]SpanClass{}
+	loadedTurnBadDigest := map[string]bool{}
 	maxAssociateOpenedSIDs := 512
 	if opts.maxUniqueSIDOpens > 0 {
 		maxAssociateOpenedSIDs = opts.maxUniqueSIDOpens
 	}
 	type cachedSIDResult struct {
-		turns []sessionTurnLoc // ordered non-erased (and trusted if excludeLowTrust) turns
+		turns []sessionTurnLoc // ordered non-erased turns (span-classified)
 		byRef map[string]sessionTurnLoc
 		err   error
 	}
@@ -629,14 +763,17 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		cachedStrictSessVerifyOpts = &v
 		return v, nil
 	}
-	// S1-5/S1-7: Request-scoped SID parser/verifier cache with shared 512 unique SID cap
-	// across anchor seed pre-verification, plan-gated scoring & backfill, non-plan lexical
-	// scoring, and post-diffusion materialization. Caches BOTH accepted AND rejected SIDs!
+	// S1-5/S1-7 + P0.3: Request-scoped SID parser/verifier/span-classifier cache with shared
+	// 512 unique SID cap across anchor seed loading, plan-gated scoring & backfill, non-plan
+	// lexical scoring, and post-diffusion materialization.
 	var sessionDamage []DamagedRecord
 	defer func() { noteSessionDamage(h, cat, sessionDamage) }()
 	loadSessionSIDCached := func(se SessionCatalogEntry) (cachedSIDResult, bool, error) {
 		if res, ok := sidCache[se.SessionID]; ok {
 			return res, true, res.err
+		}
+		if interimAllowedSIDs != nil && !interimAllowedSIDs[se.SessionID] {
+			return cachedSIDResult{}, false, nil
 		}
 		if len(openedSIDs) >= maxAssociateOpenedSIDs {
 			return cachedSIDResult{}, false, nil
@@ -659,7 +796,12 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		for _, rec := range recs {
 			effTitle, effTopic := "", ""
 			for _, t := range rec.Parsed.Turns {
-				if t.Erased || (excludeLowTrust && !sessionTurnSigTrusted(h.Root(), cfg, t)) {
+				if t.Erased || t.Damaged {
+					continue
+				}
+				// I3: under controller-key verification with ExcludeLowTrust, unsigned turns
+				// must never leak Title or Topic onto signed turns in the same SID.
+				if hasPubKeys && excludeLowTrust && !sessionTurnSigTrusted(h.Root(), cfg, t) {
 					continue
 				}
 				if t.Title != "" {
@@ -669,14 +811,22 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					effTopic = t.Topic
 				}
 			}
+			echo := NewEchoWindow()
 			for _, t := range rec.Parsed.Turns {
 				if t.Erased {
 					continue
 				}
-				if excludeLowTrust && !sessionTurnSigTrusted(h.Root(), cfg, t) {
+				ref := t.Ref()
+				if t.Damaged {
+					loadedTurnBadDigest[ref] = true
 					continue
 				}
-				ref := t.Ref()
+				spans := ClassifyTurn(&t, echo)
+				echo.RecordTurn(&t, spans)
+				cls := DominantSpanClass(spans)
+				loadedTurnSpans[ref] = spans
+				loadedTurnClass[ref] = cls
+
 				tt, tp := t.Title, t.Topic
 				if tt == "" {
 					tt = effTitle
@@ -696,6 +846,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	loadSessionRefCached := func(ref string) (sessionTurnLoc, bool, error) {
 		if tl, ok := loadedTurns[ref]; ok {
 			return tl, true, nil
+		}
+		if loadedTurnBadDigest[ref] {
+			return sessionTurnLoc{}, false, nil
 		}
 		if cat == nil {
 			return sessionTurnLoc{}, false, nil
@@ -719,29 +872,75 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return tl, ok, nil
 	}
 
+	// classifySessionAdmission applies P0.3 + Ruling 1B span-level admission on a loaded turn.
+	classifySessionAdmission := func(ref string, tl sessionTurnLoc, isExactAnchor bool) (admitted bool, seedMult float64, withholdReason string, isPasteFold bool) {
+		if loadedTurnBadDigest[ref] || tl.turn.Damaged {
+			return false, 0, "bad-digest", false
+		}
+		if hasPubKeys && excludeLowTrust {
+			if !sessionTurnSigTrusted(h.Root(), cfg, tl.turn) {
+				if tl.turn.Sig != "" {
+					return false, 0, "bad-digest", false
+				}
+				return false, 0, "low-trust", false
+			}
+		}
+		cls, ok := loadedTurnClass[ref]
+		if !ok {
+			spans := ClassifyTurn(&tl.turn, nil)
+			cls = DominantSpanClass(spans)
+			loadedTurnSpans[ref] = spans
+			loadedTurnClass[ref] = cls
+		}
+		switch cls {
+		case SpanOwner:
+			return true, 1.0, "", false
+		case SpanAssistant:
+			if excludeLowTrust {
+				return false, 0, "low-trust", false
+			}
+			return true, 0.35, "", false
+		default: // SpanTool, SpanPaste
+			if !isExactAnchor {
+				return false, 0, "", true
+			}
+			if excludeLowTrust {
+				return false, 0, "", true
+			}
+			return true, 0.50, "", false
+		}
+	}
+
 	addPostingSeeds := func(aid int, anchor, cueRaw string, weight float64, cueIdx int) error {
 		members := idx.AnchorNodes[aid]
-		deg := len(members)
-		if deg == 0 {
+		if len(members) == 0 {
 			return nil
 		}
 		cueAnchorMatched[cueRaw] = true
-		effDeg := deg
+		effDegField := graph.degField[aid]
+		effDegPaste := graph.degPaste[aid]
 		chKey := "anchor:" + anchor
 		lowA := strings.ToLower(anchor)
 		if v, ok := strings.CutPrefix(lowA, "symbol:"); ok {
-			if cd := lexCombinedDeg[v]; cd > effDeg {
-				effDeg = cd
+			if cd := lexCombinedDegField[v]; cd > effDegField {
+				effDegField = cd
+			}
+			if cd := lexCombinedDegPaste[v]; cd > effDegPaste {
+				effDegPaste = cd
 			}
 			chKey = "anchor:sym:" + v
 		} else if v, ok := strings.CutPrefix(lowA, "term:"); ok {
-			if cd := lexCombinedDeg[v]; cd > effDeg {
-				effDeg = cd
+			if cd := lexCombinedDegField[v]; cd > effDegField {
+				effDegField = cd
+			}
+			if cd := lexCombinedDegPaste[v]; cd > effDegPaste {
+				effDegPaste = cd
 			}
 			chKey = "anchor:term:" + v
 		}
-		scaled := weight * directAnchorHubScale(anchor, effDeg)
-		if scaled < splatMinPropagateEnergy {
+		scaledField := weight * directAnchorHubScale(anchor, max(1, effDegField))
+		scaledPaste := weight * directAnchorHubScale(anchor, max(1, effDegPaste))
+		if scaledField < splatMinPropagateEnergy && scaledPaste < splatMinPropagateEnergy {
 			return nil
 		}
 		dampUngroundedShortAcronym := isMultiTermQuery &&
@@ -761,6 +960,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			n := idx.Nodes[nid]
 			switch n.Kind {
 			case NodeKindLaw:
+				if scaledField < splatMinPropagateEnergy {
+					continue
+				}
 				rule, ok := lawByID[n.Ref]
 				if !ok {
 					continue
@@ -768,16 +970,24 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				if useGate && MatchQueryPlanText(qp, rule.Text) <= 0 {
 					continue
 				}
+				recordNode("law:"+n.Ref, "laws", DispFolded, "")
 				addOrBoostSeed(cueRaw, splatSeed{
 					channelKey: chKey,
 					nodeID:     nid,
-					energy:     scaled,
+					energy:     scaledField,
 					cueRaw:     cueRaw,
 					rootAnchor: anchor,
 				}, true)
 			case NodeKindEntry:
+				if scaledField < splatMinPropagateEnergy {
+					continue
+				}
 				e, ok := entryByNodeRef[n.Ref]
-				if !ok || entryFilteredOut(e) {
+				if !ok || entryFilteredOutStructural(e) {
+					continue
+				}
+				if excludeLowTrust && isLowTrustEntry(e) {
+					recordNode("entry:"+n.Ref, "curated", DispWithheld, "low-trust")
 					continue
 				}
 				if useGate {
@@ -785,11 +995,12 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 						continue
 					}
 				}
-				eWeight := scaled
+				recordNode("entry:"+n.Ref, "curated", DispFolded, "")
+				eWeight := scaledField
 				if e.Kind == "observation" {
-					eWeight = scaled * 0.25
+					eWeight = scaledField * 0.25
 				} else if n.Superseded {
-					eWeight = scaled * 0.55
+					eWeight = scaledField * 0.55
 				}
 				addOrBoostSeed(cueRaw, splatSeed{
 					channelKey: chKey,
@@ -799,27 +1010,45 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					rootAnchor: anchor,
 				}, true)
 			case NodeKindSession:
-				if restrictSessionsByPlan || opts.Layer == "grain" || skipUnverifiedSessionOpens {
+				if restrictSessionsByPlan || opts.Layer == "grain" || peerForbidsSessions {
 					continue
 				}
-				// S1-5/S1-7: Under ExcludeLowTrust, verify cryptographic signature BEFORE injecting
-				// any session posting seed using the request-wide SID cache & shared 512 SID budget
-				// (same SID with N turns opens JSONL ONCE; beyond budget never injects unverified!).
-				if excludeLowTrust {
-					tl, ok, lErr := loadSessionRefCached(n.Ref)
-					if lErr != nil {
-						return lErr
-					}
-					if !ok || tl.turn.Erased || !sessionTurnSigTrusted(h.Root(), cfg, tl.turn) {
-						continue
-					}
+				tl, ok, lErr := loadSessionRefCached(n.Ref)
+				if lErr != nil {
+					return lErr
 				}
-				sWeight := scaled * 0.90
+				if loadedTurnBadDigest[n.Ref] {
+					recordNode(n.Ref, "sessions", DispWithheld, "bad-digest")
+					continue
+				}
+				if !ok || tl.turn.Erased {
+					continue
+				}
+				admitted, spanMult, withholdReason, isPasteFold := classifySessionAdmission(n.Ref, tl, true)
+				if !admitted {
+					if withholdReason != "" {
+						recordNode(n.Ref, "sessions", DispWithheld, withholdReason)
+					} else if isPasteFold {
+						pasteSpansSet[n.Ref] = true
+						recordNode(n.Ref, "sessions", DispFolded, "")
+					}
+					continue
+				}
+				cls := loadedTurnClass[n.Ref]
+				baseScaled := scaledField
+				if cls == SpanPaste || cls == SpanTool {
+					baseScaled = scaledPaste
+				}
+				if baseScaled < splatMinPropagateEnergy {
+					continue
+				}
+				recordNode(n.Ref, "sessions", DispFolded, "")
+				sWeight := baseScaled * 0.90 * spanMult
 				if dampUngroundedShortAcronym {
-					// Keep isolated ungrounded 3-letter acronym hits on raw sessions
-					// below MinAssociationScore (4.2 * 0.95 = 3.99 < 6.0) unless another
-					// query cue/term co-occurs on the same turn.
 					sWeight = min(sWeight, 4.2)
+				}
+				if sWeight < splatMinPropagateEnergy {
+					continue
 				}
 				addOrBoostSeed(cueRaw, splatSeed{
 					channelKey: chKey,
@@ -934,9 +1163,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				}, true)
 			}
 			// Sessions under QueryPlan admission gate with cross-lingual preselect,
-			// bounded backfill beyond initial 96-SID window (R4/Q1), and strict pre-scoring
-			// low-trust & signature verification (I3).
-			if cat != nil && len(cat.Sessions) > 0 && opts.Layer != "grain" && !skipUnverifiedSessionOpens && qp.HasContentTargets() {
+			// bounded backfill beyond initial 96-SID window (R4/Q1), and P0.3 span-level admission.
+			if cat != nil && len(cat.Sessions) > 0 && opts.Layer != "grain" && !peerForbidsSessions && qp.HasContentTargets() {
 				preQ := ExpandQueryForSessionPreselect(qp)
 				if len(preQ.Clauses) == 0 {
 					continue
@@ -953,6 +1181,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				}
 				scoreSessionBatch := func(batch []SessionCatalogEntry) (int, error) {
 					var turnRefs []string
+					var turnLocs []sessionTurnLoc
 					var sessDocs []SearchDocument
 					for _, ce := range batch {
 						res, withinBudget, lErr := loadSessionSIDCached(ce)
@@ -970,6 +1199,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 						}
 						for _, tl := range res.turns {
 							turnRefs = append(turnRefs, tl.turn.Ref())
+							turnLocs = append(turnLocs, tl)
 							sessDocs = append(sessDocs, SearchDocument{
 								Title:       tl.title,
 								Topic:       tl.topic,
@@ -1001,6 +1231,17 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 							if isMultiTermQuery && coveredClauses <= 1 && isOnlyShortAcronymMatch(pc.raw, matchedTerms) {
 								continue
 							}
+							ref := turnRefs[i]
+							admitted, spanMult, withholdReason, isPasteFold := classifySessionAdmission(ref, turnLocs[i], false)
+							if !admitted {
+								if withholdReason != "" {
+									recordNode(ref, "sessions", DispWithheld, withholdReason)
+								} else if isPasteFold {
+									pasteSpansSet[ref] = true
+									recordNode(ref, "sessions", DispFolded, "")
+								}
+								continue
+							}
 							// S1-6: Grant structured direct elevation ONLY when the turn carries explicit
 							// structured VERSION/value evidence (NEVER infer from raw score >= 14.0,
 							// which bare lexical titles like "版本协商记录" can also reach!).
@@ -1012,14 +1253,21 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 							if exactPhrase {
 								norm = min(20.0, max(16.0, sc*0.80))
 							}
+							norm *= spanMult
+							if isStructuredVal && norm < 6.5 {
+								// Keep explicitly admitted structured version/value turns (e.g. IncludeLowTrust
+								// SpanAssistant) above MinAssociationScore=6.0 while still ranking well below
+								// SpanOwner (12.5..18.0) and curated entries.
+								norm = 6.5
+							}
 							if norm < 2.5 {
 								continue
 							}
-							ref := turnRefs[i]
 							nid, ok := graph.lookupNodeID(ref)
 							if !ok {
 								continue
 							}
+							recordNode(ref, "sessions", DispFolded, "")
 							if isStructuredVal && pm.Score > directSessionScore[ref] {
 								directSessionScore[ref] = pm.Score
 							}
@@ -1150,7 +1398,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 
 		// Shortlist top candidate sessions via merged catalog or fast binary postings cache.
-		if cat != nil && len(cat.Sessions) > 0 && opts.Layer != "grain" && !skipUnverifiedSessionOpens {
+		if cat != nil && len(cat.Sessions) > 0 && opts.Layer != "grain" && !peerForbidsSessions {
 			candEntries, _, cErr := candidateSessionsWithCatalog(s, h, cfg, cat, q, SessionSearchOptions{
 				Query:     pc.lexicalPhrase,
 				Scope:     opts.Scope,
@@ -1161,6 +1409,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				return AssociateResult{}, cErr
 			}
 			var turnRefs []string
+			var turnLocs []sessionTurnLoc
 			var sessDocs []SearchDocument
 			for _, ce := range candEntries {
 				res, withinBudget, lErr := loadSessionSIDCached(ce)
@@ -1178,6 +1427,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				}
 				for _, tl := range res.turns {
 					turnRefs = append(turnRefs, tl.turn.Ref())
+					turnLocs = append(turnLocs, tl)
 					sessDocs = append(sessDocs, SearchDocument{
 						Title:       tl.title,
 						Topic:       tl.topic,
@@ -1199,18 +1449,30 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					if isMultiTermQuery && m.CoveredClauses <= 1 && isOnlyShortAcronymMatch(pc.raw, m.MatchedTerms) {
 						continue
 					}
+					ref := turnRefs[i]
+					admitted, spanMult, withholdReason, isPasteFold := classifySessionAdmission(ref, turnLocs[i], false)
+					if !admitted {
+						if withholdReason != "" {
+							recordNode(ref, "sessions", DispWithheld, withholdReason)
+						} else if isPasteFold {
+							pasteSpansSet[ref] = true
+							recordNode(ref, "sessions", DispFolded, "")
+						}
+						continue
+					}
 					norm := min(16.0, m.Score*0.44)
 					if m.ExactPhraseHit {
 						norm = min(20.0, max(16.0, m.Score*0.60))
 					}
+					norm *= spanMult
 					if norm < 2.5 {
 						continue
 					}
-					ref := turnRefs[i]
 					nid, ok := graph.lookupNodeID(ref)
 					if !ok {
 						continue
 					}
+					recordNode(ref, "sessions", DispFolded, "")
 					addOrBoostSeed(pc.raw, splatSeed{
 						channelKey: "lex:" + ref,
 						nodeID:     nid,
@@ -1384,22 +1646,71 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 	}
 
+	buildConservation := func() (*Conservation, []PlaneWarning, error) {
+		cons := &Conservation{}
+		planeTotal := map[string]int{}
+		planeLowTrust := map[string]int{}
+		for ref, disp := range nodeDisp {
+			cons.Activated++
+			plane := nodePlane[ref]
+			planeTotal[plane]++
+			switch disp {
+			case DispShown:
+				cons.Shown++
+			case DispSuperseded:
+				cons.Superseded++
+			case DispWithheld:
+				reason := nodeWithholdReason[ref]
+				cons.AddWithheld(reason)
+				if reason == "low-trust" {
+					planeLowTrust[plane]++
+				}
+			default:
+				cons.Folded++
+			}
+		}
+		if err := cons.Check(); err != nil {
+			return nil, nil, err
+		}
+		var warnings []PlaneWarning
+		for _, pl := range []string{"curated", "sessions"} {
+			if tot := planeTotal[pl]; tot > 0 && planeLowTrust[pl] == tot {
+				warnings = append(warnings, PlaneWarning{
+					Plane:  pl,
+					Filter: "exclude_low_trust",
+					Items:  tot,
+					Hint:   "set include_low_trust=true",
+				})
+			}
+		}
+		return cons, warnings, nil
+	}
+
 	if len(seeds) == 0 {
+		cons, warnings, cErr := buildConservation()
+		if cErr != nil {
+			return AssociateResult{}, cErr
+		}
 		hints := NearestConceptHints(cleanCues, entries, 8)
 		text := "no strong associations (quiet)\n"
 		if len(hints) > 0 {
 			text = fmt.Sprintf("no strong associations (quiet)\nvocab_hint: %s\n", strings.Join(hints, ", "))
 		}
 		return AssociateResult{
-			EntityID:     cfg.EntityID,
-			Cues:         cleanCues,
-			IndexVersion: idx.IndexVersion,
-			Quiet:        true,
-			VocabHint:    hints,
-			Threshold:    MinAssociationScore,
-			TotalMatched: 0,
-			Items:        []AssociationCandidate{},
-			Text:         text,
+			EntityID:            cfg.EntityID,
+			Cues:                cleanCues,
+			IndexVersion:        idx.IndexVersion,
+			Quiet:               true,
+			VocabHint:           hints,
+			Threshold:           MinAssociationScore,
+			TotalMatched:        0,
+			Items:               []AssociationCandidate{},
+			Conservation:        cons,
+			Warnings:            warnings,
+			PasteSpans:          len(pasteSpansSet),
+			NotSearchedSessions: notSearchedSessions,
+			NotSearchedReason:   notSearchedReason,
+			Text:                text,
 		}, nil
 	}
 
@@ -1483,6 +1794,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			if opts.PeerScope != nil && !opts.PeerScope.AllowsLawScope(r.Scope) {
 				continue
 			}
+			recordNode(fe.ref, "laws", DispFolded, "")
 			cand.Scope = r.Scope
 			cand.Title = policy.Redact(r.Text).Text
 			cand.Snippet = cand.Title
@@ -1491,7 +1803,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			mult = 1.35
 		case "entry":
 			e, ok := entryByNodeRef[fe.id]
-			if !ok || entryFilteredOut(e) {
+			if !ok || entryFilteredOutStructural(e) {
+				continue
+			}
+			if excludeLowTrust && isLowTrustEntry(e) {
+				recordNode(fe.ref, "curated", DispWithheld, "low-trust")
 				continue
 			}
 			cand.ID = e.ID
@@ -1515,10 +1831,12 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			cand.Superseded = superseded[e.ID]
 			cand.Contested = fold.ContestedSet[e.ID]
 			// R1: Under current-state intent, block diffused superseded entries from
-			// masquerading as active current truth.
+			// masquerading as active current truth (accounted as DispSuperseded).
 			if combinedPlan.Intent == IntentCurrent && cand.Superseded {
+				recordNode(fe.ref, "curated", DispSuperseded, "")
 				continue
 			}
+			recordNode(fe.ref, "curated", DispFolded, "")
 			if rf, ok := directEntryRF[fe.id]; ok && rf.Eligible {
 				cand.IntentDirect = true
 				cand.ExactTier = rf.ExactTier
@@ -1574,25 +1892,35 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				}
 			}
 		case "session":
-			if opts.Layer == "grain" || (opts.PeerScope != nil && !opts.PeerScope.SessionsAllowed()) {
+			if opts.Layer == "grain" || peerForbidsSessions {
 				continue
 			}
-			if excludeLowTrust {
-				// SPEC-1.0 §9.4: Exclude unverified session transcripts from automatic
-				// associate injection unless explicitly requested via include_low_trust.
-				tl, ok := loadedTurns[fe.id]
-				if !ok || !sessionTurnSigTrusted(h.Root(), cfg, tl.turn) {
-					continue
-				}
+			if loadedTurnBadDigest[fe.id] {
+				recordNode(fe.ref, "sessions", DispWithheld, "bad-digest")
+				continue
 			}
 			tl, ok := loadedTurns[fe.id]
 			if !ok || tl.turn.Erased {
+				continue
+			}
+			// Diffused session turns arriving via hop>=2 must still pass span-level trust admission.
+			admitted, _, withholdReason, isPasteFold := classifySessionAdmission(fe.id, tl, fe.hop <= 1 && len(fe.matchedAnchors) > 0)
+			if !admitted {
+				if withholdReason != "" {
+					recordNode(fe.ref, "sessions", DispWithheld, withholdReason)
+				} else if isPasteFold {
+					pasteSpansSet[fe.id] = true
+					recordNode(fe.ref, "sessions", DispFolded, "")
+				}
 				continue
 			}
 			rt := redactTurnForRead(tl.turn, policy)
 			if !matchesScopeFilter(rt.Scope, opts.Scope) || !matchesModelFilter(rt.Model, opts.Model) || !matchesRoleFilter(rt.ActorRole, opts.Role) {
 				continue
 			}
+			recordNode(fe.ref, "sessions", DispFolded, "")
+			cls := loadedTurnClass[fe.id]
+			cand.SpanClass = cls
 			cand.Title = policy.Redact(tl.title).Text
 			cand.Topic = tl.topic
 			cand.Scope = rt.Scope
@@ -1602,7 +1930,25 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			cand.Harness = rt.Harness
 			cand.Machine = rt.Machine
 			cand.Timestamp = rt.Timestamp
-			cand.Snippet = ExtractSnippet(rt.Content, qForSnippet, cand.MatchedAnchors, 200)
+			switch cls {
+			case SpanOwner:
+				if !linkedSessions[tl.turn.SessionID] {
+					cand.SpanTag = "undistilled"
+				}
+				ownerQuote := OwnerText(&tl.turn, loadedTurnSpans[fe.id])
+				if ownerQuote != "" {
+					ownerQuote = policy.Redact(ownerQuote).Text
+				} else {
+					ownerQuote = rt.Content
+				}
+				cand.Snippet = ExtractSnippet(ownerQuote, qForSnippet, cand.MatchedAnchors, 400)
+			case SpanAssistant:
+				cand.SpanTag = "assistant"
+				cand.Snippet = ExtractSnippet(rt.Content, qForSnippet, cand.MatchedAnchors, 200)
+			default:
+				cand.SpanTag = cls.String()
+				cand.Snippet = ExtractSnippet(rt.Content, qForSnippet, cand.MatchedAnchors, 200)
+			}
 			if scDirect, ok := directSessionScore[fe.id]; ok && scDirect > 0 {
 				cand.IntentDirect = true
 				if combinedPlan.Intent == IntentCurrent {
@@ -1695,15 +2041,24 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	}
 
 	res := AssociateResult{
-		EntityID:     cfg.EntityID,
-		Cues:         cleanCues,
-		IndexVersion: idx.IndexVersion,
-		Quiet:        len(filtered) == 0,
-		Threshold:    MinAssociationScore,
-		TotalMatched: len(filtered),
-		Items:        []AssociationCandidate{},
+		EntityID:            cfg.EntityID,
+		Cues:                cleanCues,
+		IndexVersion:        idx.IndexVersion,
+		Quiet:               len(filtered) == 0,
+		Threshold:           MinAssociationScore,
+		TotalMatched:        len(filtered),
+		Items:               []AssociationCandidate{},
+		PasteSpans:          len(pasteSpansSet),
+		NotSearchedSessions: notSearchedSessions,
+		NotSearchedReason:   notSearchedReason,
 	}
 	if res.Quiet {
+		cons, warnings, cErr := buildConservation()
+		if cErr != nil {
+			return AssociateResult{}, cErr
+		}
+		res.Conservation = cons
+		res.Warnings = warnings
 		res.VocabHint = NearestConceptHints(cleanCues, entries, 8)
 		if len(res.VocabHint) > 0 {
 			res.Text = fmt.Sprintf("no strong associations (quiet)\nvocab_hint: %s\n", strings.Join(res.VocabHint, ", "))
@@ -1713,12 +2068,19 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return res, nil
 	}
 
-	// Step 7: Anti-crowding tiered budget selection.
-	// Guarantee at least 60% of budget (and top 2..3 slots) for qualified curated
-	// laws/entries (including hop>=2 pulled entries) so massive session corpora
-	// never crowd distilled world knowledge out of the 1,536 B default budget.
-	selected, text := selectAssociationBudgeted(filtered, limit, budget)
+	// Step 7: P0.4 token/byte budgeted selection with 25% item cap, clip markers,
+	// 65% curated contention reservation, and 15% session floor (unused flows both ways).
+	selected, text := selectAssociationBudgetedV14(filtered, limit, effBudget)
+	for _, it := range selected {
+		recordNode(it.Ref, "", DispShown, "")
+	}
+	cons, warnings, cErr := buildConservation()
+	if cErr != nil {
+		return AssociateResult{}, cErr
+	}
 	res.Items = selected
+	res.Conservation = cons
+	res.Warnings = warnings
 	res.SlotCards = slotCards
 	res.SlotCardProvenances = slotCardProvs
 	res.PremiseMirrors = premiseMirrors
@@ -1876,10 +2238,69 @@ func isCuratedCandidate(c AssociationCandidate) bool {
 	return false
 }
 
-func selectAssociationBudgeted(filtered []AssociationCandidate, limit, budget int) ([]AssociationCandidate, string) {
+func selectAssociationBudgetedV14(filtered []AssociationCandidate, limit int, totalBudget Budget) ([]AssociationCandidate, string) {
+	if totalBudget.IsZero() {
+		totalBudget = Budget{Bytes: DefaultAssocBudget}
+	}
+	// Reserve chrome budget when token-budgeted (or large byte budget); preserve exact legacy byte ceiling.
+	itemBudget := totalBudget
+	if totalBudget.Tokens > 0 {
+		itemBudget = totalBudget.ItemBudget()
+	}
+	itemCap := totalBudget.ItemCap()
+
+	// Pre-clip every candidate's snippet and rendered block strictly within 25% ItemCap (P0.4).
+	prepared := make([]AssociationCandidate, len(filtered))
+	blocks := make([]string, len(filtered))
+	blockToks := make([]int, len(filtered))
+	for i, orig := range filtered {
+		c := orig
+		if !itemCap.IsZero() {
+			// Apply 25% item cap to rendered block (and clip Snippet if needed so JSON/MCP renderers obey cap too).
+			blk := formatAssociationItem(c)
+			if !itemCap.Fits(EstimateTokens(blk), len(blk)) {
+				// First clip Snippet inside itemCap minus header overhead.
+				if c.Snippet != "" {
+					hdrOnly := c
+					hdrOnly.Snippet = ""
+					hdrBlk := formatAssociationItem(hdrOnly)
+					snipCap := Budget{}
+					if itemCap.Tokens > 0 {
+						snipCap.Tokens = max(8, itemCap.Tokens-EstimateTokens(hdrBlk)-2)
+					}
+					if itemCap.Bytes > 0 {
+						snipCap.Bytes = max(32, itemCap.Bytes-len(hdrBlk)-4)
+					}
+					clippedSnip, wasClipped, omitted := ClipToBudget(c.Snippet, snipCap, c.Ref)
+					if wasClipped {
+						c.Snippet = clippedSnip
+						c.Clipped = true
+						c.OmittedTokens = omitted
+					}
+				}
+				blk = formatAssociationItem(c)
+				if !itemCap.Fits(EstimateTokens(blk), len(blk)) {
+					clippedBlk, wasClipped, omitted := ClipToBudget(strings.TrimRight(blk, "\n"), itemCap, c.Ref)
+					blk = clippedBlk + "\n"
+					if wasClipped {
+						c.Clipped = true
+						if omitted > c.OmittedTokens {
+							c.OmittedTokens = omitted
+						}
+					}
+				}
+			}
+			blocks[i] = blk
+		} else {
+			blocks[i] = formatAssociationItem(c)
+		}
+		blockToks[i] = EstimateTokens(blocks[i])
+		prepared[i] = c
+	}
+
 	var curated []int
 	var others []int
-	for i, c := range filtered {
+	for i, c := range prepared {
 		if isCuratedCandidate(c) {
 			curated = append(curated, i)
 		} else {
@@ -1888,68 +2309,84 @@ func selectAssociationBudgeted(filtered []AssociationCandidate, limit, budget in
 	}
 
 	var chosenIdx []int
+	usedToks := 0
 	usedBytes := 0
 	chosen := map[int]bool{}
 
-	tryAdd := func(idx int, maxBytes int) bool {
+	tryAdd := func(idx int, capB Budget) bool {
 		if chosen[idx] || len(chosenIdx) >= limit {
 			return false
 		}
-		block := formatAssociationItem(filtered[idx])
-		if usedBytes+len(block) > maxBytes && len(chosenIdx) > 0 {
+		bt := blockToks[idx]
+		bb := len(blocks[idx])
+		if len(chosenIdx) > 0 && !capB.Fits(usedToks+bt, usedBytes+bb) {
 			return false
+		}
+		if len(chosenIdx) == 0 && !itemBudget.Fits(bt, bb) {
+			// Still allow first item (already capped to <= 25% of totalBudget).
 		}
 		chosen[idx] = true
 		chosenIdx = append(chosenIdx, idx)
-		usedBytes += len(block)
+		usedToks += bt
+		usedBytes += bb
 		return true
 	}
 
-	// S1-5: When limit == 1, return the exact #1 ranked item without letting curated-slot
-	// reservation displace a stronger top-ranked direct session hit with a weak law!
+	// P0.4: 65% curated reservation applies ONLY under contention; sessions get a 15% floor
+	// whenever at least one session is activated; unused share flows both ways.
 	if limit > 1 && len(curated) > 0 && len(others) > 0 {
-		// Reserve >=60% budget (65% target) and up to 3 slots (for limit=5) for laws/entries.
-		curatedSlots := min(len(curated), max(2, (limit*3+4)/5))
-		curatedBudget := max((budget*65)/100, budget-420)
-		if curatedBudget > budget {
-			curatedBudget = budget
+		curatedShare := Budget{
+			Tokens: (itemBudget.Tokens * 65) / 100,
+			Bytes:  (itemBudget.Bytes * 65) / 100,
 		}
+		sessFloor := Budget{
+			Tokens: (itemBudget.Tokens * 15) / 100,
+			Bytes:  (itemBudget.Bytes * 15) / 100,
+		}
+		// Pass 1: curated up to 65% (at least 1 curated item).
+		curatedSlots := min(len(curated), max(1, (limit*3+4)/5))
 		addedCurated := 0
 		for _, idx := range curated {
 			if addedCurated >= curatedSlots {
 				break
 			}
-			// Always admit at least 2 curated items if they fit within overall budget.
-			capBytes := curatedBudget
-			if addedCurated < 2 {
-				capBytes = budget
+			capB := curatedShare
+			if addedCurated == 0 {
+				capB = itemBudget
 			}
-			if tryAdd(idx, capBytes) {
+			if tryAdd(idx, capB) {
 				addedCurated++
 			}
 		}
-		// Fill remaining slots/budget with top session evidence turns.
+		// Pass 2: session floor >= 15% (at least 1 session item if it fits in itemBudget).
+		sessUsedToks, sessUsedBytes := 0, 0
+		addedSess := 0
 		for _, idx := range others {
 			if len(chosenIdx) >= limit {
 				break
 			}
-			tryAdd(idx, budget)
+			if addedSess > 0 && !sessFloor.Fits(sessUsedToks+blockToks[idx], sessUsedBytes+len(blocks[idx])) {
+				break
+			}
+			if tryAdd(idx, itemBudget) {
+				sessUsedToks += blockToks[idx]
+				sessUsedBytes += len(blocks[idx])
+				addedSess++
+			}
 		}
-		// Backfill any remaining slots/budget from remaining candidates in rank order.
-		for i := range filtered {
+		// Pass 3: unused share flows both ways in rank order.
+		for i := range prepared {
 			if len(chosenIdx) >= limit {
 				break
 			}
-			tryAdd(i, budget)
+			tryAdd(i, itemBudget)
 		}
 	} else {
-		for i := range filtered {
+		for i := range prepared {
 			if len(chosenIdx) >= limit {
 				break
 			}
-			if !tryAdd(i, budget) && len(chosenIdx) > 0 {
-				break
-			}
+			tryAdd(i, itemBudget)
 		}
 	}
 
@@ -1958,15 +2395,20 @@ func selectAssociationBudgeted(filtered []AssociationCandidate, limit, budget in
 	items := make([]AssociationCandidate, 0, len(chosenIdx))
 	var rendered strings.Builder
 	for _, idx := range chosenIdx {
-		item := filtered[idx]
-		block := formatAssociationItem(item)
-		if len(items) == 0 && len(block) > budget {
-			block = LimitUTF8(block, max(64, budget-1)) + "\n"
+		item := prepared[idx]
+		block := blocks[idx]
+		if len(items) == 0 && totalBudget.Bytes > 0 && len(block) > totalBudget.Bytes {
+			clipped, _, _ := ClipToBudget(strings.TrimRight(block, "\n"), totalBudget, item.Ref)
+			block = clipped + "\n"
 		}
 		rendered.WriteString(block)
 		items = append(items, item)
 	}
 	return items, rendered.String()
+}
+
+func selectAssociationBudgeted(filtered []AssociationCandidate, limit, budget int) ([]AssociationCandidate, string) {
+	return selectAssociationBudgetedV14(filtered, limit, Budget{Bytes: budget})
 }
 
 func isOnlyShortAcronymMatch(rawCue string, matchedTerms []string) bool {
@@ -2074,7 +2516,11 @@ func formatAssociationItem(c AssociationCandidate) string {
 		if lin != "" {
 			lin = " " + lin
 		}
-		fmt.Fprintf(&b, "- [%s score=%.1f hop=%d channels=%d]%s%s\n", c.Ref, c.Score, hop, ch, lin, title)
+		tag := ""
+		if c.SpanTag != "" {
+			tag = " [" + c.SpanTag + "]"
+		}
+		fmt.Fprintf(&b, "- [%s score=%.1f hop=%d channels=%d]%s%s%s\n", c.Ref, c.Score, hop, ch, lin, tag, title)
 		if c.Snippet != "" {
 			fmt.Fprintf(&b, "  %s\n", c.Snippet)
 		}

@@ -28,7 +28,7 @@ import (
 
 const (
 	turnIndexBinFileName = "turn_index.bin"
-	turnIndexMagic       = "SBTI02\x00\x01"
+	turnIndexMagic       = "SBTI03\x00\x01"
 	turnIndexHeaderSize  = 128
 	turnDocRecSize       = 32
 	turnDictBlockSize    = 64
@@ -42,7 +42,17 @@ const (
 	turnFlagErased       uint16 = 1 << 3
 	turnFlagHasSig       uint16 = 1 << 4
 	turnFlagHasStructVer uint16 = 1 << 5
+	turnFlagSpanShift    uint16 = 6
+	turnFlagSpanMask     uint16 = 0x0003 << turnFlagSpanShift
 )
+
+func encodeTurnSpanClass(c SpanClass) uint16 {
+	return (uint16(c) & 0x0003) << turnFlagSpanShift
+}
+
+func decodeTurnSpanClass(flags uint16) SpanClass {
+	return SpanClass((flags & turnFlagSpanMask) >> turnFlagSpanShift)
+}
 
 func encodeTurnRole(role string) uint16 {
 	switch strings.ToLower(strings.TrimSpace(role)) {
@@ -1688,6 +1698,7 @@ func scanSessionRawForTurnIndex(raw []byte, entityID, sessionID string, fileID u
 
 	offset := 0
 	seq := 0
+	echo := NewEchoWindow()
 	for offset < len(raw) {
 		endRel := bytes.IndexByte(raw[offset:], '\n')
 		if endRel < 0 {
@@ -1728,6 +1739,10 @@ func scanSessionRawForTurnIndex(raw []byte, entityID, sessionID string, fileID u
 		flags := encodeTurnRole(t.Role)
 		if t.Erased {
 			flags |= turnFlagErased
+		} else {
+			spans := ClassifyTurn(&t, echo)
+			echo.RecordTurn(&t, spans)
+			flags |= encodeTurnSpanClass(DominantSpanClass(spans))
 		}
 		if t.Sig != "" && t.Signer != "" {
 			flags |= turnFlagHasSig
@@ -1862,7 +1877,39 @@ func parseSingleTurnLineFast(line []byte, entityID, expectedSessionID string, ex
 		Sig:            wire.Sig,
 		Signer:         signer,
 		Erased:         wire.Erased,
+		ContentObj:     wire.ContentObj,
 	}, nil
+}
+
+// ReadAllSpanClasses reads the compact fixed-width DocTable and FileTable from
+// SBTI03 turn_index.bin to map every non-erased session turn ref to its cached SpanClass.
+func (r *TurnIndexReader) ReadAllSpanClasses() map[string]SpanClass {
+	if r == nil || r.Header.NumDocs == 0 || r.Header.NumFiles == 0 {
+		return nil
+	}
+	sidByFile := make([]string, r.Header.NumFiles)
+	for fi := uint32(0); fi < r.Header.NumFiles; fi++ {
+		if frec, err := r.ReadFileRec(fi, nil); err == nil {
+			sidByFile[fi] = frec.SessionID
+		}
+	}
+	docBytes := int64(r.Header.NumDocs) * turnDocRecSize
+	buf := make([]byte, docBytes)
+	if err := r.readAtCounted(buf, int64(r.Header.DocTableOff), nil); err != nil {
+		return nil
+	}
+	out := make(map[string]SpanClass, r.Header.NumDocs)
+	for i := uint32(0); i < r.Header.NumDocs; i++ {
+		base := int(i) * turnDocRecSize
+		fileID := binary.LittleEndian.Uint32(buf[base+0 : base+4])
+		turnSeq := binary.LittleEndian.Uint32(buf[base+4 : base+8])
+		flags := binary.LittleEndian.Uint16(buf[base+28 : base+30])
+		if flags&turnFlagErased != 0 || fileID >= r.Header.NumFiles || sidByFile[fileID] == "" {
+			continue
+		}
+		out[formatSessionTurnRef(sidByFile[fileID], int(turnSeq))] = decodeTurnSpanClass(flags)
+	}
+	return out
 }
 
 // preadTurnAt reads and parses ONE exact turn line from a session JSONL file via ReadAt.

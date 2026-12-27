@@ -133,6 +133,8 @@ type splatNodeMeta struct {
 	superseded  bool
 	secondhand  bool // C6: cites only other entries with no direct session/human root (0.7x)
 	canRelay    bool
+	spanClass   SpanClass
+	isPaste     bool
 	timestamp   time.Time
 	label       string
 	evRoots     []string // C6: independent reachable root session/entry IDs
@@ -144,16 +146,20 @@ type sessionNodeSpan struct {
 }
 
 type splatGraph struct {
-	idx                WorldIndex
-	nodes              []splatNodeMeta
-	curatedID          map[string]int32 // "law:..." or "entry:..." -> nodeID
-	sessionSpans       map[string]sessionNodeSpan
-	sessionFirstActive map[string][]int32
-	extraSessionID     map[string]int32
-	direct             map[int32][]splatDirectEdge
-	anchorByLower      map[string][]int
-	lexCombinedDeg     map[string]int
-	allPathAnchorIDs   []int
+	idx                 WorldIndex
+	nodes               []splatNodeMeta
+	curatedID           map[string]int32 // "law:..." or "entry:..." -> nodeID
+	sessionSpans        map[string]sessionNodeSpan
+	sessionFirstActive  map[string][]int32
+	extraSessionID      map[string]int32
+	direct              map[int32][]splatDirectEdge
+	anchorByLower       map[string][]int
+	lexCombinedDeg      map[string]int
+	lexCombinedDegField map[string]int
+	lexCombinedDegPaste map[string]int
+	degField            []int
+	degPaste            []int
+	allPathAnchorIDs    []int
 }
 
 type splatSeed struct {
@@ -439,6 +445,17 @@ func buildSplatGraph(
 	laws LawLedger,
 	redactFn func(string) string,
 ) *splatGraph {
+	return buildSplatGraphWithSpans(idx, entries, superseded, laws, redactFn, nil)
+}
+
+func buildSplatGraphWithSpans(
+	idx WorldIndex,
+	entries []EntryV3,
+	superseded map[string]bool,
+	laws LawLedger,
+	redactFn func(string) string,
+	spanClassByRef map[string]SpanClass,
+) *splatGraph {
 	multiSeal := multiSealEntryIDs(entries)
 	evRootsByID, secondhandByID, _ := ComputeEntryEvidenceRoots(entries)
 	entryByNodeRef := make(map[string]EntryV3, len(entries))
@@ -474,15 +491,19 @@ func buildSplatGraph(
 	}
 
 	g := &splatGraph{
-		idx:                idx,
-		nodes:              make([]splatNodeMeta, len(idx.Nodes)),
-		anchorByLower:      anchorByLower,
-		lexCombinedDeg:     lexCombinedDeg,
-		allPathAnchorIDs:   allPathAnchorIDs,
-		curatedID:          make(map[string]int32, len(entries)+len(laws.Rules)),
-		sessionSpans:       make(map[string]sessionNodeSpan, idx.Stats.IndexedSessions+1),
-		sessionFirstActive: make(map[string][]int32, idx.Stats.IndexedSessions+1),
-		direct:             map[int32][]splatDirectEdge{},
+		idx:                 idx,
+		nodes:               make([]splatNodeMeta, len(idx.Nodes)),
+		anchorByLower:       anchorByLower,
+		lexCombinedDeg:      lexCombinedDeg,
+		lexCombinedDegField: make(map[string]int, len(idx.Anchors)/2+1),
+		lexCombinedDegPaste: make(map[string]int, len(idx.Anchors)/8+1),
+		degField:            make([]int, len(idx.Anchors)),
+		degPaste:            make([]int, len(idx.Anchors)),
+		allPathAnchorIDs:    allPathAnchorIDs,
+		curatedID:           make(map[string]int32, len(entries)+len(laws.Rules)),
+		sessionSpans:        make(map[string]sessionNodeSpan, idx.Stats.IndexedSessions+1),
+		sessionFirstActive:  make(map[string][]int32, idx.Stats.IndexedSessions+1),
+		direct:              map[int32][]splatDirectEdge{},
 	}
 	entryNodesByBareID := make(map[string][]int32, len(entries))
 
@@ -547,10 +568,19 @@ func buildSplatGraph(
 			if sr, ok := ParseSessionRef(n.Ref); ok && sr.SessionID != "" {
 				sRoots = []string{"session:" + sr.SessionID}
 			}
+			cls := SpanOwner
+			if spanClassByRef != nil {
+				if c, known := spanClassByRef[n.Ref]; known {
+					cls = c
+				}
+			}
+			isPaste := cls == SpanPaste || cls == SpanTool
 			g.nodes[nid] = splatNodeMeta{
-				kind:     NodeKindSession,
-				canRelay: true,
-				evRoots:  sRoots,
+				kind:      NodeKindSession,
+				canRelay:  !isPaste,
+				spanClass: cls,
+				isPaste:   isPaste,
+				evRoots:   sRoots,
 			}
 			// Track contiguous turn spans per session for O(1) lookup & turn±1 traversal,
 			// plus first 2 active node IDs per SID so whole-SID evidence still links even if turn 1 was erased (S2-3).
@@ -639,7 +669,50 @@ func buildSplatGraph(
 		}
 	}
 
+	// Split anchor degrees into degField (curated, owner, assistant) vs degPaste (tool, paste)
+	// so pasted/tool content never dilutes HubPenalty or field-plane hub scaling (P0.3).
+	g.recomputeSplitDegrees()
+
 	return g
+}
+
+func (g *splatGraph) recomputeSplitDegrees() {
+	clear(g.lexCombinedDegField)
+	clear(g.lexCombinedDegPaste)
+	for aid, members := range g.idx.AnchorNodes {
+		df, dp := 0, 0
+		for _, nid := range members {
+			if int(nid) < len(g.nodes) && g.nodes[nid].isPaste {
+				dp++
+			} else {
+				df++
+			}
+		}
+		g.degField[aid] = df
+		g.degPaste[aid] = dp
+		low := strings.ToLower(g.idx.Anchors[aid])
+		if v, ok := strings.CutPrefix(low, "symbol:"); ok {
+			g.lexCombinedDegField[v] += df
+			g.lexCombinedDegPaste[v] += dp
+		} else if v, ok := strings.CutPrefix(low, "term:"); ok {
+			g.lexCombinedDegField[v] += df
+			g.lexCombinedDegPaste[v] += dp
+		}
+	}
+}
+
+func (g *splatGraph) setSessionNodeSpanClass(nid int32, cls SpanClass) bool {
+	if nid < 0 || int(nid) >= len(g.nodes) || g.nodes[nid].kind != NodeKindSession {
+		return false
+	}
+	isPaste := cls == SpanPaste || cls == SpanTool
+	if g.nodes[nid].spanClass == cls && g.nodes[nid].isPaste == isPaste {
+		return false
+	}
+	g.nodes[nid].spanClass = cls
+	g.nodes[nid].isPaste = isPaste
+	g.nodes[nid].canRelay = !isPaste
+	return true
 }
 
 func (g *splatGraph) addDirectEdge(from, to int32, kind splatEdgeKind, label string) {
@@ -852,6 +925,15 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 						continue
 					}
 					nextE := uState.energy * splatDamping * cond
+					// An admitted SpanAssistant seed carries 0.35x seed weight (P0.3), which
+					// would otherwise drop curated evidence links below MinAssociationScore=6.0.
+					// Preserve assistant relay to curated entries that explicitly cite the session
+					// while remaining strictly weaker than SpanOwner relay.
+					if uNode.kind == NodeKindSession && uNode.spanClass == SpanAssistant &&
+						(edge.kind == edgeCausalEvidence || edge.kind == edgeCausalSource) &&
+						int(edge.to) < len(g.nodes) && g.nodes[edge.to].kind != NodeKindSession {
+						nextE *= 1.85
+					}
 					if nextE < splatMinPropagateEnergy {
 						continue
 					}
@@ -887,6 +969,7 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 				}
 
 				// 2. Anchor-mediated 2-step bridges (u -> anchor -> v) with O(1) hub pruning.
+				// P0.3: HubPenalty reads ONLY degField so pasted/tool anchors never distort field hubs.
 				for _, aID := range g.idx.NodeAnchors[uID] {
 					anchor := g.idx.Anchors[aID]
 					cond := anchorConductivity(uNode, anchor, now)
@@ -894,7 +977,11 @@ func (g *splatGraph) runSplatDiffusion(seeds []splatSeed, now time.Time) map[int
 						continue
 					}
 					members := g.idx.AnchorNodes[aID]
-					hub := NormalizedHubFactor(len(members))
+					fieldDeg := len(members)
+					if int(aID) < len(g.degField) {
+						fieldDeg = g.degField[aID]
+					}
+					hub := NormalizedHubFactor(fieldDeg)
 					nextE := uState.energy * splatDamping * cond * hub
 					if nextE < splatMinPropagateEnergy {
 						continue

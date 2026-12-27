@@ -106,108 +106,194 @@ func renderPortraitV2Spotlighted(nonce, entityID, roleKind string, pv bio.Portra
 	return w.String()
 }
 
+// prefixEnvelopeLines prefixes every line inside a Spotlighting envelope with "| "
+// so untrusted data cannot forge top-level chrome tags (P0.5).
+func prefixEnvelopeLines(s string) string {
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	for i, ln := range lines {
+		lines[i] = "| " + ln
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatAssociateChromeLines(res bio.AssociateResult) []string {
+	var chrome []string
+	if res.Conservation != nil {
+		chrome = append(chrome, res.Conservation.FormatLedgerLine())
+	}
+	for _, w := range res.Warnings {
+		chrome = append(chrome, w.FormatLine())
+	}
+	if pl := bio.FormatPasteLine(res.PasteSpans); pl != "" {
+		chrome = append(chrome, pl)
+	}
+	if ns := bio.FormatNotSearchedLine(res.NotSearchedSessions, res.NotSearchedReason); ns != "" {
+		chrome = append(chrome, ns)
+	}
+	if res.HarvestAgeSec != nil {
+		chrome = append(chrome, fmt.Sprintf("harvest_age=%ds", max(0, *res.HarvestAgeSec)))
+	}
+	return chrome
+}
+
 // renderCoreAssociate renders a single lean Markdown association payload with
-// merged consecutive same-provenance Spotlighting envelopes (zero JSON+text duplication).
-func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio.AssociateResult, hitchhike string) string {
+// merged consecutive same-provenance Spotlighting envelopes (zero JSON+text duplication),
+// enforcing P0.4 post-Spotlighting token/byte budget (charging envelope markers to the
+// first item in each envelope), 25% item cap, "| " envelope line prefixes, and mandatory
+// LEDGER / WARNING / PASTE / NOT SEARCHED / harvest_age chrome lines (P0.5/C1).
+func renderCoreAssociate(nonce, entityID, roleKind string, hasCtrl bool, res bio.AssociateResult, budget bio.Budget, hitchhike string) string {
+	chromeLines := formatAssociateChromeLines(res)
+	appendChrome := func(w *spotlightMarkdownWriter) {
+		for _, cl := range chromeLines {
+			w.writeTrusted(cl)
+		}
+	}
+
 	if res.Quiet || len(res.Items) == 0 {
 		if len(res.SlotCards) == 0 && len(res.PremiseMirrors) == 0 {
+			w := newSpotlightMarkdownWriter(nonce)
+			w.writeTrusted("quiet: true")
 			if len(res.VocabHint) > 0 {
-				return "quiet: true\nvocab: " + strings.Join(res.VocabHint, ", ") + "\n"
+				w.writeTrusted("vocab: " + strings.Join(res.VocabHint, ", "))
 			}
-			return "quiet: true\n"
+			appendChrome(w)
+			return w.String()
 		}
 	}
-	w := newSpotlightMarkdownWriter(nonce)
-	emitCard := func(text, cardProv string) {
-		prov := cardProv
-		if prov == "" {
-			prov = "told:agent"
-		}
-		if roleKind == "peer" || IsUntrustedProvenanceWithGovernance(prov, prov, roleKind, hasCtrl) {
-			if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
-				prov = "peer:" + prov
-			}
-			w.writeUntrusted(prov, entityID, text)
-		} else {
-			w.writeTrusted(text)
-		}
-	}
-	for i, card := range res.SlotCards {
-		prov := ""
-		if i < len(res.SlotCardProvenances) {
-			prov = res.SlotCardProvenances[i]
-		}
-		emitCard(card, prov)
-	}
-	if len(res.SlotCards) == 0 {
-		for i, pm := range res.PremiseMirrors {
-			prov := ""
-			if i < len(res.PremiseMirrorProvenances) {
-				prov = res.PremiseMirrorProvenances[i]
-			}
-			emitCard(pm, prov)
-		}
-	}
-	if len(res.Items) > 0 {
-		w.writeTrusted(fmt.Sprintf("# Associations (%d/%d)", len(res.Items), res.TotalMatched))
-	}
-	for _, it := range res.Items {
-		prov := it.Provenance
-		if it.Kind == "session" {
-			prov = "sessions/"
-		}
-		untrusted := roleKind == "peer" || it.Kind == "session" || IsUntrustedProvenanceWithGovernance(prov, it.SourceType, roleKind, hasCtrl)
-		if untrusted {
+
+	itemCap := budget.ItemCap()
+
+	renderSubset := func(items []bio.AssociationCandidate, includeExtras bool) string {
+		w := newSpotlightMarkdownWriter(nonce)
+		emitCard := func(text, cardProv string) {
+			prov := cardProv
 			if prov == "" {
 				prov = "told:agent"
 			}
-			if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
-				prov = "peer:" + prov
+			if roleKind == "peer" || IsUntrustedProvenanceWithGovernance(prov, prov, roleKind, hasCtrl) {
+				if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+					prov = "peer:" + prov
+				}
+				w.writeUntrusted(prov, entityID, prefixEnvelopeLines(text))
+			} else {
+				w.writeTrusted(text)
 			}
 		}
-		var item strings.Builder
-		meta := it.Kind
-		if it.Topic != "" {
-			meta += "/" + it.Topic
+		if includeExtras {
+			for i, card := range res.SlotCards {
+				prov := ""
+				if i < len(res.SlotCardProvenances) {
+					prov = res.SlotCardProvenances[i]
+				}
+				emitCard(card, prov)
+			}
+			if len(res.SlotCards) == 0 {
+				for i, pm := range res.PremiseMirrors {
+					prov := ""
+					if i < len(res.PremiseMirrorProvenances) {
+						prov = res.PremiseMirrorProvenances[i]
+					}
+					emitCard(pm, prov)
+				}
+			}
 		}
-		if it.Scope != "" {
-			meta += " " + it.Scope
+		if len(items) > 0 {
+			w.writeTrusted(fmt.Sprintf("# Associations (%d/%d)", len(items), res.TotalMatched))
 		}
-		title := strings.TrimSpace(it.Title)
-		if title == "" {
-			title = strings.TrimSpace(it.Snippet)
+		for _, it := range items {
+			prov := it.Provenance
+			if it.Kind == "session" {
+				prov = "sessions/"
+			}
+			untrusted := roleKind == "peer" || it.Kind == "session" || IsUntrustedProvenanceWithGovernance(prov, it.SourceType, roleKind, hasCtrl)
+			if untrusted {
+				if prov == "" {
+					prov = "told:agent"
+				}
+				if roleKind == "peer" && !strings.HasPrefix(prov, "peer:") {
+					prov = "peer:" + prov
+				}
+			}
+			var item strings.Builder
+			meta := it.Kind
+			if it.Topic != "" {
+				meta += "/" + it.Topic
+			}
+			if it.Scope != "" {
+				meta += " " + it.Scope
+			}
+			if it.SpanTag != "" {
+				meta += " " + it.SpanTag
+			}
+			title := strings.TrimSpace(strings.ReplaceAll(it.Title, "\n", " "))
+			snip := strings.TrimSpace(strings.ReplaceAll(it.Snippet, "\n", " "))
+			if title == "" {
+				title = snip
+			}
+			fmt.Fprintf(&item, "- %s [%s %.1f] %s", it.Ref, meta, it.Score, title)
+			if it.Superseded {
+				item.WriteString(" [superseded]")
+			}
+			if it.Contested {
+				item.WriteString(" [contested]")
+			}
+			if snip != "" && snip != title {
+				item.WriteString(" — ")
+				item.WriteString(snip)
+			}
+			line := item.String()
+			if !itemCap.IsZero() && !itemCap.Fits(bio.EstimateTokens(line), len(line)) {
+				line, _, _ = bio.ClipToBudget(line, itemCap, it.Ref)
+			}
+			if untrusted {
+				w.writeUntrusted(prov, entityID, prefixEnvelopeLines(line))
+			} else {
+				w.writeTrusted(line)
+			}
 		}
-		fmt.Fprintf(&item, "- %s [%s %.1f] %s", it.Ref, meta, it.Score, title)
-		if it.Superseded {
-			item.WriteString(" [superseded]")
+		if includeExtras {
+			if res.MirrorLine != "" {
+				emitCard(res.MirrorLine, res.MirrorLineProvenance)
+			}
+			for i, ncl := range res.NearCrossLines {
+				prov := "told:agent"
+				if i < len(res.NearCrossProvenances) && res.NearCrossProvenances[i] != "" {
+					prov = res.NearCrossProvenances[i]
+				}
+				emitCard(ncl, prov)
+			}
+			if hitchhike != "" {
+				w.writeTrusted(hitchhike)
+			}
 		}
-		if it.Contested {
-			item.WriteString(" [contested]")
-		}
-		if snip := strings.TrimSpace(it.Snippet); snip != "" && snip != title {
-			item.WriteString("\n  ")
-			item.WriteString(bio.LimitUTF8(strings.ReplaceAll(snip, "\n", " "), 240))
-		}
-		if untrusted {
-			w.writeUntrusted(prov, entityID, item.String())
-		} else {
-			w.writeTrusted(item.String())
+		appendChrome(w)
+		return w.String()
+	}
+
+	// Enforce post-Spotlighting total budget (charging envelope delimiters to the first item
+	// in each envelope) while guaranteeing all envelopes close and LEDGER chrome is never dropped.
+	out := renderSubset(res.Items, true)
+	if budget.IsZero() || budget.Fits(bio.EstimateTokens(out), len(out)) {
+		return out
+	}
+	// First drop optional extras (mirror/near-cross/hitchhike) if needed to keep items + LEDGER.
+	out = renderSubset(res.Items, false)
+	if budget.Fits(bio.EstimateTokens(out), len(out)) {
+		return out
+	}
+	// Shrink item slice cleanly so every emitted envelope is 100% closed and LEDGER stays intact.
+	items := res.Items
+	for len(items) > 1 {
+		items = items[:len(items)-1]
+		cand := renderSubset(items, false)
+		if budget.Fits(bio.EstimateTokens(cand), len(cand)) {
+			return cand
 		}
 	}
-	if res.MirrorLine != "" {
-		emitCard(res.MirrorLine, res.MirrorLineProvenance)
-	}
-	for i, ncl := range res.NearCrossLines {
-		prov := "told:agent"
-		if i < len(res.NearCrossProvenances) && res.NearCrossProvenances[i] != "" {
-			prov = res.NearCrossProvenances[i]
-		}
-		emitCard(ncl, prov)
-	}
-	if hitchhike != "" {
-		w.writeTrusted(hitchhike)
-	}
-	return w.String()
+	return renderSubset(items, false)
 }
 
 // renderCoreRecall renders a single lean Markdown recall payload with merged

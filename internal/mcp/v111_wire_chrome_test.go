@@ -204,4 +204,43 @@ func TestV111PureEnglishWireChromeAndCoreSchema(t *testing.T) {
 	for _, tn := range rep.Tensions {
 		assertNoCJK("DetectTensions."+tn.Kind, tn.Summary)
 	}
+
+	// G. Phase 0 new wire chrome lines (LEDGER, WARNING, PASTE, NOT SEARCHED, NEAR residual, harvest_age).
+	if !strings.Contains(assocRaw.(string), "LEDGER activated ") {
+		t.Fatalf("bio_associate missing LEDGER chrome line:\n%s", assocRaw.(string))
+	}
+	sampleAge := 42
+	sampleChrome := formatAssociateChromeLines(bio.AssociateResult{
+		Conservation: &bio.Conservation{
+			Activated:  10,
+			Shown:      4,
+			Folded:     3,
+			Superseded: 1,
+			Withheld:   2,
+			WithheldBy: map[string]int{"low-trust": 2},
+		},
+		Warnings:            []bio.PlaneWarning{{Plane: "sessions", Filter: "exclude_low_trust", Items: 2, Hint: "set include_low_trust=true"}},
+		PasteSpans:          3,
+		NotSearchedSessions: 5,
+		NotSearchedReason:   "index-stale",
+		HarvestAgeSec:       &sampleAge,
+	})
+	for _, cl := range sampleChrome {
+		assertNoCJK("v14.p0.chrome", cl)
+	}
+	var manyNear []bio.NearSessionCandidate
+	for i := 0; i < 7; i++ {
+		manyNear = append(manyNear, bio.NearSessionCandidate{
+			SessionID:      fmt.Sprintf("near-en-%02d", i),
+			Client:         "claude",
+			Scope:          "self",
+			HumanTurns:     5 + i,
+			LastTurnAt:     now.Add(-time.Duration(i+1) * 24 * time.Hour),
+			LastHumanQuote: fmt.Sprintf("Pure English thread %d", i),
+		})
+	}
+	nearLines := bio.FormatNearPortraitLinesWithResidual(nil, manyNear[:5], manyNear, func(s string) string { return s }, now, bio.MaxNearSectionTokens)
+	for _, nl := range nearLines {
+		assertNoCJK("v14.p0.near", nl.Text)
+	}
 }
