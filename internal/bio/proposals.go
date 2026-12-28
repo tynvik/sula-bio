@@ -372,26 +372,102 @@ func ReadDecision(root *os.Root, pid, entity string) (DecisionV3, error) {
 // EnumerateProposals returns all proposals with their decisions; missing
 // directories are an empty set so pre-proposal ledgers stay readable.
 func EnumerateProposals(root *os.Root, cfg ConfigV3) ([]ProposalStatus, error) {
-	var out []ProposalStatus
-	// Only IDs are needed here; damage is reported by the entry readers.
-	entries, damage, err := EnumerateEntriesReport(root, entryVerifyOptions(root, cfg))
-	if err != nil {
-		return nil, err
+	return enumerateProposalsCore(root, nil, cfg, nil, false)
+}
+
+// EnumerateProposalsWithEntries reuses already-loaded entries (avoiding a full
+// disk scan of entries/) when proposals exist and target healthy entries, while
+// falling back to EnumerateEntriesReport whenever a proposal target is not in
+// preloaded entries so damaged entry IDs are never misclassified as stale.
+func EnumerateProposalsWithEntries(root *os.Root, cfg ConfigV3, entries []EntryV4) ([]ProposalStatus, error) {
+	return enumerateProposalsCore(root, nil, cfg, entries, true)
+}
+
+// EnumerateProposalsWithHome reuses already-loaded entries and recorded entry
+// damage for h, falling back to EnumerateEntriesReport if an undecided proposal
+// references an entry ID absent from both.
+func EnumerateProposalsWithHome(h *store.Home, cfg ConfigV3, entries []EntryV4) ([]ProposalStatus, error) {
+	if h == nil {
+		return nil, nil
 	}
-	present := map[string]bool{}
-	for _, d := range damage {
-		if d.ID != "" {
-			present[d.ID] = true
-		}
-	}
-	for _, e := range entries {
-		present[e.ID] = true
-	}
-	superseded := SupersededEntries(entries)
+	return enumerateProposalsCore(h.Root(), h, cfg, entries, true)
+}
+
+func enumerateProposalsCore(root *os.Root, h *store.Home, cfg ConfigV3, preloaded []EntryV4, hasPreloaded bool) ([]ProposalStatus, error) {
 	ids, err := listShardFiles(root, "proposals/items", "p-")
 	if err != nil {
 		return nil, err
 	}
+	decisions, err := listShardFiles(root, "proposals/decisions", "d-")
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 && len(decisions) == 0 {
+		return nil, nil
+	}
+
+	known := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		known["d-"+id[2:]] = true
+	}
+	for _, id := range decisions {
+		if !known[id] {
+			return nil, detail("E_CORRUPT_ENTRY", "decision without proposal", "id", id)
+		}
+	}
+
+	var (
+		present      map[string]bool
+		superseded   map[string]bool
+		loaded       bool
+		fullVerified bool
+	)
+	loadFull := func() error {
+		if fullVerified {
+			return nil
+		}
+		// Only IDs are needed here; damage is reported by the entry readers.
+		entries, damage, eErr := EnumerateEntriesReport(root, entryVerifyOptions(root, cfg))
+		if eErr != nil {
+			return eErr
+		}
+		present = make(map[string]bool, len(entries)+len(damage))
+		for _, d := range damage {
+			if d.ID != "" {
+				present[d.ID] = true
+			}
+		}
+		for _, e := range entries {
+			present[e.ID] = true
+		}
+		superseded = SupersededEntries(entries)
+		loaded = true
+		fullVerified = true
+		return nil
+	}
+	ensureEntries := func() error {
+		if loaded {
+			return nil
+		}
+		if !hasPreloaded {
+			return loadFull()
+		}
+		loaded = true
+		dmg := currentDamage(h, "entries")
+		present = make(map[string]bool, len(preloaded)+len(dmg))
+		for _, d := range dmg {
+			if d.ID != "" {
+				present[d.ID] = true
+			}
+		}
+		for _, e := range preloaded {
+			present[e.ID] = true
+		}
+		superseded = SupersededEntries(preloaded)
+		return nil
+	}
+
+	var out []ProposalStatus
 	for _, id := range ids {
 		p, err := ReadProposal(root, id, cfg.EntityID)
 		if err != nil {
@@ -405,23 +481,23 @@ func EnumerateProposals(root *os.Root, cfg ConfigV3) ([]ProposalStatus, error) {
 			status.Status = map[string]string{"accept": "accepted", "reject": "rejected"}[d.Action]
 		case !errors.Is(err, os.ErrNotExist):
 			return nil, detail("E_CORRUPT_ENTRY", "decision failed validation", "id", id)
-		case p.TargetEntryID != "" && (!present[p.TargetEntryID] || superseded[p.TargetEntryID]):
-			status.Status = "stale"
+		case p.TargetEntryID != "":
+			if err := ensureEntries(); err != nil {
+				return nil, err
+			}
+			// If a target ID is absent from preloaded healthy entries (and recorded
+			// damage), fall back to EnumerateEntriesReport once so any damaged file on
+			// disk is still recognized as present rather than misclassified as stale.
+			if !present[p.TargetEntryID] && !fullVerified {
+				if err := loadFull(); err != nil {
+					return nil, err
+				}
+			}
+			if !present[p.TargetEntryID] || superseded[p.TargetEntryID] {
+				status.Status = "stale"
+			}
 		}
 		out = append(out, status)
-	}
-	decisions, err := listShardFiles(root, "proposals/decisions", "d-")
-	if err != nil {
-		return nil, err
-	}
-	known := map[string]bool{}
-	for _, id := range ids {
-		known["d-"+id[2:]] = true
-	}
-	for _, id := range decisions {
-		if !known[id] {
-			return nil, detail("E_CORRUPT_ENTRY", "decision without proposal", "id", id)
-		}
 	}
 	slices.SortFunc(out, func(a, b ProposalStatus) int {
 		if n := strings.Compare(b.RecordedAt, a.RecordedAt); n != 0 {

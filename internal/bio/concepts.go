@@ -15,7 +15,10 @@ type ConceptCount struct {
 // state-law entries with subject_key == "concept.alias.<slug>" (SPEC-1.0 §5.6).
 // Returns map[lowercase_alias] -> canonical_slug.
 func ExtractConceptAliases(entries []EntryV4) map[string]string {
-	fold := FoldEntriesV4(entries)
+	return extractConceptAliasesFromFold(FoldEntriesV4(entries))
+}
+
+func extractConceptAliasesFromFold(fold FoldResult) map[string]string {
 	aliases := make(map[string]string)
 	for _, e := range fold.ActiveEntries {
 		if e.EffectiveTemporalLaw() != "state" {
@@ -58,11 +61,14 @@ func ExtractConceptAliases(entries []EntryV4) map[string]string {
 // sorted by descending count then ascending lexicographical order, merging
 // aliases declared via subject_key: "concept.alias.<slug>".
 func ActiveTopConcepts(entries []EntryV4, limit int) []ConceptCount {
+	return activeTopConceptsFromFold(FoldEntriesV4(entries), limit)
+}
+
+func activeTopConceptsFromFold(fold FoldResult, limit int) []ConceptCount {
 	if limit <= 0 {
 		limit = 24
 	}
-	fold := FoldEntriesV4(entries)
-	aliases := ExtractConceptAliases(entries)
+	aliases := extractConceptAliasesFromFold(fold)
 	counts := make(map[string]int)
 	for _, e := range fold.ActiveEntries {
 		seenInEntry := make(map[string]bool)

@@ -116,8 +116,10 @@ func hydrateAgyMetadataBatch(ctx context.Context, files []string, sqliteAvailabl
 		}
 		slices.Sort(uniqueIDs)
 
+		metaDir := resolveAgyMetadataDir(appDir)
+
 		// 1. Batched read-only SQLite query against <app_data_dir>/conversation_summaries.db.
-		dbPath := filepath.Join(appDir, "conversation_summaries.db")
+		dbPath := filepath.Join(metaDir, "conversation_summaries.db")
 		if sqliteAvailable && isRegularNonSymlink(dbPath) {
 			sqlIDs := make([]string, 0, len(uniqueIDs))
 			for _, id := range uniqueIDs {
@@ -148,7 +150,7 @@ func hydrateAgyMetadataBatch(ctx context.Context, files []string, sqliteAvailabl
 		for _, cid := range uniqueIDs {
 			cur := byConv[cid]
 			if len(cur.WorkspaceURIs) == 0 || cur.Title == "" {
-				if pbCtx, ok := readAgyPbtxtSidecar(appDir, cid); ok {
+				if pbCtx, ok := readAgyPbtxtSidecar(metaDir, cid); ok {
 					mergeExtractContext(&cur, pbCtx)
 					byConv[cid] = cur
 				}
@@ -160,7 +162,7 @@ func hydrateAgyMetadataBatch(ctx context.Context, files []string, sqliteAvailabl
 
 		// 3. Fallback to <app_data_dir>/history.jsonl for any still-unmatched conversations.
 		if len(missing) > 0 {
-			histMap := readAgyHistoryJSONL(appDir, missing)
+			histMap := readAgyHistoryJSONL(metaDir, missing)
 			for cid, hctx := range histMap {
 				cur := byConv[cid]
 				mergeExtractContext(&cur, hctx)
@@ -179,6 +181,37 @@ func hydrateAgyMetadataBatch(ctx context.Context, files []string, sqliteAvailabl
 		}
 	}
 	return out
+}
+
+// resolveAgyMetadataDir returns the app data dir that holds the conversation
+// index for appDir/brain. Normally that is appDir itself. When only brain/ was
+// moved elsewhere (for example to another volume) and
+// $HOME/.gemini/antigravity*/brain links to it, the index stays behind in the
+// original app data dir, so metadata is read from there. Only links that the
+// user keeps in their own app data dir are considered, and transcripts are still
+// opened through their real path.
+func resolveAgyMetadataDir(appDir string) string {
+	if isRegularNonSymlink(filepath.Join(appDir, "conversation_summaries.db")) {
+		return appDir
+	}
+	userHome, err := os.UserHomeDir()
+	if err != nil || userHome == "" {
+		return appDir
+	}
+	brain, err := os.Stat(filepath.Join(appDir, "brain"))
+	if err != nil {
+		return appDir
+	}
+	links, _ := filepath.Glob(filepath.Join(userHome, ".gemini", "antigravity*", "brain"))
+	for _, link := range links {
+		if st, err := os.Lstat(link); err != nil || st.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		if target, err := os.Stat(link); err == nil && os.SameFile(target, brain) {
+			return filepath.Dir(link)
+		}
+	}
+	return appDir
 }
 
 func isRegularNonSymlink(p string) bool {

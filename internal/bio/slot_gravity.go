@@ -106,6 +106,10 @@ var slotAttrSynonyms = map[string]string{
 
 var slotKeySplitRe = regexp.MustCompile(`[._\-/: ]+`)
 
+func isSlotKeySep(r rune) bool {
+	return r == '.' || r == '_' || r == '-' || r == '/' || r == ':' || r == ' '
+}
+
 // canonExactKey normalizes separators and case ONLY (without bilingual synonym
 // collapsing), so distinct keys like "cert.expiry" vs "tls.timeout" or
 // "workflow.deploy" vs "ci.deploy" remain distinct for strict due-review dismissal.
@@ -114,8 +118,8 @@ func canonExactKey(raw string) string {
 	if s == "" {
 		return ""
 	}
-	parts := slotKeySplitRe.Split(s, -1)
-	out := make([]string, 0, len(parts))
+	parts := strings.FieldsFunc(s, isSlotKeySep)
+	out := parts[:0]
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		if p != "" {
@@ -178,8 +182,8 @@ func NormalizeSlotKey(raw string) string {
 	if s == "" {
 		return ""
 	}
-	parts := slotKeySplitRe.Split(s, -1)
-	out := make([]string, 0, len(parts))
+	parts := strings.FieldsFunc(s, isSlotKeySep)
+	out := parts[:0]
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		if p == "" {
@@ -1016,6 +1020,13 @@ type slotMember struct {
 	ts    time.Time
 }
 
+type slotMemberPtr struct {
+	entry     *EntryV4
+	tpl       DeclarativeTemplate
+	tplLoaded bool
+	ts        time.Time
+}
+
 // BuildSlotIndex folds all canonical state entries into explicit & implicit slots (A1+A2+A4)
 // assuming an ungoverned/personal ledger (no active controllers). Callers holding ConfigV3
 // should use BuildSlotIndexWithGovernance.
@@ -1232,6 +1243,9 @@ func (o *anchorOracle) isHighIDF(a string) bool {
 		return false
 	}
 	limit := max(5.0, float64(o.totalDocs)*0.35)
+	if float64(o.eligible) <= limit {
+		return true
+	}
 	o.ensureDF()
 	df := o.df[a]
 	return df > 0 && float64(df) <= limit
@@ -1248,6 +1262,10 @@ func BuildSlotIndexWithGovernance(entries []EntryV4, amend AmendOverlay, hasActi
 func buildSlotIndexForDueReviews(fold FoldResult, amend AmendOverlay, hasActiveControllers bool) *SlotIndex {
 	si, _ := buildSlotIndexSem(fold, amend, hasActiveControllers, true, defaultSlotSemantics())
 	return si
+}
+
+func buildSlotIndexForPortrait(fold FoldResult, amend AmendOverlay, hasActiveControllers bool) (*SlotIndex, *anchorOracle) {
+	return buildSlotIndexSem(fold, amend, hasActiveControllers, true, defaultSlotSemantics())
 }
 
 func buildSlotIndexInternal(fold FoldResult, amend AmendOverlay, hasActiveControllers bool, skipCoreAnchors bool) (*SlotIndex, *anchorOracle) {
@@ -1276,8 +1294,9 @@ func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverl
 	si.DSU = dsu
 
 	oracle := newAnchorOracleCtx(ctx, fold.Canonical)
-	var stateEntries []EntryV4
-	for _, e := range fold.Canonical {
+	var stateEntries []*EntryV4
+	for i := range fold.Canonical {
+		e := &fold.Canonical[i]
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" {
 			continue
 		}
@@ -1297,13 +1316,19 @@ func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverl
 		return slices.Contains(amend.FoldByTarget[idA].Yes, idB) || slices.Contains(amend.FoldByTarget[idB].Yes, idA)
 	}
 
-	byExplicitKey := make(map[string][]slotMember)
-	var unkeyed []slotMember
-	memberByID := make(map[string]slotMember, len(stateEntries))
+	ensureTpl := func(m *slotMemberPtr) {
+		if !m.tplLoaded {
+			m.tpl = ExtractDeclarativeTemplate(m.entry.Title, m.entry.Body)
+			m.tplLoaded = true
+		}
+	}
+
+	byExplicitKey := make(map[string][]slotMemberPtr)
+	var unkeyed []slotMemberPtr
+	memberByID := make(map[string]slotMemberPtr, len(stateEntries))
 
 	for _, e := range stateEntries {
-		tpl := ExtractDeclarativeTemplate(e.Title, e.Body)
-		ts := entryEffectiveTime(e)
+		ts := entryEffectiveTime(*e)
 		if ts.IsZero() {
 			if vf := ExtractValidFromText(e.Title + " " + e.Body); vf != "" {
 				if pt, err := parseFlexibleTime(vf); err == nil {
@@ -1311,10 +1336,10 @@ func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverl
 				}
 			}
 		}
-		m := slotMember{entry: e, tpl: tpl, ts: ts}
+		m := slotMemberPtr{entry: e, ts: ts}
 		memberByID[e.ID] = m
 
-		effKey := sem.KeyOf(e, amend)
+		effKey := sem.KeyOf(*e, amend)
 		if effKey != "" {
 			ck := dsu.Canonical(effKey)
 			byExplicitKey[ck] = append(byExplicitKey[ck], m)
@@ -1324,12 +1349,12 @@ func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverl
 	}
 
 	// Handle explicit amend.fold="yes:<id>" linking unkeyed entries into explicit slots.
-	var remainingUnkeyed []slotMember
+	var remainingUnkeyed []slotMemberPtr
 	for _, m := range unkeyed {
 		linkedKey := ""
 		for _, yID := range amend.FoldByTarget[m.entry.ID].Yes {
 			if other, ok := memberByID[yID]; ok {
-				okKey := sem.KeyOf(other.entry, amend)
+				okKey := sem.KeyOf(*other.entry, amend)
 				if okKey != "" {
 					linkedKey = dsu.Canonical(okKey)
 					break
@@ -1344,26 +1369,35 @@ func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverl
 	}
 	unkeyed = remainingUnkeyed
 
-	// Build inverted indices over explicit slots for O(1) candidate lookup (avoids O(N^2) on large ledgers).
+	// Build inverted indices over explicit slots ONLY when unkeyed entries exist to match against them.
 	explicitByTok := make(map[string][]string)
 	explicitByVal := make(map[string][]string)
-	for ck, grp := range byExplicitKey {
-		if len(grp) == 0 {
-			continue
+	if len(unkeyed) > 0 {
+		for i := range unkeyed {
+			ensureTpl(&unkeyed[i])
 		}
-		for _, tok := range grp[0].tpl.Tokens {
-			explicitByTok[tok] = append(explicitByTok[tok], ck)
-		}
-		for _, gm := range grp {
-			if gm.tpl.PrimaryVal != "" {
-				lv := strings.ToLower(gm.tpl.PrimaryVal)
-				explicitByVal[lv] = append(explicitByVal[lv], ck)
+		for ck, grp := range byExplicitKey {
+			if len(grp) == 0 {
+				continue
+			}
+			for j := range grp {
+				ensureTpl(&grp[j])
+			}
+			byExplicitKey[ck] = grp
+			for _, tok := range grp[0].tpl.Tokens {
+				explicitByTok[tok] = append(explicitByTok[tok], ck)
+			}
+			for _, gm := range grp {
+				if gm.tpl.PrimaryVal != "" {
+					lv := strings.ToLower(gm.tpl.PrimaryVal)
+					explicitByVal[lv] = append(explicitByVal[lv], ck)
+				}
 			}
 		}
 	}
 
 	// Try folding unkeyed entries into matching explicit slots ONLY on strong transition phrase or high template overlap.
-	var stillUnkeyed []slotMember
+	var stillUnkeyed []slotMemberPtr
 	for _, m := range unkeyed {
 		candSet := make(map[string]bool)
 		for _, tok := range m.tpl.Tokens {
@@ -1417,18 +1451,18 @@ func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverl
 
 	// Cluster remaining unkeyed state entries via Drain template matching (A4) using inverted token/value index.
 	// Sort deterministically by ID before clustering.
-	slices.SortFunc(unkeyed, func(a, b slotMember) int {
+	slices.SortFunc(unkeyed, func(a, b slotMemberPtr) int {
 		return strings.Compare(a.entry.ID, b.entry.ID)
 	})
 	type impCluster struct {
-		members []slotMember
+		members []slotMemberPtr
 		conf    float32
 	}
 	var clusters []impCluster
 	clusterByTok := make(map[string][]int)
 	clusterByVal := make(map[string][]int)
 	clusterByEntryID := make(map[string]int)
-	indexClusterMember := func(ci int, m slotMember, isRep bool) {
+	indexClusterMember := func(ci int, m slotMemberPtr, isRep bool) {
 		clusterByEntryID[m.entry.ID] = ci
 		if isRep {
 			for _, tok := range m.tpl.Tokens {
@@ -1533,12 +1567,50 @@ func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverl
 		}
 		if !placed {
 			ci := len(clusters)
-			clusters = append(clusters, impCluster{members: []slotMember{m}, conf: 0.85})
+			clusters = append(clusters, impCluster{members: []slotMemberPtr{m}, conf: 0.85})
 			indexClusterMember(ci, m, true)
 		}
 	}
 
-	finalizeSlot := func(key string, implicit bool, conf float32, members []slotMember) Slot {
+	finalizeSlot := func(key string, implicit bool, conf float32, members []slotMemberPtr) Slot {
+		if len(members) == 1 {
+			head := &members[0]
+			if !skipCoreAnchors {
+				ensureTpl(head)
+			}
+			headVal := ""
+			if head.tplLoaded {
+				headVal = firstNonEmptyString(head.tpl.PrimaryVal, truncateRunes(head.entry.Title, 48))
+			}
+			sl := Slot{
+				Key:            key,
+				Implicit:       implicit,
+				Head:           head.entry.ID,
+				HeadTitle:      head.entry.Title,
+				HeadValue:      headVal,
+				HeadProvenance: head.entry.Provenance,
+				Tpl:            head.tpl.Fingerprint,
+				TemplateTokens: head.tpl.Tokens,
+				Qualifiers:     head.tpl.Qualifiers,
+				AsOf:           head.ts,
+				Conf:           conf,
+			}
+			if !skipCoreAnchors {
+				anchSet := map[string]bool{}
+				for _, a := range oracle.anchorsOf(head.entry.ID) {
+					if oracle.isHighIDF(a) {
+						anchSet[a] = true
+					}
+				}
+				sl.CoreAnchors = sortedSetKeys(anchSet)
+			}
+			si.EntrySlotKey[head.entry.ID] = key
+			return sl
+		}
+
+		for i := range members {
+			ensureTpl(&members[i])
+		}
 		// Check explicit supersedes parent/child links inside group.
 		supBy := make(map[string]bool)
 		for _, m := range members {
@@ -1547,7 +1619,7 @@ func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverl
 			}
 		}
 		// Sort newest / active first: non-superseded > superseded, later effective time > earlier, human > agent, ID desc.
-		slices.SortFunc(members, func(a, b slotMember) int {
+		slices.SortFunc(members, func(a, b slotMemberPtr) int {
 			aSup := supBy[a.entry.ID] || fold.SupersededSet[a.entry.ID]
 			bSup := supBy[b.entry.ID] || fold.SupersededSet[b.entry.ID]
 			if aSup != bSup {
@@ -1562,8 +1634,8 @@ func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverl
 				}
 				return 1
 			}
-			aTier := humanTrustTier(a.entry, hasActiveControllers)
-			bTier := humanTrustTier(b.entry, hasActiveControllers)
+			aTier := humanTrustTier(*a.entry, hasActiveControllers)
+			bTier := humanTrustTier(*b.entry, hasActiveControllers)
 			if aTier != bTier {
 				if aTier > bTier {
 					return -1
@@ -1590,7 +1662,7 @@ func buildSlotIndexSemCtx(ctx context.Context, fold FoldResult, amend AmendOverl
 
 		// Detect slot split: >= 2 non-superseded active members with conflicting values
 		// that have identical latest timestamp OR explicit conflicts_with (unfolded conflict).
-		var activeDistinct []slotMember
+		var activeDistinct []slotMemberPtr
 		seenVals := map[string]bool{}
 		for _, m := range members {
 			if supBy[m.entry.ID] || fold.SupersededSet[m.entry.ID] {

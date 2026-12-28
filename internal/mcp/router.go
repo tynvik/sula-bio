@@ -1238,7 +1238,7 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		return nil, err
 	}
 	pending := 0
-	if list, err := bio.EnumerateProposals(h.Root(), cfg); err == nil {
+	if list, err := bio.EnumerateProposalsWithHome(h, cfg, entries); err == nil {
 		for _, pr := range list {
 			if pr.Status == "pending" {
 				pending++
@@ -1308,11 +1308,12 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 		return out, nil
 	}
 
-	// Non-peer entity: spotlight each untrusted item/segment individually with its
-	// true provenance so trusted told:human✓ lines remain outside untrusted envelopes
-	// and untrusted entries can never spoof trusted sections inside a shared block.
+	// Non-peer entity: spotlight each rendered untrusted item/segment individually
+	// at emit time with its true provenance so trusted told:human✓ lines remain
+	// outside untrusted envelopes, untrusted entries can never spoof trusted
+	// sections, and no timezone mix or supersede chain can ever bypass wrapping.
 	hasCtrl := len(cfg.ActiveControllers()) > 0
-	spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, entries, redactFn)
+	titleTransform := describeTitleFormatter(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, redactFn)
 	spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, laws, redactFn)
 	spotLive := ""
 	if live != "" {
@@ -1342,15 +1343,22 @@ func (e *Engine) DescribeWithMode(ctx context.Context, h *store.Home, bound rout
 	effectiveBudget := renderBudget + headroom
 	if mode == "full" {
 		openArch := readOpenArchaeology(h)
-		text = bio.DescribeFull(cfg, spotEntries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, bio.DescribeExtra{
+		text = bio.DescribeFull(cfg, entries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, bio.DescribeExtra{
 			LedgerRoot:       h.Path(),
 			IncompleteGroups: incomplete,
 			OpenArchaeology:  openArch,
 			Sessions:         renderSessPtr,
 			Now:              now,
+			TitleTransform:   titleTransform,
+			TextRedact:       redactFn,
 		})
 	} else {
-		text = bio.DescribeWithNow(cfg, spotEntries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, renderSessPtr, now)
+		text = bio.DescribeWithExtra(cfg, entries, spotLaws, spotLive, redactFn(hostNote), pending, effectiveBudget, bio.DescribeExtra{
+			Sessions:       renderSessPtr,
+			Now:            now,
+			TitleTransform: titleTransform,
+			TextRedact:     redactFn,
+		})
 	}
 	text = spotlightSessionsSectionInText(text, nonce, cfg.EntityID, bound.RoleKind)
 	text = mergeAdjacentSpotlightingBlocks(text, nonce)
@@ -1656,6 +1664,13 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 		args.WorldOptions.PeerScope = bound.PeerScope
 		args.WorldOptions.AllowSessionCacheWrite = allowCache
+		if format == "json" {
+			limit := args.Limit
+			if limit == 0 {
+				limit = 200
+			}
+			args.WorldOptions.StateLimit = limit
+		}
 		snap, entries, laws, err := e.Bio.WorldFromLedger(ctx, h, cfg, led, args.WorldOptions)
 		if err != nil {
 			return nil, err
@@ -1891,7 +1906,10 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 			return renderCoreRecall(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, page, filter, origSeals, effectiveBudget, hitch), nil
 		}
 		if page.SessionDrill != nil {
-			return map[string]any{"session_drill": page.SessionDrill, "text": WrapSpotlighting(nonce, sessionProvenance(bound.RoleKind), cfg.EntityID, prefixEnvelopeLines(page.SessionDrill.Text)), "refresh": refresh}, nil
+			wrapped := WrapSpotlighting(nonce, sessionProvenance(bound.RoleKind), cfg.EntityID, prefixEnvelopeLines(page.SessionDrill.Text))
+			drillCopy := *page.SessionDrill
+			drillCopy.Text = wrapped
+			return map[string]any{"session_drill": &drillCopy, "text": wrapped, "refresh": refresh}, nil
 		}
 		if page.Distill != nil {
 			return map[string]any{"distill": page.Distill, "text": WrapSpotlighting(nonce, "sessions/", cfg.EntityID, page.Distill.Text), "refresh": refresh}, nil
@@ -2338,10 +2356,16 @@ func capWorldClaimsWithCursor(snap *bio.WorldSnapshot, limit int, cursorTok stri
 	}
 	cur, hasCur := bio.DecodeWorldCursor(cursorTok)
 
-	// Flatten state claims count so offset & continuation cursors are exact.
+	// Flatten state claims count so offset & continuation cursors are exact even when
+	// WorldFromLedger materialized a bounded cursor window (StateOffset/TotalState).
 	totalState := 0
 	for _, ts := range snap.Topics {
 		totalState += len(ts.Claims)
+	}
+	if snap.TotalState > snap.StateOffset+totalState {
+		totalState = snap.TotalState
+	} else if snap.StateOffset+totalState > totalState {
+		totalState = snap.StateOffset + totalState
 	}
 	totalGrain := snap.TotalGrain
 	if totalGrain < snap.GrainOffset+len(snap.Grain) {
@@ -2384,7 +2408,7 @@ func capWorldClaimsWithCursor(snap *bio.WorldSnapshot, limit int, cursorTok stri
 
 	if hasCur && cur.Section == "state" {
 		snap.Grain = nil
-		skip := cur.Offset
+		skip := max(0, cur.Offset-snap.StateOffset)
 		remaining := limit
 		keptTopics := make([]bio.WorldTopicState, 0, len(snap.Topics))
 		keptCount := 0
@@ -2407,7 +2431,7 @@ func capWorldClaimsWithCursor(snap *bio.WorldSnapshot, limit int, cursorTok stri
 			keptTopics = append(keptTopics, ts)
 		}
 		snap.Topics = keptTopics
-		nextOff := cur.Offset + keptCount
+		nextOff := max(cur.Offset, snap.StateOffset) + keptCount
 		if nextOff < totalState {
 			setTrunc("state", totalState-nextOff, nextOff)
 		} else if snap.Truncated != nil {
@@ -2436,8 +2460,8 @@ func capWorldClaimsWithCursor(snap *bio.WorldSnapshot, limit int, cursorTok stri
 		keptTopics = append(keptTopics, ts)
 	}
 	snap.Topics = keptTopics
-	if keptState < totalState {
-		setTrunc("state", totalState-keptState, keptState)
+	if snap.StateOffset+keptState < totalState {
+		setTrunc("state", totalState-(snap.StateOffset+keptState), snap.StateOffset+keptState)
 	}
 	if remaining <= 0 {
 		snap.Grain = nil
@@ -2718,8 +2742,15 @@ func (e *Engine) associateFederated(ctx context.Context, cs callSession, selecto
 	}
 	opts.ExcludeLowTrust = !opts.IncludeLowTrust
 
+	// Enforce Tenant Firewall BEFORE opening any federated target or disclosing handles (SPEC-1.0 §9.2).
+	callerTenant, tErr := e.resolveCallTenantBounded(ctx, cs)
+	if tErr != nil {
+		return nil, tErr
+	}
+	bindCtx := route.WithVerifiedCallerTenant(ctx, cs.sess, callerTenant)
+
 	// Resolve visibility BEFORE opening any index, allocating quota, or computing statistics (P2.7).
-	plan, err := cs.sess.ResolveAssociateFederation(ctx, selector)
+	plan, err := cs.sess.ResolveAssociateFederationWithTenant(bindCtx, selector, callerTenant)
 	if err != nil {
 		return nil, err
 	}
@@ -2743,7 +2774,7 @@ func (e *Engine) associateFederated(ctx context.Context, cs callSession, selecto
 		}
 	}()
 	for _, tgt := range plan.Targets {
-		h, bound, bErr := cs.sess.BindReadCtx(ctx, tgt.Handle)
+		h, bound, bErr := cs.sess.BindReadCtx(bindCtx, tgt.Handle)
 		if bErr != nil {
 			// If an implicit @host failed to open, treat it as absent rather than leaking.
 			if selector == "" && tgt.Handle == "@host" {
@@ -2758,6 +2789,18 @@ func (e *Engine) associateFederated(ctx context.Context, cs callSession, selecto
 				continue
 			}
 			return nil, cErr
+		}
+		bio.HydrateConfig(h, &cfg)
+		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			h.Close()
+			if selector == "" && tgt.Handle == "@host" {
+				continue
+			}
+			return nil, &bio.Error{
+				Code:    bio.ErrTenantIsolation,
+				Message: fmt.Sprintf("cross-tenant bio_associate from %q to %q is forbidden", callerTenant, cfg.Tenant),
+				Detail:  map[string]any{"caller_tenant": callerTenant, "target_tenant": cfg.Tenant},
+			}
 		}
 		opened = append(opened, openedTarget{
 			handle: tgt.Handle,
@@ -4114,9 +4157,13 @@ func (e *Engine) Resource(ctx context.Context, uri string) (string, string, erro
 			briefText := redactFn(bio.RenderBrief(cfg, entries, ledger))
 			return WrapSpotlighting(nonce, "peer:told:agent", cfg.EntityID, briefText), md, nil
 		}
-		spotEntries := spotlightDescribeEntries(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, entries, redactFn)
+		titleTransform := describeTitleFormatter(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, redactFn)
 		spotLaws := spotlightLawLedger(nonce, cfg.EntityID, bound.RoleKind, cfg, ledger, redactFn)
-		briefText := bio.DescribeWithNow(cfg, spotEntries, spotLaws, "", "", -1, 5500, nil, e.now())
+		briefText := bio.DescribeWithExtra(cfg, entries, spotLaws, "", "", -1, 5500, bio.DescribeExtra{
+			Now:            e.now(),
+			TitleTransform: titleTransform,
+			TextRedact:     redactFn,
+		})
 		briefText = mergeAdjacentSpotlightingBlocks(briefText, nonce)
 		briefText = ensureClosedEnvelopes(briefText, nonce)
 		return redactFn(briefText), md, nil

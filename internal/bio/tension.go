@@ -48,10 +48,22 @@ func DetectTensions(
 	cat *SessionCatalog,
 	now time.Time,
 ) TensionReport {
+	return detectTensionsWithFold(entityID, FoldEntriesV4(entries), laws, amend, slots, shapes, cat, now)
+}
+
+func detectTensionsWithFold(
+	entityID string,
+	fold FoldResult,
+	laws LawLedger,
+	amend AmendOverlay,
+	slots *SlotIndex,
+	shapes *ShapeIndex,
+	cat *SessionCatalog,
+	now time.Time,
+) TensionReport {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	fold := FoldEntriesV4(entries)
 	if shapes == nil {
 		shapes = BuildShapeIndex(entityID, fold.Canonical, amend.ShapeByTarget)
 	}
@@ -173,14 +185,14 @@ func DetectTensions(
 	// Note: citation-count "dormant-law" heuristic is intentionally excluded from default
 	// Portrait v2 tensions (avoids Goodhart citation-gaming on silently-obeyed laws);
 	// explicit offline audits may invoke DetectDormantLaws directly.
-	_, _, grounding := ComputeEntryEvidenceRoots(fold.Canonical)
+	var grounding map[string]float64
 	type claimTok struct {
-		e      EntryV4
+		e      *EntryV4
 		tokens []string
-		g      float64
 	}
-	var claims []claimTok
-	for _, e := range fold.ActiveEntries {
+	claims := make([]claimTok, 0, len(fold.ActiveEntries))
+	for i := range fold.ActiveEntries {
+		e := &fold.ActiveEntries[i]
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" {
 			continue
 		}
@@ -190,7 +202,7 @@ func DetectTensions(
 		if len(toks) < 2 {
 			continue
 		}
-		claims = append(claims, claimTok{e: e, tokens: toks, g: grounding[e.ID]})
+		claims = append(claims, claimTok{e: e, tokens: toks})
 	}
 	// Build inverted token posting index over claims for O(N) near-duplicate candidate generation.
 	claimPostings := make(map[string][]int)
@@ -232,11 +244,14 @@ func DetectTensions(
 			}
 		}
 		if len(group) >= 3 {
+			if grounding == nil {
+				_, _, grounding = ComputeEntryEvidenceRoots(fold.Canonical)
+			}
 			sumG := 0.0
 			var refs []string
 			for _, m := range group {
 				usedEcho[m.e.ID] = true
-				sumG += m.g
+				sumG += grounding[m.e.ID]
 				refs = append(refs, m.e.ID)
 			}
 			avgG := sumG / float64(len(group))

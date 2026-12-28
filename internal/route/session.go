@@ -2279,8 +2279,9 @@ func FormatNotSearchedFederation(visibleUnsearched []string) string {
 
 // isEntryHiddenForImplicit checks visibility BEFORE opening any index, allocating quota,
 // or computing statistics (P2.7). Sensitive vaults and unreadable visibility files are
-// treated as hidden unless explicitly named.
-func (s *Session) isEntryHiddenForImplicit(ent binding) bool {
+// treated as hidden unless explicitly named. When callerTenant is non-empty, vaults
+// belonging to a different tenant are also excluded from implicit inclusion and disclosure.
+func (s *Session) isEntryHiddenForImplicit(ent binding, callerTenant string) bool {
 	if ent.Hidden || ent.RootPath == "" {
 		return true
 	}
@@ -2296,16 +2297,27 @@ func (s *Session) isEntryHiddenForImplicit(ent binding) bool {
 	if err != nil {
 		return true
 	}
-	return cfg.Hidden
+	if cfg.Hidden {
+		return true
+	}
+	if callerTenant != "" {
+		bio.HydrateConfig(h, &cfg)
+		if cfg.Tenant != "" && cfg.Tenant != callerTenant {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolveAssociateFederation resolves visibility and budget quotas for federated bio_associate
-// BEFORE opening any index, allocating quota, or computing statistics (P2.7):
-//   - Default scope (entity == ""): @here (75%) + visible distinct @host (25%).
-//     Implicit @host inclusion does NOT count as naming it; a hidden or identical @host
-//     is omitted identically to having no @host (@here gets 100%).
-//   - Explicit multi-entity ("@peers" or comma-separated handles): peers join ONLY when named.
+// BEFORE opening any index, allocating quota, or computing statistics (P2.7).
 func (s *Session) ResolveAssociateFederation(ctx context.Context, entity string) (AssociateFederationPlan, error) {
+	return s.ResolveAssociateFederationWithTenant(ctx, entity, "")
+}
+
+// ResolveAssociateFederationWithTenant enforces callerTenant isolation on implicit @host
+// inclusion and NOT SEARCHED disclosure in addition to hidden-vault visibility rules.
+func (s *Session) ResolveAssociateFederationWithTenant(ctx context.Context, entity, callerTenant string) (AssociateFederationPlan, error) {
 	plan := AssociateFederationPlan{}
 	sel := strings.TrimSpace(entity)
 
@@ -2337,8 +2349,8 @@ func (s *Session) ResolveAssociateFederation(ctx context.Context, entity string)
 			hostEnt = s.entries[hostIdx]
 			sameAsHere := hasHere && ((hereEnt.EntityID != "" && hereEnt.EntityID == hostEnt.EntityID) ||
 				(hereEnt.RootPath != "" && hostEnt.RootPath != "" && store.SamePath(hereEnt.RootPath, hostEnt.RootPath)))
-			// Implicit @host inclusion does NOT count as naming it: check hidden/unreadable visibility first.
-			if !sameAsHere && !s.isEntryHiddenForImplicit(hostEnt) {
+			// Implicit @host inclusion does NOT count as naming it: check hidden/unreadable/cross-tenant first.
+			if !sameAsHere && !s.isEntryHiddenForImplicit(hostEnt, callerTenant) {
 				hostVisible = true
 			}
 		}
@@ -2425,7 +2437,7 @@ func (s *Session) ResolveAssociateFederation(ctx context.Context, entity string)
 		if ent.RootPath != "" && searchedRoots[store.CanonicalPath(ent.RootPath)] {
 			continue
 		}
-		if s.isEntryHiddenForImplicit(ent) {
+		if s.isEntryHiddenForImplicit(ent, callerTenant) {
 			continue
 		}
 		plan.VisibleNotSearched = append(plan.VisibleNotSearched, ent.Handle)

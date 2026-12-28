@@ -374,6 +374,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 
 	if combinedPlan.EmptyAfterStrip && explicitQueryShape.IsEmpty() {
 		hints := NearestConceptHints(cleanCues, entries, 8)
+		for i := range hints {
+			hints[i] = policy.Redact(hints[i]).Text
+		}
 		cons := &Conservation{}
 		text := "no strong associations (quiet)\n"
 		if len(hints) > 0 {
@@ -1676,11 +1679,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			}
 			cardProv := slotProvenanceForCard(sm.Slot, entryByID, hasCtrl)
 			if sm.PremiseConflict != "" {
-				premiseMirrors = append(premiseMirrors, sm.PremiseConflict)
+				premiseMirrors = append(premiseMirrors, policy.Redact(sm.PremiseConflict).Text)
 				premiseMirrorProvs = append(premiseMirrorProvs, cardProv)
 			}
 			if combinedPlan.Intent == IntentCurrent {
-				slotCards = append(slotCards, FormatSlotAnswerCard(sm.Slot, sm.PremiseConflict))
+				slotCards = append(slotCards, policy.Redact(FormatSlotAnswerCard(sm.Slot, sm.PremiseConflict)).Text)
 				slotCardProvs = append(slotCardProvs, cardProv)
 				// Boost resolved slot Head so current value wins cleanly over stale mentions.
 				if sm.Slot.Head != "" {
@@ -1883,6 +1886,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			return AssociateResult{}, cErr
 		}
 		hints := NearestConceptHints(cleanCues, entries, 8)
+		for i := range hints {
+			hints[i] = policy.Redact(hints[i]).Text
+		}
 		text := "no strong associations (quiet)\n"
 		if len(hints) > 0 {
 			text = fmt.Sprintf("no strong associations (quiet)\nvocab_hint: %s\n", strings.Join(hints, ", "))
@@ -1968,6 +1974,18 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		for i, vp := range fe.viaPaths {
 			redViaPaths[i] = policy.Redact(vp).Text
 		}
+		redMatchedAnchors := make([]string, len(fe.matchedAnchors))
+		for i, ma := range fe.matchedAnchors {
+			redMatchedAnchors[i] = policy.Redact(ma).Text
+		}
+		redMatchedCues := make([]string, len(fe.matchedCues))
+		for i, mc := range fe.matchedCues {
+			redMatchedCues[i] = policy.Redact(mc).Text
+		}
+		redViaTags := make([]string, len(fe.viaTags))
+		for i, vt := range fe.viaTags {
+			redViaTags[i] = policy.Redact(vt).Text
+		}
 		cand := AssociationCandidate{
 			Kind:           fe.kind,
 			ID:             fe.id,
@@ -1977,9 +1995,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			ViaPaths:       redViaPaths,
 			AnchorScore:    fe.directEnergy,
 			GraphScore:     fe.diffusedEnergy,
-			MatchedAnchors: fe.matchedAnchors,
-			MatchedCues:    fe.matchedCues,
-			Via:            fe.viaTags,
+			MatchedAnchors: redMatchedAnchors,
+			MatchedCues:    redMatchedCues,
+			Via:            redViaTags,
 			CausalLinks:    fe.causalLinks,
 		}
 
@@ -2359,11 +2377,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			var matchedCues []string
 			for fi, rv := range sc.FacetR {
 				if rv > 0 && fi < len(mergedFacets) && len(mergedFacets[fi]) > 0 {
-					matchedCues = append(matchedCues, mergedFacets[fi][0])
+					matchedCues = append(matchedCues, policy.Redact(mergedFacets[fi][0]).Text)
 				}
 			}
 			if len(matchedCues) == 0 && len(cleanCues) > 0 {
-				matchedCues = cleanCues[:1]
+				matchedCues = []string{policy.Redact(cleanCues[0]).Text}
 			}
 			candidates = append(candidates, AssociationCandidate{
 				Kind:        "session",
@@ -2489,7 +2507,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				Score:       aliasScore,
 				Hop:         1,
 				Channels:    1,
-				MatchedCues: []string{edge.Cue},
+				MatchedCues: []string{policy.Redact(edge.Cue).Text},
 				Via:         []string{"alias:" + edge.ID},
 			})
 		}
@@ -2748,6 +2766,14 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	})
 	effMode, modeChrome := DecideRecallMode(reqMode, resolvedSeedIsHub, groupScores)
 
+	var redRelatedTerms []string
+	if len(cardSearch.RelatedTerms) > 0 {
+		redRelatedTerms = make([]string, len(cardSearch.RelatedTerms))
+		for i, rt := range cardSearch.RelatedTerms {
+			redRelatedTerms[i] = policy.Redact(rt).Text
+		}
+	}
+
 	res := AssociateResult{
 		EntityID:            cfg.EntityID,
 		Cues:                cleanCues,
@@ -2760,7 +2786,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		NotSearchedSessions: notSearchedSessions,
 		NotSearchedReason:   notSearchedReason,
 		FacetCounts:         cardSearch.FacetCounts,
-		RelatedTerms:        cardSearch.RelatedTerms,
+		RelatedTerms:        redRelatedTerms,
 		DeltaStats:          deltaStatsPtr,
 		Mode:                effMode,
 		ModeChrome:          modeChrome,
@@ -2773,7 +2799,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 		res.Conservation = cons
 		res.Warnings = warnings
-		res.VocabHint = NearestConceptHints(cleanCues, entries, 8)
+		hints := NearestConceptHints(cleanCues, entries, 8)
+		for i := range hints {
+			hints[i] = policy.Redact(hints[i]).Text
+		}
+		res.VocabHint = hints
 		if len(res.VocabHint) > 0 {
 			res.Text = fmt.Sprintf("no strong associations (quiet)\nvocab_hint: %s\n", strings.Join(res.VocabHint, ", "))
 		} else {
@@ -2796,7 +2826,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			cardsForPeriods = recallView.Cards
 		}
 		propCount := 0
-		if props, pErr := EnumerateProposals(h.Root(), cfg); pErr == nil {
+		if props, pErr := EnumerateProposalsWithHome(h, cfg, entries); pErr == nil {
 			propCount = pendingCount(props)
 		}
 		periods, inv := ComputeSurveyPeriodsAndInventory(cardsForPeriods, fold.Canonical, laws, propCount, linkedSessions)
@@ -3176,6 +3206,9 @@ func selectAssociationCompositorV14(
 				if sk := EffectiveSubjectKey(e, amend); sk != "" {
 					subj = sk
 				}
+			}
+			if redactFn != nil && subj != "" {
+				subj = redactFn(subj)
 			}
 			rawL0 = fmt.Sprintf("- entry:%s [%s %s]\n", shortID, subj, date)
 		}

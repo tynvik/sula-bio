@@ -569,11 +569,30 @@ func AssemblePortraitV2WithNearAndCards(
 	}
 	bulkBuckets := detectBulkImportBuckets(fold.ActiveEntries)
 	amend := ApplyAmendmentsWithGovernance(fold.Canonical, hasCtrl)
-	slots := BuildSlotIndexWithGovernance(fold.Canonical, amend, hasCtrl)
+	slots, slotOracle := buildSlotIndexForPortrait(fold, amend, hasCtrl)
 	shapes := BuildShapeIndex(cfg.EntityID, fold.Canonical, amend.ShapeByTarget)
-	tensions := DetectTensions(cfg.EntityID, fold.Canonical, laws, amend, slots, shapes, cat, now)
+	tensions := detectTensionsWithFold(cfg.EntityID, fold, laws, amend, slots, shapes, cat, now)
 
-	// 1. ◎ Header (max ~45 tokens)
+	// 1. ◎ Header (max ~45 tokens) — memoize activity timestamps once across all active entries
+	// so Header, Pulse, State, and Trajectory never re-parse 30k timestamps 3 times.
+	actTSByID := make(map[string]time.Time, len(fold.ActiveEntries))
+	archMemo := make(map[string]bool, len(fold.ActiveEntries))
+	isArchived := func(e EntryV4) bool {
+		if v, ok := archMemo[e.ID]; ok {
+			return v
+		}
+		v := isArchivedOrOverviewEntry(e)
+		archMemo[e.ID] = v
+		return v
+	}
+	getActTS := func(e EntryV4) time.Time {
+		if ts, ok := actTSByID[e.ID]; ok {
+			return ts
+		}
+		ts := entryActivityTimeForPortrait(e, bulkBuckets)
+		actTSByID[e.ID] = ts
+		return ts
+	}
 	var minTS, maxTS time.Time
 	activeCount := 0
 	for _, e := range fold.ActiveEntries {
@@ -581,7 +600,7 @@ func AssemblePortraitV2WithNearAndCards(
 			continue
 		}
 		activeCount++
-		ts := entryActivityTimeForPortrait(e, bulkBuckets)
+		ts := getActTS(e)
 		if !ts.IsZero() {
 			if minTS.IsZero() || ts.Before(minTS) {
 				minTS = ts
@@ -713,14 +732,14 @@ func AssemblePortraitV2WithNearAndCards(
 				line = fmt.Sprintf(" conflict: %s vs %s", idA, idB)
 			}
 		case ConflictSameKeyDiverge:
-			line = fmt.Sprintf(" key-diverge: %s (%d variants)", shortID(grp.Key), len(grp.EntryIDs))
+			line = fmt.Sprintf(" key-diverge: %s (%d variants)", shortID(red(grp.Key)), len(grp.EntryIDs))
 		case ConflictSupersedeFork:
 			id1 := shortID(grp.EntryIDs[0])
 			id2 := ""
 			if len(grp.EntryIDs) > 1 {
 				id2 = shortID(grp.EntryIDs[1])
 			}
-			line = fmt.Sprintf(" fork on %s: %s vs %s", shortID(grp.Key), id1, id2)
+			line = fmt.Sprintf(" fork on %s: %s vs %s", shortID(red(grp.Key)), id1, id2)
 		}
 		if line != "" {
 			contestedItems = append(contestedItems, contestedItem{text: line, prov: prov, trusted: trusted})
@@ -738,7 +757,7 @@ func AssemblePortraitV2WithNearAndCards(
 		}
 		seenConflictKey[dedupKey] = true
 		trusted, prov := conflictTrust(sl.SplitHeads)
-		keyDisp := sl.Key
+		keyDisp := red(sl.Key)
 		if sl.Implicit {
 			keyDisp = truncateTokensConservative(red(sl.HeadTitle), 10)
 		}
@@ -821,10 +840,34 @@ func AssemblePortraitV2WithNearAndCards(
 			shapeBits:  sc.Avoid,
 		})
 	}
+	type scoredLawEntry struct {
+		entry EntryV4
+		value float64
+	}
+	var rawLawEntries []scoredLawEntry
 	for _, e := range fold.ActiveEntries {
 		if e.Erased || (e.Kind != "ethos" && e.Kind != "boundary") {
 			continue
 		}
+		rawLawEntries = append(rawLawEntries, scoredLawEntry{
+			entry: e,
+			value: 1.5 + float64(len(e.EvidenceRefs))*0.3,
+		})
+	}
+	if len(rawLawEntries) > 128 {
+		slices.SortFunc(rawLawEntries, func(a, b scoredLawEntry) int {
+			if a.value != b.value {
+				if a.value > b.value {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.entry.ID, b.entry.ID)
+		})
+		rawLawEntries = rawLawEntries[:128]
+	}
+	for _, item := range rawLawEntries {
+		e := item.entry
 		sc := shapes.Entries[e.ID]
 		avoidSuffix := ""
 		if slugs := sc.AvoidSlugs(); len(slugs) > 0 {
@@ -838,7 +881,7 @@ func AssemblePortraitV2WithNearAndCards(
 			provenance: e.Provenance,
 			sourceType: e.SourceType,
 			trusted:    humanTrustTier(e, hasCtrl) >= 1,
-			value:      1.5 + float64(len(e.EvidenceRefs))*0.3,
+			value:      item.value,
 			cost:       EstimateConservativeTokens(txt),
 			anchors:    ExtractEntryAnchors(e),
 			shapeBits:  sc.Avoid | sc.Has,
@@ -934,9 +977,17 @@ func AssemblePortraitV2WithNearAndCards(
 	}
 
 	// 3. = State (budget <= 125 tokens when grain Pulse exists, else <= 140; <= 6..8 hot folded slots)
-	var slotCands []portraitCandidate
-	// Pre-scan grain Pulse candidates so = State and ◇ Pulse share balanced dual-timeline seats.
-	var pulseCands []portraitCandidate
+	// Lazy redaction & anchor extraction: score all candidates first using pure metadata/time math,
+	// then redact, format, and extract anchors strictly for the bounded top-K shortlist before submodularSelect.
+	const portraitShortlistCap = 128
+
+	type scoredPulse struct {
+		entry   EntryV4
+		dateTag string
+		tier    int
+		value   float64
+	}
+	var rawPulse []scoredPulse
 	for _, e := range fold.ActiveEntries {
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.Kind == "ethos" || e.Kind == "boundary" {
 			continue
@@ -947,7 +998,7 @@ func AssemblePortraitV2WithNearAndCards(
 		if e.EffectiveTemporalLaw() != "grain" {
 			continue
 		}
-		actTS := entryActivityTimeForPortrait(e, bulkBuckets)
+		actTS := getActTS(e)
 		recency := 0.20
 		dateTag := ""
 		if !actTS.IsZero() {
@@ -973,14 +1024,37 @@ func AssemblePortraitV2WithNearAndCards(
 				provW *= 0.40
 			}
 		}
-		if isArchivedOrOverviewEntry(e) {
+		if isArchived(e) {
 			provW *= 0.35
 		}
 		kindW := 1.0
 		if e.Kind == "reflection" || e.Kind == "impression" || e.Kind == "decision" {
 			kindW = 1.2
 		}
-		txt := fmt.Sprintf(" [%s%s] %s", e.Kind, dateTag, truncateTokensConservative(red(e.Title), 22))
+		rawPulse = append(rawPulse, scoredPulse{
+			entry:   e,
+			dateTag: dateTag,
+			tier:    tier,
+			value:   recency * provW * kindW,
+		})
+	}
+	hasPulse := len(rawPulse) > 0
+	if len(rawPulse) > portraitShortlistCap {
+		slices.SortFunc(rawPulse, func(a, b scoredPulse) int {
+			if a.value != b.value {
+				if a.value > b.value {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.entry.ID, b.entry.ID)
+		})
+		rawPulse = rawPulse[:portraitShortlistCap]
+	}
+	pulseCands := make([]portraitCandidate, 0, len(rawPulse))
+	for _, rp := range rawPulse {
+		e := rp.entry
+		txt := fmt.Sprintf(" [%s%s] %s", e.Kind, rp.dateTag, truncateTokensConservative(red(e.Title), 22))
 		sc := shapes.Entries[e.ID]
 		pulseCands = append(pulseCands, portraitCandidate{
 			id:         "pulse:" + e.ID,
@@ -988,16 +1062,25 @@ func AssemblePortraitV2WithNearAndCards(
 			text:       txt,
 			provenance: e.Provenance,
 			sourceType: e.SourceType,
-			trusted:    tier >= 1,
-			value:      recency * provW * kindW,
+			trusted:    rp.tier >= 1,
+			value:      rp.value,
 			cost:       EstimateConservativeTokens(txt),
 			anchors:    ExtractEntryAnchors(e),
 			shapeBits:  sc.Has | sc.Avoid,
 		})
 	}
 
-	slotHeadIDs := make(map[string]bool)
-	var archivedFallbackCands []portraitCandidate
+	type scoredSlot struct {
+		slot      Slot
+		headEntry EntryV4
+		actTS     time.Time
+		tier      int
+		value     float64
+		priority  bool
+	}
+	slotHeadIDs := make(map[string]bool, len(slots.Slots))
+	var rawSlots []scoredSlot
+	var rawArchivedSlots []scoredSlot
 	for _, sl := range slots.Slots {
 		if sl.Head == "" {
 			continue
@@ -1007,17 +1090,163 @@ func AssemblePortraitV2WithNearAndCards(
 		if hasNonOpsEntries && IsOpsScope(headEntry.Scope) {
 			continue
 		}
-		actTS := entryActivityTimeForPortrait(headEntry, bulkBuckets)
-		asOf := ""
+		actTS := getActTS(headEntry)
+		// Never grant undated bulk-imported entries false recent recency!
+		recency := 0.20
 		if !actTS.IsZero() {
-			asOf = fmt.Sprintf(" (%s)", actTS.Format("2006-01"))
+			ageDays := max(0.0, now.Sub(actTS).Hours()/24.0)
+			recency = 0.35 + 0.65*math.Exp(-ageDays/120.0)
+		}
+		v := float64(1+min(len(sl.Chain), 4))*recency + 0.4
+		if !sl.Implicit {
+			v += 1.0
+		}
+		isPriority := sl.Split || sl.Challenger != nil
+		if isPriority {
+			v += 3.0
+		}
+		tier := humanTrustTier(headEntry, hasCtrl)
+		if tier == 2 {
+			v *= 1.65
+		} else if tier == 1 {
+			v *= 1.50
+		} else if strings.HasPrefix(headEntry.Provenance, "observed") || headEntry.SourceType == "observed" || headEntry.SourceType == "told:agent" || (hasCtrl && headEntry.Provenance == "told:human") {
+			v *= 1.20
+		} else if headEntry.SourceType == "imported" {
+			if actTS.IsZero() {
+				v *= 0.40
+			} else {
+				v *= 0.85
+			}
+		}
+		isArchOverview := isArchived(headEntry)
+		if isArchOverview {
+			if headEntry.SourceType == "imported" && !sl.Split && sl.Challenger == nil {
+				v *= 0.05
+			} else if headEntry.SourceType == "imported" {
+				v *= 0.15
+			} else {
+				v *= 0.35
+			}
+		}
+		item := scoredSlot{
+			slot:      sl,
+			headEntry: headEntry,
+			actTS:     actTS,
+			tier:      tier,
+			value:     v,
+			priority:  isPriority,
+		}
+		if isArchOverview && headEntry.SourceType == "imported" && !sl.Split && sl.Challenger == nil {
+			rawArchivedSlots = append(rawArchivedSlots, item)
+			continue
+		}
+		rawSlots = append(rawSlots, item)
+	}
+	sortShortlistSlots := func(items []scoredSlot) []scoredSlot {
+		if len(items) <= portraitShortlistCap {
+			return items
+		}
+		slices.SortFunc(items, func(a, b scoredSlot) int {
+			if a.priority != b.priority {
+				if a.priority {
+					return -1
+				}
+				return 1
+			}
+			if a.value != b.value {
+				if a.value > b.value {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.slot.Key, b.slot.Key)
+		})
+		return items[:portraitShortlistCap]
+	}
+	// Compute exact CoreAnchors (identical to BuildSlotIndexWithGovernance: head +
+	// chain members, excluding topic:/tag:, filtered by oracle.isHighIDF) strictly
+	// for the bounded shortlisted slots. When no two shortlisted slots share any
+	// non-topic/tag candidate anchor, pairwise Jaccard overlap is identically 0 so
+	// oracle.ensureDF() can be skipped with zero semantic difference.
+	computeShortlistCoreAnchors := func(items []scoredSlot) [][]string {
+		out := make([][]string, len(items))
+		if len(items) == 0 {
+			return out
+		}
+		rawSets := make([]map[string]bool, len(items))
+		shortlistFreq := make(map[string]int)
+		hasOverlap := false
+		for i, ss := range items {
+			sl := ss.slot
+			if len(sl.CoreAnchors) > 0 {
+				out[i] = sl.CoreAnchors
+				continue
+			}
+			set := make(map[string]bool)
+			addMember := func(id string) {
+				if id == "" || slotOracle == nil {
+					return
+				}
+				for _, a := range slotOracle.anchorsOf(id) {
+					if strings.HasPrefix(a, "topic:") || strings.HasPrefix(a, "tag:") {
+						continue
+					}
+					set[a] = true
+				}
+			}
+			addMember(sl.Head)
+			for _, cid := range sl.Chain {
+				addMember(cid)
+			}
+			rawSets[i] = set
+			for a := range set {
+				shortlistFreq[a]++
+				if shortlistFreq[a] >= 2 {
+					hasOverlap = true
+				}
+			}
+		}
+		if !hasOverlap {
+			for i, set := range rawSets {
+				if len(set) > 0 {
+					out[i] = sortedSetKeys(set)
+				}
+			}
+			return out
+		}
+		for i, set := range rawSets {
+			if len(set) == 0 {
+				continue
+			}
+			filtered := make(map[string]bool, len(set))
+			for a := range set {
+				if slotOracle.isHighIDF(a) {
+					filtered[a] = true
+				}
+			}
+			out[i] = sortedSetKeys(filtered)
+		}
+		return out
+	}
+
+	materializeSlotCand := func(ss scoredSlot, coreAnchors []string) portraitCandidate {
+		sl := ss.slot
+		headEntry := ss.headEntry
+		asOf := ""
+		if !ss.actTS.IsZero() {
+			asOf = fmt.Sprintf(" (%s)", ss.actTS.Format("2006-01"))
 		}
 		valDisplay := sl.HeadValue
+		if valDisplay == "" {
+			tpl := ExtractDeclarativeTemplate(headEntry.Title, headEntry.Body)
+			valDisplay = firstNonEmptyString(tpl.PrimaryVal, truncateRunes(headEntry.Title, 48))
+		}
 		if sl.HeadTitle != "" && (valDisplay == "" || !strings.Contains(strings.ToLower(sl.HeadTitle), strings.ToLower(valDisplay))) {
 			valDisplay = sl.HeadTitle
 		}
 		valStr := truncateTokensConservative(red(valDisplay), 18)
-		keyLabel := sl.Key
+		keyLabel := red(sl.Key)
 		if sl.Implicit {
 			keyLabel = truncateTokensConservative(red(sl.HeadTitle), 18)
 		}
@@ -1040,63 +1269,28 @@ func AssemblePortraitV2WithNearAndCards(
 		if sl.Challenger != nil {
 			fmt.Fprintf(&sb, " ⟂ challenger %s: %q (unrecorded)", sl.Challenger.Ref, truncateTokensConservative(red(sl.Challenger.Quote), 10))
 		}
-		// Never grant undated bulk-imported entries false recent recency!
-		recency := 0.20
-		if !actTS.IsZero() {
-			ageDays := max(0.0, now.Sub(actTS).Hours()/24.0)
-			recency = 0.35 + 0.65*math.Exp(-ageDays/120.0)
-		}
-		v := float64(1+min(len(sl.Chain), 4))*recency + 0.4
-		if !sl.Implicit {
-			v += 1.0
-		}
-		if sl.Split || sl.Challenger != nil {
-			v += 3.0
-		}
-		tier := humanTrustTier(headEntry, hasCtrl)
-		if tier == 2 {
-			v *= 1.65
-		} else if tier == 1 {
-			v *= 1.50
-		} else if strings.HasPrefix(headEntry.Provenance, "observed") || headEntry.SourceType == "observed" || headEntry.SourceType == "told:agent" || (hasCtrl && headEntry.Provenance == "told:human") {
-			v *= 1.20
-		} else if headEntry.SourceType == "imported" {
-			if actTS.IsZero() {
-				v *= 0.40
-			} else {
-				v *= 0.85
-			}
-		}
-		isArchOverview := isArchivedOrOverviewEntry(headEntry)
-		if isArchOverview {
-			if headEntry.SourceType == "imported" && !sl.Split && sl.Challenger == nil {
-				v *= 0.05
-			} else if headEntry.SourceType == "imported" {
-				v *= 0.15
-			} else {
-				v *= 0.35
-			}
-		}
 		txt := sb.String()
-		cand := portraitCandidate{
+		return portraitCandidate{
 			id:         "slot:" + sl.Key,
 			section:    "= State",
 			text:       txt,
 			provenance: headEntry.Provenance,
 			sourceType: headEntry.SourceType,
-			trusted:    tier >= 1 || strings.HasPrefix(headEntry.Provenance, "observed:"),
-			value:      v,
+			trusted:    ss.tier >= 1 || strings.HasPrefix(headEntry.Provenance, "observed:"),
+			value:      ss.value,
 			cost:       EstimateConservativeTokens(txt),
-			anchors:    sl.CoreAnchors,
+			anchors:    coreAnchors,
 		}
-		if isArchOverview && headEntry.SourceType == "imported" && !sl.Split && sl.Challenger == nil {
-			archivedFallbackCands = append(archivedFallbackCands, cand)
-			continue
-		}
-		slotCands = append(slotCands, cand)
+	}
+
+	rawSlots = sortShortlistSlots(rawSlots)
+	slotAnchors := computeShortlistCoreAnchors(rawSlots)
+	slotCands := make([]portraitCandidate, 0, len(rawSlots))
+	for i, ss := range rawSlots {
+		slotCands = append(slotCands, materializeSlotCand(ss, slotAnchors[i]))
 	}
 	stateBudget, stateMax := 140, 8
-	if len(pulseCands) > 0 {
+	if hasPulse {
 		stateBudget, stateMax = 125, 6
 	}
 	// Backfill with recent active non-slot, non-archived state entries when fewer than stateMax active slots exist.
@@ -1122,7 +1316,7 @@ func AssemblePortraitV2WithNearAndCards(
 			if hasNonOpsEntries && IsOpsScope(e.Scope) {
 				continue
 			}
-			if e.EffectiveTemporalLaw() == "grain" && len(pulseCands) > 0 {
+			if e.EffectiveTemporalLaw() == "grain" && hasPulse {
 				continue
 			}
 			if isArchivedOrOverviewEntry(e) && e.SourceType == "imported" {
@@ -1162,8 +1356,12 @@ func AssemblePortraitV2WithNearAndCards(
 			}
 		}
 	}
-	if len(slotCands) == 0 && len(archivedFallbackCands) > 0 {
-		slotCands = append(slotCands, archivedFallbackCands...)
+	if len(slotCands) == 0 && len(rawArchivedSlots) > 0 {
+		archSlots := sortShortlistSlots(rawArchivedSlots)
+		archAnchors := computeShortlistCoreAnchors(archSlots)
+		for i, ss := range archSlots {
+			slotCands = append(slotCands, materializeSlotCand(ss, archAnchors[i]))
+		}
 	}
 	appendLines(submodularSelect(slotCands, min(stateBudget, budgetLeft()), stateMax))
 
@@ -1358,7 +1556,7 @@ func AssemblePortraitV2WithNearAndCards(
 	}
 
 	// 7. → Trend / ? Open (budget <= 70 tokens)
-	trajLine := computeTopicTrajectoryLine(fold.ActiveEntries, bulkBuckets, now)
+	trajLine := red(computeTopicTrajectoryLineCached(fold.ActiveEntries, getActTS, isArchived, now))
 	if trajLine != "" && budgetLeft() >= EstimateConservativeTokens(trajLine) {
 		lines = append(lines, PortraitLine{Section: "→ Trend", Text: trajLine, Trusted: true})
 		used += EstimateConservativeTokens(trajLine) + 1
@@ -1639,6 +1837,15 @@ func isArchivedOrOverviewEntry(e EntryV4) bool {
 }
 
 func computeTopicTrajectoryLine(active []EntryV4, bulkBuckets map[string]bool, now time.Time) string {
+	return computeTopicTrajectoryLineCached(
+		active,
+		func(e EntryV4) time.Time { return entryActivityTimeForPortrait(e, bulkBuckets) },
+		isArchivedOrOverviewEntry,
+		now,
+	)
+}
+
+func computeTopicTrajectoryLineCached(active []EntryV4, getTS func(EntryV4) time.Time, isArch func(EntryV4) bool, now time.Time) string {
 	if len(active) < 6 {
 		return ""
 	}
@@ -1650,8 +1857,8 @@ func computeTopicTrajectoryLine(active []EntryV4, bulkBuckets map[string]bool, n
 		if e.Erased || e.Kind == "amend" || e.Kind == "observation" || e.Topic == "" || e.Topic == "unsorted" {
 			continue
 		}
-		ts := entryActivityTimeForPortrait(e, bulkBuckets)
-		if !ts.IsZero() && !ts.Before(cutoff) && !isArchivedOrOverviewEntry(e) {
+		ts := getTS(e)
+		if !ts.IsZero() && !ts.Before(cutoff) && !isArch(e) {
 			recent[e.Topic]++
 			totalRecent++
 		} else {

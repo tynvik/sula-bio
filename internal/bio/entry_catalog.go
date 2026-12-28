@@ -150,7 +150,8 @@ func (l *LoadedLedger) PersistCatalog(h *store.Home) error {
 		return nil
 	}
 	raw, ok := encodeEntryCatalogBinary(l.dirty)
-	if !ok {
+	if !ok || len(raw) > maxEntryCatalogBytes {
+		l.persisted = true
 		return nil
 	}
 	trySelfHealDerivedCache(h, l.cfg, true, func(w func(string, []byte) error) error {
@@ -239,7 +240,9 @@ func entryGovDigest(h *store.Home, cfg Config) (string, []ErasureV1, error) {
 const (
 	// EntryCatalogFileName is the disposable SBEC01 incremental catalog under PrivateRoot/local/.
 	EntryCatalogFileName = "entry_catalog.bin"
-	maxEntryCatalogBytes = 128 << 20
+	// maxEntryCatalogBytes caps disposable SBEC01 catalog reads/writes at 512 MiB
+	// so 100k+ entry ledgers (~160 MiB catalog) hit warm cache cleanly without rescanning.
+	maxEntryCatalogBytes = 512 << 20
 )
 
 var entryCatalogMagic = [8]byte{'S', 'B', 'E', 'C', '0', '1', 0x00, 0x02}
@@ -303,7 +306,7 @@ func loadEntriesCatalogedWithWriter(h *store.Home, cfg Config, allowWriteCache b
 			totalRecs += len(cat.Shards[i].Records)
 		}
 		if writeFn != nil || totalRecs >= 32 {
-			if raw, ok := encodeEntryCatalogBinary(cat); ok {
+			if raw, ok := encodeEntryCatalogBinary(cat); ok && len(raw) <= maxEntryCatalogBytes {
 				if writeFn != nil {
 					if wErr := writeFn(EntryCatalogFileName, raw); wErr != nil {
 						return nil, false, wErr
@@ -430,6 +433,12 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 		toScan = append(toScan, i)
 	}
 
+	entriesRoot, err := store.OpenSubdirPinned(root, "entries")
+	if err != nil {
+		return nil, nil, "", false, false, err
+	}
+	defer entriesRoot.Close()
+
 	// Verify complete shard filename set + per-file mtime/size on cached shards so
 	// both in-place edits and same-mtime additions/deletions/divergent hk files never
 	// serve stale unverified SBEC01 records.
@@ -442,7 +451,19 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 			idx := cleanCandidates[pos]
 			hexName := fmt.Sprintf("%02x", idx)
 			shardRel := path.Join("entries", hexName)
-			files, rErr := readShard(root, shardRel)
+			shardRoot, sRootErr := store.OpenSubdirPinned(entriesRoot, hexName)
+			if sRootErr != nil {
+				shardDirty[pos] = true
+				return
+			}
+			defer shardRoot.Close()
+			d, dErr := shardRoot.Open(".")
+			if dErr != nil {
+				shardDirty[pos] = true
+				return
+			}
+			files, rErr := d.ReadDir(-1)
+			_ = d.Close()
 			if rErr != nil {
 				shardDirty[pos] = true
 				return
@@ -469,7 +490,7 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 					shardDirty[pos] = true
 					return
 				}
-				st, sErr := root.Lstat(rec.Entry.RelPath)
+				st, sErr := shardRoot.Lstat(path.Base(rec.Entry.RelPath))
 				if sErr != nil || !st.Mode().IsRegular() || st.Size() != rec.FileSize || st.ModTime().UnixNano() != rec.FileMtime {
 					shardDirty[pos] = true
 					return
@@ -530,7 +551,19 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 			}
 			hexName := fmt.Sprintf("%02x", idx)
 			shardRel := path.Join("entries", hexName)
-			files, err := readShard(root, shardRel)
+			shardRoot, sRootErr := store.OpenSubdirPinned(entriesRoot, hexName)
+			if sRootErr != nil {
+				results[pos] = shardResult{idx: idx, err: sRootErr}
+				return
+			}
+			defer shardRoot.Close()
+			sd, dErr := shardRoot.Open(".")
+			if dErr != nil {
+				results[pos] = shardResult{idx: idx, err: dErr}
+				return
+			}
+			files, err := sd.ReadDir(-1)
+			_ = sd.Close()
 			if err != nil {
 				results[pos] = shardResult{idx: idx, err: err}
 				return
@@ -575,7 +608,7 @@ func loadEntriesCatalogedCore(ctx context.Context, h *store.Home, cfg Config) ([
 						continue
 					}
 				}
-				raw, err := store.ReadRegularBounded(root, rel, maxEntryBytes)
+				raw, err := store.ReadRegularBoundedInDir(shardRoot, f.Name(), maxEntryBytes)
 				var e EntryV4
 				if err == nil {
 					e, err = parseEntryV4TolerantCRLF(raw, VerifyEntryV4Options{

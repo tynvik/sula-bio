@@ -403,56 +403,32 @@ func parseSpotlightingHeaderAttrs(attrs string) (prov, eid string) {
 	return prov, eid
 }
 
-// spotlightDescribeEntries clones entries and redacts+wraps untrusted entry
-// titles individually so Describe/Brief never merge trusted told:human✓ lines
-// and untrusted told:agent lines into one shared envelope.
-func spotlightDescribeEntries(nonce, entityID, roleKind string, hasCtrl bool, entries []bio.EntryV3, redactFn func(string) string) []bio.EntryV3 {
-	out := make([]bio.EntryV3, len(entries))
-	copy(out, entries)
-
-	// When a ledger has many entries, Describe/DescribeFull only renders titles
-	// from recent entries (top 20), due reviews (ReviewAt != ""), and grain/ethos
-	// entries. Restricting regex redaction + Spotlighting wrapping to a strict
-	// superset of those entries avoids O(N) regex work across thousands of titles.
-	var need map[int]bool
-	if len(entries) > 64 {
-		need = make(map[int]bool, 64)
-		type recIdx struct {
-			i  int
-			ts string
-		}
-		ranked := make([]recIdx, 0, len(entries))
-		for i, e := range entries {
-			if e.ReviewAt != "" || e.Kind == "ethos" || e.EffectiveTemporalLaw() == "grain" {
-				need[i] = true
-			}
-			if e.Kind != "observation" {
-				ranked = append(ranked, recIdx{i: i, ts: e.RecordedAt})
-			}
-		}
-		slices.SortFunc(ranked, func(a, b recIdx) int {
-			return strings.Compare(b.ts, a.ts)
-		})
-		for k := 0; k < min(48, len(ranked)); k++ {
-			need[ranked[k].i] = true
-		}
-	}
-
-	for i := range out {
-		if need != nil && !need[i] {
-			continue
-		}
-		e := out[i]
+// describeTitleFormatter returns a render-time formatter that redacts an entry's
+// title and encloses untrusted entries in a per-response Spotlighting envelope.
+// Passing this callback to bio.DescribeFull / bio.DescribeWithExtra guarantees
+// every rendered title is redacted and spotlighted without pre-guessing a superset.
+func describeTitleFormatter(nonce, entityID, roleKind string, hasCtrl bool, redactFn func(string) string) func(bio.EntryV3) string {
+	return func(e bio.EntryV3) string {
 		title := e.Title
 		if redactFn != nil {
 			title = redactFn(title)
 		}
 		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
 			prov := effectiveEntryProvenance(e, roleKind)
-			e.Title = WrapSpotlighting(nonce, prov, entityID, title)
-		} else {
-			e.Title = title
+			return WrapSpotlighting(nonce, prov, entityID, title)
 		}
+		return title
+	}
+}
+
+// spotlightDescribeEntries clones entries and redacts+wraps untrusted entry
+// titles individually so Describe/Brief never merge trusted told:human✓ lines
+// and untrusted told:agent lines into one shared envelope.
+func spotlightDescribeEntries(nonce, entityID, roleKind string, hasCtrl bool, entries []bio.EntryV3, redactFn func(string) string) []bio.EntryV3 {
+	fmtTitle := describeTitleFormatter(nonce, entityID, roleKind, hasCtrl, redactFn)
+	out := make([]bio.EntryV3, len(entries))
+	for i, e := range entries {
+		e.Title = fmtTitle(e)
 		out[i] = e
 	}
 	return out
@@ -818,10 +794,26 @@ func spotlightTraceResult(nonce, entityID, roleKind string, cfg bio.ConfigV3, en
 			}
 		}
 	}
+	if res.AliasEdge != nil && res.AliasEdge.Cue != "" {
+		cp := *res.AliasEdge
+		cp.Cue = WrapSpotlighting(nonce, sessProv, entityID, cp.Cue)
+		res.AliasEdge = &cp
+	}
 }
 
 func spotlightAssociateResult(nonce, entityID, roleKind string, hasCtrl bool, res *bio.AssociateResult) {
-	if res == nil || res.Quiet {
+	if res == nil {
+		return
+	}
+	sessProv := sessionProvenance(roleKind)
+	if len(res.RelatedTerms) > 0 {
+		res.RelatedTerms = wrapStringSlice(nonce, sessProv, entityID, res.RelatedTerms)
+	}
+	if res.Quiet {
+		if len(res.VocabHint) > 0 {
+			res.VocabHint = wrapStringSlice(nonce, sessProv, entityID, res.VocabHint)
+			res.Text = "no strong associations (quiet)\nvocab_hint: " + strings.Join(res.VocabHint, ", ") + "\n"
+		}
 		return
 	}
 	anyWrapped := false
@@ -1088,27 +1080,48 @@ func spotlightWorldSnapshot(nonce, entityID, roleKind string, cfg bio.ConfigV3, 
 		rawSessLabels[i] = bio.LimitUTF8(lbl, 64)
 	}
 
-	// Track anchors/concepts/subjects originating from untrusted entries so
-	// own-ledger Focus.HotAnchors never repeats untrusted data unwrapped (P1-12).
+	// Track anchors/concepts/subjects originating from untrusted entries ONLY for
+	// anchors actually present in Focus.HotAnchors (<= 10 items) so own-ledger
+	// Focus.HotAnchors never repeats untrusted data unwrapped (P1-12) without
+	// allocating an O(N) anchor map across 30k entries.
 	untrustedAnchorProv := map[string]string{}
-	for _, e := range entries {
-		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+	hotNeed := make(map[string]bool, len(snap.Focus.HotAnchors))
+	for _, ha := range snap.Focus.HotAnchors {
+		hotNeed[ha.Anchor] = true
+	}
+	if len(hotNeed) > 0 {
+		for _, e := range entries {
+			if !IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+				continue
+			}
 			prov := effectiveEntryProvenance(e, roleKind)
 			for _, c := range e.Concepts {
 				if c != "" {
-					untrustedAnchorProv["concept:"+c] = prov
+					k := "concept:" + c
+					if hotNeed[k] {
+						untrustedAnchorProv[k] = prov
+					}
 				}
 			}
 			for _, a := range e.Anchors {
-				if a != "" {
+				if a != "" && hotNeed[a] {
 					untrustedAnchorProv[a] = prov
 				}
 			}
 			if e.SubjectKey != "" {
-				untrustedAnchorProv["subject:"+e.SubjectKey] = prov
+				k := "subject:" + e.SubjectKey
+				if hotNeed[k] {
+					untrustedAnchorProv[k] = prov
+				}
 			}
 			if e.KeyGiven != "" {
-				untrustedAnchorProv["subject:"+e.KeyGiven] = prov
+				k := "subject:" + e.KeyGiven
+				if hotNeed[k] {
+					untrustedAnchorProv[k] = prov
+				}
+			}
+			if len(untrustedAnchorProv) == len(hotNeed) {
+				break
 			}
 		}
 	}
@@ -1566,27 +1579,52 @@ func spotlightWorldMultiViewEntity(nonce, entityID, roleKind string, cfg bio.Con
 		return "", false
 	}
 
-	// Track anchors/concepts/subjects originating from untrusted entries so
-	// own-ledger Focus.HotAnchors never repeats untrusted data unwrapped (P1-12).
+	// Track anchors/concepts/subjects originating from untrusted entries ONLY for
+	// anchors actually present in Focus.HotAnchors across ev.Views so own-ledger
+	// Focus.HotAnchors never repeats untrusted data unwrapped (P1-12) without
+	// allocating an O(N) anchor map across 30k entries.
 	untrustedAnchorProv := map[string]string{}
-	for _, e := range entries {
-		if IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+	hotNeed := map[string]bool{}
+	for _, vw := range ev.Views {
+		if vw.Focus != nil {
+			for _, ha := range vw.Focus.HotAnchors {
+				hotNeed[ha.Anchor] = true
+			}
+		}
+	}
+	if len(hotNeed) > 0 {
+		for _, e := range entries {
+			if !IsUntrustedProvenanceWithGovernance(e.Provenance, e.SourceType, roleKind, hasCtrl) {
+				continue
+			}
 			prov := effectiveEntryProvenance(e, roleKind)
 			for _, c := range e.Concepts {
 				if c != "" {
-					untrustedAnchorProv["concept:"+c] = prov
+					k := "concept:" + c
+					if hotNeed[k] {
+						untrustedAnchorProv[k] = prov
+					}
 				}
 			}
 			for _, a := range e.Anchors {
-				if a != "" {
+				if a != "" && hotNeed[a] {
 					untrustedAnchorProv[a] = prov
 				}
 			}
 			if e.SubjectKey != "" {
-				untrustedAnchorProv["subject:"+e.SubjectKey] = prov
+				k := "subject:" + e.SubjectKey
+				if hotNeed[k] {
+					untrustedAnchorProv[k] = prov
+				}
 			}
 			if e.KeyGiven != "" {
-				untrustedAnchorProv["subject:"+e.KeyGiven] = prov
+				k := "subject:" + e.KeyGiven
+				if hotNeed[k] {
+					untrustedAnchorProv[k] = prov
+				}
+			}
+			if len(untrustedAnchorProv) == len(hotNeed) {
+				break
 			}
 		}
 	}

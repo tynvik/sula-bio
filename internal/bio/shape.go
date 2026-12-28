@@ -864,10 +864,35 @@ func entryEffectiveTime(e EntryV4) time.Time {
 	return time.Time{}
 }
 
+func parse2Digits(s string, i int) (int, bool) {
+	a, b := s[i], s[i+1]
+	if a < '0' || a > '9' || b < '0' || b > '9' {
+		return 0, false
+	}
+	return int(a-'0')*10 + int(b-'0'), true
+}
+
 func parseFlexibleTime(raw string) (time.Time, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return time.Time{}, fmt.Errorf("empty time")
+	}
+	// Fast zero-alloc path for canonical 20-byte RFC3339 UTC ("YYYY-MM-DDTHH:MM:SSZ").
+	if len(s) == 20 && s[4] == '-' && s[7] == '-' && s[10] == 'T' && s[13] == ':' && s[16] == ':' && s[19] == 'Z' {
+		yHi, ok1 := parse2Digits(s, 0)
+		yLo, ok2 := parse2Digits(s, 2)
+		mon, ok3 := parse2Digits(s, 5)
+		day, ok4 := parse2Digits(s, 8)
+		hr, ok5 := parse2Digits(s, 11)
+		min, ok6 := parse2Digits(s, 14)
+		sec, ok7 := parse2Digits(s, 17)
+		if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 &&
+			mon >= 1 && mon <= 12 && day >= 1 && day <= 31 && hr <= 23 && min <= 59 && sec <= 59 {
+			t := time.Date(yHi*100+yLo, time.Month(mon), day, hr, min, sec, 0, time.UTC)
+			if int(t.Month()) == mon && t.Day() == day {
+				return t, nil
+			}
+		}
 	}
 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 		return t.UTC(), nil

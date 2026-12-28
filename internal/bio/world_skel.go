@@ -2021,11 +2021,12 @@ func (s *Service) ProjectFromSkeleton(
 						}
 					}
 					title, _ := NormalizeInvisibleUnicode(policy.Redact(e.Title).Text)
+					redKey, _ := NormalizeInvisibleUnicode(policy.Redact(EffectiveSubjectKey(e, amend)).Text)
 					res.DueReviews = append(res.DueReviews, DueReview{
 						ID:         e.ID,
 						Kind:       e.Kind,
 						Topic:      e.Topic,
-						SubjectKey: EffectiveSubjectKey(e, amend),
+						SubjectKey: redKey,
 						Title:      title,
 						ReviewAt:   e.ReviewAt,
 						DaysUntil:  days,
@@ -2047,7 +2048,7 @@ func (s *Service) ProjectFromSkeleton(
 
 		// 5. Active topics & grain (shared projection logic)
 		if want[PartActive] || want[PartGrain] {
-			byTopic := map[string][]WorldClaim{}
+			byTopicRaw := map[string][]EntryV4{}
 			var grainRaw []EntryV4
 			uniqueSubjectCount := map[string]int{}
 			for _, ri := range rowIndices {
@@ -2073,48 +2074,51 @@ func (s *Service) ProjectFromSkeleton(
 				if !want[PartActive] {
 					continue
 				}
-				sigAnchors := collectSigAnchors(e, effKey, nil)
-				revs := 1
-				if len(e.Parents()) > 0 {
-					if scope == nil {
-						revs = countRevisions(e.ID, entryByID)
-					} else {
-						visited := map[string]bool{e.ID: true}
-						queue := []string{e.ID}
-						for len(queue) > 0 && len(visited) < 256 {
-							cur := queue[0]
-							queue = queue[1:]
-							ce, ok := entryByID[cur]
-							if !ok {
-								continue
-							}
-							for _, parent := range ce.Parents() {
-								if parent == "" || visited[parent] {
-									continue
-								}
-								pe, pOK := entryByID[parent]
-								if !pOK || !scope.AllowsEntry(pe, EffectiveSubjectKey(pe, amend)) {
-									continue
-								}
-								visited[parent] = true
-								queue = append(queue, parent)
-							}
-						}
-						revs = len(visited)
-					}
-				}
-				claim := buildWorldClaimForView(
-					e, amend, conflictMap[e.ID], revs,
-					contestedSet[e.ID], sigAnchors, filterEvidence, policy,
-				)
 				t := e.Topic
 				if t == "" {
 					t = "unsorted"
 				}
-				byTopic[t] = append(byTopic[t], claim)
+				byTopicRaw[t] = append(byTopicRaw[t], e)
 			}
 			if want[PartActive] {
-				res.Topics = sortWorldTopics(byTopic, entryByID, uniqueSubjectCount)
+				revsFn := func(e EntryV4) int {
+					if len(e.Parents()) == 0 {
+						return 1
+					}
+					if scope == nil {
+						return countRevisions(e.ID, entryByID)
+					}
+					visited := map[string]bool{e.ID: true}
+					queue := []string{e.ID}
+					for len(queue) > 0 && len(visited) < 256 {
+						cur := queue[0]
+						queue = queue[1:]
+						ce, ok := entryByID[cur]
+						if !ok {
+							continue
+						}
+						for _, parent := range ce.Parents() {
+							if parent == "" || visited[parent] {
+								continue
+							}
+							pe, pOK := entryByID[parent]
+							if !pOK || !scope.AllowsEntry(pe, EffectiveSubjectKey(pe, amend)) {
+								continue
+							}
+							visited[parent] = true
+							queue = append(queue, parent)
+						}
+					}
+					return len(visited)
+				}
+				var sTrunc bool
+				res.Topics, sTrunc = projectStateTopicsForView(
+					byTopicRaw, amend, conflictMap, contestedSet, uniqueSubjectCount,
+					revsFn, filterEvidence, effLimit, policy,
+				)
+				if sTrunc {
+					res.Truncated = true
+				}
 			}
 			if want[PartGrain] && len(grainRaw) > 0 {
 				var gTrunc bool

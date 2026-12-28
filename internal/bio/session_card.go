@@ -644,7 +644,7 @@ func RenderSessionCardLevel(
 	})
 	var topA []string
 	for i := 0; i < len(sa) && i < 6; i++ {
-		topA = append(topA, sa[i].term)
+		topA = append(topA, redactFn(sa[i].term))
 	}
 
 	var b strings.Builder

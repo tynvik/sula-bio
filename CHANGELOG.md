@@ -2,6 +2,14 @@
 
 All notable changes to **Sula Bio** (`sula-bio`) are documented in this file.
 
+## [Unreleased]
+
+- **Overview speed on large all-active ledgers (`internal/bio/portrait_v2.go`, `world.go`, `world_view.go`, `slot_gravity.go`, `internal/mcp/router.go`)**: Redacts and formats only the records that are actually shown instead of every active record. `describe` on 30,000 active records takes under 1 s with a warm catalog and about 1 to 1.4 s cold (was about 2.6 s and 3.1 s). The entry catalog ceiling rises from 128 MiB to 512 MiB so 100,000-record ledgers can use it. The ledger format is unchanged.
+- **Untrusted titles are always marked in `describe --mode full` (`internal/bio/views.go`, `internal/mcp/spotlighting.go`)**: Titles are redacted and wrapped while they are written out. Previously, on ledgers with more than 64 records, a shown title could miss its untrusted-content wrapper, for example after a long supersede chain or when event time and recorded time differ. Secrets were still redacted from the final output.
+- **Wider read redaction (`internal/bio/world.go`, `views.go`, `associate.go`, `errors.go`)**: Keys, tags, concepts, anchors, hints, and error details are now redacted too. Long file names inside anchors can occasionally be redacted as high-entropy strings.
+
+- **Conversation index lookup after moving `brain/` (`internal/capture/agy_meta.go`)**: When only the Antigravity `brain/` directory was moved to another volume and linked back, workspace and title metadata is read from the original app data dir that links to it, so conversations captured through the real path keep their project attribution.
+
 ## [v1.3.2] (Standard Edition 1.0, `release_seq=15`) — 2026-12-27
 
 Published stable cut superseding the unpublished `v1.3.1` tag (`37eb349`). Includes all `v1.3.1` near-field, `near-cross`, Portrait v2 cache, `turn_index.bin` harvest refresh / bounded MCP memory, and folded `v1.2.2` damage-isolation & recovery improvements, plus Windows `-race` near-probe spatial deduplication and post-scan-cache timeout hardening (`a89786f`). The data format is unchanged.
