@@ -396,6 +396,47 @@ func saveSpoolRecordNonRegressing(sp SpoolPaths, rec *SpoolRecord) (adoptedTermi
 	return false, nil
 }
 
+// saveSpoolRecordLocked serializes a terminal/authoritative spool record write under
+// .spool_index.lock so concurrent saveSpoolRecordNonRegressing check-then-write passes
+// in background Harvest can never overwrite a concurrent assign, projection, or purge.
+func saveSpoolRecordLocked(sp SpoolPaths, rec SpoolRecord) error {
+	if rec.SpoolRef == "" || sp.Root == "" {
+		return saveSpoolRecordRaw(sp, rec)
+	}
+	unlock, lErr := lockSpoolIndex(context.Background(), sp)
+	if lErr != nil {
+		return lErr
+	}
+	defer unlock()
+	return saveSpoolRecordRaw(sp, rec)
+}
+
+// saveSpoolDismissRecordLocked writes an explicit `spool dismiss` transition under
+// .spool_index.lock while refusing to regress a record that concurrently projected.
+func saveSpoolDismissRecordLocked(sp SpoolPaths, rec *SpoolRecord) (adoptedProjected bool, err error) {
+	if rec == nil || rec.SpoolRef == "" || sp.Root == "" {
+		return false, nil
+	}
+	unlock, lErr := lockSpoolIndex(context.Background(), sp)
+	if lErr != nil {
+		return false, lErr
+	}
+	defer unlock()
+
+	recPath := filepath.Join(sp.Records, rec.SpoolRef+".json")
+	if raw, rErr := store.ReadRegular(recPath); rErr == nil && len(raw) <= maxSpoolInboxFileBytes {
+		var onDisk SpoolRecord
+		if json.Unmarshal(raw, &onDisk) == nil && onDisk.SpoolRef == rec.SpoolRef && onDisk.Status == SpoolStatusProjected {
+			*rec = onDisk
+			return true, nil
+		}
+	}
+	if wErr := saveSpoolRecordRaw(sp, *rec); wErr != nil {
+		return false, wErr
+	}
+	return false, nil
+}
+
 func saveSpoolIndex(sp SpoolPaths, idx *spoolIndex) error {
 	if idx == nil || sp.Root == "" {
 		return nil
@@ -481,7 +522,13 @@ func saveSpoolIndex(sp SpoolPaths, idx *spoolIndex) error {
 			}
 			if diskIdx != nil {
 				if diskIE, ok := diskIdx.Entries[ref]; ok {
-					merged[ref] = diskIE
+					if diskIdx.RecordsDirMtime == mtimeBefore {
+						merged[ref] = diskIE
+					} else if liveIE, okL := readDiskRef(ref); okL {
+						merged[ref] = preferSpoolIndexEntry(liveIE, diskIE)
+					} else {
+						merged[ref] = diskIE
+					}
 					continue
 				}
 				// Concurrent writer added a new record file not yet in diskIdx.

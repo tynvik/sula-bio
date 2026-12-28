@@ -1873,12 +1873,19 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 				rec.UnownedGitHash = ""
 				rec.DismissedAt = ""
 				removeHostUnattributedInbox(cat, rec.SpoolRef)
-			}
-			if err := saveSpoolRecordRaw(sp, rec); err != nil {
-				if idxChanged {
-					_ = saveSpoolIndex(sp, idx)
+				if err := saveSpoolRecordLocked(sp, rec); err != nil {
+					if idxChanged {
+						_ = saveSpoolIndex(sp, idx)
+					}
+					return rep, idxChanged, err
 				}
-				return rep, idxChanged, err
+			} else {
+				if _, err := saveSpoolRecordNonRegressing(sp, &rec); err != nil {
+					if idxChanged {
+						_ = saveSpoolIndex(sp, idx)
+					}
+					return rep, idxChanged, err
+				}
 			}
 			idx.putRecord(rec)
 			idxChanged = true

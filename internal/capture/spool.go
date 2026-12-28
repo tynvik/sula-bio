@@ -349,7 +349,7 @@ func ListSpoolRecords(sp SpoolPaths) ([]SpoolRecord, error) {
 // SaveSpoolRecord atomically persists rec to $SULA_BIO_DATA/spool/records/<spool_ref>.json
 // and invalidates spool_index.json so standalone mutations are always observed.
 func SaveSpoolRecord(sp SpoolPaths, rec SpoolRecord) error {
-	if err := saveSpoolRecordRaw(sp, rec); err != nil {
+	if err := saveSpoolRecordLocked(sp, rec); err != nil {
 		return err
 	}
 	invalidateSpoolIndex(sp)
@@ -508,7 +508,7 @@ func enqueueTurnsWithIndex(sp SpoolPaths, turns []TurnV1, tier, adapterName, sou
 				oldRec.SourceFile = cursorFileKey(sourceFile)
 			}
 			if !dryRun {
-				if err := saveSpoolRecordRaw(sp, oldRec); err != nil {
+				if _, err := saveSpoolRecordNonRegressing(sp, &oldRec); err != nil {
 					return added, skipped, redactions, err
 				}
 				idx.putRecord(oldRec)

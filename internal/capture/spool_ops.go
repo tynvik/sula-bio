@@ -483,7 +483,7 @@ func AssignSpoolTarget(ctx context.Context, svc *bio.Service, sp SpoolPaths, cat
 		rec.CandidateEntities = nil
 		rec.UnownedGitHash = ""
 		rec.DismissedAt = ""
-		if err := saveSpoolRecordRaw(sp, rec); err != nil {
+		if err := saveSpoolRecordLocked(sp, rec); err != nil {
 			return res, err
 		}
 		removeHostUnattributedInbox(cat, rec.SpoolRef)
@@ -565,12 +565,15 @@ func DismissSpoolTargets(sp SpoolPaths, cat *EntityCatalog, selectors []string, 
 		rec.ConflictTenants = nil
 		rec.CandidateEntities = nil
 		rec.UnownedGitHash = ""
-		if err := saveSpoolRecordRaw(sp, rec); err != nil {
+		adoptedProj, err := saveSpoolDismissRecordLocked(sp, &rec)
+		if err != nil {
 			return res, err
 		}
 		removeHostUnattributedInbox(cat, rec.SpoolRef)
 		idx.putRecord(rec)
-		res.Dismissed++
+		if !adoptedProj {
+			res.Dismissed++
+		}
 	}
 	if res.Dismissed > 0 {
 		_ = saveSpoolIndex(sp, idx)
@@ -686,7 +689,7 @@ func PurgeSpoolAndStateForEntity(hostConfigDir, hostDataDir, userHome, entityID,
 					changed = true
 				}
 				if changed {
-					_ = saveSpoolRecordRaw(sp, rec)
+					_ = saveSpoolRecordLocked(sp, rec)
 					idx.putRecord(rec)
 					idxChanged = true
 				}
