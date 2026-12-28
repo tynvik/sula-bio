@@ -1319,6 +1319,7 @@ func (s *Session) ListEntities() []BoundEntity {
 }
 
 func (s *Session) DefaultRead() string     { return s.defaultRead }
+func (s *Session) Explicit() string        { return s.explicit }
 func (s *Session) Options() SessionOptions { return s.opts }
 
 func (s *Session) CliWriteTarget(requested string) (string, error) {
@@ -2335,6 +2336,9 @@ func (s *Session) ResolveAssociateFederationWithTenant(ctx context.Context, enti
 		searchedHandles[ent.Handle] = true
 	}
 
+	if sel == "" && s.explicit != "" {
+		sel = s.explicit
+	}
 	if sel == "" {
 		// Default scope: @here + visible non-identical @host (75% / 25%).
 		hereIdx, hasHere := s.handles["@here"]

@@ -21,69 +21,206 @@ type Result struct {
 	Hits  []Hit  `json:"hits,omitempty"`
 }
 
+type charFlags struct {
+	hasColon    bool
+	hasEq       bool
+	hasAt       bool
+	hasDot      bool
+	hasDash     bool
+	hasUnder    bool
+	hasSlash    bool
+	hasDigit    bool
+	hasUpper    bool
+	hasNonASCII bool
+}
+
+func scanCharFlags(s string) charFlags {
+	var f charFlags
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9':
+			f.hasDigit = true
+		case c >= 'A' && c <= 'Z':
+			f.hasUpper = true
+		case c >= 0x80:
+			f.hasNonASCII = true
+		case c == ':':
+			f.hasColon = true
+		case c == '=':
+			f.hasEq = true
+		case c == '@':
+			f.hasAt = true
+		case c == '.':
+			f.hasDot = true
+		case c == '-':
+			f.hasDash = true
+		case c == '_':
+			f.hasUnder = true
+		case c == '/':
+			f.hasSlash = true
+		}
+	}
+	return f
+}
+
+// containsFoldASCII reports whether s contains needle (which MUST be lowercase ASCII)
+// with exact parity to Go regexp (?i) SimpleFold (including U+017F 'ſ' -> 's' and
+// U+212A 'K' -> 'k' when non-ASCII bytes are present).
+func containsFoldASCII(s, needle string) bool {
+	m := len(needle)
+	if m == 0 {
+		return true
+	}
+	if strings.Contains(s, "\u017f") || strings.Contains(s, "\u212a") {
+		s = strings.NewReplacer("\u017f", "s", "\u212a", "k").Replace(s)
+	}
+	if len(s) < m {
+		return false
+	}
+	first := needle[0]
+	firstUp := first
+	if first >= 'a' && first <= 'z' {
+		firstUp = first - ('a' - 'A')
+	}
+	limit := len(s) - m
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != first && c != firstUp {
+			continue
+		}
+		match := true
+		for j := 1; j < m; j++ {
+			sc := s[i+j]
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 'a' - 'A'
+			}
+			if sc != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyCredKeyword(s string) bool {
+	return containsFoldASCII(s, "key") ||
+		containsFoldASCII(s, "token") ||
+		containsFoldASCII(s, "secret") ||
+		containsFoldASCII(s, "pass") ||
+		containsFoldASCII(s, "pwd")
+}
+
+func hasAnyExtCredKeyword(s string) bool {
+	return containsFoldASCII(s, "accountkey") ||
+		containsFoldASCII(s, "private_key_id") ||
+		containsFoldASCII(s, "passphrase") ||
+		containsFoldASCII(s, "secret_key") ||
+		containsFoldASCII(s, "client_secret")
+}
+
+func hasAnyCJKCredKeyword(s string) bool {
+	return strings.Contains(s, "密码") ||
+		strings.Contains(s, "口令") ||
+		strings.Contains(s, "密钥") ||
+		strings.Contains(s, "令牌") ||
+		strings.Contains(s, "凭据")
+}
+
 type tokenPattern struct {
 	kind string
 	re   *regexp.Regexp
+	pre  func(s string, f charFlags) bool
 }
 
 type valuePattern struct {
 	kind string
 	re   *regexp.Regexp
+	pre  func(s string, f charFlags) bool
 }
 
 var tokenPatterns = []tokenPattern{
 	{
 		kind: "private_key",
 		re:   regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)`),
+		pre:  func(s string, f charFlags) bool { return f.hasDash && f.hasUpper && strings.Contains(s, "-----BEGIN ") },
 	},
 	{
 		kind: "github_token",
 		re:   regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`),
+		pre:  func(s string, f charFlags) bool { return f.hasUnder && strings.Contains(s, "gh") },
 	},
 	{
 		kind: "gitlab_token",
 		re:   regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`),
+		pre:  func(s string, f charFlags) bool { return f.hasDash && strings.Contains(s, "glpat-") },
 	},
 	{
 		kind: "aws_key",
 		re:   regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
+		pre: func(s string, f charFlags) bool {
+			return f.hasUpper && (strings.Contains(s, "AKIA") || strings.Contains(s, "ASIA"))
+		},
 	},
 	{
 		kind: "slack_token",
 		re:   regexp.MustCompile(`\bxox[abprs]-[A-Za-z0-9-]{10,}\b`),
+		pre:  func(s string, f charFlags) bool { return f.hasDash && strings.Contains(s, "xox") },
 	},
 	{
 		kind: "google_api_key",
 		re:   regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
+		pre:  func(s string, f charFlags) bool { return f.hasUpper && strings.Contains(s, "AIza") },
 	},
 	{
 		kind: "api_key",
 		re:   regexp.MustCompile(`\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{20,}`),
+		pre:  func(s string, f charFlags) bool { return f.hasDash && strings.Contains(s, "sk-") },
 	},
 	{
 		kind: "token",
 		re:   regexp.MustCompile(`\b(?:npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,})\b`),
+		pre: func(s string, f charFlags) bool {
+			return f.hasUnder && (strings.Contains(s, "npm_") || strings.Contains(s, "hf_"))
+		},
 	},
 	{
 		kind: "jwt",
 		re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
+		pre:  func(s string, f charFlags) bool { return f.hasDot && f.hasUpper && strings.Contains(s, "eyJ") },
 	},
 }
 
 var valuePatterns = []valuePattern{
-	{"credential", regexp.MustCompile(`(?i)(\b[\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*["']?\s*[:=]\s*")((?:\\.|[^"\\])*)(")`)},
-	{"credential", regexp.MustCompile(`(?i)(\b[\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*["']?\s*[:=]\s*')([^']*)(')`)},
+	{
+		kind: "credential",
+		re:   regexp.MustCompile(`(?i)(\b[\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*["']?\s*[:=]\s*")((?:\\.|[^"\\])*)(")`),
+		pre:  func(s string, f charFlags) bool { return (f.hasColon || f.hasEq) && hasAnyCredKeyword(s) },
+	},
+	{
+		kind: "credential",
+		re:   regexp.MustCompile(`(?i)(\b[\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*["']?\s*[:=]\s*')([^']*)(')`),
+		pre:  func(s string, f charFlags) bool { return (f.hasColon || f.hasEq) && hasAnyCredKeyword(s) },
+	},
 	{
 		kind: "url_password",
 		re:   regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)([^@\s/]+)(@)`),
+		pre:  func(s string, f charFlags) bool { return f.hasColon && f.hasSlash && f.hasAt && strings.Contains(s, "://") },
 	},
 	{
 		kind: "bearer_token",
 		re:   regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*["']?(?:bearer|basic|token)\s+)([^\s"']+)()`),
+		pre:  func(s string, f charFlags) bool { return (f.hasColon || f.hasEq) && containsFoldASCII(s, "authorization") },
 	},
 	{
 		kind: "bearer_token",
 		re:   regexp.MustCompile(`(?i)(\bbearer\s+)([A-Za-z0-9._~+/-]{16,}=*)()`),
+		pre:  func(s string, f charFlags) bool { return len(s) >= 23 && containsFoldASCII(s, "bearer") },
 	},
 	{
 		kind: "credential",
@@ -91,6 +228,7 @@ var valuePatterns = []valuePattern{
 			`(?i)(\b[a-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)[a-z0-9_.-]*["']?\s*[:=]\s*["']?)` +
 				`([^\s"'` + "`" + `,;)]{6,})()`,
 		),
+		pre: func(s string, f charFlags) bool { return (f.hasColon || f.hasEq) && hasAnyCredKeyword(s) },
 	},
 	{
 		kind: "credential",
@@ -98,6 +236,7 @@ var valuePatterns = []valuePattern{
 			`(?i)(\b(?:[a-z0-9]+_)*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)["']?\s*[:=]\s*["']?)` +
 				`([^\s"'` + "`" + `,;)]+)()`,
 		),
+		pre: func(s string, f charFlags) bool { return (f.hasColon || f.hasEq) && hasAnyCredKeyword(s) },
 	},
 	{
 		kind: "credential",
@@ -105,6 +244,7 @@ var valuePatterns = []valuePattern{
 			`((?:密码|口令|密钥|令牌|凭据)\s*(?:是|为|[:=：])\s*["']?)` +
 				`([^\s"'` + "`" + `，。,；;]+)(?:)()`,
 		),
+		pre: func(s string, f charFlags) bool { return f.hasNonASCII && hasAnyCJKCredKeyword(s) },
 	},
 }
 
@@ -125,11 +265,15 @@ func redact(input string, tokens []tokenPattern, values []valuePattern, highEntr
 	// Preserve public SSHSIG armor blocks and public SSH keys intact during redaction.
 	out, savedBlocks := maskPreservedPublicBlocks(input)
 
-	counts := make(map[string]int)
+	var counts map[string]int
 	var order []string
+	flags := scanCharFlags(out)
 	record := func(kind string, n int) {
 		if n <= 0 {
 			return
+		}
+		if counts == nil {
+			counts = make(map[string]int, 4)
 		}
 		if _, ok := counts[kind]; !ok {
 			order = append(order, kind)
@@ -138,6 +282,9 @@ func redact(input string, tokens []tokenPattern, values []valuePattern, highEntr
 	}
 
 	for _, tp := range tokens {
+		if tp.pre != nil && !tp.pre(out, flags) {
+			continue
+		}
 		n := 0
 		out = tp.re.ReplaceAllStringFunc(out, func(match string) string {
 			if isWhitelistedSulaBioID(match) {
@@ -146,10 +293,16 @@ func redact(input string, tokens []tokenPattern, values []valuePattern, highEntr
 			n++
 			return "[REDACTED:" + tp.kind + "]"
 		})
-		record(tp.kind, n)
+		if n > 0 {
+			record(tp.kind, n)
+			flags = scanCharFlags(out)
+		}
 	}
 
 	for _, vp := range values {
+		if vp.pre != nil && !vp.pre(out, flags) {
+			continue
+		}
 		n := 0
 		out = vp.re.ReplaceAllStringFunc(out, func(match string) string {
 			sub := vp.re.FindStringSubmatchIndex(match)
@@ -170,16 +323,25 @@ func redact(input string, tokens []tokenPattern, values []valuePattern, highEntr
 			n++
 			return prefix + "[REDACTED:" + vp.kind + "]" + suffix
 		})
-		record(vp.kind, n)
+		if n > 0 {
+			record(vp.kind, n)
+			flags = scanCharFlags(out)
+		}
 	}
 
-	if highEntropy {
+	if highEntropy && flags.hasDigit {
 		var n int
 		out, n = redactHighEntropyTokens(out)
 		record("high_entropy_secret", n)
 	}
 
-	out = restorePreservedPublicBlocks(out, savedBlocks)
+	if len(savedBlocks) > 0 {
+		out = restorePreservedPublicBlocks(out, savedBlocks)
+	}
+
+	if len(order) == 0 {
+		return Result{Text: out}
+	}
 
 	total := 0
 	hits := make([]Hit, 0, len(order))
@@ -197,23 +359,83 @@ func redact(input string, tokens []tokenPattern, values []valuePattern, highEntr
 }
 
 var r3Tokens = append(slices.Clone(tokenPatterns),
-	tokenPattern{"stripe", regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}\b`)},
-	tokenPattern{"twilio_key", regexp.MustCompile(`\bSK[0-9a-fA-F]{32}\b`)},
-	tokenPattern{"sendgrid_key", regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}\b`)},
-	tokenPattern{"discord_token", regexp.MustCompile(`\b[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b`)},
-	tokenPattern{"slack_webhook", regexp.MustCompile(`https://hooks\.slack\.com/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/[A-Za-z0-9]{16,}`)},
-	tokenPattern{"azure_conn", regexp.MustCompile(`(?i)DefaultEndpointsProtocol=https?;AccountName=[^;\s"']+;AccountKey=[A-Za-z0-9+/=]{20,}(?:;[^\s"']*)?`)},
-	tokenPattern{"telegram", regexp.MustCompile(`\b[0-9]{6,14}:[A-Za-z0-9_-]{25,}\b`)},
+	tokenPattern{
+		kind: "stripe",
+		re:   regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}\b`),
+		pre: func(s string, f charFlags) bool {
+			return f.hasUnder && (strings.Contains(s, "_live_") || strings.Contains(s, "_test_"))
+		},
+	},
+	tokenPattern{
+		kind: "twilio_key",
+		re:   regexp.MustCompile(`\bSK[0-9a-fA-F]{32}\b`),
+		pre:  func(s string, f charFlags) bool { return f.hasUpper && strings.Contains(s, "SK") },
+	},
+	tokenPattern{
+		kind: "sendgrid_key",
+		re:   regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}\b`),
+		pre:  func(s string, f charFlags) bool { return f.hasUpper && f.hasDot && strings.Contains(s, "SG.") },
+	},
+	tokenPattern{
+		kind: "discord_token",
+		re:   regexp.MustCompile(`\b[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b`),
+		pre:  func(s string, f charFlags) bool { return len(s) >= 58 && f.hasDot && f.hasUpper },
+	},
+	tokenPattern{
+		kind: "slack_webhook",
+		re:   regexp.MustCompile(`https://hooks\.slack\.com/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/[A-Za-z0-9]{16,}`),
+		pre:  func(s string, f charFlags) bool { return f.hasSlash && strings.Contains(s, "hooks.slack.com") },
+	},
+	tokenPattern{
+		kind: "azure_conn",
+		re:   regexp.MustCompile(`(?i)DefaultEndpointsProtocol=https?;AccountName=[^;\s"']+;AccountKey=[A-Za-z0-9+/=]{20,}(?:;[^\s"']*)?`),
+		pre:  func(s string, f charFlags) bool { return f.hasEq && len(s) >= 40 && containsFoldASCII(s, "accountkey=") },
+	},
+	tokenPattern{
+		kind: "telegram",
+		re:   regexp.MustCompile(`\b[0-9]{6,14}:[A-Za-z0-9_-]{25,}\b`),
+		pre:  func(s string, f charFlags) bool { return len(s) >= 32 && f.hasColon && f.hasDigit },
+	},
 )
 
 var r3Values = append(slices.Clone(valuePatterns),
-	valuePattern{"azure_sas", regexp.MustCompile(`(?i)(\bSharedAccessSignature\s*=\s*["']?)([^\s"';]+)()`)},
-	valuePattern{"azure_sas", regexp.MustCompile(`(?i)([?&]sig=)([A-Za-z0-9%/+=]{28,})()`)},
-	valuePattern{"credential", regexp.MustCompile(`(?i)(\bpin\s*[:=]\s*)([0-9]+)()`)},
-	valuePattern{"credential", regexp.MustCompile(`(?i)(\b(?:accountkey|private_key_id|passphrase|pin|secret_key|client_secret)["']?\s*[:=]\s*")((?:\\.|[^"\\])*)(")`)},
-	valuePattern{"credential", regexp.MustCompile(`(?i)(\b(?:accountkey|private_key_id|passphrase|secret_key|client_secret)["']?(?:\s*[:=]\s*|\s+)["']?)([^\s"';,]+)()`)},
-	valuePattern{"credential", regexp.MustCompile(`((?:私钥|助记词)\s*(?:是|为|[:=：]|\s)\s*["']?)([^\n\r"']+)()`)},
-	valuePattern{"webhook", regexp.MustCompile(`(?i)(https://(?:open\.feishu\.cn/open-apis/bot/v2/hook/|qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=|oapi\.dingtalk\.com/robot/send\?access_token=))([a-z0-9_-]{12,})()`)},
+	valuePattern{
+		kind: "azure_sas",
+		re:   regexp.MustCompile(`(?i)(\bSharedAccessSignature\s*=\s*["']?)([^\s"';]+)` + `()`),
+		pre:  func(s string, f charFlags) bool { return f.hasEq && containsFoldASCII(s, "sharedaccesssignature") },
+	},
+	valuePattern{
+		kind: "azure_sas",
+		re:   regexp.MustCompile(`(?i)([?&]sig=)([A-Za-z0-9%/+=]{28,})()`),
+		pre:  func(s string, f charFlags) bool { return f.hasEq && containsFoldASCII(s, "sig=") },
+	},
+	valuePattern{
+		kind: "credential",
+		re:   regexp.MustCompile(`(?i)(\bpin\s*[:=]\s*)([0-9]+)` + `()`),
+		pre:  func(s string, f charFlags) bool { return (f.hasColon || f.hasEq) && f.hasDigit && containsFoldASCII(s, "pin") },
+	},
+	valuePattern{
+		kind: "credential",
+		re:   regexp.MustCompile(`(?i)(\b(?:accountkey|private_key_id|passphrase|pin|secret_key|client_secret)["']?\s*[:=]\s*")((?:\\.|[^"\\])*)(")`),
+		pre: func(s string, f charFlags) bool {
+			return (f.hasColon || f.hasEq) && (hasAnyExtCredKeyword(s) || containsFoldASCII(s, "pin"))
+		},
+	},
+	valuePattern{
+		kind: "credential",
+		re:   regexp.MustCompile(`(?i)(\b(?:accountkey|private_key_id|passphrase|secret_key|client_secret)["']?(?:\s*[:=]\s*|\s+)["']?)([^\s"';,]+)` + `()`),
+		pre:  func(s string, f charFlags) bool { return len(s) >= 10 && hasAnyExtCredKeyword(s) },
+	},
+	valuePattern{
+		kind: "credential",
+		re:   regexp.MustCompile(`((?:私钥|助记词)\s*(?:是|为|[:=：]|\s)\s*["']?)([^\n\r"']+)` + `()`),
+		pre:  func(s string, f charFlags) bool { return f.hasNonASCII && (strings.Contains(s, "私钥") || strings.Contains(s, "助记词")) },
+	},
+	valuePattern{
+		kind: "webhook",
+		re:   regexp.MustCompile(`(?i)(https://(?:open\.feishu\.cn/open-apis/bot/v2/hook/|qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=|oapi\.dingtalk\.com/robot/send\?access_token=))([a-z0-9_-]{12,})()`),
+		pre:  func(s string, f charFlags) bool { return f.hasColon && f.hasSlash && containsFoldASCII(s, "https://") },
+	},
 )
 
 var (
@@ -280,20 +502,29 @@ func isValidSSHSigArmor(block string) bool {
 }
 
 func maskPreservedPublicBlocks(s string) (string, []preservedBlock) {
+	hasSig := strings.Contains(s, "-----BEGIN SSH SIGNATURE-----")
+	hasPub := strings.Contains(s, "ssh-ed25519")
+	if !hasSig && !hasPub {
+		return s, nil
+	}
 	var blocks []preservedBlock
-	s = reSSHSigBlock.ReplaceAllStringFunc(s, func(m string) string {
-		if !isValidSSHSigArmor(m) {
-			return m
-		}
-		ph := "\x00SBPRESERVE" + itoaSmall(len(blocks)) + "\x00"
-		blocks = append(blocks, preservedBlock{placeholder: ph, original: m})
-		return ph
-	})
-	s = reSSHPubKey.ReplaceAllStringFunc(s, func(m string) string {
-		ph := "\x00SBPRESERVE" + itoaSmall(len(blocks)) + "\x00"
-		blocks = append(blocks, preservedBlock{placeholder: ph, original: m})
-		return ph
-	})
+	if hasSig {
+		s = reSSHSigBlock.ReplaceAllStringFunc(s, func(m string) string {
+			if !isValidSSHSigArmor(m) {
+				return m
+			}
+			ph := "\x00SBPRESERVE" + itoaSmall(len(blocks)) + "\x00"
+			blocks = append(blocks, preservedBlock{placeholder: ph, original: m})
+			return ph
+		})
+	}
+	if hasPub {
+		s = reSSHPubKey.ReplaceAllStringFunc(s, func(m string) string {
+			ph := "\x00SBPRESERVE" + itoaSmall(len(blocks)) + "\x00"
+			blocks = append(blocks, preservedBlock{placeholder: ph, original: m})
+			return ph
+		})
+	}
 	return s, blocks
 }
 
@@ -321,19 +552,23 @@ func itoaSmall(n int) string {
 func redactHighEntropyTokens(s string) (string, int) {
 	// Fast scan over whitespace/delimiter-separated tokens while preserving
 	// surrounding context (such as "key=" prefixes or "sha256:" prefixes).
+	// Lazily allocates strings.Builder only when a high-entropy secret is actually found.
 	var b strings.Builder
-	b.Grow(len(s))
+	cursor := 0
 	count := 0
 	i := 0
 	for i < len(s) {
 		if !isTokenChar(s[i]) {
-			b.WriteByte(s[i])
 			i++
 			continue
 		}
 		j := i
 		for j < len(s) && isTokenChar(s[j]) {
 			j++
+		}
+		if j-i < 28 {
+			i = j
+			continue
 		}
 		tok := s[i:j]
 		// If token is a "key=value" assignment (where '=' is not just trailing base64 padding),
@@ -344,22 +579,33 @@ func redactHighEntropyTokens(s string) (string, int) {
 			prefix = tok[:eq+1]
 			candidate = tok[eq+1:]
 		}
-		if shouldRedactHighEntropy(candidate) {
-			b.WriteString(prefix)
-			b.WriteString("[REDACTED:high_entropy_secret]")
-			count++
-		} else if redPath, pn := redactPathSegmentsHighEntropy(candidate); pn > 0 {
-			b.WriteString(prefix)
-			b.WriteString(redPath)
-			count += pn
-		} else {
-			b.WriteString(tok)
+		if len(candidate) >= 28 {
+			if shouldRedactHighEntropy(candidate) {
+				if count == 0 {
+					b.Grow(len(s) + 32)
+				}
+				b.WriteString(s[cursor:i])
+				b.WriteString(prefix)
+				b.WriteString("[REDACTED:high_entropy_secret]")
+				cursor = j
+				count++
+			} else if redPath, pn := redactPathSegmentsHighEntropy(candidate); pn > 0 {
+				if count == 0 {
+					b.Grow(len(s) + 32)
+				}
+				b.WriteString(s[cursor:i])
+				b.WriteString(prefix)
+				b.WriteString(redPath)
+				cursor = j
+				count += pn
+			}
 		}
 		i = j
 	}
 	if count == 0 {
 		return s, 0
 	}
+	b.WriteString(s[cursor:])
 	return b.String(), count
 }
 

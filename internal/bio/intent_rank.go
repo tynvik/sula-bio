@@ -194,13 +194,147 @@ func ClausePassesAdmission(c SearchClause, lowerCombined string, tokCounts map[s
 	return false, nil
 }
 
-// ResidualListPassesAdmission enforces the residual admission gate across residual fragments:
+func clausePassesAdmissionLazy(c SearchClause, lowerCombined string, getToks func() map[string]int) (bool, []string) {
+	if strings.TrimSpace(c.Raw) == "" {
+		return true, nil
+	}
+	if c.IsCJK {
+		if strings.Contains(lowerCombined, c.Raw) {
+			return true, []string{c.Raw}
+		}
+		core := c.CoreTokens
+		if len(core) == 0 {
+			core = c.Tokens
+		}
+		var hits []string
+		for _, tok := range core {
+			if strings.Contains(lowerCombined, tok) {
+				hits = append(hits, tok)
+			}
+		}
+		needed := (len(core) + 1) / 2
+		if utf8.RuneCountInString(c.Raw) >= 4 && needed < 2 {
+			needed = 2
+		}
+		if len(core) == 1 {
+			needed = 1
+		}
+		if len(hits) >= needed {
+			return true, hits
+		}
+		return false, nil
+	}
+	if !containsNonASCII(c.Raw) {
+		if hasASCIIWord(lowerCombined, c.Raw) {
+			return true, []string{c.Raw}
+		}
+		if strings.Contains(lowerCombined, c.Raw) && getToks()[c.Raw] > 0 {
+			return true, []string{c.Raw}
+		}
+		if len(c.Tokens) > 1 {
+			var hits []string
+			for _, tok := range c.Tokens {
+				if hasASCIIWord(lowerCombined, tok) || (strings.Contains(lowerCombined, tok) && getToks()[tok] > 0) {
+					hits = append(hits, tok)
+				}
+			}
+			if len(hits) == len(c.Tokens) {
+				return true, hits
+			}
+		}
+		return false, nil
+	}
+	if strings.Contains(lowerCombined, c.Raw) {
+		return true, []string{c.Raw}
+	}
+	for _, tok := range c.Tokens {
+		if !strings.Contains(lowerCombined, tok) {
+			return false, nil
+		}
+	}
+	var hits []string
+	tokCounts := getToks()
+	for _, tok := range c.Tokens {
+		if tokCounts[tok] > 0 {
+			hits = append(hits, tok)
+		}
+	}
+	if len(c.Tokens) > 0 && len(hits) == len(c.Tokens) {
+		return true, hits
+	}
+	return false, nil
+}
+
+func residualListPassesAdmissionLazy(residuals []SearchClause, strictAllCJK bool, lowerCombined string, getToks func() map[string]int) (bool, int, []string) {
+	if len(residuals) == 0 {
+		return true, 0, nil
+	}
+	cjkTotal := 0
+	enTotal := 0
+	cjkPassed := 0
+	enPassed := 0
+	var matched []string
+	for _, rc := range residuals {
+		ok, terms := clausePassesAdmissionLazy(rc, lowerCombined, getToks)
+		if rc.IsCJK {
+			cjkTotal++
+			if !ok {
+				return false, 0, nil
+			}
+			cjkPassed++
+			matched = append(matched, terms...)
+		} else {
+			enTotal++
+			if ok {
+				enPassed++
+				matched = append(matched, terms...)
+			}
+		}
+	}
+	passedTotal := cjkPassed + enPassed
+	if strictAllCJK || len(residuals) == 1 || cjkTotal == 0 {
+		if enTotal > 0 {
+			needEN := (enTotal + 1) / 2
+			if enPassed < needEN {
+				return false, 0, nil
+			}
+		}
+		return passedTotal > 0, passedTotal, matched
+	}
+	return passedTotal*2 > len(residuals), passedTotal, matched
+}
+
+func termMatchesFieldLazy(term ConceptTerm, lowerText string, getToks func() map[string]int) float64 {
+	if lowerText == "" {
+		return 0
+	}
+	if term.IsASCIIWord {
+		if hasASCIIWord(lowerText, term.Term) {
+			if getToks != nil {
+				if tf := getToks()[term.Term]; tf > 0 {
+					return float64(tf)
+				}
+			}
+			return 1.0
+		}
+		return 0
+	}
+	if strings.Contains(lowerText, term.Term) {
+		cnt := strings.Count(lowerText, term.Term)
+		if cnt < 1 {
+			cnt = 1
+		}
+		return float64(cnt)
+	}
+	return 0
+}
 //   - When strictAllCJK is true (e.g. a single CJK residual fragment like "月球表面风速",
 //     or any query combining a concept group/intent with a named residual target like
 //     "月球表面风速的最新配置"), every CJK residual fragment MUST pass its bigram gate.
 //   - When strictAllCJK is false (multi-clause plain keyword search like "tailscale 出口 策略"),
 //     at least one clause must pass its own strict admission gate (partial coverage still scores
 //     proportionally lower via C = coveredUnits / totalUnits).
+// ResidualListPassesAdmission enforces the residual admission gate across residual fragments:
 func ResidualListPassesAdmission(residuals []SearchClause, strictAllCJK bool, lowerCombined string, tokCounts map[string]int) (bool, int, []string) {
 	if len(residuals) == 0 {
 		return true, 0, nil
@@ -1236,10 +1370,17 @@ func scoreSessionDocWithPlan(plan QueryPlan, d SearchDocument) (bool, float64, [
 
 	// 2. Residual clauses: ALWAYS enforce strict residual admission (even when protected
 	// literals also matched, so "v1.0.1 月球表面风速" rejects unrelated turns, R3!).
-	toks := tokenizeText(lowAll)
+	// Lazily tokenize lowAll ONLY on the rare turn where an ASCII word/sub-token match needs TF.
+	var toks map[string]int
+	getToks := func() map[string]int {
+		if toks == nil {
+			toks = tokenizeText(lowAll)
+		}
+		return toks
+	}
 	if len(plan.Residual) > 0 {
 		strictRes := len(plan.Protected) > 0 || len(plan.Groups) > 0 || plan.Intent != IntentNone || len(plan.Residual) == 1
-		ok, passed, resTerms := ResidualListPassesAdmission(plan.Residual, strictRes, lowAll, toks)
+		ok, passed, resTerms := residualListPassesAdmissionLazy(plan.Residual, strictRes, lowAll, getToks)
 		if !ok {
 			return false, 0, nil, false, false
 		}
@@ -1267,9 +1408,9 @@ func scoreSessionDocWithPlan(plan QueryPlan, d SearchDocument) (bool, float64, [
 				if ct.IsNeighbor {
 					continue
 				}
-				if tf := termMatchesField(ct, lowAll, toks); tf > 0 {
+				if tf := termMatchesFieldLazy(ct, lowAll, getToks); tf > 0 {
 					w := ct.Weight * 10.0
-					if termMatchesField(ct, lowHeader, toks) > 0 {
+					if termMatchesFieldLazy(ct, lowHeader, getToks) > 0 {
 						w *= 1.4
 					}
 					if w > bestW {

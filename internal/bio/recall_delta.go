@@ -112,13 +112,13 @@ func readSessionDeltaInternal(
 		}
 	}
 
-	rels, err := discoverSessionRelFiles(sessionsRoot)
+	diskFiles, err := discoverSessionFilesMeta(sessionsRoot)
 	if err != nil {
 		return nil, stats, err
 	}
-	onDisk := make(map[string]bool, len(rels))
-	for _, rel := range rels {
-		onDisk[rel] = true
+	onDisk := make(map[string]bool, len(diskFiles))
+	for _, df := range diskFiles {
+		onDisk[df.Rel] = true
 	}
 
 	// Step 4 (missing): Drop contributions of files present in base manifest but missing on disk.
@@ -147,29 +147,25 @@ func readSessionDeltaInternal(
 	var primaryWork []workItem
 	var rewrittenWork []workItem
 
-	// Step 2 & 3: fstat once per file; classify unchanged / appended / new / rewritten.
-	for _, rel := range rels {
+	// Step 2 & 3: reuse parallel single-stat metadata; classify unchanged / appended / new / rewritten.
+	for _, df := range diskFiles {
+		rel := df.Rel
 		full := filepath.Join(sessionsRoot, filepath.FromSlash(rel))
-		lst, lErr := os.Lstat(full)
-		if lErr != nil || !lst.Mode().IsRegular() || lst.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
 		fm, hasBase := baseMarks[rel]
 		if !hasBase {
-			snapSize := lst.Size()
-			if snapSize == 0 {
+			if df.Size == 0 {
 				continue
 			}
 			primaryWork = append(primaryWork, workItem{
-				rel: rel, full: full, startOff: 0, snapSize: snapSize, mtime: lst.ModTime().UTC().UnixNano(), kind: 1,
+				rel: rel, full: full, startOff: 0, snapSize: df.Size, mtime: df.MtimeNano, kind: 1,
 			})
 			continue
 		}
 		// Existing base file: fast skip when size & mtime are strictly unchanged outside
 		// the racy-mtime window; otherwise single-fd stat + head/tail verification (P2-10).
 		rewritten := false
-		snapSize := lst.Size()
-		mtime := lst.ModTime().UTC().UnixNano()
+		snapSize := df.Size
+		mtime := df.MtimeNano
 		if snapSize == fm.Offset && fm.MtimeNano != 0 && mtime == fm.MtimeNano &&
 			!now.IsZero() && !manifestBuiltAt.IsZero() &&
 			!isRacyMtimeForCaps(now, manifestBuiltAt, mtime, privCaps) {

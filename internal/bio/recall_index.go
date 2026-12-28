@@ -1120,7 +1120,46 @@ func newRecallGenName() string {
 }
 
 // discoverSessionRelFiles returns sorted relative paths of regular *.jsonl files under sessionsDir.
-func discoverSessionRelFiles(sessionsDir string) ([]string, error) {
+type sessionDiskStat struct {
+	Rel       string
+	Size      int64
+	MtimeNano int64
+}
+
+type pendingSessionEntry struct {
+	rel   string
+	entry os.DirEntry
+}
+
+func collectPendingSessionEntries(curDir, relPrefix string, dst *[]pendingSessionEntry) {
+	entries, err := os.ReadDir(curDir)
+	if err != nil {
+		return
+	}
+	for _, d := range entries {
+		if d.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := d.Name()
+		rel := name
+		if relPrefix != "" {
+			rel = relPrefix + "/" + name
+		}
+		if d.IsDir() {
+			collectPendingSessionEntries(filepath.Join(curDir, name), rel, dst)
+			continue
+		}
+		if strings.HasSuffix(name, ".jsonl") {
+			*dst = append(*dst, pendingSessionEntry{rel: rel, entry: d})
+		}
+	}
+}
+
+// discoverSessionFilesMeta enumerates regular non-symlink .jsonl files under sessionsDir
+// with a single stat per file, collecting directory entries via fast ReadDir (no per-file
+// stat) and fanning out d.Info() across worker goroutines so 7,000-session cold scans
+// complete in a few milliseconds even when concentrated in 1–2 month directories.
+func discoverSessionFilesMeta(sessionsDir string) ([]sessionDiskStat, error) {
 	if sessionsDir == "" {
 		return nil, nil
 	}
@@ -1131,31 +1170,68 @@ func discoverSessionRelFiles(sessionsDir string) ([]string, error) {
 	if err != nil || !st.IsDir() {
 		return nil, err
 	}
-	var rels []string
-	err = filepath.WalkDir(sessionsDir, func(p string, d os.DirEntry, wErr error) error {
-		if wErr != nil {
-			return nil
+	var pending []pendingSessionEntry
+	collectPendingSessionEntries(sessionsDir, "", &pending)
+	if len(pending) == 0 {
+		return nil, nil
+	}
+	statChunk := func(slice []pendingSessionEntry) []sessionDiskStat {
+		chunkOut := make([]sessionDiskStat, 0, len(slice))
+		for _, p := range slice {
+			info, iErr := p.entry.Info()
+			if iErr != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			chunkOut = append(chunkOut, sessionDiskStat{
+				Rel:       p.rel,
+				Size:      info.Size(),
+				MtimeNano: info.ModTime().UTC().UnixNano(),
+			})
 		}
-		if d.IsDir() {
-			return nil
+		return chunkOut
+	}
+	var out []sessionDiskStat
+	if len(pending) < 64 {
+		out = statChunk(pending)
+	} else {
+		workers := min(max(runtime.GOMAXPROCS(0), 2), 8)
+		chunkSize := (len(pending) + workers - 1) / workers
+		if chunkSize < 32 {
+			chunkSize = 32
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
+		numChunks := (len(pending) + chunkSize - 1) / chunkSize
+		parts := make([][]sessionDiskStat, numChunks)
+		var wg sync.WaitGroup
+		wg.Add(numChunks)
+		for c := 0; c < numChunks; c++ {
+			start := c * chunkSize
+			end := min(start+chunkSize, len(pending))
+			go func(idx int, sub []pendingSessionEntry) {
+				defer wg.Done()
+				parts[idx] = statChunk(sub)
+			}(c, pending[start:end])
 		}
-		if !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
+		wg.Wait()
+		out = make([]sessionDiskStat, 0, len(pending))
+		for _, part := range parts {
+			out = append(out, part...)
 		}
-		rel, rErr := filepath.Rel(sessionsDir, p)
-		if rErr != nil {
-			return nil
-		}
-		rels = append(rels, filepath.ToSlash(rel))
-		return nil
+	}
+	slices.SortFunc(out, func(a, b sessionDiskStat) int {
+		return strings.Compare(a.Rel, b.Rel)
 	})
-	if err != nil {
+	return out, nil
+}
+
+func discoverSessionRelFiles(sessionsDir string) ([]string, error) {
+	files, err := discoverSessionFilesMeta(sessionsDir)
+	if err != nil || len(files) == 0 {
 		return nil, err
 	}
-	slices.Sort(rels)
+	rels := make([]string, len(files))
+	for i, f := range files {
+		rels[i] = f.Rel
+	}
 	return rels, nil
 }
 
@@ -1586,7 +1662,7 @@ func (s *Service) EnsureRecallIndexFresh(ctx context.Context, h *store.Home, cfg
 	if sessionsDir == "" {
 		return false, nil
 	}
-	rels, err := discoverSessionRelFiles(sessionsDir)
+	diskStats, err := discoverSessionFilesMeta(sessionsDir)
 	if err != nil {
 		return false, err
 	}
@@ -1596,13 +1672,13 @@ func (s *Service) EnsureRecallIndexFresh(ctx context.Context, h *store.Home, cfg
 	}
 	base, _ := LoadRecallCardsOnlyWithPolicy(h, policy.ID())
 	if base == nil {
-		if len(rels) == 0 {
+		if len(diskStats) == 0 {
 			return false, nil
 		}
 		_, bErr := s.BuildRecallIndex(ctx, h, cfg)
 		return bErr == nil, bErr
 	}
-	if base.GenName != "" && len(rels) == len(base.Manifest.Files) {
+	if base.GenName != "" && len(diskStats) == len(base.Manifest.Files) {
 		pPath := filepath.Join(RecallV1Dir(h), base.GenName, RecallPostingsFile)
 		if _, prErr := openRecallPostingsReader(pPath, "", len(base.Cards)); prErr == nil {
 			var builtAt time.Time
@@ -1615,25 +1691,20 @@ func (s *Service) EnsureRecallIndexFresh(ctx context.Context, h *store.Home, cfg
 			}
 			privCaps := h.PrivateCaps()
 			allMatch := true
-			for i, rel := range rels {
+			for i, ds := range diskStats {
 				if ctx != nil && ctx.Err() != nil {
 					return false, ctx.Err()
 				}
 				fm := base.Manifest.Files[i]
-				if fm.Path != rel {
+				if fm.Path != ds.Rel || ds.Size != fm.Offset {
 					allMatch = false
 					break
 				}
-				full := filepath.Join(sessionsDir, filepath.FromSlash(rel))
-				st, sErr := os.Lstat(full)
-				if sErr != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 || st.Size() != fm.Offset {
-					allMatch = false
-					break
-				}
-				if fm.MtimeNano != 0 && st.ModTime().UTC().UnixNano() == fm.MtimeNano && !isRacyMtimeForCaps(now, builtAt, fm.MtimeNano, privCaps) {
+				if fm.MtimeNano != 0 && ds.MtimeNano == fm.MtimeNano && !isRacyMtimeForCaps(now, builtAt, fm.MtimeNano, privCaps) {
 					continue
 				}
 				// Racy-mtime window or legacy 0-mtime manifest: verify 64 KiB head/tail SHA-256.
+				full := filepath.Join(sessionsDir, filepath.FromSlash(ds.Rel))
 				f, oErr := os.Open(full)
 				if oErr != nil {
 					allMatch = false

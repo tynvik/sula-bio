@@ -131,3 +131,48 @@ func TestCLIV05HarvestWorldAssociateAndIndex(t *testing.T) {
 		t.Fatalf("doctor failed: code=%d out=%q err=%q", c, docOut, docErr)
 	}
 }
+
+// TestCLIHereAssociateDoesNotFederateHost verifies that explicit `sula-bio --here associate`
+// queries ONLY @here (matching `--entity @here` single-entity execution) without opening or
+// federating @host, whereas bare `sula-bio associate` without target flags still federates
+// @here + @host per v1.4 P2.7.
+func TestCLIHereAssociateDoesNotFederateHost(t *testing.T) {
+	base := isolate(t)
+	proj := filepath.Join(base, "proj-here-only")
+	if err := os.MkdirAll(proj, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(proj)
+
+	// Initialize both @host and @here with distinct markers.
+	if _, e, c := cliRun(t, "", "init", "--kind", "machine", "--name", "synth-host", "--no-archaeology", "--no-git"); c != 0 {
+		t.Fatalf("host init: %s", e)
+	}
+	if _, e, c := cliRun(t, "", "--entity", "@host", "tell", "--kind", "fact", "--topic", "ops", "--source", "human",
+		"--title", "HostBackupAnchorToken policy", "--text", "HostBackupAnchorToken lives only in host ledger."); c != 0 {
+		t.Fatalf("host tell: %s", e)
+	}
+	if _, e, c := cliRun(t, "", "--here", "init", "--name", "synth-here", "--no-git"); c != 0 {
+		t.Fatalf("here init: %s", e)
+	}
+	if _, e, c := cliRun(t, "", "--here", "tell", "--kind", "fact", "--topic", "ops", "--source", "human",
+		"--title", "HereLocalAnchorToken policy", "--text", "HereLocalAnchorToken lives in here ledger."); c != 0 {
+		t.Fatalf("here tell: %s", e)
+	}
+
+	// Bare `associate` (no --here/--home/--entity) federates @here + @host and surfaces the @host entry.
+	fedOut, fedErr, fedCode := cliRun(t, "", "associate", "HostBackupAnchorToken")
+	if fedCode != 0 || !strings.Contains(fedOut, "=== @host ===") || !strings.Contains(fedOut, "entry:k-") {
+		t.Fatalf("bare associate should include @host: code=%d out=%q err=%q", fedCode, fedOut, fedErr)
+	}
+
+	// Explicit `--here associate` targets ONLY @here (zero @host section, quiet on host-only token, hits on here token).
+	hereHostOut, hereHostErr, hereHostCode := cliRun(t, "", "--here", "associate", "HostBackupAnchorToken")
+	if hereHostCode != 0 || strings.Contains(hereHostOut, "=== @host ===") || strings.Contains(hereHostOut, "entry:k-") || !strings.Contains(hereHostOut, "quiet") {
+		t.Fatalf("--here associate leaked @host result: code=%d out=%q err=%q", hereHostCode, hereHostOut, hereHostErr)
+	}
+	hereLocalOut, hereLocalErr, hereLocalCode := cliRun(t, "", "--here", "associate", "HereLocalAnchorToken")
+	if hereLocalCode != 0 || !strings.Contains(hereLocalOut, "HereLocalAnchorToken") {
+		t.Fatalf("--here associate missed @here result: code=%d out=%q err=%q", hereLocalCode, hereLocalOut, hereLocalErr)
+	}
+}

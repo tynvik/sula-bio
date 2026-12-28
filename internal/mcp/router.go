@@ -1564,7 +1564,11 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 		}
 	}
 	if spec.Name == "bio_associate" && (common.Entity == "" || strings.Contains(common.Entity, ",")) {
-		return e.associateFederated(ctx, cs, common.Entity, raw)
+		if common.Entity == "" && cs.sess.Explicit() != "" {
+			common.Entity = cs.sess.Explicit()
+		} else {
+			return e.associateFederated(ctx, cs, common.Entity, raw)
+		}
 	}
 	if spec.Name == "bio_world" {
 		if hasMultiViewPayload(raw) {

@@ -54,6 +54,9 @@ const (
 )
 
 func isCJKScript(r rune) bool {
+	if r >= 0x4E00 && r <= 0x9FFF {
+		return true
+	}
 	return unicode.Is(unicode.Han, r) ||
 		unicode.Is(unicode.Hiragana, r) ||
 		unicode.Is(unicode.Katakana, r) ||
@@ -80,6 +83,12 @@ func isKatakanaRune(r rune) bool {
 }
 
 func classifyBaseRune(r rune) scriptKind {
+	if r < utf8.RuneSelf {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return scriptSpaced
+		}
+		return scriptOther
+	}
 	switch {
 	case isUnspacedScript(r):
 		return scriptUnspaced
@@ -90,6 +99,32 @@ func classifyBaseRune(r rune) scriptKind {
 	default:
 		return scriptOther
 	}
+}
+
+func isIdentJoinerByte(b byte) bool {
+	return b == '-' || b == '_' || b == '/' || b == '.' || b == ':'
+}
+
+func decodeAtFast(s string, pos int) (rune, int) {
+	if b := s[pos]; b < utf8.RuneSelf {
+		return rune(b), 1
+	}
+	return utf8.DecodeRuneInString(s[pos:])
+}
+
+func nextClusterByteEnd(s string, pos, firstSize int) int {
+	end := pos + firstSize
+	for end < len(s) {
+		if s[end] < utf8.RuneSelf {
+			break
+		}
+		r, sz := utf8.DecodeRuneInString(s[end:])
+		if !unicode.IsMark(r) {
+			break
+		}
+		end += sz
+	}
+	return end
 }
 
 func isCJK(r rune) bool {
@@ -138,95 +173,207 @@ func (UniversalAnalyzer) Tokenize(text string) map[string]int {
 	if text == "" {
 		return counts
 	}
-	lower := strings.ToLower(text)
-	runes := []rune(lower)
-	n := len(runes)
-	i := 0
-	for i < n {
-		r := runes[i]
-		if unicode.IsMark(r) {
-			i++
+	low := strings.ToLower(text)
+	tokenizeLowerStream(low, true, func(tok string) {
+		counts[tok]++
+	}, nil)
+	return counts
+}
+
+// tokenizeForQuery computes exact BM25 total token length and per-term frequencies
+// ONLY for terms in wantSet, avoiding []rune, []string cluster slices, n-gram string
+// concatenations, and giant per-document map[string]int allocations.
+func tokenizeForQuery(low string, wantSet map[string]struct{}, wantHasNonASCII bool) (map[string]int, int) {
+	if low == "" {
+		return nil, 0
+	}
+	if DefaultLanguageAnalyzer != nil {
+		if _, isUniv := DefaultLanguageAnalyzer.(UniversalAnalyzer); !isUniv {
+			full := DefaultLanguageAnalyzer.Tokenize(low)
+			total := 0
+			var hits map[string]int
+			for tok, c := range full {
+				total += c
+				if _, ok := wantSet[tok]; ok {
+					if hits == nil {
+						hits = make(map[string]int, len(wantSet))
+					}
+					hits[tok] += c
+				}
+			}
+			return hits, total
+		}
+	}
+	var hits map[string]int
+	total := 0
+	emit := func(tok string) {
+		total++
+		if _, ok := wantSet[tok]; ok {
+			if hits == nil {
+				hits = make(map[string]int, len(wantSet))
+			}
+			hits[tok]++
+		}
+	}
+	var addSkippedCount func(int)
+	if !wantHasNonASCII {
+		addSkippedCount = func(n int) {
+			total += n
+		}
+	}
+	tokenizeLowerStream(low, wantHasNonASCII, emit, addSkippedCount)
+	return hits, total
+}
+
+func tokenizeLowerStream(low string, emitNonASCII bool, emit func(string), addSkipped func(int)) {
+	n := len(low)
+	var cOffBuf [128]int
+	var hOffBuf [64]int
+	pos := 0
+	for pos < n {
+		r, sz := decodeAtFast(low, pos)
+		if r >= utf8.RuneSelf && unicode.IsMark(r) {
+			pos += sz
 			continue
 		}
 		sk := classifyBaseRune(r)
 		switch sk {
 		case scriptUnspaced:
-			// Separate CJK (Han/Hiragana/Katakana) runs from SE Asian (Thai/Lao/Khmer/Myanmar) runs.
 			wantCJK := isCJKScript(r)
-			var clusters []string
-			var katRun []string
-			flushKat := func() {
-				if len(katRun) >= 2 && len(katRun) <= 16 {
-					counts[strings.Join(katRun, "")]++
+			cOff := cOffBuf[:0]
+			katStart := -1
+			flushKat := func(endCluster int) {
+				if katStart < 0 {
+					return
 				}
-				katRun = katRun[:0]
+				katLen := endCluster - katStart
+				if katLen >= 2 && katLen <= 16 {
+					if emitNonASCII {
+						emit(low[cOff[katStart]:cOff[endCluster]])
+					} else if addSkipped != nil {
+						addSkipped(1)
+					}
+				}
+				katStart = -1
 			}
-			for i < n {
-				cur := runes[i]
+			for pos < n {
+				cur, csz := decodeAtFast(low, pos)
 				if classifyBaseRune(cur) != scriptUnspaced || isCJKScript(cur) != wantCJK {
 					break
 				}
-				cl, next := nextCluster(runes, i)
-				clusters = append(clusters, cl)
+				clIdx := len(cOff)
+				cOff = append(cOff, pos)
+				nextPos := nextClusterByteEnd(low, pos, csz)
 				if wantCJK && isKatakanaRune(cur) {
-					katRun = append(katRun, cl)
-				} else {
-					flushKat()
+					if katStart < 0 {
+						katStart = clIdx
+					}
+				} else if katStart >= 0 {
+					cOff = append(cOff, nextPos)
+					flushKat(clIdx)
+					cOff = cOff[:clIdx+1]
 				}
-				i = next
+				pos = nextPos
 			}
-			flushKat()
-			emitClusterNgrams(counts, clusters, false)
+			m := len(cOff)
+			cOff = append(cOff, pos)
+			flushKat(m)
+			if m == 1 {
+				if emitNonASCII {
+					emit(low[cOff[0]:cOff[1]])
+				} else if addSkipped != nil {
+					addSkipped(1)
+				}
+			} else if m >= 2 {
+				if emitNonASCII {
+					for j := 0; j < m-1; j++ {
+						emit(low[cOff[j]:cOff[j+2]])
+					}
+					for j := 0; j < m-2; j++ {
+						emit(low[cOff[j]:cOff[j+3]])
+					}
+				} else if addSkipped != nil {
+					ng := m - 1
+					if m > 2 {
+						ng += m - 2
+					}
+					addSkipped(ng)
+				}
+			}
 
 		case scriptHangul:
-			start := i
-			for i < n && (isHangulRune(runes[i]) || unicode.IsMark(runes[i])) {
-				i++
-			}
-			seg := runes[start:i]
-			word := string(seg)
-			counts[word]++
-			if stem := stripKoreanParticle(word); stem != "" && stem != word {
-				counts[stem]++
-			}
-			if len(seg) >= 2 {
-				for j := 0; j < len(seg)-1; j++ {
-					counts[string(seg[j:j+2])]++
+			hOff := hOffBuf[:0]
+			for pos < n {
+				cur, csz := decodeAtFast(low, pos)
+				if !isHangulRune(cur) && !(cur >= utf8.RuneSelf && unicode.IsMark(cur)) {
+					break
 				}
+				hOff = append(hOff, pos)
+				pos += csz
+			}
+			segLen := len(hOff)
+			hOff = append(hOff, pos)
+			word := low[hOff[0]:pos]
+			if emitNonASCII {
+				emit(word)
+				if stem := stripKoreanParticle(word); stem != "" && stem != word {
+					emit(stem)
+				}
+				if segLen >= 2 {
+					for j := 0; j < segLen-1; j++ {
+						emit(low[hOff[j]:hOff[j+2]])
+					}
+				}
+			} else if addSkipped != nil {
+				cnt := 1
+				if stem := stripKoreanParticle(word); stem != "" && stem != word {
+					cnt++
+				}
+				if segLen >= 2 {
+					cnt += segLen - 1
+				}
+				addSkipped(cnt)
 			}
 
 		case scriptSpaced:
-			start := i
+			startByte := pos
 			hasJoiner := false
-			for i < n {
-				cur := runes[i]
-				if unicode.IsMark(cur) {
-					i++
-					continue
+			for pos < n {
+				b := low[pos]
+				if b < utf8.RuneSelf {
+					if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') {
+						pos++
+						continue
+					}
+					if isIdentJoinerByte(b) && pos+1 < n {
+						nr, _ := decodeAtFast(low, pos+1)
+						if classifyBaseRune(nr) == scriptSpaced {
+							hasJoiner = true
+							pos++
+							continue
+						}
+					}
+					break
 				}
-				if classifyBaseRune(cur) == scriptSpaced {
-					i++
-					continue
-				}
-				if isIdentJoiner(cur) && i+1 < n && classifyBaseRune(runes[i+1]) == scriptSpaced {
-					hasJoiner = true
-					i++
+				cur, csz := utf8.DecodeRuneInString(low[pos:])
+				if unicode.IsMark(cur) || classifyBaseRune(cur) == scriptSpaced {
+					pos += csz
 					continue
 				}
 				break
 			}
-			full := string(runes[start:i])
+			full := low[startByte:pos]
 			if full != "" {
-				counts[full]++
+				emit(full)
 			}
 			if hasJoiner {
-				subStart := start
-				for k := start; k <= i; k++ {
-					if k == i || isIdentJoiner(runes[k]) {
+				subStart := startByte
+				for k := startByte; k <= pos; k++ {
+					if k == pos || isIdentJoinerByte(low[k]) {
 						if k > subStart {
-							sub := string(runes[subStart:k])
+							sub := low[subStart:k]
 							if sub != "" && sub != full {
-								counts[sub]++
+								emit(sub)
 							}
 						}
 						subStart = k + 1
@@ -235,10 +382,9 @@ func (UniversalAnalyzer) Tokenize(text string) map[string]int {
 			}
 
 		default:
-			i++
+			pos += sz
 		}
 	}
-	return counts
 }
 
 func emitClusterNgrams(counts map[string]int, clusters []string, allKatakana bool) {

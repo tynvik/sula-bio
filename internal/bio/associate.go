@@ -936,9 +936,13 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		res := cachedSIDResult{byRef: map[string]sessionTurnLoc{}}
 		for _, rec := range recs {
 			effTitle, effTopic := "", ""
-			for _, t := range rec.Parsed.Turns {
+			lastUserIdx := -1
+			for ti, t := range rec.Parsed.Turns {
 				if t.Erased || t.Damaged {
 					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(t.Role), "user") {
+					lastUserIdx = ti
 				}
 				// I3: under controller-key verification with ExcludeLowTrust, unsigned turns
 				// must never leak Title or Topic onto signed turns in the same SID.
@@ -952,8 +956,21 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					effTopic = t.Topic
 				}
 			}
-			echo := NewEchoWindow()
-			for _, t := range rec.Parsed.Turns {
+			// Fast path: when session_catalog@2 carries HeadSHA-verified span-class@1.2
+			// DominantSpanClass per turn, reuse it in O(1) and defer full Span slicing to
+			// the handful of winning SpanOwner candidates rendered in Step 4.
+			canReuseCatSpans := cat != nil &&
+				cat.Classifier == SpanClassifierVersion &&
+				se.Damaged == 0 &&
+				se.HeadSHA != "" &&
+				rec.Parsed.HeadSHA == se.HeadSHA &&
+				len(rec.Parsed.Turns) == se.TurnCount &&
+				len(se.TurnSpanClasses) >= se.TurnCount
+			var echo *EchoWindow
+			if !canReuseCatSpans {
+				echo = NewEchoWindow()
+			}
+			for ti, t := range rec.Parsed.Turns {
 				if t.Erased {
 					continue
 				}
@@ -962,11 +979,20 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					loadedTurnBadDigest[ref] = true
 					continue
 				}
-				spans := ClassifyTurn(&t, echo)
-				echo.RecordTurn(&t, spans)
-				cls := DominantSpanClass(spans)
-				loadedTurnSpans[ref] = spans
-				loadedTurnClass[ref] = cls
+				if canReuseCatSpans && t.TurnSeq >= 1 && t.TurnSeq <= len(se.TurnSpanClasses) {
+					loadedTurnClass[ref] = SpanClass(se.TurnSpanClasses[t.TurnSeq-1])
+				} else {
+					if echo == nil {
+						echo = NewEchoWindow()
+					}
+					spans := ClassifyTurn(&t, echo)
+					if ti < lastUserIdx {
+						echo.RecordTurn(&t, spans)
+					}
+					cls := DominantSpanClass(spans)
+					loadedTurnSpans[ref] = spans
+					loadedTurnClass[ref] = cls
+				}
 
 				tt, tp := t.Title, t.Topic
 				if tt == "" {
@@ -983,6 +1009,36 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 		sidCache[se.SessionID] = res
 		return res, true, nil
+	}
+	ensureLoadedTurnSpans := func(ref string, turn *SessionTurn) []Span {
+		if sp, ok := loadedTurnSpans[ref]; ok {
+			return sp
+		}
+		if sr, ok := ParseSessionRef(ref); ok && sr.SessionID != "" {
+			if cached, okC := sidCache[sr.SessionID]; okC && len(cached.turns) > 0 {
+				targetIdx := -1
+				for i := range cached.turns {
+					if cached.turns[i].turn.Ref() == ref {
+						targetIdx = i
+						break
+					}
+				}
+				if targetIdx >= 0 {
+					start := max(0, targetIdx-echoWindowMaxTurns)
+					echo := NewEchoWindow()
+					for i := start; i < targetIdx; i++ {
+						prevSpans := ClassifyTurn(&cached.turns[i].turn, echo)
+						echo.RecordTurn(&cached.turns[i].turn, prevSpans)
+					}
+					sp := ClassifyTurn(&cached.turns[targetIdx].turn, echo)
+					loadedTurnSpans[ref] = sp
+					return sp
+				}
+			}
+		}
+		sp := ClassifyTurn(turn, nil)
+		loadedTurnSpans[ref] = sp
+		return sp
 	}
 	loadSessionRefCached := func(ref string) (sessionTurnLoc, bool, error) {
 		if tl, ok := loadedTurns[ref]; ok {
@@ -2203,6 +2259,38 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		field = graph.runSplatDiffusion(seeds, s.now())
 	}
 
+	canBoundRerank := s.Reranker == nil
+	maxPhraseBoost := 0.0
+	for _, c := range cleanCues {
+		if len(strings.ToLower(strings.TrimSpace(c))) >= 4 {
+			maxPhraseBoost = 2.0
+			break
+		}
+	}
+	maxRerankScoreUpperBound := func(baseScore float64, fe *splatFieldEntry) float64 {
+		ub := baseScore
+		if n := len(fe.matchedCues); n > 1 {
+			ub *= 1.0 + 0.14*float64(min(n-1, 4))
+		}
+		if n := len(fe.matchedAnchors); n > 1 {
+			ub *= 1.0 + 0.10*float64(min(n-1, 4))
+		}
+		if fe.causalLinks > 0 && ub > 0 {
+			ub += min(3.0, 0.75*float64(fe.causalLinks))
+		}
+		ub += maxPhraseBoost
+		return ub
+	}
+	cardSearchSIDs := make(map[string]bool, len(cardSearch.Cards))
+	for _, sc := range cardSearch.Cards {
+		cardSearchSIDs[sc.Card.SID] = true
+	}
+
+	preMaxCuratedScore := 0.0
+	preMaxSessionSplat := 0.0
+	preLexicalMatchedSIDs := map[string]bool{}
+	handledSessionNodes := map[int32]bool{}
+
 	// Pre-filter and load only top winning session turns from disk (avoiding full-corpus I/O).
 	var sessionFieldEntries []*splatFieldEntry
 	for _, fe := range field {
@@ -2228,7 +2316,74 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	}
 	keptSessionIDs := make(map[int32]bool, len(sessionFieldEntries))
 	var missingRefs []string
+	noSessionMetaFilter := opts.Scope == "" && opts.Model == "" && opts.Role == ""
 	for _, fe := range sessionFieldEntries {
+		if opts.Layer == "grain" || peerForbidsSessions {
+			handledSessionNodes[fe.nodeID] = true
+			continue
+		}
+		// Zero-I/O early prune for diffused session turns that mathematically cannot reach
+		// MinAssociationScore even after maximum possible GraphLexicalReranker boosts.
+		if canBoundRerank && !hasPubKeys && noSessionMetaFilter && cat != nil && int(fe.nodeID) < len(graph.nodes) {
+			nm := graph.nodes[fe.nodeID]
+			if nm.spanKnown {
+				if sr, okSR := ParseSessionRef(fe.id); okSR && sr.SessionID != "" && sr.StartTurn > 0 && !cardSearchSIDs[sr.SessionID] {
+					mult := 0.95
+					if fe.diffusedEnergy >= 8.0 {
+						mult = 1.05
+					}
+					candScore := math.Round(fe.totalEnergy*mult*1000) / 1000
+					if maxRerankScoreUpperBound(candScore, fe) < MinAssociationScore {
+						if interimAllowedSIDs == nil || interimAllowedSIDs[sr.SessionID] {
+							if sIdx, okIdx := cat.sessionIndexByID(sr.SessionID); okIdx {
+								se := cat.Sessions[sIdx]
+								if se.Damaged == 0 && !slices.Contains(se.ErasedSeqs, sr.StartTurn) {
+									isExact := fe.hop <= 1 && len(fe.matchedAnchors) > 0
+									admitted := false
+									withholdReason := ""
+									isPasteFold := false
+									switch nm.spanClass {
+									case SpanOwner:
+										markTraceSession(fe.id, StageAdmitted)
+										admitted = true
+									case SpanAssistant:
+										if excludeLowTrust {
+											withholdReason = "low-trust"
+										} else {
+											markTraceSession(fe.id, StageAdmitted)
+											admitted = true
+										}
+									default:
+										if !isExact || excludeLowTrust {
+											isPasteFold = true
+										} else {
+											markTraceSession(fe.id, StageAdmitted)
+											admitted = true
+										}
+									}
+									if !admitted {
+										if withholdReason != "" {
+											recordNode(fe.ref, "sessions", DispWithheld, withholdReason)
+										} else if isPasteFold {
+											pasteSpansSet[fe.id] = true
+											recordNode(fe.ref, "sessions", DispFolded, "")
+										}
+									} else {
+										recordNode(fe.ref, "sessions", DispFolded, "")
+										if candScore > preMaxSessionSplat {
+											preMaxSessionSplat = candScore
+										}
+										preLexicalMatchedSIDs[sr.SessionID] = true
+									}
+									handledSessionNodes[fe.nodeID] = true
+									continue
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 		keptSessionIDs[fe.nodeID] = true
 		if _, ok := loadedTurns[fe.id]; !ok {
 			missingRefs = append(missingRefs, fe.id)
@@ -2243,46 +2398,35 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	}
 
 	// Step 4: Materialize AssociationCandidates with active-state & kind priority weighting.
+	// Defer policy.Redact and snippet extraction strictly to candidates that can pass
+	// MinAssociationScore after reranking.
 	var candidates []AssociationCandidate
 	qForSnippet := ParseSearchQuery(strings.Join(cleanCues, " "))
+	redactMetadataSlice := func(in []string) []string {
+		out := make([]string, len(in))
+		for i, v := range in {
+			out[i] = policy.Redact(v).Text
+		}
+		return out
+	}
 
 	for _, fe := range field {
 		rawScore := fe.totalEnergy
 		if rawScore <= 0 {
 			continue
 		}
-		if fe.kind == "session" && !keptSessionIDs[fe.nodeID] {
+		if fe.kind == "session" && (handledSessionNodes[fe.nodeID] || !keptSessionIDs[fe.nodeID]) {
 			continue
 		}
-		redViaPaths := make([]string, len(fe.viaPaths))
-		for i, vp := range fe.viaPaths {
-			redViaPaths[i] = policy.Redact(vp).Text
-		}
-		redMatchedAnchors := make([]string, len(fe.matchedAnchors))
-		for i, ma := range fe.matchedAnchors {
-			redMatchedAnchors[i] = policy.Redact(ma).Text
-		}
-		redMatchedCues := make([]string, len(fe.matchedCues))
-		for i, mc := range fe.matchedCues {
-			redMatchedCues[i] = policy.Redact(mc).Text
-		}
-		redViaTags := make([]string, len(fe.viaTags))
-		for i, vt := range fe.viaTags {
-			redViaTags[i] = policy.Redact(vt).Text
-		}
 		cand := AssociationCandidate{
-			Kind:           fe.kind,
-			ID:             fe.id,
-			Ref:            fe.ref,
-			Hop:            fe.hop,
-			Channels:       fe.channels,
-			ViaPaths:       redViaPaths,
-			AnchorScore:    fe.directEnergy,
-			GraphScore:     fe.diffusedEnergy,
-			MatchedAnchors: redMatchedAnchors,
-			MatchedCues:    redMatchedCues,
-			Via:            redViaTags,
-			CausalLinks:    fe.causalLinks,
+			Kind:        fe.kind,
+			ID:          fe.id,
+			Ref:         fe.ref,
+			Hop:         fe.hop,
+			Channels:    fe.channels,
+			AnchorScore: fe.directEnergy,
+			GraphScore:  fe.diffusedEnergy,
+			CausalLinks: fe.causalLinks,
 		}
 
 		mult := 1.0
@@ -2296,12 +2440,20 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				continue
 			}
 			recordNode(fe.ref, "laws", DispFolded, "")
+			mult = 1.35
+			candScore := math.Round(rawScore*mult*1000) / 1000
+			if candScore > preMaxCuratedScore {
+				preMaxCuratedScore = candScore
+			}
+			if canBoundRerank && maxRerankScoreUpperBound(candScore, fe) < MinAssociationScore {
+				continue
+			}
 			cand.Scope = r.Scope
 			cand.Title = policy.Redact(r.Text).Text
 			cand.Snippet = cand.Title
 			cand.Timestamp = r.UpdatedAt
 			cand.EvidenceRefs = r.SourceRefs
-			mult = 1.35
+			cand.Score = candScore
 		case "entry":
 			e, ok := entryByNodeRef[fe.id]
 			if !ok || entryFilteredOutStructural(e) {
@@ -2314,21 +2466,6 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			cand.ID = e.ID
 			cand.EntryKind = e.Kind
 			cand.TemporalLaw = e.EffectiveTemporalLaw()
-			cand.Topic = e.Topic
-			cand.Scope = e.Scope
-			cand.SourceType = e.SourceType
-			cand.Provenance = e.Provenance
-			if cand.Provenance == "" {
-				cand.Provenance = e.SourceType
-			}
-			cand.ActorRole = e.ActorRole
-			cand.Model = e.Model
-			cand.Harness = e.Harness
-			cand.Title = policy.Redact(e.Title).Text
-			cand.Timestamp = e.EventTime.Time
-			if cand.Timestamp == "" {
-				cand.Timestamp = e.RecordedAt
-			}
 			cand.Superseded = superseded[e.ID]
 			cand.Contested = fold.ContestedSet[e.ID]
 			// R1: Under current-state intent, block diffused superseded entries from
@@ -2344,32 +2481,13 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			} else {
 				recordNode(fe.ref, "curated", DispFolded, "")
 			}
-			if rf, ok := directEntryRF[fe.id]; ok && rf.Eligible {
-				cand.IntentDirect = true
-				cand.ExactTier = rf.ExactTier
-				cand.CurrentTier = rf.CurrentTier
-				cand.IntentScore = rf.FinalScore
-				cand.TimeBasis = rf.TimeBasis
-				if !rf.RankTime.IsZero() {
-					cand.RankTimeUnix = rf.RankTime.UnixNano()
-				}
-			}
-			cand.EvidenceRefs = e.EvidenceRefs
-			for _, ref := range e.EvidenceRefs {
-				if strings.HasPrefix(ref, "session:") {
-					cand.SessionRefs = append(cand.SessionRefs, ref)
-				}
-			}
-			redBody := policy.Redact(e.Body).Text
-			cand.Snippet = ExtractSnippet(redBody, qForSnippet, cand.MatchedAnchors, 200)
-			if headID, isShadowFolded := slotIdx.ShadowFolded[e.ID]; isShadowFolded {
+			headID, isShadowFolded := slotIdx.ShadowFolded[e.ID]
+			if isShadowFolded {
 				if combinedPlan.Intent == IntentCurrent {
 					mult = 0.20
 				} else {
 					mult = 0.50
 				}
-				hShort := headID[:min(len(headID), 12)]
-				cand.Snippet = fmt.Sprintf("~superseded by %s · %s", hShort, cand.Snippet)
 			} else if cand.Superseded {
 				mult = 0.30
 			} else if e.Kind == "observation" {
@@ -2387,9 +2505,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				default:
 					mult = 1.00
 				}
-				// Provenance & overview-density calibration:
-				// elevate verified human > ungoverned human > agent, and damp long low-density bulk-imported overviews.
-				tier := humanTrustTier(e, len(cfg.ActiveControllers()) > 0)
+				tier := humanTrustTier(e, hasCtrl)
 				if tier == 2 {
 					mult *= 1.24
 				} else if tier == 1 {
@@ -2398,6 +2514,57 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					mult *= 0.70
 				}
 			}
+			candScore := math.Round(rawScore*mult*1000) / 1000
+			if candScore > preMaxCuratedScore {
+				preMaxCuratedScore = candScore
+			}
+			if canBoundRerank && maxRerankScoreUpperBound(candScore, fe) < MinAssociationScore {
+				continue
+			}
+			cand.Topic = e.Topic
+			cand.Scope = e.Scope
+			cand.SourceType = e.SourceType
+			cand.Provenance = e.Provenance
+			if cand.Provenance == "" {
+				cand.Provenance = e.SourceType
+			}
+			cand.ActorRole = e.ActorRole
+			cand.Model = e.Model
+			cand.Harness = e.Harness
+			cand.Title = policy.Redact(e.Title).Text
+			cand.Timestamp = e.EventTime.Time
+			if cand.Timestamp == "" {
+				cand.Timestamp = e.RecordedAt
+			}
+			if rf, ok := directEntryRF[fe.id]; ok && rf.Eligible {
+				cand.IntentDirect = true
+				cand.ExactTier = rf.ExactTier
+				cand.CurrentTier = rf.CurrentTier
+				cand.IntentScore = rf.FinalScore
+				cand.TimeBasis = rf.TimeBasis
+				if !rf.RankTime.IsZero() {
+					cand.RankTimeUnix = rf.RankTime.UnixNano()
+				}
+			}
+			cand.EvidenceRefs = e.EvidenceRefs
+			for _, ref := range e.EvidenceRefs {
+				if strings.HasPrefix(ref, "session:") {
+					cand.SessionRefs = append(cand.SessionRefs, ref)
+				}
+			}
+			cand.ViaPaths = redactMetadataSlice(fe.viaPaths)
+			cand.MatchedAnchors = redactMetadataSlice(fe.matchedAnchors)
+			cand.MatchedCues = redactMetadataSlice(fe.matchedCues)
+			cand.Via = redactMetadataSlice(fe.viaTags)
+			redBody := policy.Redact(e.Body).Text
+			cand.Snippet = ExtractSnippet(redBody, qForSnippet, cand.MatchedAnchors, 200)
+			if isShadowFolded {
+				hShort := headID[:min(len(headID), 12)]
+				cand.Snippet = fmt.Sprintf("~superseded by %s · %s", hShort, cand.Snippet)
+			}
+			cand.Score = candScore
+			candidates = append(candidates, cand)
+			continue
 		case "session":
 			if opts.Layer == "grain" || peerForbidsSessions {
 				continue
@@ -2421,40 +2588,70 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				}
 				continue
 			}
-			rt := redactTurnForRead(tl.turn, policy)
-			if !matchesScopeFilter(rt.Scope, opts.Scope) || !matchesModelFilter(rt.Model, opts.Model) || !matchesRoleFilter(rt.ActorRole, opts.Role) {
+			if !matchesScopeFilter(tl.turn.Scope, opts.Scope) || !matchesRoleFilter(tl.turn.ActorRole, opts.Role) {
 				continue
 			}
+			var redModel string
+			modelRedacted := false
+			if opts.Model != "" {
+				redModel = policy.Redact(tl.turn.Model).Text
+				modelRedacted = true
+				if !matchesModelFilter(redModel, opts.Model) {
+					continue
+				}
+			}
 			recordNode(fe.ref, "sessions", DispFolded, "")
+			if fe.diffusedEnergy >= 8.0 {
+				mult = 1.05
+			} else {
+				mult = 0.95
+			}
+			candScore := math.Round(rawScore*mult*1000) / 1000
+			if candScore > preMaxSessionSplat {
+				preMaxSessionSplat = candScore
+			}
+			preLexicalMatchedSIDs[tl.turn.SessionID] = true
+			if canBoundRerank && !cardSearchSIDs[tl.turn.SessionID] && maxRerankScoreUpperBound(candScore, fe) < MinAssociationScore {
+				continue
+			}
+			if !modelRedacted {
+				redModel = policy.Redact(tl.turn.Model).Text
+			}
 			cls := loadedTurnClass[fe.id]
 			cand.SpanClass = cls
 			cand.Title = policy.Redact(tl.title).Text
 			cand.Topic = tl.topic
-			cand.Scope = rt.Scope
-			cand.SourceType = rt.Role
-			cand.ActorRole = rt.ActorRole
-			cand.Model = rt.Model
-			cand.Harness = rt.Harness
-			cand.Machine = rt.Machine
-			cand.Timestamp = rt.Timestamp
+			cand.Scope = tl.turn.Scope
+			cand.SourceType = tl.turn.Role
+			cand.ActorRole = tl.turn.ActorRole
+			cand.Model = redModel
+			cand.Harness = policy.Redact(tl.turn.Harness).Text
+			cand.Machine = tl.turn.Machine
+			cand.Timestamp = tl.turn.Timestamp
+			cand.ViaPaths = redactMetadataSlice(fe.viaPaths)
+			cand.MatchedAnchors = redactMetadataSlice(fe.matchedAnchors)
+			cand.MatchedCues = redactMetadataSlice(fe.matchedCues)
+			cand.Via = redactMetadataSlice(fe.viaTags)
 			switch cls {
 			case SpanOwner:
 				if !linkedSessions[tl.turn.SessionID] {
 					cand.SpanTag = "undistilled"
 				}
-				ownerQuote := OwnerText(&tl.turn, loadedTurnSpans[fe.id])
+				ownerQuote := OwnerText(&tl.turn, ensureLoadedTurnSpans(fe.id, &tl.turn))
 				if ownerQuote != "" {
 					ownerQuote = policy.Redact(ownerQuote).Text
 				} else {
-					ownerQuote = rt.Content
+					ownerQuote = policy.Redact(tl.turn.Content).Text
 				}
 				cand.Snippet = ExtractSnippet(ownerQuote, qForSnippet, cand.MatchedAnchors, 400)
 			case SpanAssistant:
 				cand.SpanTag = "assistant"
-				cand.Snippet = ExtractSnippet(rt.Content, qForSnippet, cand.MatchedAnchors, 200)
+				redContent := policy.Redact(tl.turn.Content).Text
+				cand.Snippet = ExtractSnippet(redContent, qForSnippet, cand.MatchedAnchors, 200)
 			default:
 				cand.SpanTag = cls.String()
-				cand.Snippet = ExtractSnippet(rt.Content, qForSnippet, cand.MatchedAnchors, 200)
+				redContent := policy.Redact(tl.turn.Content).Text
+				cand.Snippet = ExtractSnippet(redContent, qForSnippet, cand.MatchedAnchors, 200)
 			}
 			if scDirect, ok := directSessionScore[fe.id]; ok && scDirect > 0 {
 				cand.IntentDirect = true
@@ -2462,18 +2659,19 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					cand.CurrentTier = 2
 				}
 				cand.IntentScore = math.Min(85.0, scDirect*5.5)
-				if ts, tErr := time.Parse(time.RFC3339Nano, rt.Timestamp); tErr == nil {
+				if ts, tErr := time.Parse(time.RFC3339Nano, tl.turn.Timestamp); tErr == nil {
 					cand.RankTimeUnix = ts.UTC().UnixNano()
 				}
 			}
-			if fe.diffusedEnergy >= 8.0 {
-				mult = 1.05
-			} else {
-				mult = 0.95
-			}
+			cand.Score = candScore
+			candidates = append(candidates, cand)
+			continue
 		}
 
-		cand.Score = math.Round(rawScore*mult*1000) / 1000
+		cand.ViaPaths = redactMetadataSlice(fe.viaPaths)
+		cand.MatchedAnchors = redactMetadataSlice(fe.matchedAnchors)
+		cand.MatchedCues = redactMetadataSlice(fe.matchedCues)
+		cand.Via = redactMetadataSlice(fe.viaTags)
 		candidates = append(candidates, cand)
 	}
 
@@ -2483,8 +2681,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 	// every card span from canonical JSONL before rendering (C7).
 	cardBySID := make(map[string]ScoredRecallCard, len(cardSearch.Cards))
 	if len(cardSearch.Cards) > 0 && opts.Layer != "grain" && !peerForbidsSessions {
-		maxCuratedScore := 0.0
-		maxSessionSplat := 0.0
+		maxCuratedScore := preMaxCuratedScore
+		maxSessionSplat := preMaxSessionSplat
 		existingSIDIdx := map[string]int{}
 		for i, c := range candidates {
 			if c.Kind == "session" {
@@ -2635,8 +2833,12 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				}
 				continue
 			}
-			rt := redactTurnForRead(bestTurn, policy)
-			if !matchesScopeFilter(rt.Scope, opts.Scope) || !matchesModelFilter(rt.Model, opts.Model) || !matchesRoleFilter(rt.ActorRole, opts.Role) {
+			if !matchesScopeFilter(bestTurn.Scope, opts.Scope) || !matchesRoleFilter(bestTurn.ActorRole, opts.Role) {
+				recordNode("session:"+sc.Card.SID, "sessions", DispFolded, "")
+				continue
+			}
+			bestModel := policy.Redact(bestTurn.Model).Text
+			if !matchesModelFilter(bestModel, opts.Model) {
 				recordNode("session:"+sc.Card.SID, "sessions", DispFolded, "")
 				continue
 			}
@@ -2673,13 +2875,13 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				Ref:         ref,
 				Title:       policy.Redact(bestTurn.Title).Text,
 				Topic:       bestTurn.Topic,
-				Scope:       rt.Scope,
-				SourceType:  rt.Role,
-				ActorRole:   rt.ActorRole,
-				Model:       rt.Model,
-				Harness:     rt.Harness,
-				Machine:     rt.Machine,
-				Timestamp:   rt.Timestamp,
+				Scope:       bestTurn.Scope,
+				SourceType:  bestTurn.Role,
+				ActorRole:   bestTurn.ActorRole,
+				Model:       bestModel,
+				Harness:     policy.Redact(bestTurn.Harness).Text,
+				Machine:     bestTurn.Machine,
+				Timestamp:   bestTurn.Timestamp,
 				SpanClass:   SpanOwner,
 				SpanTag:     tag,
 				Snippet:     snip,
@@ -2694,7 +2896,10 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 
 	// Lock 3 S3: Record lexically/splat-matched session IDs strictly from surviving candidates
 	// (NOT skipped/withheld/filtered cardSearch.Cards) BEFORE injecting alias edges.
-	lexicalMatchedSIDs := map[string]bool{}
+	lexicalMatchedSIDs := make(map[string]bool, len(preLexicalMatchedSIDs)+len(candidates))
+	for sid := range preLexicalMatchedSIDs {
+		lexicalMatchedSIDs[sid] = true
+	}
 	for _, c := range candidates {
 		if c.Kind == "session" {
 			if sr, ok := ParseSessionRef(c.Ref); ok && sr.SessionID != "" {
@@ -2755,9 +2960,13 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				recordNode(turn.Ref(), "sessions", DispWithheld, "low-trust")
 				continue
 			}
-			rt := redactTurnForRead(turn, policy)
 			// Lock 3 B2: Honor scope/model/role filters on alias-injected session candidates.
-			if !matchesScopeFilter(rt.Scope, opts.Scope) || !matchesModelFilter(rt.Model, opts.Model) || !matchesRoleFilter(rt.ActorRole, opts.Role) {
+			if !matchesScopeFilter(turn.Scope, opts.Scope) || !matchesRoleFilter(turn.ActorRole, opts.Role) {
+				recordNode(turn.Ref(), "sessions", DispFolded, "")
+				continue
+			}
+			aliasModel := policy.Redact(turn.Model).Text
+			if !matchesModelFilter(aliasModel, opts.Model) {
 				recordNode(turn.Ref(), "sessions", DispFolded, "")
 				continue
 			}
@@ -2778,13 +2987,13 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				Ref:         ref,
 				Title:       policy.Redact(turn.Title).Text,
 				Topic:       turn.Topic,
-				Scope:       rt.Scope,
-				SourceType:  rt.Role,
-				ActorRole:   rt.ActorRole,
-				Model:       rt.Model,
-				Harness:     rt.Harness,
-				Machine:     rt.Machine,
-				Timestamp:   rt.Timestamp,
+				Scope:       turn.Scope,
+				SourceType:  turn.Role,
+				ActorRole:   turn.ActorRole,
+				Model:       aliasModel,
+				Harness:     policy.Redact(turn.Harness).Text,
+				Machine:     turn.Machine,
+				Timestamp:   turn.Timestamp,
 				SpanClass:   SpanOwner,
 				SpanTag:     tag,
 				Snippet:     snip,

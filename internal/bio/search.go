@@ -168,8 +168,8 @@ type preppedDoc struct {
 	boost  float64
 }
 
-func prepDoc(d SearchDocument) preppedDoc {
-	rawFields := []struct {
+func prepDocForQuery(d SearchDocument, wantSet map[string]struct{}, wantHasNonASCII bool) preppedDoc {
+	rawFields := [5]struct {
 		text   string
 		weight float64
 	}{
@@ -188,11 +188,7 @@ func prepDoc(d SearchDocument) preppedDoc {
 			continue
 		}
 		low := strings.ToLower(rf.text)
-		toks := tokenizeText(low)
-		n := 0
-		for _, c := range toks {
-			n += c
-		}
+		toks, n := tokenizeForQuery(low, wantSet, wantHasNonASCII)
 		pd.fields = append(pd.fields, scoredField{text: low, tokens: toks, length: max(1, n), weight: rf.weight})
 		pd.total += float64(n)
 	}
@@ -212,6 +208,15 @@ func ScoreCorpus(q SearchQuery, docs []SearchDocument) []SearchMatch {
 	if len(q.Clauses) == 0 || len(docs) == 0 {
 		return matches
 	}
+	wantSet := make(map[string]struct{}, len(q.AllTokens))
+	wantHasNonASCII := false
+	for _, tok := range q.AllTokens {
+		wantSet[tok] = struct{}{}
+		if !wantHasNonASCII && containsNonASCII(tok) {
+			wantHasNonASCII = true
+		}
+	}
+
 	prepped := make([]preppedDoc, len(docs))
 	isOps := make([]bool, len(docs))
 	var dfNonOps, dfOps map[string]int
@@ -221,7 +226,7 @@ func ScoreCorpus(q SearchQuery, docs []SearchDocument) []SearchMatch {
 	var countNonOps, countOps int
 
 	for i, d := range docs {
-		pd := prepDoc(d)
+		pd := prepDocForQuery(d, wantSet, wantHasNonASCII)
 		prepped[i] = pd
 		opsFlag := IsOpsScope(d.Scope)
 		isOps[i] = opsFlag

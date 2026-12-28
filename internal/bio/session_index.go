@@ -252,6 +252,12 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 		temps int
 		err   error
 	}
+	type pendingMonthFile struct {
+		dirRel    string
+		fname     string
+		sessionID string
+		entry     os.DirEntry
+	}
 	scanOneMonth := func(idx int, name string) monthScan {
 		mt := monthMtimes[idx]
 		memoKey := ""
@@ -272,7 +278,8 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 			ms.err = err
 			return ms
 		}
-		addFile := func(dirRel string, f os.DirEntry) {
+		var pending []pendingMonthFile
+		queueEntry := func(dirRel string, f os.DirEntry) {
 			fname := f.Name()
 			if strings.HasPrefix(fname, ".tmp-") {
 				ms.temps++
@@ -285,20 +292,11 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 			if !ok || !IsSessionID(sessionID) {
 				return
 			}
-			info, err := f.Info()
-			if err != nil {
-				ms.err = err
-				return
-			}
-			if !info.Mode().IsRegular() {
-				return
-			}
-			ms.files = append(ms.files, diskSessionFile{
-				SessionID: sessionID,
-				Month:     name,
-				RelPath:   path.Join(dirRel, fname),
-				Size:      info.Size(),
-				MtimeNano: info.ModTime().UnixNano(),
+			pending = append(pending, pendingMonthFile{
+				dirRel:    dirRel,
+				fname:     fname,
+				sessionID: sessionID,
+				entry:     f,
 			})
 		}
 		for _, f := range subFiles {
@@ -318,16 +316,68 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 					return ms
 				}
 				for _, nf := range nested {
-					addFile(shardRel, nf)
-					if ms.err != nil {
-						return ms
-					}
+					queueEntry(shardRel, nf)
 				}
 				continue
 			}
-			addFile(monthRel, f)
-			if ms.err != nil {
+			queueEntry(monthRel, f)
+		}
+		statPending := func(slice []pendingMonthFile) ([]diskSessionFile, error) {
+			out := make([]diskSessionFile, 0, len(slice))
+			for _, p := range slice {
+				info, iErr := p.entry.Info()
+				if iErr != nil {
+					return nil, iErr
+				}
+				if !info.Mode().IsRegular() {
+					continue
+				}
+				out = append(out, diskSessionFile{
+					SessionID: p.sessionID,
+					Month:     name,
+					RelPath:   path.Join(p.dirRel, p.fname),
+					Size:      info.Size(),
+					MtimeNano: info.ModTime().UnixNano(),
+				})
+			}
+			return out, nil
+		}
+		if len(pending) < 128 {
+			files, sErr := statPending(pending)
+			if sErr != nil {
+				ms.err = sErr
 				return ms
+			}
+			ms.files = files
+		} else {
+			workers := min(max(runtime.GOMAXPROCS(0), 2), 8)
+			chunkSize := (len(pending) + workers - 1) / workers
+			if chunkSize < 64 {
+				chunkSize = 64
+			}
+			numChunks := (len(pending) + chunkSize - 1) / chunkSize
+			parts := make([][]diskSessionFile, numChunks)
+			errs := make([]error, numChunks)
+			var wg sync.WaitGroup
+			wg.Add(numChunks)
+			for c := 0; c < numChunks; c++ {
+				start := c * chunkSize
+				end := min(start+chunkSize, len(pending))
+				go func(cIdx int, sub []pendingMonthFile) {
+					defer wg.Done()
+					parts[cIdx], errs[cIdx] = statPending(sub)
+				}(c, pending[start:end])
+			}
+			wg.Wait()
+			for _, cErr := range errs {
+				if cErr != nil {
+					ms.err = cErr
+					return ms
+				}
+			}
+			ms.files = make([]diskSessionFile, 0, len(pending))
+			for _, part := range parts {
+				ms.files = append(ms.files, part...)
 			}
 		}
 		if memoKey != "" && ms.err == nil {
@@ -346,12 +396,12 @@ func scanSessionFilesMetaWithTemp(root *os.Root) ([]diskSessionFile, int, error)
 	}
 
 	results := make([]monthScan, len(monthNames))
-	if len(monthNames) < 8 {
+	if len(monthNames) < 2 {
 		for i, name := range monthNames {
 			results[i] = scanOneMonth(i, name)
 		}
 	} else {
-		workers := min(max(runtime.GOMAXPROCS(0), 2), 8)
+		workers := min(len(monthNames), min(max(runtime.GOMAXPROCS(0), 2), 8))
 		ch := make(chan int, len(monthNames))
 		for i := range monthNames {
 			ch <- i

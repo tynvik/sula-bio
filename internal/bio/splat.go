@@ -521,6 +521,7 @@ func buildSplatGraphWithSpans(
 		direct:              map[int32][]splatDirectEdge{},
 	}
 	entryNodesByBareID := make(map[string][]int32, len(entries))
+	sessionRootsBySID := make(map[string][]string, idx.Stats.IndexedSessions+1)
 
 	// Single linear pass over compact interned Nodes — zero per-session heap allocs.
 	for i, n := range idx.Nodes {
@@ -579,9 +580,14 @@ func buildSplatGraphWithSpans(
 				evRoots:     evRootsByID[e.ID],
 			}
 		case NodeKindSession:
+			sr, okSR := ParseSessionRef(n.Ref)
 			var sRoots []string
-			if sr, ok := ParseSessionRef(n.Ref); ok && sr.SessionID != "" {
-				sRoots = []string{"session:" + sr.SessionID}
+			if okSR && sr.SessionID != "" {
+				sRoots = sessionRootsBySID[sr.SessionID]
+				if sRoots == nil {
+					sRoots = []string{"session:" + sr.SessionID}
+					sessionRootsBySID[sr.SessionID] = sRoots
+				}
 			}
 			cls := SpanOwner
 			spanKnown := false
@@ -602,7 +608,7 @@ func buildSplatGraphWithSpans(
 			}
 			// Track contiguous turn spans per session for O(1) lookup & turn±1 traversal,
 			// plus first 2 active node IDs per SID so whole-SID evidence still links even if turn 1 was erased (S2-3).
-			if sr, ok := ParseSessionRef(n.Ref); ok && sr.StartTurn > 0 {
+			if okSR && sr.StartTurn > 0 {
 				if len(g.sessionFirstActive[sr.SessionID]) < 2 {
 					g.sessionFirstActive[sr.SessionID] = append(g.sessionFirstActive[sr.SessionID], nid)
 				}

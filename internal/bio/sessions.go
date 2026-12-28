@@ -42,17 +42,40 @@ var sessionMonthShardThreshold = 4096
 
 // IsSessionID reports whether id is a valid cross-filesystem-safe session identifier.
 func IsSessionID(id string) bool {
-	if !sessionIDPattern.MatchString(id) {
+	n := len(id)
+	if n < 4 || n > 96 {
 		return false
 	}
-	if strings.HasPrefix(id, ".") || strings.HasSuffix(id, ".") || strings.Contains(id, "..") {
+	if id[0] == '.' || id[n-1] == '.' {
+		return false
+	}
+	prevDot := false
+	for i := 0; i < n; i++ {
+		c := id[i]
+		if c == '.' {
+			if prevDot {
+				return false
+			}
+			prevDot = true
+			continue
+		}
+		prevDot = false
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
 		return false
 	}
 	return !isWindowsReservedName(id)
 }
 
 func isWindowsReservedName(id string) bool {
-	stem, _, _ := strings.Cut(id, ".")
+	stem := id
+	if dot := strings.IndexByte(id, '.'); dot >= 0 {
+		stem = id[:dot]
+	}
+	if len(stem) != 3 && len(stem) != 4 {
+		return false
+	}
 	switch strings.ToUpper(stem) {
 	case "CON", "PRN", "AUX", "NUL",
 		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",

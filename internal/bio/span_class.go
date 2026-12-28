@@ -74,10 +74,15 @@ func NewEchoWindow() *EchoWindow {
 	}
 }
 
-const maxEchoShinglesPerTurn = 16384
+const (
+	maxEchoShinglesPerTurn = 16384
+	fnvOffset64            = 14695981039346656037
+	fnvPrime64             = 1099511628211
+)
 
 // shingles5RuneAll computes distinct 5-rune FNV-1a hashes for echo detection without
 // the 512-hash sketch truncation (P1-3), bounded per turn to prevent unbounded memory.
+// Inlines 64-bit FNV-1a directly to avoid 16k heap interface allocations per turn.
 func shingles5RuneAll(text string, maxKeep int) []uint64 {
 	norm := NormalizeForShingles(text)
 	if norm == "" {
@@ -93,17 +98,26 @@ func shingles5RuneAll(text string, maxKeep int) []uint64 {
 		capHint = maxKeep
 	}
 	seen := make(map[uint64]struct{}, capHint)
-	var buf [64]byte
+	var buf [utf8.UTFMax]byte
 	for i := 0; i <= len(runes)-shingleWindowRunes; i++ {
 		if maxKeep > 0 && len(seen) >= maxKeep {
 			break
 		}
-		h := fnv.New64a()
+		h := uint64(fnvOffset64)
 		for j := 0; j < shingleWindowRunes; j++ {
-			n := utf8.EncodeRune(buf[:], runes[i+j])
-			_, _ = h.Write(buf[:n])
+			r := runes[i+j]
+			if r < utf8.RuneSelf {
+				h ^= uint64(byte(r))
+				h *= fnvPrime64
+			} else {
+				n := utf8.EncodeRune(buf[:], r)
+				for k := 0; k < n; k++ {
+					h ^= uint64(buf[k])
+					h *= fnvPrime64
+				}
+			}
 		}
-		seen[h.Sum64()] = struct{}{}
+		seen[h] = struct{}{}
 	}
 	out := make([]uint64, 0, len(seen))
 	for v := range seen {
