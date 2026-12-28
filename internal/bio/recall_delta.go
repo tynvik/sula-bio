@@ -417,7 +417,19 @@ type EffectiveRecallView struct {
 	baseDocToMerged  []int
 	baseHasDropped   bool
 	baseOrderChanged bool
+	baseNonMonotonic bool
 	deltaPostings    map[string][]RecallPosting
+}
+
+func isCleanSortedPostings(list []RecallPosting, maxDocs int) bool {
+	prev := -1
+	for _, p := range list {
+		if p.DocID <= prev || p.DocID >= maxDocs || p.TF <= 0 {
+			return false
+		}
+		prev = p.DocID
+	}
+	return true
 }
 
 // LookupPostings returns the exact merged postings list for term (sorted ascending by
@@ -431,7 +443,26 @@ func (v *EffectiveRecallView) LookupPostings(term string) []RecallPosting {
 		return v.Postings[term]
 	}
 	baseList := v.base.LookupBasePostings(term)
+	if v.baseDocToMerged == nil {
+		return baseList
+	}
 	deltaList := v.deltaPostings[term]
+	if v.baseNonMonotonic || (v.base.PostingsReader == nil && !isCleanSortedPostings(baseList, len(v.baseDocToMerged))) {
+		out := make([]RecallPosting, 0, len(baseList)+len(deltaList))
+		for _, p := range baseList {
+			if p.DocID >= 0 && p.DocID < len(v.baseDocToMerged) {
+				if mID := v.baseDocToMerged[p.DocID]; mID >= 0 {
+					out = append(out, RecallPosting{DocID: mID, TF: p.TF})
+				}
+			}
+		}
+		out = append(out, deltaList...)
+		out = normalizePostings(out)
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
 	if len(deltaList) == 0 {
 		if len(baseList) == 0 {
 			return nil
@@ -446,6 +477,9 @@ func (v *EffectiveRecallView) LookupPostings(term string) []RecallPosting {
 					out = append(out, RecallPosting{DocID: mID, TF: p.TF})
 				}
 			}
+		}
+		if len(out) == 0 {
+			return nil
 		}
 		return out
 	}
@@ -502,6 +536,12 @@ func (v *EffectiveRecallView) DocFreq(term string) int {
 		return len(v.Postings[term])
 	}
 	baseList := v.base.LookupBasePostings(term)
+	if v.baseDocToMerged == nil {
+		return len(baseList)
+	}
+	if v.baseNonMonotonic || (v.base.PostingsReader == nil && !isCleanSortedPostings(baseList, len(v.baseDocToMerged))) {
+		return len(v.LookupPostings(term))
+	}
 	deltaList := v.deltaPostings[term]
 	if len(deltaList) == 0 {
 		if !v.baseHasDropped {
@@ -710,6 +750,8 @@ func mergeBaseAndDelta(base *RecallIndex, ov *DeltaOverlay, stats DeltaStats, sk
 	baseDocToMerged := make([]int, len(base.Cards))
 	baseHasDropped := false
 	baseOrderChanged := false
+	baseNonMonotonic := false
+	prevMID := -1
 	for baseDocID, bc := range base.Cards {
 		if ov.ReplacedSIDs[bc.SID] || ov.DroppedSIDHint[bc.SID] {
 			baseDocToMerged[baseDocID] = -1
@@ -726,12 +768,17 @@ func mergeBaseAndDelta(base *RecallIndex, ov *DeltaOverlay, stats DeltaStats, sk
 		if mID != baseDocID {
 			baseOrderChanged = true
 		}
+		if mID <= prevMID {
+			baseNonMonotonic = true
+		} else {
+			prevMID = mID
+		}
 	}
 
-	// Invert ONLY delta sessions in sorted mergedDocID order so deltaPostings[term] is already sorted!
-	deltaSIDs := make([]string, 0, len(ov.DeltaPostings))
-	for sid := range ov.DeltaPostings {
-		if _, ok := bySID[sid]; ok {
+	// Invert ONLY appended delta sessions in sorted mergedDocID order so deltaPostings[term] is already sorted!
+	deltaSIDs := make([]string, 0, len(ov.AppendedCards))
+	for sid := range ov.AppendedCards {
+		if _, ok := bySID[sid]; ok && len(ov.DeltaPostings[sid]) > 0 {
 			deltaSIDs = append(deltaSIDs, sid)
 		}
 	}
@@ -754,6 +801,26 @@ func mergeBaseAndDelta(base *RecallIndex, ov *DeltaOverlay, stats DeltaStats, sk
 		baseDocToMerged:  baseDocToMerged,
 		baseHasDropped:   baseHasDropped,
 		baseOrderChanged: baseOrderChanged,
+		baseNonMonotonic: baseNonMonotonic,
 		deltaPostings:    deltaPostings,
 	}
+}
+
+// normalizePostings orders postings by DocID, sums duplicates and drops TF <= 0, in place.
+func normalizePostings(list []RecallPosting) []RecallPosting {
+	byDoc := func(a, b RecallPosting) int { return a.DocID - b.DocID }
+	if !slices.IsSortedFunc(list, byDoc) {
+		slices.SortFunc(list, byDoc)
+	}
+	out := list[:0]
+	for i := 0; i < len(list); {
+		cur := list[i]
+		for i++; i < len(list) && list[i].DocID == cur.DocID; i++ {
+			cur.TF += list[i].TF
+		}
+		if cur.TF > 0 {
+			out = append(out, cur)
+		}
+	}
+	return out
 }

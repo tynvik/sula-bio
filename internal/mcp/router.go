@@ -2790,7 +2790,13 @@ func (e *Engine) associateFederated(ctx context.Context, cs callSession, selecto
 			}
 			return nil, cErr
 		}
-		bio.HydrateConfig(h, &cfg)
+		if hErr := bio.HydrateConfigChecked(h, &cfg); hErr != nil && callerTenant != "" {
+			h.Close()
+			if selector == "" && tgt.Handle == "@host" {
+				continue
+			}
+			return nil, hErr
+		}
 		if callerTenant != "" && cfg.Tenant != "" && cfg.Tenant != callerTenant {
 			h.Close()
 			if selector == "" && tgt.Handle == "@host" {

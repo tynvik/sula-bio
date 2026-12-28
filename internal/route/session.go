@@ -2301,8 +2301,8 @@ func (s *Session) isEntryHiddenForImplicit(ent binding, callerTenant string) boo
 		return true
 	}
 	if callerTenant != "" {
-		bio.HydrateConfig(h, &cfg)
-		if cfg.Tenant != "" && cfg.Tenant != callerTenant {
+		// Fail closed: an unverifiable tenant must not be disclosed or joined implicitly.
+		if err := bio.HydrateConfigChecked(h, &cfg); err != nil || (cfg.Tenant != "" && cfg.Tenant != callerTenant) {
 			return true
 		}
 	}
