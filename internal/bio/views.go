@@ -1908,7 +1908,7 @@ func (s *Service) recallSessionDrill(h *store.Home, cfg ConfigV3, query RecallOp
 				badDigest++
 				continue
 			}
-			clean := clipRunesWithEllipsis(redactFn(txt), 140)
+			clean := clipRunesWithEllipsis(redactFn(StripSessionPreviewPreambles(txt)), 140)
 			if clean == "" {
 				continue
 			}

@@ -373,6 +373,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		recallView = rv
 		cardSearch = ScoreRecallCards(recallView, mergedFacets, excludeLowTrustEarly)
 	}
+	baseFacetCounts := cardSearch.FacetCounts
+	if len(mergedFacets) > 0 && len(baseFacetCounts) != len(mergedFacets) {
+		baseFacetCounts = make([]int, len(mergedFacets))
+		copy(baseFacetCounts, cardSearch.FacetCounts)
+	}
 
 	if combinedPlan.EmptyAfterStrip && explicitQueryShape.IsEmpty() {
 		hints := NearestConceptHints(cleanCues, entries, 8)
@@ -399,7 +404,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			TotalMatched: 0,
 			Items:        []AssociationCandidate{},
 			Conservation: cons,
-			FacetCounts:  cardSearch.FacetCounts,
+			FacetCounts:  baseFacetCounts,
 			DeltaStats:   deltaPtr,
 			Text:         text,
 		}, nil
@@ -2432,7 +2437,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			PasteSpans:          len(pasteSpansSet),
 			NotSearchedSessions: notSearchedSessions,
 			NotSearchedReason:   notSearchedReason,
-			FacetCounts:         cardSearch.FacetCounts,
+			FacetCounts:         baseFacetCounts,
 			DeltaStats:          deltaStatsPtr,
 			Mode:                RecallModeLocate,
 			ModeChrome:          modeChrome,
@@ -2841,7 +2846,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			}
 			cls := loadedTurnClass[fe.id]
 			cand.SpanClass = cls
-			cand.Title = policy.Redact(tl.title).Text
+			cleanTitle := StripSessionPreviewPreambles(tl.title)
+			cand.Title = policy.Redact(cleanTitle).Text
 			cand.Topic = tl.topic
 			cand.Scope = tl.turn.Scope
 			cand.SourceType = tl.turn.Role
@@ -2860,19 +2866,42 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					cand.SpanTag = "undistilled"
 				}
 				ownerQuote := OwnerText(&tl.turn, ensureLoadedTurnSpans(fe.id, &tl.turn))
-				if ownerQuote != "" {
-					ownerQuote = policy.Redact(ownerQuote).Text
+				if ownerQuote == "" {
+					if excludeLowTrust {
+						pasteSpansSet[fe.id] = true
+						recordNode(fe.ref, "sessions", DispFolded, "")
+						continue
+					}
+					ownerQuote = StripSessionPreviewPreambles(tl.turn.Content)
 				} else {
-					ownerQuote = policy.Redact(tl.turn.Content).Text
+					ownerQuote = StripSessionPreviewPreambles(ownerQuote)
 				}
+				if ownerQuote == "" && strings.TrimSpace(tl.turn.Content) != "" {
+					pasteSpansSet[fe.id] = true
+					recordNode(fe.ref, "sessions", DispFolded, "")
+					continue
+				}
+				ownerQuote = policy.Redact(ownerQuote).Text
 				cand.Snippet = ExtractSnippet(ownerQuote, qForSnippet, cand.MatchedAnchors, 400)
 			case SpanAssistant:
 				cand.SpanTag = "assistant"
-				redContent := policy.Redact(tl.turn.Content).Text
+				cleanContent := StripSessionPreviewPreambles(tl.turn.Content)
+				if cleanContent == "" && strings.TrimSpace(tl.turn.Content) != "" {
+					pasteSpansSet[fe.id] = true
+					recordNode(fe.ref, "sessions", DispFolded, "")
+					continue
+				}
+				redContent := policy.Redact(cleanContent).Text
 				cand.Snippet = ExtractSnippet(redContent, qForSnippet, cand.MatchedAnchors, 200)
 			default:
 				cand.SpanTag = cls.String()
-				redContent := policy.Redact(tl.turn.Content).Text
+				cleanContent := StripSessionPreviewPreambles(tl.turn.Content)
+				if cleanContent == "" && strings.TrimSpace(tl.turn.Content) != "" {
+					pasteSpansSet[fe.id] = true
+					recordNode(fe.ref, "sessions", DispFolded, "")
+					continue
+				}
+				redContent := policy.Redact(cleanContent).Text
 				cand.Snippet = ExtractSnippet(redContent, qForSnippet, cand.MatchedAnchors, 200)
 			}
 			if scDirect, ok := directSessionScore[fe.id]; ok && scDirect > 0 {
@@ -3011,8 +3040,12 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					unsignedRejected = true
 					return
 				}
+				cleanTxt := StripSessionPreviewPreambles(txt)
+				if cleanTxt == "" {
+					return
+				}
 				overlap := 0
-				for _, tok := range TokenizeRecallUnique(txt) {
+				for _, tok := range TokenizeRecallUnique(cleanTxt) {
 					if queryTokSet[tok] {
 						overlap++
 					}
@@ -3020,7 +3053,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				if bestLoc == nil || overlap > bestOverlap {
 					cp := loc
 					bestLoc = &cp
-					bestTxt = txt
+					bestTxt = cleanTxt
 					bestTurn = turn
 					bestOverlap = overlap
 				}
@@ -3095,7 +3128,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				Kind:        "session",
 				ID:          ref,
 				Ref:         ref,
-				Title:       policy.Redact(bestTurn.Title).Text,
+				Title:       policy.Redact(StripSessionPreviewPreambles(bestTurn.Title)).Text,
 				Topic:       bestTurn.Topic,
 				Scope:       bestTurn.Scope,
 				SourceType:  bestTurn.Role,
@@ -3198,7 +3231,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			if !linkedSessions[edge.SID] {
 				tag = "undistilled"
 			}
-			redTxt := policy.Redact(txt).Text
+			redTxt := policy.Redact(StripSessionPreviewPreambles(txt)).Text
 			snip := clipRunesWithEllipsis(redTxt, 200)
 			// Weight 0.3 (1 proc) -> 7.2, weight 0.6 (>=2 procs) -> 8.4 (above quiet gate,
 			// strictly below direct owner hits ~12-18 and curated entries ~14-28).
@@ -3207,7 +3240,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				Kind:        "session",
 				ID:          ref,
 				Ref:         ref,
-				Title:       policy.Redact(turn.Title).Text,
+				Title:       policy.Redact(StripSessionPreviewPreambles(turn.Title)).Text,
 				Topic:       turn.Topic,
 				Scope:       turn.Scope,
 				SourceType:  turn.Role,
@@ -3492,6 +3525,14 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		}
 	}
 
+	facetCounts := tallyCuratedFacetCounts(
+		baseFacetCounts,
+		mergedFacets,
+		filtered,
+		entryByNodeRef,
+		func(v string) string { return policy.Redact(v).Text },
+	)
+
 	res := AssociateResult{
 		EntityID:            cfg.EntityID,
 		Cues:                cleanCues,
@@ -3503,7 +3544,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		PasteSpans:          len(pasteSpansSet),
 		NotSearchedSessions: notSearchedSessions,
 		NotSearchedReason:   notSearchedReason,
-		FacetCounts:         cardSearch.FacetCounts,
+		FacetCounts:         facetCounts,
 		RelatedTerms:        redRelatedTerms,
 		DeltaStats:          deltaStatsPtr,
 		Mode:                effMode,

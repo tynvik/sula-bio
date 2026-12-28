@@ -530,6 +530,7 @@ func classifyUniformPartsOrContent(parts []any, content string, cls SpanClass, r
 type byteRange struct {
 	start, end int
 	reason     string
+	preamble   bool
 }
 
 var harnessTagNames = []string{
@@ -656,13 +657,28 @@ func findNextLineHarness(s, low string, from int) (start, end int, found bool) {
 		}
 		lineLow := strings.TrimLeft(low[lineStart:lineEnd], " \t")
 		lineRaw := strings.TrimLeft(s[lineStart:lineEnd], " \t")
+		leadWS := len(s[lineStart:lineEnd]) - len(lineRaw)
 
-		// 1. Bracketed client system header blocks ([<Client>: ...] / [Notice ...] / [System ...] / [Your SOUL.md ...]),
+		// 1. Bracketed client system header blocks ([<Client>: ...] / [Notice ...] / [System ...] / [Your SOUL.md ...] / [Agent mail ...]),
 		// matching the exact clientHeaderBracketRe whitelist used by CleanHumanUtterance (preserving user [TODO] and [link](...)).
 		if clientHeaderBracketRe.MatchString(lineRaw) {
 			regEnd := nextPos
-			// If bracket is unclosed on this line, scan until closing ']' line or blank line.
-			if !strings.HasSuffix(strings.TrimRight(lineRaw, " \t\r"), "]") {
+			checkFence := true
+			endBracket := findMatchingBracket(lineRaw, 4000)
+			if endBracket > 0 {
+				closePos := lineStart + leadWS + endBracket + 1
+				afterBracket := strings.TrimSpace(s[closePos:lineEnd])
+				if afterBracket != "" && afterBracket != "<<<" {
+					// Bracket closed mid-line before genuine text on the same line:
+					// strip only the bracketed header and trailing spaces.
+					regEnd = closePos
+					for regEnd < lineEnd && (s[regEnd] == ' ' || s[regEnd] == '\t') {
+						regEnd++
+					}
+					checkFence = false
+				}
+			} else {
+				// Bracket is unclosed on this line: scan until closing ']' line or blank line.
 				scan := nextPos
 				for scan < n {
 					snl := strings.IndexByte(s[scan:], '\n')
@@ -686,44 +702,46 @@ func findNextLineHarness(s, low string, from int) (start, end int, found bool) {
 				}
 			}
 			// Check whether a fenced `<<<` ... `>>>` payload immediately follows.
-			fenceScan := regEnd
-			for fenceScan < n {
-				fnl := strings.IndexByte(s[fenceScan:], '\n')
-				var fEnd, fNext int
-				if fnl >= 0 {
-					fEnd = fenceScan + fnl
-					fNext = fEnd + 1
-				} else {
-					fEnd = n
-					fNext = n
-				}
-				ft := strings.TrimSpace(s[fenceScan:fEnd])
-				if ft == "" {
-					fenceScan = fNext
-					continue
-				}
-				if ft == "<<<" {
-					// Scan through matching `>>>` on its own line (or EOF if unclosed).
-					regEnd = n
-					closeScan := fNext
-					for closeScan < n {
-						cnl := strings.IndexByte(s[closeScan:], '\n')
-						var cEnd, cNext int
-						if cnl >= 0 {
-							cEnd = closeScan + cnl
-							cNext = cEnd + 1
-						} else {
-							cEnd = n
-							cNext = n
-						}
-						if strings.TrimSpace(s[closeScan:cEnd]) == ">>>" {
-							regEnd = cNext
-							break
-						}
-						closeScan = cNext
+			if checkFence {
+				fenceScan := regEnd
+				for fenceScan < n {
+					fnl := strings.IndexByte(s[fenceScan:], '\n')
+					var fEnd, fNext int
+					if fnl >= 0 {
+						fEnd = fenceScan + fnl
+						fNext = fEnd + 1
+					} else {
+						fEnd = n
+						fNext = n
 					}
+					ft := strings.TrimSpace(s[fenceScan:fEnd])
+					if ft == "" {
+						fenceScan = fNext
+						continue
+					}
+					if ft == "<<<" {
+						// Scan through matching `>>>` on its own line (or EOF if unclosed).
+						regEnd = n
+						closeScan := fNext
+						for closeScan < n {
+							cnl := strings.IndexByte(s[closeScan:], '\n')
+							var cEnd, cNext int
+							if cnl >= 0 {
+								cEnd = closeScan + cnl
+								cNext = cEnd + 1
+							} else {
+								cEnd = n
+								cNext = n
+							}
+							if strings.TrimSpace(s[closeScan:cEnd]) == ">>>" {
+								regEnd = cNext
+								break
+							}
+							closeScan = cNext
+						}
+					}
+					break
 				}
-				break
 			}
 			return lineStart, regEnd, true
 		}
@@ -862,6 +880,7 @@ func findHarnessRegions(s string) []byteRange {
 
 		regionStart := bestStart
 		var regionEnd int
+		isPreamble := false
 		if bestKind == "envelope" {
 			// P1-1: Require closer's nonce to match opener's nonce (when opener carries one).
 			openHdrEnd := n
@@ -891,9 +910,13 @@ func findHarnessRegions(s string) []byteRange {
 			}
 		} else if bestKind == "line_harness" {
 			regionEnd = nextLineEnd
+			isPreamble = true
 		} else {
 			if bestTag == "system_message" {
 				regionStart = extendSystemMessageLeadIn(low, bestStart, pos)
+				isPreamble = true
+			} else if bestTag == "system-reminder" || bestTag == "command-message" {
+				isPreamble = true
 			}
 			closeTag := "</" + bestTag + ">"
 			if gtRel := strings.IndexByte(s[bestStart:], '>'); gtRel >= 0 {
@@ -915,10 +938,104 @@ func findHarnessRegions(s string) []byteRange {
 			}
 		}
 
-		out = append(out, byteRange{start: regionStart, end: regionEnd, reason: "harness"})
+		out = append(out, byteRange{start: regionStart, end: regionEnd, reason: "harness", preamble: isPreamble})
 		pos = regionEnd
 	}
 	return out
+}
+
+// StripSessionPreviewPreambles removes span-class@1.2 harness preambles
+// (<SYSTEM_MESSAGE> with optional lead-in, [Agent mail. ...] / whitelisted
+// bracketed client headers with optional <<<...>>> fences, ──── From: / ---- From:
+// agent-mail headers, and <system-reminder> / <command-message> blocks) from
+// session preview/snippet text without mutating stored session files.
+func StripSessionPreviewPreambles(text string) string {
+	if text == "" {
+		return ""
+	}
+	regions := findHarnessRegions(text)
+	if len(regions) == 0 {
+		return text
+	}
+	hasPreamble := false
+	for _, r := range regions {
+		if r.preamble {
+			hasPreamble = true
+			break
+		}
+	}
+	if !hasPreamble {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	cur := 0
+	for _, r := range regions {
+		if !r.preamble {
+			continue
+		}
+		if r.start > cur {
+			seg := text[cur:r.start]
+			if b.Len() > 0 && len(seg) > 0 && !strings.HasSuffix(b.String(), "\n") && !strings.HasPrefix(seg, "\n") {
+				b.WriteByte('\n')
+			}
+			b.WriteString(seg)
+		}
+		if r.end > cur {
+			cur = r.end
+		}
+	}
+	if cur < len(text) {
+		seg := text[cur:]
+		if b.Len() > 0 && len(seg) > 0 && !strings.HasSuffix(b.String(), "\n") && !strings.HasPrefix(seg, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteString(seg)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// stripSystemMessageBlocks removes <SYSTEM_MESSAGE> regions (including optional
+// "The following is a <SYSTEM_MESSAGE>..." lead-in) without altering other blocks.
+func stripSystemMessageBlocks(text string) string {
+	low := asciiLower(text)
+	n := len(text)
+	var b strings.Builder
+	b.Grow(n)
+	pos := 0
+	const openNeedle = "<system_message"
+	const closeNeedle = "</system_message>"
+	for pos < n {
+		rel := strings.Index(low[pos:], openNeedle)
+		if rel < 0 {
+			b.WriteString(text[pos:])
+			break
+		}
+		cand := pos + rel
+		after := cand + len(openNeedle)
+		if after >= n || !(low[after] == '>' || low[after] == ' ' || low[after] == '\t' || low[after] == '\n' || low[after] == '\r' || low[after] == '/') {
+			b.WriteString(text[pos:after])
+			pos = after
+			continue
+		}
+		regStart := extendSystemMessageLeadIn(low, cand, pos)
+		if regStart > pos {
+			b.WriteString(text[pos:regStart])
+		}
+		gtRel := strings.IndexByte(text[cand:], '>')
+		if gtRel < 0 {
+			pos = n
+			break
+		}
+		bodyStart := cand + gtRel + 1
+		cRel := strings.LastIndex(low[bodyStart:], closeNeedle)
+		if cRel < 0 {
+			pos = n
+			break
+		}
+		pos = bodyStart + cRel + len(closeNeedle)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func offsetInRanges(pos int, ranges []byteRange) (int, bool) {

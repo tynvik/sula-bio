@@ -853,8 +853,9 @@ func searchSessionRecords(
 		c := cands[ph.idx]
 		t := c.session.Turns[c.turnIdx]
 		redTurn := redactTurnForRead(t, policy)
-		redTitle := policy.Redact(c.title).Text
-		snippet := ExtractSnippet(redTurn.Content, q, ph.matchedTerms, 220)
+		redTitle := policy.Redact(StripSessionPreviewPreambles(c.title)).Text
+		cleanContent := policy.Redact(StripSessionPreviewPreambles(t.Content)).Text
+		snippet := ExtractSnippet(cleanContent, q, ph.matchedTerms, 220)
 		hit := SessionSearchHit{
 			Ref:          redTurn.Ref(),
 			SessionID:    redTurn.SessionID,

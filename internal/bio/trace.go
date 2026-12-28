@@ -1426,7 +1426,8 @@ func (s *Service) suggestSessionsForTrace(
 		seenTurn[turnKey] = true
 
 		rt := redactTurnForRead(tc.turn, policy)
-		redTitle := policy.Redact(tc.effTitle).Text
+		redTitle := policy.Redact(StripSessionPreviewPreambles(tc.effTitle)).Text
+		cleanBody := policy.Redact(StripSessionPreviewPreambles(tc.turn.Content)).Text
 		rationale := unique(matchedRationale)
 		if timeDeltaTag != "" {
 			rationale = append(rationale, timeDeltaTag)
@@ -1450,7 +1451,7 @@ func (s *Service) suggestSessionsForTrace(
 			Topic:        tc.effTopic,
 			Score:        float64(int(qScore*10000+0.5)) / 10000.0,
 			MatchedTerms: rationale,
-			Snippet:      ExtractSnippet(rt.Content, rawQ, matchedRationale, 220),
+			Snippet:      ExtractSnippet(cleanBody, rawQ, matchedRationale, 220),
 		}
 		if ctxTurns > 0 {
 			sh.Context = buildContextWindow(tc.rec.Parsed.Turns, tc.turnIdx, tc.turnIdx, ctxTurns, policy, 600)

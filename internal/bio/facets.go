@@ -346,3 +346,134 @@ func ScoreRecallCards(view *EffectiveRecallView, facets [][]string, excludeLowTr
 	}
 	return res
 }
+
+// tallyCuratedFacetCounts merges per-facet hit counts from matched curated items
+// (entries and standing laws) onto baseCounts without mutating baseCounts.
+// Each distinct curated item increments facet fi at most once when any alternative
+// in facet fi directly matches the item's redacted searchable text/metadata via
+// recall-tok@1 (excluding diffused-only multi-hop cues so sibling entries do not
+// inflate unrelated facet counts).
+func tallyCuratedFacetCounts(
+	baseCounts []int,
+	facets [][]string,
+	filtered []AssociationCandidate,
+	entryByNodeRef map[string]EntryV3,
+	redactFn func(string) string,
+) []int {
+	if len(facets) == 0 {
+		return nil
+	}
+	out := make([]int, len(facets))
+	copy(out, baseCounts)
+	if len(filtered) == 0 {
+		return out
+	}
+	if redactFn == nil {
+		redactFn = func(s string) string { return s }
+	}
+
+	stripAnchorPrefix := func(s string) string {
+		for _, pref := range []string{"path:", "error:", "symbol:", "concept:", "term:", "subject:", "topic:", "tag:"} {
+			if rest, ok := strings.CutPrefix(s, pref); ok && strings.TrimSpace(rest) != "" {
+				return strings.TrimSpace(rest)
+			}
+		}
+		return s
+	}
+
+	// Precompute recall-tok@1 token lists per facet alternative.
+	facetAltToks := make([][][]string, len(facets))
+	for fi, f := range facets {
+		var alts [][]string
+		for _, alt := range f {
+			cleaned := stripAnchorPrefix(strings.TrimSpace(alt))
+			if cleaned == "" {
+				continue
+			}
+			allToks := TokenizeRecallUnique(cleaned)
+			var sigToks []string
+			for _, tk := range allToks {
+				if !assocStopwords[tk] {
+					sigToks = append(sigToks, tk)
+				}
+			}
+			if len(sigToks) == 0 {
+				sigToks = allToks
+			}
+			if len(sigToks) > 0 {
+				alts = append(alts, sigToks)
+			}
+		}
+		facetAltToks[fi] = alts
+	}
+
+	seenRefs := make(map[string]bool, len(filtered))
+	for _, c := range filtered {
+		if c.Kind != "entry" && c.Kind != "law" {
+			continue
+		}
+		if c.Ref != "" {
+			if seenRefs[c.Ref] {
+				continue
+			}
+			seenRefs[c.Ref] = true
+		}
+
+		var sb strings.Builder
+		sb.WriteString(c.Title)
+		sb.WriteByte(' ')
+		sb.WriteString(c.Topic)
+		sb.WriteByte(' ')
+		sb.WriteString(c.Scope)
+		sb.WriteByte(' ')
+		sb.WriteString(c.Snippet)
+		if c.Kind == "entry" && entryByNodeRef != nil {
+			e, ok := entryByNodeRef[c.ID]
+			if !ok && strings.HasPrefix(c.Ref, "entry:") {
+				e, ok = entryByNodeRef[strings.TrimPrefix(c.Ref, "entry:")]
+			}
+			if ok {
+				if e.Body != "" {
+					sb.WriteByte(' ')
+					sb.WriteString(redactFn(e.Body))
+				}
+				if e.SubjectKey != "" {
+					sb.WriteByte(' ')
+					sb.WriteString(redactFn(e.SubjectKey))
+				}
+				for _, tag := range e.Tags {
+					sb.WriteByte(' ')
+					sb.WriteString(redactFn(tag))
+				}
+				for _, con := range e.Concepts {
+					sb.WriteByte(' ')
+					sb.WriteString(redactFn(con))
+				}
+			}
+		}
+		toks := TokenizeRecallUnique(sb.String())
+		docTokSet := make(map[string]bool, len(toks))
+		for _, tk := range toks {
+			docTokSet[tk] = true
+		}
+
+		for fi, alts := range facetAltToks {
+			matched := false
+			for _, altToks := range alts {
+				for _, tk := range altToks {
+					if docTokSet[tk] {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					break
+				}
+			}
+			if matched {
+				out[fi]++
+			}
+		}
+	}
+	return out
+}

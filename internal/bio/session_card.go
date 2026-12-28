@@ -302,7 +302,7 @@ func BuildCardWithRedact(turns []IndexedTurn, redactFn func(string) string) Sess
 		if hasOwner {
 			card.OwnerTurns++
 		}
-		if strings.TrimSpace(it.Turn.Title) != "" {
+		if cleanTurnTitle := StripSessionPreviewPreambles(it.Turn.Title); strings.TrimSpace(cleanTurnTitle) != "" {
 			if card.Title == nil {
 				loc := SpanLoc{
 					File:  it.File,
@@ -318,7 +318,7 @@ func BuildCardWithRedact(turns []IndexedTurn, redactFn func(string) string) Sess
 			// P2-12: Unified with extractTurnPlanePostings — count title tokens on
 			// owner plane iff this turn contains an owner span (redacted first per P1-2).
 			if hasOwner {
-				redTitle := redactFn(it.Turn.Title)
+				redTitle := redactFn(cleanTurnTitle)
 				for _, tok := range TokenizeRecall(redTitle) {
 					tf[tok]++
 				}
@@ -595,7 +595,7 @@ func RenderSessionCardLevel(
 		if err != nil {
 			return "", errBadSpanDigest
 		}
-		titleText = clipRunesWithEllipsis(redactFn(txt), 60)
+		titleText = clipRunesWithEllipsis(redactFn(StripSessionPreviewPreambles(txt)), 60)
 	}
 	var firstText, lastText string
 	if card.First != nil {
@@ -603,7 +603,7 @@ func RenderSessionCardLevel(
 		if err != nil {
 			return "", errBadSpanDigest
 		}
-		firstText = clipRunesWithEllipsis(redactFn(txt), 120)
+		firstText = clipRunesWithEllipsis(redactFn(StripSessionPreviewPreambles(txt)), 120)
 	}
 	if titleText == "" && firstText != "" {
 		titleText = clipRunesWithEllipsis(firstText, 60)
@@ -614,7 +614,7 @@ func RenderSessionCardLevel(
 		if err != nil {
 			return "", errBadSpanDigest
 		}
-		lastText = clipRunesWithEllipsis(redactFn(txt), 120)
+		lastText = clipRunesWithEllipsis(redactFn(StripSessionPreviewPreambles(txt)), 120)
 	}
 
 	// Top 6 anchors by min(tf, 3) * idf.
@@ -686,7 +686,7 @@ func RenderSessionCardLevel(
 		if err != nil {
 			return "", errBadSpanDigest
 		}
-		clean := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(redactFn(txt), "\r\n", " "), "\n", " "))
+		clean := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(redactFn(StripSessionPreviewPreambles(txt)), "\r\n", " "), "\n", " "))
 		if EstimateTokens(clean) > 60 {
 			clean, _, _ = ClipToBudget(clean, Budget{Tokens: 60}, formatSessionTurnRef(card.SID, loc.Turn))
 		}

@@ -131,7 +131,7 @@ var (
 	userReqExtractRe         = regexp.MustCompile(`(?is)<USER_REQUEST>(.*?)</USER_REQUEST>`)
 	userReqOpenCloseRe       = regexp.MustCompile(`(?i)</?USER_REQUEST>`)
 	standaloneClosingFenceRe = regexp.MustCompile(`(?:\r?\n)[ \t]*(?:>>>|\\u003e\\u003e\\u003e)[ \t]*(?:\r?\n|$)`)
-	clientHeaderBracketRe    = regexp.MustCompile(`^\[([A-Za-z][A-Za-z0-9_-]{1,19}:\s|Your SOUL\.md\b|Notice\b|System\b)`)
+	clientHeaderBracketRe    = regexp.MustCompile(`^\[([A-Za-z][A-Za-z0-9_-]{1,19}:\s|Your SOUL\.md\b|Notice\b|System\b|[Aa]gent[ \t]+[Mm]ail\b)`)
 )
 
 // IsOpsScope reports whether a scope string denotes operational/engineering dispatch turns.
@@ -149,6 +149,9 @@ func CleanHumanUtterance(raw string) (string, bool) {
 	s := raw
 	if matches := userReqExtractRe.FindAllStringSubmatch(s, -1); len(matches) > 0 {
 		s = matches[len(matches)-1][1]
+	}
+	if strings.Contains(asciiLower(s), "<system_message>") {
+		s = stripSystemMessageBlocks(s)
 	}
 	s = xmlTagBlockRe.ReplaceAllString(s, " ")
 	s = userReqOpenCloseRe.ReplaceAllString(s, " ")

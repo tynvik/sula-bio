@@ -2457,7 +2457,7 @@ func (s *Service) searchSessionsViaTurnIndex(
 	hits := make([]SessionSearchHit, 0, len(prelim))
 	for _, ph := range prelim {
 		c := loaded[ph.idx]
-		redTitle := policy.Redact(c.title).Text
+		redTitle := policy.Redact(StripSessionPreviewPreambles(c.title)).Text
 		redActor := policy.Redact(c.turn.Actor).Text
 		targetSnippet := redactWindowForSnippet(c.turn.Content, q, ph.matchedTerms, 240, policy)
 		var ctxSlice []SessionContextTurn
@@ -2563,6 +2563,7 @@ func redactPrefixForLimit(content string, maxBytes int, policy redact.Policy) st
 }
 
 func redactWindowForSnippet(content string, q SearchQuery, matchedTerms []string, maxBytes int, policy redact.Policy) string {
+	content = StripSessionPreviewPreambles(content)
 	if content == "" {
 		return ""
 	}

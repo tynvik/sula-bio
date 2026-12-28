@@ -48,6 +48,7 @@ func main() {
 // globals are accepted anywhere on the command line.
 type globals struct {
 	home, entity string
+	entitySet    bool
 	here         bool
 	roots        []string
 	noRefresh    bool
@@ -133,6 +134,7 @@ func extractGlobals(args []string) (globals, []string, error) {
 			g.home, err = value(&i, name)
 		case "--entity":
 			g.entity, err = value(&i, name)
+			g.entitySet = true
 		case "--root":
 			var v string
 			v, err = value(&i, name)
@@ -506,6 +508,52 @@ func dashArg(args []string) ([]string, bool) {
 	return args, false
 }
 
+// resolveInitEntityTarget translates an explicit --entity <path> passed to
+// `sula-bio init` into its target ledger directory (<path>/.sula-bio, or <path>
+// when already ending with .sula-bio) and workspace directory. Aliases (e.g. @host,
+// @here, bare names) and conflicts with --home/--here/--system fail cleanly so
+// init never silently falls back to $HOME/.sula-bio.
+func resolveInitEntityTarget(rawEntity, cwd, userHome string) (targetLedger, workspaceDir string, err error) {
+	s := strings.TrimSpace(rawEntity)
+	if s == "" {
+		return "", "", usage("--entity cannot be empty for init; use --home <dir> or sula-bio onboard")
+	}
+	if s == "*" || strings.HasPrefix(s, "@") || bio.IsEID2(s) {
+		return "", "", usage("init does not accept entity alias %q; use --home <dir> or sula-bio onboard", s)
+	}
+	p := s
+	if rest, ok := strings.CutPrefix(s, "path:"); ok {
+		p = strings.TrimSpace(rest)
+		if p == "" {
+			return "", "", usage("init requires a non-empty path after path:; use --home <dir> or sula-bio onboard")
+		}
+	} else if !route.IsPathSelector(s) && !strings.ContainsAny(s, `/\`) && s != ".sula-bio" {
+		return "", "", usage("init does not accept entity alias %q; pass a filesystem path, --home <dir>, or run sula-bio onboard", s)
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if userHome == "" {
+			return "", "", usage("cannot expand ~ in --entity %q (user home unavailable); use --home <dir>", s)
+		}
+		if p == "~" {
+			p = userHome
+		} else {
+			p = filepath.Join(userHome, p[2:])
+		}
+	}
+	if !filepath.IsAbs(p) && !store.HasWindowsDrivePrefix(p) {
+		p = filepath.Join(cwd, p)
+	}
+	abs, absErr := filepath.Abs(p)
+	if absErr != nil {
+		return "", "", absErr
+	}
+	abs = filepath.Clean(abs)
+	if filepath.Base(abs) == ".sula-bio" {
+		return abs, filepath.Dir(abs), nil
+	}
+	return filepath.Join(abs, ".sula-bio"), abs, nil
+}
+
 func (c *cli) cmdInit(args []string) (any, error) {
 	fs := c.flags("init")
 	kind := fs.String("kind", "", "entity kind")
@@ -531,13 +579,34 @@ func (c *cli) cmdInit(args []string) (any, error) {
 	if *noGit && *ownGit {
 		return nil, usage("--no-git conflicts with --own-git")
 	}
-	if *bootstrap {
-		cwd, err := os.Getwd()
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	home, _ := os.UserHomeDir()
+	var entityTarget, entityWorkspace string
+	if c.g.entitySet || strings.TrimSpace(c.g.entity) != "" {
+		if strings.TrimSpace(c.g.home) != "" {
+			return nil, usage("--entity conflicts with --home; use --home <dir> or sula-bio onboard")
+		}
+		if c.g.here {
+			return nil, usage("--entity conflicts with --here; use --home <dir> or sula-bio onboard")
+		}
+		if *system {
+			return nil, usage("--entity conflicts with --system; use --home <dir> for --system init")
+		}
+		entityTarget, entityWorkspace, err = resolveInitEntityTarget(c.g.entity, cwd, home)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if *bootstrap {
 		target := strings.TrimSpace(c.g.home)
-		if target == "" {
+		wsDir := cwd
+		if entityTarget != "" {
+			target = entityTarget
+			wsDir = entityWorkspace
+		} else if target == "" {
 			target = filepath.Join(cwd, ".sula-bio")
 		}
 		k := strings.TrimSpace(*kind)
@@ -546,7 +615,7 @@ func (c *cli) cmdInit(args []string) (any, error) {
 		}
 		return c.runOnboard(onboardOptions{
 			TargetDir:      target,
-			WorkspaceDir:   cwd,
+			WorkspaceDir:   wsDir,
 			Name:           strings.TrimSpace(*name),
 			Kind:           k,
 			NoSetup:        *noSetup,
@@ -557,11 +626,6 @@ func (c *cli) cmdInit(args []string) (any, error) {
 		})
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, err
-	}
-	home, _ := os.UserHomeDir()
 	target := c.g.home
 	cfg := bio.ConfigV3{EntityKind: *kind, DisplayName: *name, RoleKind: *roleKind, Attributes: map[string]string{}}
 	cfg.Policy = bio.DefaultPolicy()
@@ -569,6 +633,22 @@ func (c *cli) cmdInit(args []string) (any, error) {
 	switch {
 	case c.g.here && (c.g.home != "" || *system):
 		return nil, usage("--here conflicts with --home and --system")
+	case entityTarget != "":
+		target = entityTarget
+		isHostEntity := false
+		if home != "" && store.SamePath(target, filepath.Join(home, ".sula-bio")) {
+			isHostEntity = true
+		}
+		if envHost := strings.TrimSpace(os.Getenv("SULA_BIO_HOST_HOME")); envHost != "" && store.SamePath(target, envHost) {
+			isHostEntity = true
+		}
+		if sysRoot := store.DefaultSystemRoot(); sysRoot != "" && store.SamePath(target, sysRoot) {
+			isHostEntity = true
+		}
+		if !isHostEntity && cfg.EntityKind != "machine" && cfg.EntityKind != "server" {
+			cfg.LocalAttachment = true
+			cfg.Policy.ReadRefresh = false
+		}
 	case c.g.here:
 		target = filepath.Join(cwd, ".sula-bio")
 		cfg.LocalAttachment = true
@@ -594,7 +674,7 @@ func (c *cli) cmdInit(args []string) (any, error) {
 		target = filepath.Join(home, ".sula-bio")
 	}
 	if cfg.EntityKind == "" {
-		isHostTarget := *system || (c.g.home == "" && !c.g.here)
+		isHostTarget := *system || (c.g.home == "" && !c.g.here && entityTarget == "")
 		if !isHostTarget && target != "" {
 			if home != "" && store.SamePath(target, filepath.Join(home, ".sula-bio")) {
 				isHostTarget = true
@@ -650,7 +730,7 @@ func (c *cli) cmdInit(args []string) (any, error) {
 		if cfg.EntityKind == "volume" {
 			cfg.AttachedTo.Type = "volume"
 		}
-	case c.g.here:
+	case c.g.here || (entityTarget != "" && cfg.LocalAttachment):
 		cfg.AttachedTo = bio.Attachment{Type: "path", Path: ".."}
 	default:
 		cfg.AttachedTo = bio.Attachment{Type: "proxy"}
