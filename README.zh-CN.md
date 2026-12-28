@@ -1,12 +1,53 @@
 # Sula Bio
 
-[English](README.md) · [缘起](#缘起一份-2002-年的旧档与一次-945-kb-的推倒重来) · [实证](#从-sula-到-sula-bio四纪元淬炼与-24-年异构实盘) · [Standard 1.0 规范](spec/SPEC-1.0.md) · [更新日志](CHANGELOG.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [治理与演进](GOVERNANCE.md) · [前身](https://github.com/irihiyahnj/sula-vector)
+[English](README.md) · [30 秒上手](#30-秒上手) · [缘起](#缘起一份-2002-年的旧档与一次-945-kb-的推倒重来) · [实证](#从-sula-到-sula-bio四纪元淬炼与-24-年异构实盘) · [Standard 1.0 规范](spec/SPEC-1.0.md) · [更新日志](CHANGELOG.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [治理与演进](GOVERNANCE.md) · [前身](https://github.com/irihiyahnj/sula-vector)
 
-Sula Bio 是一份开放规范（`sula-bio/standard@1`，SPEC-1.0），也是一个零依赖的单一二进制：它把一个长期存续的主体——仓库、机器、卷、设备，或一个人——的记忆，存成一本归主体所有、以哈希链相扣的纯文本账本。模型来了又走，只取仍然成立的部分；账本留下来，用 `cat` 就能读，用一个 647 行的独立纯 Python 校验器就能验。
+**归主体所有的纯文本哈希链记忆——不归模型，也不归向量库。**
+
+Sula Bio 是一份开放规范（`sula-bio/standard@1`，SPEC-1.0），也是一个零依赖的单一 Go 二进制：它把一个长期存续的主体——仓库、机器、卷、设备，或一个人——的记忆，存成一本不可变纯文本账本，用 `cat` 就能读，用一个 648 行的独立纯标准库 Python 校验器（`verifiers/python/sbverify.py`）就能验。
 
 **有效，重于相似。连续性归主体所有；无状态的模型，只是来访的书吏。**
 
 > **血统**　`Sula`（v0.11–v0.18.15）→ `Sula Vector`（v1.0–v1.7.0）→ `Sula Bio`（`standard@1`）。2026 年 5 月 23 日，那个 945 KB 的单文件前身被诊断为「错在层，不在功能」（*wrong-layer accumulation, not wrong-feature accumulation*），随即推倒；此后的一切，都从那个决定里长出来。标签与设计谱系见 [`irihiyahnj/sula-vector`](https://github.com/irihiyahnj/sula-vector)。
+
+---
+
+## 30 秒上手
+
+安装经官方内置 OpenSSH Ed25519 `SSHSIG` 签名与 SHA-256 核验的静态二进制，并对任意项目一键冷启动：
+
+```sh
+# macOS / Linux / *BSD
+curl -fsSL https://bio.sula.page/install.sh | sh
+
+# Windows (PowerShell)
+irm https://bio.sula.page/install.ps1 | iex
+
+# 初始化 .sula-bio、挂载本机客户端 Harness、提取 Git 里程碑与归属历史对话
+cd /path/to/your-repo
+sula-bio onboard
+```
+
+Agent 进门看到的世界画像（`sula-bio --entity @here describe` / MCP `bio_describe`）与召回输出（`bio_associate`）：
+
+```text
+$ sula-bio --entity @here describe
+◎ payments-api | project · 2026-04→now · 42e · 18s/410t · git.branch=main
+⚠ Contested
+  db.pool.max: 64 (k-8a1f2c90) vs 128 (k-3d9e1b04)
+§ Laws
+  - Never disable idempotency keys on charge retries.
+= State
+  runtime.deps=zero-stdlib [⊃2] · db.engine=postgres-17
+◉ Near
+  [2h ago] "Keep checkout webhook timeout at 5s until retry jitter fix lands"
+
+# MCP bio_associate（v1.4 零静默漏检透射泼溅）
+LEDGER activated 12 = shown 5 + folded 3 + superseded 2 + withheld 2 (budget 2)
+FACETS f1=4 f2=2 f3=1
+```
+
+零守护进程、零外部数据库、二进制内零 LLM API Key。用 `sula-bio --entity @here tell` 记下关键决策，用 `sula-bio --entity @here doctor` 验账，或直接 `cat .sula-bio/bio.json` 检查底片本身。
 
 ---
 
@@ -42,12 +83,13 @@ Sula Bio 是一份开放规范（`sula-bio/standard@1`，SPEC-1.0），也是一
 
 每一项机制，都对应一次真实数据上的具体失败。先写伤痕，再写对策。
 
-1. **仍然成立的，压过刚刚导入的。** *2002–2015 年的 1,633 条旧档批量导入时，导入那一刻让它们显得比昨天刚立的规矩还新。* Sula Bio 用两条时间律分治：Bone（骨，`state`）与 Heart（心，`grain`）。Portrait v2（画像）沿两条时间线排序，并剥掉批量导入带来的虚假新近度；十年前的旧档，借不走它入库那天的新鲜。一幅画像不超过 750 tokens，热命中约 3 ms。
+1. **仍然成立的，压过刚刚导入的；刚说过的话，也不会在收割前隐身。** *2002–2015 年的 1,633 条旧档批量导入时，导入那一刻让它们显得比昨天刚立的规矩还新；而在定时收割到来前，十分钟前刚敲定的约定又容易在未落盘的对话尾部里失踪。* Sula Bio 用两条时间律分治：Bone（骨，`state`）与 Heart（心，`grain`）。Portrait v2（画像）沿两条时间线排序并剥掉批量导入带来的虚假新近度，同时在严格只读的前提下合并 72 小时近场工作记忆（`◉ Near` 与半重叠 `near-cross` 碰撞线索），零磁盘写入。一幅画像不超过 750 tokens，热命中约 3 ms。
 
-2. **矛盾亮在明处，不暗中调和。** *几十年的主张会演变，会翻转，会彼此打架。记忆若悄悄替你选边，或者顺着提问里默认的那个版本点头，过期的记录就成了笃定的答案。*
+2. **矛盾与截断都亮在明处，不暗中调和，也不静默丢弃。** *几十年的主张会演变，会翻转，会彼此打架。记忆若悄悄替你选边、为了塞进 Token 预算静默扔掉一半命中，或者顺着提问里默认的过期版本点头，过期的记录就成了笃定的答案。*
    - 显式取代记作 `[⊃n]`，推断出的影子折叠记作 `[⊃~n]`，两者从不混淆。
    - 未决的冲突升到顶层，标为 `⚠ Contested`。
    - 问题若建立在过期前提上，反谄媚镜面照回的是当前记录，不是附和。
+   - `v1.4` 零静默漏检透射泼溅（transmittance splatting）用显式 `LEDGER` 守恒方程交代每一条激活记录的去向（`activated = shown + folded + superseded + withheld`），输出二维 `FACETS` 命中计数，并明确披露未检索范围（`NOT SEARCHED`），绝不悄悄截断。
 
 3. **靠算术，不靠模型。** *模型半年一换；一份要靠模型才能读懂的记忆，也会跟着半年一换。* Sula Bio 的代数不调用任何 LLM：`L1 × L2 × L3`，写时量化，读时算术。
    - Slot Gravity（槽位引力，`KeyDSU`）把指向同一槽位的键并到一处。
@@ -56,7 +98,7 @@ Sula Bio 是一份开放规范（`sula-bio/standard@1`，SPEC-1.0），也是一
    - 默认 MCP 只有 6 个工具，`tools/list` 不超过 4.2 KiB。
 
 4. **无事则静。** *在 62,173 轮上，召回曾卡顿 11 秒；采集依赖不断漂移的客户端日志，和无论有没有事都在空转的轮询。*
-   - **召回**：零依赖纯 Go 的 `SBTI02` Block-Max WAND 加精确 `pread`。在这份 24 年的账本上，热召回低于 100 ms；在 1,000,000 轮规模上，单个词项 84 µs，多词项 WAND 2.06 ms。
+   - **召回**：零依赖纯 Go 的 `SBTI02` Block-Max WAND 与磁盘稀疏 `LCRPOST2` `pread` 倒排（配零拷贝增量叠层与有界内存）。在这份 24 年的账本上，热召回低于 100 ms；在 1,000,000 轮规模上，单个词项 84 µs，多词项 WAND 2.06 ms。
    - **采集**：四级主机缓冲（spool），加上对 MCP 进程生死的实时见证与生命周期钩子。代价随事件增长（O(events)），空转轮询为零，覆盖 10 个操作系统/架构目标。
 
 5. **钥匙在主体手里，包括遗忘的那一把。** *24 年的私人记录里，有必须藏起来的，有必须能随时抹去的，也有绝不能被当成指令来读的文字。*
@@ -110,7 +152,7 @@ Sula Bio 是一份开放规范（`sula-bio/standard@1`，SPEC-1.0），也是一
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.4.1 -X main.releaseSeq=16" \
+  -ldflags="-s -w -X main.version=1.4.2 -X main.releaseSeq=17" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -246,7 +288,7 @@ make repro-check
 | 0 | `Sula` | 2026 年 4–5 月 | `v0.11.0` – `v0.18.15` | 945 KB 单文件、12 个状态目录、30+ 子命令，以及 5 月 23 日那次诊断。标签 `0.12.0`–`v0.18.15` 留存于前身仓库。 |
 | 1 | `Sula Vector` | 2026 年 5 月 23 日 – 11 月 7 日 | `v1.0` – `v1.7.0` | `project_view = render(fragments, conventions)`；纯标准库，无守护进程，无数据库；67 次公开提交。 |
 | 2 | Sula Bio 预标准 Go 原型 | 2026 年 11 月 – 12 月 8 日 | `v0.1.0` – `v1.2.1` | 上文全部核心机制，由机器（`@host`）、卷、设备与 24 年语料逼出。内部版本。 |
-| 3 | Sula Bio 标准版 1.0 | 2026 年 12 月 10 日至今 | `v1.0.0` – `v1.4.1`（`release_seq` 1–16） | 冻结 `sula-bio/standard@1`；洁净室公开创世；70+ 账本无损迁入。 |
+| 3 | Sula Bio 标准版 1.0 | 2026 年 12 月 10 日至今 | `v1.0.0` – `v1.4.2`（`release_seq` 1–17） | 冻结 `sula-bio/standard@1`；洁净室公开创世；70+ 账本无损迁入。 |
 
 内部原型的版本号与公开版本号有重叠，二者不可比较。公开编号从 `v1.0.0`、`release_seq=1` 重新开始。
 
@@ -268,7 +310,7 @@ Sula Vector 的成绩单来自六个月的日常使用，和一次在 444 条现
   - 1,378 条提炼条目
   - 2002–2015 年 1,633 条，2024–2026 年 60,540 条
   - 17 个活跃年份，135 个不同月份
-- 全部 70+ 个账本无损迁入 `FORMAT read=1 write=1`，同时通过 `sula-bio doctor` 与独立的 647 行纯标准库校验器 `verifiers/python/sbverify.py`（351/351 黄金测试向量）。本仓库自己的 `.sula-bio/bio.json` 带有 `migrated_from` 创世标记。
+- 全部 70+ 个账本无损迁入 `FORMAT read=1 write=1`，同时通过 `sula-bio doctor` 与独立的 648 行纯标准库校验器 `verifiers/python/sbverify.py`（351/351 黄金测试向量）。本仓库自己的 `.sula-bio/bio.json` 带有 `migrated_from` 创世标记。
 
 **三个 60 秒验证**
 

@@ -1,12 +1,53 @@
 # Sula Bio
 
-[简体中文](README.zh-CN.md) · [Why it exists](#why-sula-bio-exists) · [Proof](#lineage-four-ascents--24-year-production-proof) · [Standard 1.0 Specification](spec/SPEC-1.0.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md) · [Predecessor](https://github.com/irihiyahnj/sula-vector)
+[简体中文](README.zh-CN.md) · [30-Second Quickstart](#30-second-quickstart) · [Why it exists](#why-sula-bio-exists) · [Proof](#lineage-four-ascents--24-year-production-proof) · [Standard 1.0 Specification](spec/SPEC-1.0.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md) · [Predecessor](https://github.com/irihiyahnj/sula-vector)
 
-Sula Bio is an open specification, `sula-bio/standard@1` (SPEC-1.0), and a zero-dependency single binary that keeps the memory of a long-lived subject (a repository, a machine, a volume, a device, a person) as a hash-chained plain-text ledger that the subject owns. Models visit, read what still holds, and leave; the ledger stays, readable with `cat` and checkable by an independent 647-line Python verifier.
+**Plain-text, hash-chained memory that belongs to its subject — not to a model, not to a vector database.**
+
+Sula Bio is an open specification (`sula-bio/standard@1`, SPEC-1.0) and a zero-dependency single Go binary that keeps the memory of a long-lived subject (a repository, a machine, a volume, a device, a person) as an immutable plain-text ledger readable with `cat` and verifiable by an independent 648-line stdlib-only Python verifier (`verifiers/python/sbverify.py`).
 
 **Validity over similarity. Subject-owned continuity; stateless models as visiting clerks.**
 
 > **Lineage** · `Sula` (v0.11.0–v0.18.15) → `Sula Vector` (v1.0–v1.7.0) → `Sula Bio` (`standard@1`). On May 23, 2026, the 945 KB single-file predecessor was diagnosed with *wrong-layer accumulation, not wrong-feature accumulation* and burned down; everything in this repository descends from that decision. Tags and design genealogy: [`irihiyahnj/sula-vector`](https://github.com/irihiyahnj/sula-vector).
+
+---
+
+## 30-Second Quickstart
+
+Install the signed static binary (verified via pinned OpenSSH Ed25519 `SSHSIG` + SHA-256) and cold-start a repository:
+
+```sh
+# macOS / Linux / *BSD
+curl -fsSL https://bio.sula.page/install.sh | sh
+
+# Windows (PowerShell)
+irm https://bio.sula.page/install.ps1 | iex
+
+# Initialize .sula-bio, wire local agent harnesses, extract Git milestones & matching transcripts
+cd /path/to/your-repo
+sula-bio onboard
+```
+
+What an agent sees on entry (`sula-bio --entity @here describe` / MCP `bio_describe`) and on recall (`bio_associate`):
+
+```text
+$ sula-bio --entity @here describe
+◎ payments-api | project · 2026-04→now · 42e · 18s/410t · git.branch=main
+⚠ Contested
+  db.pool.max: 64 (k-8a1f2c90) vs 128 (k-3d9e1b04)
+§ Laws
+  - Never disable idempotency keys on charge retries.
+= State
+  runtime.deps=zero-stdlib [⊃2] · db.engine=postgres-17
+◉ Near
+  [2h ago] "Keep checkout webhook timeout at 5s until retry jitter fix lands"
+
+# MCP bio_associate (v1.4 zero-silent-omission transmittance splatting)
+LEDGER activated 12 = shown 5 + folded 3 + superseded 2 + withheld 2 (budget 2)
+FACETS f1=4 f2=2 f3=1
+```
+
+No daemon, no database, no LLM API key inside `sula-bio`. Record decisions with `sula-bio --entity @here tell`, inspect integrity with `sula-bio --entity @here doctor`, or inspect the ledger directly with `cat .sula-bio/bio.json`.
 
 ---
 
@@ -37,12 +78,13 @@ By November, memory had to reach past repositories to machines, volumes, devices
 
 Each property below exists because something specific broke on real data. The break is stated first, in italics.
 
-1. **What still holds outranks what was imported last.** *When 1,633 records from 2002–2015 were imported in bulk, the import made them look newer than a rule written the day before.* Sula Bio keeps two temporal laws, Bone (`state`) and Heart (`grain`). Portrait v2 ranks along both timelines with bulk-import recency stripped, so a decade-old record cannot borrow freshness from the day it arrived. A portrait is at most 750 tokens and takes about 3 ms on a warm hit.
+1. **What still holds outranks what was imported last — while fresh working memory stays visible.** *When 1,633 records from 2002–2015 were imported in bulk, the import made them look newer than a rule written the day before; meanwhile, decisions made ten minutes ago in an unharvested chat tail could vanish until the next timer tick.* Sula Bio keeps two temporal laws, Bone (`state`) and Heart (`grain`). Portrait v2 ranks along both timelines with bulk-import recency stripped and merges a strictly read-only 72-hour near-field tail (`◉ Near`, plus half-overlap `near-cross` collision clues) without writing a single byte to disk. A portrait fits in at most 750 tokens and takes about 3 ms on a warm hit.
 
-2. **Contradiction stays visible.** *Two decades of claims evolve, reverse, and contradict each other. If memory silently picks a winner, or agrees with whichever version a question assumes, a stale record becomes a confident answer.*
+2. **Contradiction and omission stay visible.** *Two decades of claims evolve, reverse, and contradict each other. If memory silently picks a winner, drops half the matches to fit a token cap, or agrees with whichever version a question assumes, a stale record becomes a confident answer.*
    - Explicit supersession (`[⊃n]`) is never confused with an inferred shadow fold (`[⊃~n]`).
    - Unresolved conflict is raised to a top-level `⚠ Contested`.
    - When a question rests on a stale premise, an anti-sycophancy mirror returns the current record instead of agreeing.
+   - Zero-silent-omission transmittance splatting (`v1.4`) accounts for every activated record in an explicit `LEDGER` conservation equation (`activated = shown + folded + superseded + withheld`), reports 2D `FACETS` hit tallies, and discloses unsearched scopes (`NOT SEARCHED`) rather than dropping matches quietly.
 
 3. **Arithmetic, not inference.** *Models turn over every six months. A memory that needs a model to interpret it turns over with them.* Sula Bio's algebra uses no LLM: `L1 × L2 × L3`, Quantize on Write, Arithmetic on Read.
    - Slot Gravity (`KeyDSU`) merges keys that name the same slot.
@@ -51,7 +93,7 @@ Each property below exists because something specific broke on real data. The br
    - The default MCP surface is six tools, and `tools/list` fits in 4.2 KiB.
 
 4. **Nothing runs while nothing happens.** *Recall across 62,173 turns once stalled for 11 seconds. Capture depended on client logs that kept drifting and on polling that ran whether or not anything happened.*
-   - **Recall** is a zero-dependency, pure-Go `SBTI02` Block-Max WAND index with exact `pread`. On the 24-year ledger, warm recall takes under 100 ms. At 1,000,000 turns, a single-term query takes 84 µs and a multi-term WAND query takes 2.06 ms.
+   - **Recall** uses pure-Go `SBTI02` Block-Max WAND and on-disk sparse `LCRPOST2` pread postings with zero-copy delta overlays and bounded RAM. On the 24-year ledger, warm recall takes under 100 ms. At 1,000,000 turns, a single-term query takes 84 µs and a multi-term WAND query takes 2.06 ms.
    - **Capture** is a four-tier host spool, a real-time witness of MCP process birth and death, and lifecycle hooks. Cost is O(events), with zero idle polling, on 10 OS/arch targets.
 
 5. **The subject holds every key, including the one for forgetting.** *Twenty-four years of personal records include what must stay private, what must be erasable on demand, and text that must never be read as an instruction.*
@@ -105,7 +147,7 @@ Each property below exists because something specific broke on real data. The br
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=true \
-  -ldflags="-s -w -X main.version=1.4.1 -X main.releaseSeq=16" \
+  -ldflags="-s -w -X main.version=1.4.2 -X main.releaseSeq=17" \
   -o bin/sula-bio ./cmd/sula-bio
 ```
 
@@ -242,7 +284,7 @@ The Git history of this repository begins in December 2026. That is a decision, 
 | 0 | `Sula` | Apr – May 2026 | `v0.11.0` – `v0.18.15` | A 945 KB single file, 12 state directories, 30+ subcommands, and the May 23 diagnosis. Tags `0.12.0`–`v0.18.15` preserved. |
 | 1 | `Sula Vector` | May 23 – Nov 7, 2026 | `v1.0` – `v1.7.0` | `project_view = render(fragments, conventions)`; Python stdlib, no daemon, no database; 67 public commits. |
 | 2 | Sula Bio, pre-standard (Go) | Nov – Dec 8, 2026 | `v0.1.0` – `v1.2.1` | The mechanisms described above, forced by machines (`@host`), volumes, devices, and the 24-year corpus. Internal. |
-| 3 | Sula Bio Standard Edition 1.0 | Dec 10, 2026 – present | `v1.0.0` – `v1.4.1` (`release_seq` 1–16) | `sula-bio/standard@1` frozen; clean-room public genesis; 70+ ledgers migrated losslessly. |
+| 3 | Sula Bio Standard Edition 1.0 | Dec 10, 2026 – present | `v1.0.0` – `v1.4.2` (`release_seq` 1–17) | `sula-bio/standard@1` frozen; clean-room public genesis; 70+ ledgers migrated losslessly. |
 
 The internal prototype's version numbers overlap the public ones and are not comparable with them. Public numbering restarts at `v1.0.0`, `release_seq=1`.
 
@@ -264,7 +306,7 @@ Sula Vector was tested before Sula Bio existed. The test covered six months of d
   - 1,378 distilled entries
   - 1,633 records from 2002–2015 and 60,540 from 2024–2026
   - 17 active years, 135 distinct months
-- All 70+ ledgers migrated losslessly into `FORMAT read=1 write=1`. They pass `sula-bio doctor` and the independent 647-line, stdlib-only verifier `verifiers/python/sbverify.py` (351/351 golden vectors). This repository's own `.sula-bio/bio.json` carries its `migrated_from` genesis marker.
+- All 70+ ledgers migrated losslessly into `FORMAT read=1 write=1`. They pass `sula-bio doctor` and the independent 648-line, stdlib-only verifier `verifiers/python/sbverify.py` (351/351 golden vectors). This repository's own `.sula-bio/bio.json` carries its `migrated_from` genesis marker.
 
 **Three 60-second checks**
 
