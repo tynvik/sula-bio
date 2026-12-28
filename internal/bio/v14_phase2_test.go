@@ -968,9 +968,13 @@ func TestRecallDeltaZeroCopyParityAndLatency(t *testing.T) {
 				i, deltaRes.Cards[i].Card.SID, deltaRes.Cards[i].Score, fullRes.Cards[i].Card.SID, fullRes.Cards[i].Score)
 		}
 	}
-	t.Logf("6700-session zero-copy delta warm=%v cards_only=%v (limit <250ms)", warmDur, cardsOnlyDur)
-	if warmDur > 250*time.Millisecond {
-		t.Fatalf("warm 6700-session delta merge + query exceeded 250ms budget: %v", warmDur)
+	maxWarm := 250 * time.Millisecond
+	if raceDetectorEnabled {
+		maxWarm = 2 * time.Second
+	}
+	t.Logf("6700-session zero-copy delta warm=%v cards_only=%v (limit <%v, race=%t)", warmDur, cardsOnlyDur, maxWarm, raceDetectorEnabled)
+	if warmDur > maxWarm {
+		t.Fatalf("warm 6700-session delta merge + query exceeded %v budget (race=%t): %v", maxWarm, raceDetectorEnabled, warmDur)
 	}
 }
 

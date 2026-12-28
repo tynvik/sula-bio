@@ -28,6 +28,11 @@ func TestV14CLIInitWithEntityPathAndErrorPaths(t *testing.T) {
 	}
 
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if vol := filepath.VolumeName(home); vol != "" {
+		t.Setenv("HOMEDRIVE", vol)
+		t.Setenv("HOMEPATH", strings.TrimPrefix(home, vol))
+	}
 	t.Setenv("SULA_BIO_CONFIG", cfgDir)
 	t.Setenv("SULA_BIO_DATA", dataDir)
 	t.Setenv("SULA_BIO_SYSTEM_ROOT", filepath.Join(base, "no-sys"))

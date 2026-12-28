@@ -256,8 +256,12 @@ func TestAssociateHeavyTurnAndEntryRedactionTokenizeSpeed(t *testing.T) {
 			if strings.Contains(rendered, canaryGH) || strings.Contains(rendered, "CanarySuperSecretValue998877") {
 				t.Fatalf("canary secret leaked in Associate output:\n%s", rendered)
 			}
-			if elapsed > 2*time.Second {
-				t.Fatalf("Associate(%v) took %v (expected well under 2s)", tc.cues, elapsed)
+			maxElapsed := 2 * time.Second
+			if raceDetectorEnabled {
+				maxElapsed = 15 * time.Second
+			}
+			if elapsed > maxElapsed {
+				t.Fatalf("Associate(%v) took %v (limit %v, race=%t)", tc.cues, elapsed, maxElapsed, raceDetectorEnabled)
 			}
 		})
 	}
