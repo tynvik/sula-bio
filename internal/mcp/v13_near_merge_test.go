@@ -664,8 +664,12 @@ func TestV13DescribeLargeLedgerCachePerformance(t *testing.T) {
 	probeSyncDur := time.Since(tProbeSync0)
 	t.Logf("LARGE LEDGER probe_synced=%v (sessions=%d watermarks=%d)", probeSyncDur, len(syncSnap.Sessions), len(syncSnap.Watermarks))
 
-	if warmCLIDur > time.Second {
-		t.Fatalf("warm CLI describe exceeded 1s target: %v", warmCLIDur)
+	maxWarmCLI := time.Second
+	if raceDetectorEnabled {
+		maxWarmCLI = 3 * time.Second
+	}
+	if warmCLIDur > maxWarmCLI {
+		t.Fatalf("warm CLI describe exceeded %v target (race=%t): %v", maxWarmCLI, raceDetectorEnabled, warmCLIDur)
 	}
 }
 

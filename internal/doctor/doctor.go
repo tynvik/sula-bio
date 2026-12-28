@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -86,7 +87,11 @@ func Run(ctx context.Context, o Options) Report {
 		add(Check{Name: "storage", Status: "error", Summary: "ledger unavailable: " + err.Error()})
 		return rep
 	}
-	defer h.Close()
+	defer func() {
+		if h != nil {
+			_ = h.Close()
+		}
+	}()
 	// SPEC-1.0 §4.1: Check .sula-bio/FORMAT BEFORE opening bio.json.
 	// Legacy ledgers missing FORMAT fail closed with E_FORMAT_TOO_OLD;
 	// doctor --fix MUST NEVER touch or migrate legacy ledgers!
@@ -107,9 +112,18 @@ func Run(ctx context.Context, o Options) Report {
 	if cfg.IdentityCopied {
 		rep.Advisory = append(rep.Advisory, cfg.IdentityCopiedWarning)
 	}
-	for _, diag := range cfg.TrustDiagnostics {
-		rep.Advisory = append(rep.Advisory, diag)
+
+	orphanOpts := store.PrivateRootOptions{
+		EntityRoot:    h.EntityRoot(),
+		LedgerDir:     h.Path(),
+		EntityID:      cfg.EntityID,
+		HostConfigDir: o.HostConfigDir,
+		HostDataDir:   o.HostDataDir,
+		UserHome:      o.UserHome,
 	}
+	orphaned, orphanErr := store.DetectOrphanedColocatedPrivateRoot(orphanOpts)
+	var privateRootChk *Check
+
 	legacy := false
 	fix := o.Fix && !fmtAccess.ReadOnly && h.PotentiallyWritable() && !cfg.IdentityCopied
 	var w *store.Home
@@ -127,6 +141,50 @@ func Run(ctx context.Context, o Options) Report {
 			rep.FSCaps = w.Caps()
 			// A dead lease would block every repair below.
 			_, _ = store.CleanHomeDeadLease(w)
+			if orphanErr != nil {
+				privateRootChk = &Check{
+					Name:    "private_root",
+					Status:  "error",
+					Summary: "orphaned colocated private root inspection failed: " + orphanErr.Error(),
+				}
+			} else if orphaned != nil {
+				migRes, migErr := migrateOrphanedColocatedPrivateRoot(ctx, w, cfg.EntityID, orphaned, o.HostDataDir, o.UserHome)
+				if migErr != nil {
+					privateRootChk = &Check{
+						Name:    "private_root",
+						Status:  "error",
+						Summary: "orphaned colocated private root migration failed: " + migErr.Error(),
+						Details: []string{
+							fmt.Sprintf("colocated: %s", orphaned.ColocatedPath),
+							fmt.Sprintf("target: %s", orphaned.TargetPath),
+						},
+					}
+				} else {
+					privateRootChk = &Check{
+						Name:    "private_root",
+						Status:  "fixed",
+						Summary: migRes.Summary(),
+						Details: migRes.Details(),
+					}
+					bio.ResetRuntimeCaches()
+					_ = h.Close()
+					h = nil
+					if reopened, rErr := store.OpenHomeWithOptions(o.Path, store.OpenHomeOptions{
+						ForWrite:      false,
+						UserHome:      o.UserHome,
+						HostConfigDir: o.HostConfigDir,
+						HostDataDir:   o.HostDataDir,
+					}); rErr == nil {
+						h = reopened
+						if refreshedCfg, cErr := bio.OpenConfig(h); cErr == nil {
+							cfg = refreshedCfg
+						}
+					} else {
+						add(Check{Name: "storage", Status: "error", Summary: "ledger reopen after private_root migration failed: " + rErr.Error()})
+						return rep
+					}
+				}
+			}
 			svc := o.Service
 			if svc == nil {
 				svc = &bio.Service{}
@@ -138,7 +196,37 @@ func Run(ctx context.Context, o Options) Report {
 			}
 		}
 	}
+	if privateRootChk == nil {
+		if orphanErr != nil {
+			privateRootChk = &Check{
+				Name:    "private_root",
+				Status:  "error",
+				Summary: "orphaned colocated private root inspection failed: " + orphanErr.Error(),
+			}
+		} else if orphaned != nil {
+			details := []string{
+				fmt.Sprintf("orphaned colocated data at %s (%s)", orphaned.ColocatedPath, strings.Join(orphaned.SubstantiveItems, ", ")),
+				fmt.Sprintf("active git-common-dir private root: %s", orphaned.TargetPath),
+				"run `sula-bio doctor --fix` to losslessly migrate colocated private data and host trust approvals",
+			}
+			if orphaned.HasColocatedTrust {
+				details = append(details, "note: colocated private/trust.json is never trusted or promoted; only host-controlled $SULA_BIO_DATA/trust/<eid>.json approvals are migrated")
+			}
+			privateRootChk = &Check{
+				Name:    "private_root",
+				Status:  "error",
+				Summary: fmt.Sprintf("orphaned colocated %s detected after git init (%s); run sula-bio doctor --fix", filepath.Join(filepath.Base(h.Path()), "private"), strings.Join(orphaned.SubstantiveItems, ", ")),
+				Details: details,
+			}
+		}
+	}
+	for _, diag := range cfg.TrustDiagnostics {
+		rep.Advisory = append(rep.Advisory, diag)
+	}
 	add(storeCheck(h, cfg, legacy))
+	if privateRootChk != nil {
+		add(*privateRootChk)
+	}
 	permChk, parasites, conflicts := permissions(ctx, h, w, cfg, legacy, fix, &rep.Advisory)
 	add(permChk)
 	add(controllersCheck(cfg))
@@ -1247,6 +1335,18 @@ func BuildStatus(ctx context.Context, o Options) (Status, error) {
 	wg.Wait()
 
 	addCheck(storageChk)
+	if orphaned, oErr := store.DetectOrphanedColocatedPrivateRoot(store.PrivateRootOptions{
+		EntityRoot:    h.EntityRoot(),
+		LedgerDir:     h.Path(),
+		EntityID:      cfg.EntityID,
+		HostConfigDir: o.HostConfigDir,
+		HostDataDir:   o.HostDataDir,
+		UserHome:      o.UserHome,
+	}); oErr == nil && orphaned != nil {
+		msg := fmt.Sprintf("orphaned colocated %s after git init (%s); run sula-bio doctor --fix", filepath.Join(filepath.Base(h.Path()), "private"), strings.Join(orphaned.SubstantiveItems, ", "))
+		addCheck(Check{Name: "private_root", Status: "warn", Summary: msg})
+		m.Warnings = append(m.Warnings, "private_root: "+msg)
+	}
 	addCheck(permChk)
 
 	// Entries check (honest indexed fast check).

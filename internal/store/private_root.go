@@ -1278,6 +1278,189 @@ func SeedSharedPlaneHygiene(sharedDir string, perm os.FileMode) error {
 	return nil
 }
 
+// HostColocatedTrustPath returns the canonical host-controlled trust file path
+// ($SULA_BIO_DATA/trust/<eid>.json) used for Mode (ii) colocated ledgers so
+// trust approvals are never read from or stored inside <ledger_dir>/private/.
+func HostColocatedTrustPath(eid, hostDataDir, userHome string) string {
+	eid = strings.TrimSpace(eid)
+	if !isSafeSinglePathSegment(eid) {
+		return ""
+	}
+	dataDir := strings.TrimSpace(hostDataDir)
+	if dataDir == "" {
+		if env := strings.TrimSpace(os.Getenv("SULA_BIO_DATA")); env != "" {
+			dataDir = filepath.Clean(env)
+		} else {
+			dataDir = DefaultDataDir(userHome)
+		}
+	}
+	if dataDir == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(dataDir), "trust", eid+".json")
+}
+
+// OrphanedColocatedPrivateRoot describes a Mode (ii) colocated <ledger_dir>/private
+// directory containing substantive private data that became orphaned after the
+// enclosing directory became a Git repository (Mode (i) git-common-dir).
+type OrphanedColocatedPrivateRoot struct {
+	ColocatedPath     string   `json:"colocated_path"`
+	TargetPath        string   `json:"target_path"`
+	SubstantiveItems  []string `json:"substantive_items"`
+	HasColocatedTrust bool     `json:"has_colocated_trust,omitempty"`
+}
+
+var (
+	substantivePrivateFiles = []string{"peers.json", "visibility.json", "local_config.json"}
+	substantivePrivateDirs  = []string{"sessions", "journal", "identity", "erasures", "unattributed_inbox"}
+)
+
+// DetectOrphanedColocatedPrivateRoot reports whether opts resolves to Mode (i)
+// PrivateModeGitCommon while a Mode (ii) colocated <ledger_dir>/private directory
+// still exists with substantive private data. It is strictly read-only.
+func DetectOrphanedColocatedPrivateRoot(opts PrivateRootOptions) (*OrphanedColocatedPrivateRoot, error) {
+	res, err := ResolvePrivateRootWithOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	if res.Mode != PrivateModeGitCommon {
+		return nil, nil
+	}
+	ledgerDir := strings.TrimSpace(opts.LedgerDir)
+	if ledgerDir == "" {
+		absEntity, aErr := filepath.Abs(opts.EntityRoot)
+		if aErr != nil {
+			return nil, aErr
+		}
+		ledgerDir = filepath.Join(filepath.Clean(absEntity), ".sula-bio")
+	} else {
+		absLedger, aErr := filepath.Abs(ledgerDir)
+		if aErr != nil {
+			return nil, aErr
+		}
+		ledgerDir = filepath.Clean(absLedger)
+	}
+	colocated := filepath.Join(ledgerDir, "private")
+	if SamePath(colocated, res.Path) {
+		return nil, nil
+	}
+	st, err := os.Lstat(colocated)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return nil, &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("symbolic link rejected at colocated private root %q", colocated)}
+	}
+	if !st.IsDir() {
+		return nil, nil
+	}
+
+	root, err := OpenDirPinned(colocated)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	var items []string
+	for _, name := range substantivePrivateFiles {
+		fst, lErr := root.Lstat(name)
+		if errors.Is(lErr, os.ErrNotExist) {
+			continue
+		}
+		if lErr != nil {
+			return nil, lErr
+		}
+		if fst.Mode()&os.ModeSymlink != 0 {
+			return nil, &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("symbolic link rejected at colocated private/%s", name)}
+		}
+		if fst.Mode().IsRegular() {
+			items = append(items, name)
+		}
+	}
+	for _, dir := range substantivePrivateDirs {
+		hasFiles, hErr := dirHasSubstantiveFileInRoot(root, dir, 6)
+		if hErr != nil {
+			return nil, hErr
+		}
+		if hasFiles {
+			items = append(items, dir+"/")
+		}
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+
+	hasColocTrust := false
+	if _, tErr := root.Lstat("trust.json"); tErr == nil {
+		hasColocTrust = true
+	}
+
+	return &OrphanedColocatedPrivateRoot{
+		ColocatedPath:     colocated,
+		TargetPath:        res.Path,
+		SubstantiveItems:  items,
+		HasColocatedTrust: hasColocTrust,
+	}, nil
+}
+
+func dirHasSubstantiveFileInRoot(root *os.Root, rel string, maxDepth int) (bool, error) {
+	st, err := root.Lstat(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return false, &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("symbolic link rejected at colocated private/%s", rel)}
+	}
+	if !st.IsDir() {
+		return false, nil
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return false, err
+	}
+	entries, rErr := f.ReadDir(-1)
+	_ = f.Close()
+	if rErr != nil {
+		return false, rErr
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if ClassifyEntryName(name) != EntryNormal {
+			continue
+		}
+		childRel := rel + "/" + name
+		cst, cErr := root.Lstat(childRel)
+		if cErr != nil {
+			if errors.Is(cErr, os.ErrNotExist) {
+				continue
+			}
+			return false, cErr
+		}
+		if cst.Mode()&os.ModeSymlink != 0 {
+			return false, &Error{Code: "E_FS_UNSAFE", Message: fmt.Sprintf("symbolic link rejected at colocated private/%s", childRel)}
+		}
+		if cst.Mode().IsRegular() {
+			return true, nil
+		}
+		if cst.IsDir() && maxDepth > 0 {
+			found, subErr := dirHasSubstantiveFileInRoot(root, childRel, maxDepth-1)
+			if subErr != nil {
+				return false, subErr
+			}
+			if found {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 // PrivateRootCandidates lists the directories that may hold PrivateRoot(eid)
 // for a ledger, most likely first. It only inspects paths and creates nothing.
 func PrivateRootCandidates(opts PrivateRootOptions) []string {

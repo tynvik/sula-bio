@@ -273,12 +273,10 @@ func LedgerTrustPath(h *store.Home) string {
 		return ""
 	}
 	if h.PrivateMode() == store.PrivateModeColocated {
-		eid := strings.TrimSpace(h.EntityID())
-		dataDir := store.DefaultDataDir("")
-		if dataDir != "" && eid != "" && !strings.ContainsAny(eid, `/\`) && eid != "." && eid != ".." {
-			return filepath.Join(filepath.Clean(dataDir), "trust", eid+".json")
+		if p := store.HostColocatedTrustPath(h.EntityID(), h.HostDataDir(), h.UserHome()); p != "" {
+			return p
 		}
-		return DefaultTrustPath("")
+		return DefaultTrustPath(h.HostConfigDir())
 	}
 	if h.PrivatePath() == "" {
 		return ""
