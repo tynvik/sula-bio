@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,6 +71,45 @@ type DirLock struct {
 	stopCh chan struct{}
 	doneCh chan struct{}
 	closed bool
+}
+
+// LockFile acquires an OS-level advisory exclusive file lock (flock on Unix,
+// LockFileEx on Windows) on lockPath, creating its parent directory if needed.
+// When try is true, it returns (nil, false, nil) immediately if another holder
+// currently holds the lock. The kernel automatically releases the lock if the
+// holding process exits or crashes.
+func LockFile(ctx context.Context, lockPath string, perm os.FileMode, try bool) (func(), bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleaned := filepath.Clean(lockPath)
+	dir := filepath.Dir(cleaned)
+	name := filepath.Base(cleaned)
+	if dir == "" || name == "" || name == "." || name == ".." {
+		return nil, false, errors.New("invalid lock path")
+	}
+	if perm == 0 {
+		perm = 0o600
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, false, err
+	}
+	root, err := OpenDirPinned(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	f, acquired, err := acquireNamedFlockLayer(ctx, root, name, nil, perm, -1, try)
+	_ = root.Close()
+	if err != nil || !acquired {
+		return nil, false, err
+	}
+	var once sync.Once
+	unlock := func() {
+		once.Do(func() {
+			releaseAdvisoryLock(f)
+		})
+	}
+	return unlock, true, nil
 }
 
 // Release stops heartbeats, verifies ownership, removes write.lease (zero open fd),

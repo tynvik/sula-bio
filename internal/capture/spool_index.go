@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,9 +17,10 @@ import (
 )
 
 const (
-	spoolIndexFormat   = "sula-bio/spool-index@2"
-	spoolIndexFileName = "spool_index.json"
-	maxSpoolIndexBytes = 64 << 20
+	spoolIndexFormat       = "sula-bio/spool-index@2"
+	spoolIndexFileName     = "spool_index.json"
+	spoolIndexLockFileName = ".spool_index.lock"
+	maxSpoolIndexBytes     = 64 << 20
 )
 
 type spoolIndexEntry struct {
@@ -52,7 +54,11 @@ type spoolIndex struct {
 	LastEpoch              string                     `json:"last_epoch,omitempty"`
 	Entries                map[string]spoolIndexEntry `json:"entries"`
 
-	dedup map[string]string // lazily populated in-memory TurnDedupKey -> SpoolRef lookup
+	dedup         map[string]string          // lazily populated in-memory TurnDedupKey -> SpoolRef lookup
+	dirtyPut      map[string]spoolIndexEntry // refs added/updated by this spoolIndex handle since last load/save
+	dirtyDel      map[string]bool            // refs deleted by this spoolIndex handle since last load/save
+	loadedEpoch   string                     // LastEpoch value observed when this spoolIndex was loaded/saved
+	builtFromDisk bool                       // true when Entries were freshly built from sp.Records in this process
 }
 
 func spoolIndexPath(sp SpoolPaths) string {
@@ -62,23 +68,77 @@ func spoolIndexPath(sp SpoolPaths) string {
 	return filepath.Join(sp.Root, spoolIndexFileName)
 }
 
-func invalidateSpoolIndex(sp SpoolPaths) {
-	if p := spoolIndexPath(sp); p != "" {
-		_ = os.Remove(p)
+func spoolIndexLockPath(sp SpoolPaths) string {
+	if sp.Root == "" {
+		return ""
 	}
+	return filepath.Join(sp.Root, spoolIndexLockFileName)
+}
+
+func lockSpoolIndex(ctx context.Context, sp SpoolPaths) (func(), error) {
+	lp := spoolIndexLockPath(sp)
+	if lp == "" {
+		return func() {}, nil
+	}
+	unlock, _, err := store.LockFile(ctx, lp, 0o600, false)
+	if err != nil {
+		return nil, err
+	}
+	if unlock == nil {
+		return func() {}, nil
+	}
+	return unlock, nil
+}
+
+func invalidateSpoolIndex(sp SpoolPaths) {
+	p := spoolIndexPath(sp)
+	if p == "" {
+		return
+	}
+	if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if unlock, err := lockSpoolIndex(context.Background(), sp); err == nil {
+		defer unlock()
+	}
+	_ = os.Remove(p)
 }
 
 // BumpSpoolEpoch clears the cached attribution epoch watermark so the next
 // incremental harvest re-evaluates undecided and ownerless spool records.
 func BumpSpoolEpoch(sp SpoolPaths) {
-	idx, err := loadOrBuildSpoolIndex(sp, false)
-	if err != nil || idx == nil {
-		invalidateSpoolIndex(sp)
+	p := spoolIndexPath(sp)
+	if p == "" {
 		return
 	}
-	idx.LastEpoch = ""
-	idx.LastAttribFP = ""
-	_ = saveSpoolIndex(sp, idx)
+	unlock, lErr := lockSpoolIndex(context.Background(), sp)
+	if lErr != nil {
+		_ = os.Remove(p)
+		return
+	}
+	defer unlock()
+
+	raw, rErr := store.ReadRegular(p)
+	if rErr != nil || len(raw) > maxSpoolIndexBytes {
+		return
+	}
+	var parsed spoolIndex
+	if json.Unmarshal(raw, &parsed) != nil || parsed.Entries == nil || parsed.Format != spoolIndexFormat {
+		_ = os.Remove(p)
+		return
+	}
+	parsed.LastEpoch = ""
+	parsed.LastAttribFP = ""
+	if st, err := os.Stat(sp.Records); err == nil {
+		parsed.RecordsDirMtime = st.ModTime().UnixNano()
+	}
+	parsed.RecordCount = len(parsed.Entries)
+	out, mErr := json.Marshal(&parsed)
+	if mErr != nil {
+		_ = os.Remove(p)
+		return
+	}
+	_ = store.WriteFileAtomic(p, append(out, '\n'), 0o600)
 }
 
 func indexEntryFromRecord(rec SpoolRecord) spoolIndexEntry {
@@ -142,6 +202,13 @@ func (idx *spoolIndex) putRecord(rec SpoolRecord) {
 	}
 	ie := indexEntryFromRecord(rec)
 	idx.Entries[rec.SpoolRef] = ie
+	if idx.dirtyPut == nil {
+		idx.dirtyPut = make(map[string]spoolIndexEntry)
+	}
+	idx.dirtyPut[rec.SpoolRef] = ie
+	if idx.dirtyDel != nil {
+		delete(idx.dirtyDel, rec.SpoolRef)
+	}
 	if idx.dedup != nil && ie.DedupKey != "" {
 		idx.dedup[ie.DedupKey] = rec.SpoolRef
 	}
@@ -157,6 +224,13 @@ func (idx *spoolIndex) deleteRef(ref string) {
 		}
 	}
 	delete(idx.Entries, ref)
+	if idx.dirtyDel == nil {
+		idx.dirtyDel = make(map[string]bool)
+	}
+	idx.dirtyDel[ref] = true
+	if idx.dirtyPut != nil {
+		delete(idx.dirtyPut, ref)
+	}
 }
 
 func scanRecordsDirMeta(recordsDir string) (mtimeNano int64, refs []string, exists bool, err error) {
@@ -223,6 +297,7 @@ func loadOrBuildSpoolIndex(sp SpoolPaths, persist bool) (*spoolIndex, error) {
 			}
 		}
 		if allPresent {
+			prev.loadedEpoch = prev.LastEpoch
 			return prev, nil
 		}
 	}
@@ -237,12 +312,14 @@ func loadOrBuildSpoolIndex(sp SpoolPaths, persist bool) (*spoolIndex, error) {
 		RecordsDirMtime: mtimeNano,
 		RecordCount:     len(refs),
 		Entries:         make(map[string]spoolIndexEntry, len(refs)),
+		builtFromDisk:   true,
 	}
 	if prev != nil {
 		idx.LastAttribRule = prev.LastAttribRule
 		idx.LastAttribFP = prev.LastAttribFP
 		idx.LastUnattribDirProbeFP = prev.LastUnattribDirProbeFP
 		idx.LastEpoch = prev.LastEpoch
+		idx.loadedEpoch = prev.LastEpoch
 	}
 
 	recordsRoot, err := store.OpenDirPinned(sp.Records)
@@ -272,6 +349,53 @@ func loadOrBuildSpoolIndex(sp SpoolPaths, persist bool) (*spoolIndex, error) {
 	return idx, nil
 }
 
+// preferSpoolIndexEntry merges two index entries for the same ref, guaranteeing
+// terminal/manual transitions (projected or manually dismissed ownerless) never
+// regress to stale unresolved/unowned/pending state.
+func preferSpoolIndexEntry(newer, disk spoolIndexEntry) spoolIndexEntry {
+	if disk.Status == SpoolStatusProjected && newer.Status != SpoolStatusProjected {
+		return disk
+	}
+	if disk.Status == SpoolStatusOwnerless && disk.DismissedAt != "" &&
+		newer.Status != SpoolStatusProjected && !(newer.Status == SpoolStatusOwnerless && newer.DismissedAt != "") {
+		return disk
+	}
+	return newer
+}
+
+// saveSpoolRecordNonRegressing writes a non-projected status update for rec under
+// .spool_index.lock ONLY if the on-disk record has not concurrently transitioned
+// to SpoolStatusProjected or explicit manual assignment/dismissal (e.g. via
+// concurrent `spool assign` or `spool dismiss`). If the on-disk record already
+// advanced, *rec is updated to the on-disk record and (true, nil) is returned.
+func saveSpoolRecordNonRegressing(sp SpoolPaths, rec *SpoolRecord) (adoptedTerminal bool, err error) {
+	if rec == nil || rec.SpoolRef == "" || sp.Root == "" {
+		return false, nil
+	}
+	unlock, lErr := lockSpoolIndex(context.Background(), sp)
+	if lErr != nil {
+		return false, lErr
+	}
+	defer unlock()
+
+	recPath := filepath.Join(sp.Records, rec.SpoolRef+".json")
+	if raw, rErr := store.ReadRegular(recPath); rErr == nil && len(raw) <= maxSpoolInboxFileBytes {
+		var onDisk SpoolRecord
+		if json.Unmarshal(raw, &onDisk) == nil && onDisk.SpoolRef == rec.SpoolRef {
+			if onDisk.Status == SpoolStatusProjected ||
+				onDisk.AssignedBy == "manual" ||
+				(onDisk.Status == SpoolStatusOwnerless && onDisk.DismissedAt != "" && rec.Status != SpoolStatusProjected) {
+				*rec = onDisk
+				return true, nil
+			}
+		}
+	}
+	if wErr := saveSpoolRecordRaw(sp, *rec); wErr != nil {
+		return false, wErr
+	}
+	return false, nil
+}
+
 func saveSpoolIndex(sp SpoolPaths, idx *spoolIndex) error {
 	if idx == nil || sp.Root == "" {
 		return nil
@@ -279,11 +403,143 @@ func saveSpoolIndex(sp SpoolPaths, idx *spoolIndex) error {
 	if err := sp.ensureDirs(); err != nil {
 		return err
 	}
+	unlock, err := lockSpoolIndex(context.Background(), sp)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	mtimeBefore, refs, exists, sErr := scanRecordsDirMeta(sp.Records)
+	if sErr != nil {
+		return sErr
+	}
+
+	var diskIdx *spoolIndex
+	if idxPath := spoolIndexPath(sp); idxPath != "" {
+		if raw, rErr := store.ReadRegular(idxPath); rErr == nil && len(raw) <= maxSpoolIndexBytes {
+			var parsed spoolIndex
+			if json.Unmarshal(raw, &parsed) == nil && parsed.Entries != nil && parsed.Format == spoolIndexFormat {
+				diskIdx = &parsed
+			}
+		}
+	}
+
+	merged := make(map[string]spoolIndexEntry, len(refs))
+	externalPendingAdded := false
+
+	if exists && len(refs) > 0 {
+		var recordsRoot *os.Root
+		defer func() {
+			if recordsRoot != nil {
+				_ = recordsRoot.Close()
+			}
+		}()
+		readDiskRef := func(ref string) (spoolIndexEntry, bool) {
+			if recordsRoot == nil {
+				r, oErr := store.OpenDirPinned(sp.Records)
+				if oErr != nil {
+					return spoolIndexEntry{}, false
+				}
+				recordsRoot = r
+			}
+			raw, rErr := store.ReadRegularBounded(recordsRoot, ref+".json", maxSpoolInboxFileBytes)
+			if rErr != nil {
+				return spoolIndexEntry{}, false
+			}
+			var rec SpoolRecord
+			if json.Unmarshal(raw, &rec) != nil || rec.SpoolRef == "" {
+				return spoolIndexEntry{}, false
+			}
+			ie := indexEntryFromRecord(rec)
+			ie.SizeBytes = int64(len(raw))
+			return ie, true
+		}
+
+		canTrustCleanBuild := idx.builtFromDisk && len(idx.dirtyPut) == 0 && len(idx.dirtyDel) == 0 && idx.RecordsDirMtime == mtimeBefore
+
+		for _, ref := range refs {
+			if dirtyIE, isDirty := idx.dirtyPut[ref]; isDirty {
+				if liveIE, ok := readDiskRef(ref); ok {
+					merged[ref] = preferSpoolIndexEntry(dirtyIE, liveIE)
+				} else if diskIdx != nil {
+					if diskIE, okD := diskIdx.Entries[ref]; okD {
+						merged[ref] = preferSpoolIndexEntry(dirtyIE, diskIE)
+					} else {
+						merged[ref] = dirtyIE
+					}
+				} else {
+					merged[ref] = dirtyIE
+				}
+				continue
+			}
+			if idx.dirtyDel[ref] {
+				// Record still exists on disk (e.g. recreated); re-read truth.
+				if liveIE, ok := readDiskRef(ref); ok {
+					merged[ref] = liveIE
+				}
+				continue
+			}
+			if diskIdx != nil {
+				if diskIE, ok := diskIdx.Entries[ref]; ok {
+					merged[ref] = diskIE
+					continue
+				}
+				// Concurrent writer added a new record file not yet in diskIdx.
+				if liveIE, ok := readDiskRef(ref); ok {
+					merged[ref] = liveIE
+					if liveIE.Status != SpoolStatusProjected {
+						externalPendingAdded = true
+					}
+				}
+				continue
+			}
+			if canTrustCleanBuild {
+				if memIE, ok := idx.Entries[ref]; ok {
+					merged[ref] = memIE
+					continue
+				}
+			}
+			if liveIE, ok := readDiskRef(ref); ok {
+				merged[ref] = liveIE
+			} else if memIE, ok := idx.Entries[ref]; ok {
+				merged[ref] = memIE
+			}
+		}
+	}
+
+	callerClearedEpoch := idx.LastEpoch == "" && idx.loadedEpoch != ""
+	callerSetEpoch := idx.LastEpoch != "" && idx.LastEpoch != idx.loadedEpoch
+	diskClearedEpoch := diskIdx != nil && diskIdx.LastEpoch == "" && idx.loadedEpoch != ""
+
+	switch {
+	case callerClearedEpoch || diskClearedEpoch || externalPendingAdded:
+		idx.LastEpoch = ""
+		if callerClearedEpoch {
+			idx.LastAttribFP = ""
+		}
+	case callerSetEpoch:
+		// Keep caller's newly computed watermark fields on idx.
+	case diskIdx != nil:
+		idx.LastAttribRule = diskIdx.LastAttribRule
+		idx.LastAttribFP = diskIdx.LastAttribFP
+		idx.LastUnattribDirProbeFP = diskIdx.LastUnattribDirProbeFP
+		idx.LastEpoch = diskIdx.LastEpoch
+	}
+
+	idx.Entries = merged
+	idx.RecordCount = len(merged)
+	idx.Format = spoolIndexFormat
 	if st, err := os.Stat(sp.Records); err == nil {
 		idx.RecordsDirMtime = st.ModTime().UnixNano()
+	} else {
+		idx.RecordsDirMtime = mtimeBefore
 	}
-	idx.Format = spoolIndexFormat
-	idx.RecordCount = len(idx.Entries)
+	idx.dedup = nil
+	clear(idx.dirtyPut)
+	clear(idx.dirtyDel)
+	idx.builtFromDisk = false
+	idx.loadedEpoch = idx.LastEpoch
+
 	raw, err := json.Marshal(idx)
 	if err != nil {
 		return err

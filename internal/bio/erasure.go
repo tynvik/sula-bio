@@ -2438,8 +2438,8 @@ func scrubSpoolDir(spoolDir, entityID string, targets map[string]bool) (int, err
 		if !strings.HasSuffix(d.Name(), ".jsonl") && !strings.HasSuffix(d.Name(), ".json") {
 			return nil
 		}
-		// Never delete spool_index.json directly; update it cleanly after record removal.
-		if d.Name() == "spool_index.json" {
+		// Never delete spool_index.json or advisory lock files directly; update index cleanly after record removal.
+		if d.Name() == "spool_index.json" || strings.HasPrefix(d.Name(), ".") {
 			return nil
 		}
 		raw, err := os.ReadFile(p)
@@ -2546,6 +2546,11 @@ func scrubSpoolDir(spoolDir, entityID string, targets map[string]bool) (int, err
 		firstErr = walkRes
 	}
 	if len(deletedRefs) > 0 {
+		lockPath := filepath.Join(spoolDir, ".spool_index.lock")
+		unlock, _, _ := store.LockFile(context.Background(), lockPath, 0o600, false)
+		if unlock != nil {
+			defer unlock()
+		}
 		idxPath := filepath.Join(spoolDir, "spool_index.json")
 		if rawIdx, rErr := os.ReadFile(idxPath); rErr == nil {
 			var obj map[string]any
@@ -2560,6 +2565,10 @@ func scrubSpoolDir(spoolDir, entityID string, targets map[string]bool) (int, err
 					}
 					if idxChanged {
 						obj["entries"] = entriesMap
+						obj["record_count"] = len(entriesMap)
+						if st, sErr := os.Stat(filepath.Join(spoolDir, "records")); sErr == nil {
+							obj["records_dir_mtime_nano"] = st.ModTime().UnixNano()
+						}
 						obj["last_epoch"] = ""
 						if out, mErr := json.Marshal(obj); mErr == nil {
 							_ = store.WriteFileAtomic(idxPath, append(out, '\n'), 0o600)

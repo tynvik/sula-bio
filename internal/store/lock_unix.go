@@ -55,6 +55,10 @@ func releaseAdvisoryLock(f *os.File) {
 }
 
 func acquireFlockLayer(ctx context.Context, locks *os.Root, caps *FSCaps, permsFile os.FileMode, gid int, try bool) (*os.File, bool, error) {
+	return acquireNamedFlockLayer(ctx, locks, flockFileName, caps, permsFile, gid, try)
+}
+
+func acquireNamedFlockLayer(ctx context.Context, locks *os.Root, lockName string, caps *FSCaps, permsFile os.FileMode, gid int, try bool) (*os.File, bool, error) {
 	var (
 		f   *os.File
 		err error
@@ -62,12 +66,12 @@ func acquireFlockLayer(ctx context.Context, locks *os.Root, caps *FSCaps, permsF
 	// Avoid concurrent O_CREAT|O_NOFOLLOW race on macOS XNU/APFS by trying
 	// O_CREAT|O_EXCL first, then opening the existing file on EEXIST.
 	for attempt := 0; attempt < 4; attempt++ {
-		f, err = locks.OpenFile(flockFileName, os.O_RDWR|os.O_CREATE|os.O_EXCL|openLockFileFlags(), permsFile)
+		f, err = locks.OpenFile(lockName, os.O_RDWR|os.O_CREATE|os.O_EXCL|openLockFileFlags(), permsFile)
 		if err == nil {
 			break
 		}
 		if errors.Is(err, os.ErrExist) {
-			f, err = locks.OpenFile(flockFileName, os.O_RDWR|openLockFileFlags(), 0)
+			f, err = locks.OpenFile(lockName, os.O_RDWR|openLockFileFlags(), 0)
 			if err == nil {
 				break
 			}
@@ -83,7 +87,7 @@ func acquireFlockLayer(ctx context.Context, locks *os.Root, caps *FSCaps, permsF
 			caps.Writable = false
 			return nil, false, readOnlyFS(*caps)
 		}
-		// Streaming FUSE (e.g. rclone/s3fs) may reject O_RDWR on flockFileName;
+		// Streaming FUSE (e.g. rclone/s3fs) may reject O_RDWR on lockName;
 		// degrade cleanly to Layer 2 pure sequential lease lock.
 		if isUnsupportedFlockErr(err) || isIOErr(err) {
 			if caps != nil {
@@ -98,7 +102,7 @@ func acquireFlockLayer(ctx context.Context, locks *os.Root, caps *FSCaps, permsF
 		_ = f.Close()
 		return nil, false, err
 	}
-	current, err := locks.Lstat(flockFileName)
+	current, err := locks.Lstat(lockName)
 	if err != nil {
 		_ = f.Close()
 		return nil, false, err

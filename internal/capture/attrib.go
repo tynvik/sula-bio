@@ -1664,8 +1664,12 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 			}
 			changedRec := prevStatus != rec.Status || !slices.Equal(prevCandidates, rec.CandidateEntities)
 			if !dryRun && scopeEntityID == "" && changedRec {
-				_ = saveSpoolRecordRaw(sp, rec)
-				writeHostUnattributedInbox(cat, rec)
+				adopted, _ := saveSpoolRecordNonRegressing(sp, &rec)
+				if adopted {
+					removeHostUnattributedInbox(cat, rec.SpoolRef)
+				} else {
+					writeHostUnattributedInbox(cat, rec)
+				}
 				idx.putRecord(rec)
 				idxChanged = true
 			}
@@ -1700,8 +1704,8 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 			}
 			changedRec := prevStatus != rec.Status || !slices.Equal(prevCandidates, rec.CandidateEntities) || prevUnowned != rec.UnownedGitHash
 			if !dryRun && scopeEntityID == "" && changedRec {
-				_ = saveSpoolRecordRaw(sp, rec)
-				if isUndecidedSpoolStatus(rec.Status) {
+				adopted, _ := saveSpoolRecordNonRegressing(sp, &rec)
+				if !adopted && isUndecidedSpoolStatus(rec.Status) {
 					writeHostUnattributedInbox(cat, rec)
 				} else {
 					removeHostUnattributedInbox(cat, rec.SpoolRef)

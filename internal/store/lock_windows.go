@@ -89,18 +89,22 @@ func releaseAdvisoryLock(f *os.File) {
 }
 
 func acquireFlockLayer(ctx context.Context, locks *os.Root, caps *FSCaps, permsFile os.FileMode, gid int, try bool) (*os.File, bool, error) {
+	return acquireNamedFlockLayer(ctx, locks, flockFileName, caps, permsFile, gid, try)
+}
+
+func acquireNamedFlockLayer(ctx context.Context, locks *os.Root, lockName string, caps *FSCaps, permsFile os.FileMode, gid int, try bool) (*os.File, bool, error) {
 	var (
 		f   *os.File
 		err error
 	)
 	openWait := 5 * time.Millisecond
 	for attempt := 0; attempt < 32; attempt++ {
-		f, err = locks.OpenFile(flockFileName, os.O_RDWR|os.O_CREATE|os.O_EXCL, permsFile)
+		f, err = locks.OpenFile(lockName, os.O_RDWR|os.O_CREATE|os.O_EXCL, permsFile)
 		if err == nil {
 			break
 		}
 		if errors.Is(err, os.ErrExist) {
-			f, err = locks.OpenFile(flockFileName, os.O_RDWR, 0)
+			f, err = locks.OpenFile(lockName, os.O_RDWR, 0)
 			if err == nil {
 				break
 			}
