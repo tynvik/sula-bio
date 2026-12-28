@@ -108,11 +108,55 @@ func (idx WorldIndex) ValidStructure() bool {
 	}
 	nNodes := int32(len(idx.Nodes))
 	nAnchors := int32(len(idx.Anchors))
-	for aid, list := range idx.AnchorNodes {
+	allSorted := true
+	totalAnchorEdges := 0
+	for _, list := range idx.AnchorNodes {
+		totalAnchorEdges += len(list)
+		var prev int32 = -1
 		for _, nid := range list {
 			if nid < 0 || nid >= nNodes {
 				return false
 			}
+			if nid <= prev {
+				allSorted = false
+			}
+			prev = nid
+		}
+	}
+	totalNodeEdges := 0
+	for _, list := range idx.NodeAnchors {
+		totalNodeEdges += len(list)
+		var prev int32 = -1
+		for _, aid := range list {
+			if aid < 0 || aid >= nAnchors {
+				return false
+			}
+			if aid <= prev {
+				allSorted = false
+			}
+			prev = aid
+		}
+	}
+	if allSorted {
+		if totalAnchorEdges != totalNodeEdges {
+			return false
+		}
+		cursors := make([]int32, len(idx.Anchors))
+		for nid, list := range idx.NodeAnchors {
+			n32 := int32(nid)
+			for _, aid := range list {
+				aList := idx.AnchorNodes[aid]
+				c := int(cursors[aid])
+				if c >= len(aList) || aList[c] != n32 {
+					return false
+				}
+				cursors[aid] = int32(c + 1)
+			}
+		}
+		return true
+	}
+	for aid, list := range idx.AnchorNodes {
+		for _, nid := range list {
 			if !slices.Contains(idx.NodeAnchors[nid], int32(aid)) {
 				return false
 			}
@@ -120,9 +164,6 @@ func (idx WorldIndex) ValidStructure() bool {
 	}
 	for nid, list := range idx.NodeAnchors {
 		for _, aid := range list {
-			if aid < 0 || aid >= nAnchors {
-				return false
-			}
 			if !slices.Contains(idx.AnchorNodes[aid], int32(nid)) {
 				return false
 			}
@@ -946,16 +987,23 @@ func (s *Service) LoadOrBuildWorldIndex(
 		return WorldIndex{}, false, fmt.Errorf("read governance/erasure digest: %w", govErr)
 	}
 
-	if cached, err := readCachedWorldIndex(h); err == nil {
-		if cached.IndexVersion == WorldIndexVersion &&
-			cached.EntityID == cfg.EntityID &&
-			cached.LedgerHead == wantLedger &&
-			cached.LawsHead == wantLaws &&
-			cached.SessionsDigest == wantSessions &&
-			cached.GovDigest != "" && cached.GovDigest == wantGov &&
-			worldIndexMatchesMultiSealNodes(cached, entries) &&
-			cached.ConceptDigest == BuildConceptGraph(FoldEntriesV4(entries)).Digest() {
-			return cached, false, nil
+	if hdr, okHdr := peekCachedWorldIndexBinHeader(h); !okHdr || (hdr.IndexVersion == WorldIndexVersion &&
+		hdr.EntityID == cfg.EntityID &&
+		hdr.LedgerHead == wantLedger &&
+		hdr.LawsHead == wantLaws &&
+		hdr.SessionsDigest == wantSessions &&
+		hdr.GovDigest != "" && hdr.GovDigest == wantGov) {
+		if cached, err := readCachedWorldIndex(h); err == nil {
+			if cached.IndexVersion == WorldIndexVersion &&
+				cached.EntityID == cfg.EntityID &&
+				cached.LedgerHead == wantLedger &&
+				cached.LawsHead == wantLaws &&
+				cached.SessionsDigest == wantSessions &&
+				cached.GovDigest != "" && cached.GovDigest == wantGov &&
+				worldIndexMatchesMultiSealNodes(cached, entries) &&
+				cached.ConceptDigest == BuildConceptGraph(FoldEntriesV4(entries)).Digest() {
+				return cached, false, nil
+			}
 		}
 	}
 
@@ -990,16 +1038,23 @@ func (s *Service) LoadOrBuildWorldIndexFromCatalog(
 		return WorldIndex{}, false, fmt.Errorf("read governance/erasure digest: %w", govErr)
 	}
 
-	if cached, err := readCachedWorldIndex(h); err == nil {
-		if cached.IndexVersion == WorldIndexVersion &&
-			cached.EntityID == cfg.EntityID &&
-			cached.LedgerHead == wantLedger &&
-			cached.LawsHead == wantLaws &&
-			cached.SessionsDigest == wantSessions &&
-			cached.GovDigest != "" && cached.GovDigest == wantGov &&
-			worldIndexMatchesMultiSealNodes(cached, entries) &&
-			cached.ConceptDigest == BuildConceptGraph(FoldEntriesV4(entries)).Digest() {
-			return cached, false, nil
+	if hdr, okHdr := peekCachedWorldIndexBinHeader(h); !okHdr || (hdr.IndexVersion == WorldIndexVersion &&
+		hdr.EntityID == cfg.EntityID &&
+		hdr.LedgerHead == wantLedger &&
+		hdr.LawsHead == wantLaws &&
+		hdr.SessionsDigest == wantSessions &&
+		hdr.GovDigest != "" && hdr.GovDigest == wantGov) {
+		if cached, err := readCachedWorldIndex(h); err == nil {
+			if cached.IndexVersion == WorldIndexVersion &&
+				cached.EntityID == cfg.EntityID &&
+				cached.LedgerHead == wantLedger &&
+				cached.LawsHead == wantLaws &&
+				cached.SessionsDigest == wantSessions &&
+				cached.GovDigest != "" && cached.GovDigest == wantGov &&
+				worldIndexMatchesMultiSealNodes(cached, entries) &&
+				cached.ConceptDigest == BuildConceptGraph(FoldEntriesV4(entries)).Digest() {
+				return cached, false, nil
+			}
 		}
 	}
 
@@ -1036,16 +1091,24 @@ func (s *Service) loadOrBuildWorldIndexFast(
 
 	if metaCat, ok := loadSessionMetaIfFresh(h, cfg); ok {
 		// 1. Warm compacted hit (zero JSONL reads, zero catalog parse).
-		if cached, err := readCachedWorldIndex(h); err == nil &&
-			cached.IndexVersion == WorldIndexVersion &&
-			cached.EntityID == cfg.EntityID &&
-			cached.LedgerHead == wantLedger &&
-			cached.LawsHead == wantLaws &&
-			cached.SessionsDigest == metaCat.SessionsDigest &&
-			cached.GovDigest != "" && cached.GovDigest == wantGov &&
-			worldIndexMatchesMultiSealNodes(cached, entries) &&
-			cached.ConceptDigest == BuildConceptGraph(FoldEntriesV4(entries)).Digest() {
-			return cached, false, metaCat, nil
+		// Peek <=4 KiB header prefix first so delta-ahead states never decode a stale 15 MiB world_index.bin.
+		if hdr, okHdr := peekCachedWorldIndexBinHeader(h); !okHdr || (hdr.IndexVersion == WorldIndexVersion &&
+			hdr.EntityID == cfg.EntityID &&
+			hdr.LedgerHead == wantLedger &&
+			hdr.LawsHead == wantLaws &&
+			hdr.SessionsDigest == metaCat.SessionsDigest &&
+			hdr.GovDigest != "" && hdr.GovDigest == wantGov) {
+			if cached, err := readCachedWorldIndex(h); err == nil &&
+				cached.IndexVersion == WorldIndexVersion &&
+				cached.EntityID == cfg.EntityID &&
+				cached.LedgerHead == wantLedger &&
+				cached.LawsHead == wantLaws &&
+				cached.SessionsDigest == metaCat.SessionsDigest &&
+				cached.GovDigest != "" && cached.GovDigest == wantGov &&
+				worldIndexMatchesMultiSealNodes(cached, entries) &&
+				cached.ConceptDigest == BuildConceptGraph(FoldEntriesV4(entries)).Digest() {
+				return cached, false, metaCat, nil
+			}
 		}
 		// 2. Verified manifest + bounded delta segments covering the exact current heads & GovDigest.
 		if m, deltas, reasons := verifyManifestAndLoadDeltas(h, cfg, wantLedger, wantLaws, metaCat.SessionsDigest); m != nil && len(reasons) == 0 {

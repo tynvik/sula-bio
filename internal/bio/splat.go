@@ -145,6 +145,7 @@ type splatNodeMeta struct {
 	canRelay     bool
 	explicitSeed bool // P2.5: explicit seed keeps full seed mass; outflow still takes HubPenalty
 	spanClass    SpanClass
+	spanKnown    bool
 	isPaste      bool
 	timestamp    time.Time
 	label        string
@@ -583,9 +584,11 @@ func buildSplatGraphWithSpans(
 				sRoots = []string{"session:" + sr.SessionID}
 			}
 			cls := SpanOwner
+			spanKnown := false
 			if spanClassByRef != nil {
 				if c, known := spanClassByRef[n.Ref]; known {
 					cls = c
+					spanKnown = true
 				}
 			}
 			isPaste := cls == SpanPaste || cls == SpanTool
@@ -593,6 +596,7 @@ func buildSplatGraphWithSpans(
 				kind:      NodeKindSession,
 				canRelay:  !isPaste,
 				spanClass: cls,
+				spanKnown: spanKnown,
 				isPaste:   isPaste,
 				evRoots:   sRoots,
 			}

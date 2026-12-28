@@ -1175,6 +1175,84 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				if restrictSessionsByPlan || opts.Layer == "grain" || peerForbidsSessions {
 					continue
 				}
+				if loadedTurnBadDigest[n.Ref] {
+					recordNode(n.Ref, "sessions", DispWithheld, "bad-digest")
+					continue
+				}
+				// Zero-I/O admission & seeding when turn span class is already verified in graph
+				// and no controller public-key signature check is active; Step 4 still loads and
+				// verifies canonical JSONL lines for the top winning session turns before rendering.
+				nm := graph.nodes[nid]
+				if !hasPubKeys && nm.spanKnown && cat != nil {
+					if sr, okSR := ParseSessionRef(n.Ref); okSR && sr.SessionID != "" && sr.StartTurn > 0 {
+						if interimAllowedSIDs != nil && !interimAllowedSIDs[sr.SessionID] {
+							continue
+						}
+						if sIdx, okIdx := cat.sessionIndexByID(sr.SessionID); okIdx {
+							se := cat.Sessions[sIdx]
+							if se.Damaged == 0 && !slices.Contains(se.ErasedSeqs, sr.StartTurn) {
+								cls := nm.spanClass
+								admitted := false
+								spanMult := 0.0
+								withholdReason := ""
+								isPasteFold := false
+								switch cls {
+								case SpanOwner:
+									markTraceSession(n.Ref, StageAdmitted)
+									admitted, spanMult = true, 1.0
+								case SpanAssistant:
+									if excludeLowTrust {
+										withholdReason = "low-trust"
+									} else {
+										markTraceSession(n.Ref, StageAdmitted)
+										admitted, spanMult = true, 0.35
+									}
+								default: // SpanTool, SpanPaste
+									if excludeLowTrust {
+										isPasteFold = true
+									} else {
+										markTraceSession(n.Ref, StageAdmitted)
+										admitted, spanMult = true, 0.50
+									}
+								}
+								if !admitted {
+									if withholdReason != "" {
+										recordNode(n.Ref, "sessions", DispWithheld, withholdReason)
+									} else if isPasteFold {
+										pasteSpansSet[n.Ref] = true
+										recordNode(n.Ref, "sessions", DispFolded, "")
+									}
+									continue
+								}
+								baseScaled := scaledField
+								if cls == SpanPaste || cls == SpanTool {
+									baseScaled = scaledPaste
+								}
+								if baseScaled < splatMinPropagateEnergy {
+									continue
+								}
+								recordNode(n.Ref, "sessions", DispFolded, "")
+								sWeight := baseScaled * 0.90 * spanMult
+								if dampUngroundedShortAcronym {
+									sWeight = min(sWeight, 4.2)
+								}
+								if sWeight < splatMinPropagateEnergy {
+									continue
+								}
+								addOrBoostSeed(cueRaw, splatSeed{
+									channelKey: chKey,
+									nodeID:     nid,
+									energy:     sWeight,
+									cueRaw:     cueRaw,
+									rootAnchor: anchor,
+									facetIdx:   fIdx,
+									explicit:   isExplicit,
+								}, true)
+								continue
+							}
+						}
+					}
+				}
 				tl, ok, lErr := loadSessionRefCached(n.Ref)
 				if lErr != nil {
 					return lErr
@@ -1266,7 +1344,160 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 
 	// Step 2: Per-cue multilingual BM25 & QueryPlan epicenter injection.
 	// Entries and laws are scored in-memory; sessions are shortlisted via the
-	// incremental session_catalog@1 inverted index (reading only top candidate files).
+	// incremental session_catalog@1 inverted index + recall-v1 owner-plane ("o:")
+	// postings so genuine SpanOwner matches are scored first without backfilling
+	// hundreds of low-trust assistant/tool/paste noise sessions.
+	prioritizeSessionCandidates := func(q SearchQuery, qp *QueryPlan, baseCands []SessionCatalogEntry, capN int) (initial []SessionCatalogEntry, extraOwner []SessionCatalogEntry, ownerBounded bool) {
+		if recallView == nil || cat == nil || len(q.Clauses) == 0 {
+			return baseCands, nil, false
+		}
+		allClausesHaveToks := qp == nil || !qp.HasGroup("VERSION")
+		tokSet := map[string]struct{}{}
+		for _, cl := range q.Clauses {
+			toks := TokenizeRecallUnique(cl.Raw)
+			if len(toks) == 0 {
+				allClausesHaveToks = false
+				continue
+			}
+			for _, tk := range toks {
+				tokSet[tk] = struct{}{}
+			}
+		}
+		if len(tokSet) == 0 {
+			if excludeLowTrust && !hasPubKeys {
+				var withOwner, lowOnly []SessionCatalogEntry
+				for _, ce := range baseCands {
+					if dID, ok := recallView.BySID[ce.SessionID]; ok && recallView.Cards[dID].OwnerTurns == 0 {
+						if len(lowOnly) < 4 {
+							lowOnly = append(lowOnly, ce)
+						}
+						continue
+					}
+					withOwner = append(withOwner, ce)
+				}
+				if len(withOwner) > 0 {
+					return withOwner, nil, false
+				}
+				return lowOnly, nil, false
+			}
+			return baseCands, nil, false
+		}
+
+		type ownerHit struct {
+			docID  int
+			sid    string
+			hits   int
+			tfSum  int
+			lastTS int64
+		}
+		hitByDoc := map[int]*ownerHit{}
+		for tk := range tokSet {
+			for _, p := range recallView.LookupPostings("o:" + tk) {
+				if p.DocID < 0 || p.DocID >= len(recallView.Cards) {
+					continue
+				}
+				oh := hitByDoc[p.DocID]
+				if oh == nil {
+					c := recallView.Cards[p.DocID]
+					oh = &ownerHit{docID: p.DocID, sid: c.SID, lastTS: c.LastTS}
+					hitByDoc[p.DocID] = oh
+				}
+				oh.hits++
+				oh.tfSum += p.TF
+			}
+		}
+		ownerList := make([]ownerHit, 0, len(hitByDoc))
+		ownerHitsBySID := make(map[string]int, len(hitByDoc))
+		for _, oh := range hitByDoc {
+			ownerList = append(ownerList, *oh)
+			ownerHitsBySID[oh.sid] = oh.hits
+		}
+		slices.SortFunc(ownerList, func(a, b ownerHit) int {
+			if a.hits != b.hits {
+				return b.hits - a.hits
+			}
+			if a.lastTS != b.lastTS {
+				if a.lastTS > b.lastTS {
+					return -1
+				}
+				return 1
+			}
+			if a.tfSum != b.tfSum {
+				return b.tfSum - a.tfSum
+			}
+			return strings.Compare(a.sid, b.sid)
+		})
+
+		seen := make(map[string]bool, len(baseCands)+len(ownerList))
+		var allOwnerEntries []SessionCatalogEntry
+		// 1. Base BM25 candidates that also matched on the owner plane (ordered by owner token coverage desc, then BM25 rank).
+		var baseOwner, baseNonOwner []SessionCatalogEntry
+		for _, ce := range baseCands {
+			if ownerHitsBySID[ce.SessionID] > 0 {
+				baseOwner = append(baseOwner, ce)
+			} else {
+				baseNonOwner = append(baseNonOwner, ce)
+			}
+		}
+		slices.SortStableFunc(baseOwner, func(a, b SessionCatalogEntry) int {
+			return ownerHitsBySID[b.SessionID] - ownerHitsBySID[a.SessionID]
+		})
+		for _, ce := range baseOwner {
+			if !seen[ce.SessionID] {
+				seen[ce.SessionID] = true
+				allOwnerEntries = append(allOwnerEntries, ce)
+			}
+		}
+		// 2. Remaining owner-plane matches across the entire recallView (even if buried past rank #96 by assistant noise in session_postings.bin).
+		for _, oh := range ownerList {
+			if seen[oh.sid] {
+				continue
+			}
+			if sIdx, ok := cat.sessionIndexByID(oh.sid); ok && cat.Sessions[sIdx].TurnCount > 0 {
+				seen[oh.sid] = true
+				allOwnerEntries = append(allOwnerEntries, cat.Sessions[sIdx])
+			}
+		}
+
+		if excludeLowTrust && !hasPubKeys && allClausesHaveToks {
+			// Under excludeLowTrust without controller pubkeys, ONLY SpanOwner turns can ever be admitted.
+			// All sessions in the ledger matching any query recall token on "o:" are in allOwnerEntries.
+			if len(allOwnerEntries) <= capN {
+				out := allOwnerEntries
+				// Keep up to 4 non-owner matches so PlaneWarning(exclude_low_trust) still fires if 0 owner turns pass QueryPlan.
+				for i := 0; i < len(baseNonOwner) && i < 4; i++ {
+					out = append(out, baseNonOwner[i])
+				}
+				return out, nil, true
+			}
+			initPart := slices.Clone(allOwnerEntries[:capN])
+			restOwner := slices.Clone(allOwnerEntries[capN:min(len(allOwnerEntries), maxAssociateOpenedSIDs)])
+			for i := 0; i < len(baseNonOwner) && i < 4; i++ {
+				restOwner = append(restOwner, baseNonOwner[i])
+			}
+			return initPart, restOwner, true
+		}
+
+		out := make([]SessionCatalogEntry, 0, capN)
+		for _, ce := range allOwnerEntries {
+			out = append(out, ce)
+			if len(out) >= capN {
+				return out, nil, false
+			}
+		}
+		for _, ce := range baseNonOwner {
+			if excludeLowTrust && !hasPubKeys {
+				if dID, ok := recallView.BySID[ce.SessionID]; ok && recallView.Cards[dID].OwnerTurns == 0 && len(out) >= 4 {
+					continue
+				}
+			}
+			out = append(out, ce)
+			if len(out) >= capN {
+				break
+			}
+		}
+		return out, nil, false
+	}
 
 	for ci, pc := range parsedCues {
 		qp := cuePlans[ci]
@@ -1335,8 +1566,11 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				if len(preQ.Clauses) == 0 {
 					continue
 				}
-				const initWindow = 96
-				candEntries, totalMatched, cErr := candidateSessionsWithCatalog(s, h, cfg, cat, preQ, SessionSearchOptions{
+				initWindow := 96
+				if !excludeLowTrust && len(parsedCues) > 1 {
+					initWindow = 48
+				}
+				rawCandEntries, totalMatched, cErr := candidateSessionsWithCatalog(s, h, cfg, cat, preQ, SessionSearchOptions{
 					Query:     pc.raw,
 					Scope:     opts.Scope,
 					Model:     opts.Model,
@@ -1345,7 +1579,8 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				if cErr != nil {
 					return AssociateResult{}, cErr
 				}
-				scoreSessionBatch := func(batch []SessionCatalogEntry) (int, error) {
+				candEntries, extraOwnerEntries, ownerBounded := prioritizeSessionCandidates(preQ, &qp, rawCandEntries, initWindow)
+				scoreSessionChunk := func(batch []SessionCatalogEntry) (int, error) {
 					var turnRefs []string
 					var turnLocs []sessionTurnLoc
 					var sessDocs []SearchDocument
@@ -1379,7 +1614,17 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					seeded := 0
 					if len(sessDocs) > 0 {
 						planScores := ScoreSessionDocsWithPlan(qp, sessDocs)
-						bm25Scores := ScoreCorpus(qp.Content, sessDocs)
+						hasAnyPlanHit := false
+						for _, pm := range planScores {
+							if pm.Score > 0 {
+								hasAnyPlanHit = true
+								break
+							}
+						}
+						var bm25Scores []SearchMatch
+						if hasAnyPlanHit {
+							bm25Scores = ScoreCorpus(qp.Content, sessDocs)
+						}
 						for i, pm := range planScores {
 							if pm.Score <= 0 {
 								continue
@@ -1450,42 +1695,76 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 					}
 					return seeded, nil
 				}
+				scoreSessionBatch := func(batch []SessionCatalogEntry) (int, error) {
+					const chunkSize = 24
+					enoughSeeds := max(limit*3, 15)
+					totalSeeded := 0
+					for start := 0; start < len(batch); start += chunkSize {
+						end := min(start+chunkSize, len(batch))
+						n, err := scoreSessionChunk(batch[start:end])
+						if err != nil {
+							return totalSeeded, err
+						}
+						totalSeeded += n
+						if totalSeeded >= enoughSeeds {
+							break
+						}
+					}
+					return totalSeeded, nil
+				}
 				seeded, bErr := scoreSessionBatch(candEntries)
 				if bErr != nil {
 					return AssociateResult{}, bErr
 				}
 				// S1-5: Compare against normalized `limit` (default 5) and share the request-wide
 				// 512 unique SID budget across all cues, anchor seeds, backfills, and materialization!
-				if seeded < limit && totalMatched > len(candEntries) {
+				if seeded < limit {
 					remBudget := maxAssociateOpenedSIDs - len(openedSIDs)
-					backfillCap := min(totalMatched, maxAssociateOpenedSIDs)
-					if remBudget > 0 && backfillCap > len(candEntries) {
-						seenSIDs := make(map[string]struct{}, len(candEntries))
-						for _, ce := range candEntries {
-							seenSIDs[ce.SessionID] = struct{}{}
-						}
-						moreEntries, _, bErr := candidateSessionsWithCatalog(s, h, cfg, cat, preQ, SessionSearchOptions{
-							Query:     pc.raw,
-							Scope:     opts.Scope,
-							Model:     opts.Model,
-							ActorRole: opts.Role,
-						}, time.Time{}, time.Time{}, nil, backfillCap, allowWriteCache)
-						if bErr != nil {
-							return AssociateResult{}, bErr
-						}
-						var deltaEntries []SessionCatalogEntry
-						for _, me := range moreEntries {
-							if _, dup := seenSIDs[me.SessionID]; !dup {
-								seenSIDs[me.SessionID] = struct{}{}
-								deltaEntries = append(deltaEntries, me)
-								if len(deltaEntries) >= remBudget {
-									break
-								}
+					if ownerBounded {
+						if remBudget > 0 && len(extraOwnerEntries) > 0 {
+							deltaEntries := extraOwnerEntries
+							if len(deltaEntries) > remBudget {
+								deltaEntries = deltaEntries[:remBudget]
 							}
-						}
-						if len(deltaEntries) > 0 {
 							if _, bErr2 := scoreSessionBatch(deltaEntries); bErr2 != nil {
 								return AssociateResult{}, bErr2
+							}
+						}
+					} else if totalMatched > len(rawCandEntries) {
+						backfillCap := min(totalMatched, maxAssociateOpenedSIDs)
+						if remBudget > 0 && backfillCap > len(rawCandEntries) {
+							seenSIDs := make(map[string]struct{}, len(candEntries))
+							for _, ce := range candEntries {
+								seenSIDs[ce.SessionID] = struct{}{}
+							}
+							moreEntries, _, bErr := candidateSessionsWithCatalog(s, h, cfg, cat, preQ, SessionSearchOptions{
+								Query:     pc.raw,
+								Scope:     opts.Scope,
+								Model:     opts.Model,
+								ActorRole: opts.Role,
+							}, time.Time{}, time.Time{}, nil, backfillCap, allowWriteCache)
+							if bErr != nil {
+								return AssociateResult{}, bErr
+							}
+							var deltaEntries []SessionCatalogEntry
+							for _, me := range moreEntries {
+								if excludeLowTrust && !hasPubKeys && recallView != nil {
+									if dID, ok := recallView.BySID[me.SessionID]; ok && recallView.Cards[dID].OwnerTurns == 0 {
+										continue
+									}
+								}
+								if _, dup := seenSIDs[me.SessionID]; !dup {
+									seenSIDs[me.SessionID] = struct{}{}
+									deltaEntries = append(deltaEntries, me)
+									if len(deltaEntries) >= remBudget {
+										break
+									}
+								}
+							}
+							if len(deltaEntries) > 0 {
+								if _, bErr2 := scoreSessionBatch(deltaEntries); bErr2 != nil {
+									return AssociateResult{}, bErr2
+								}
 							}
 						}
 					}
@@ -1566,9 +1845,10 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			}
 		}
 
-		// Shortlist top candidate sessions via merged catalog or fast binary postings cache.
+		// Shortlist top candidate sessions via merged catalog or fast binary postings cache,
+		// prioritizing owner-plane ("o:") matches so genuine SpanOwner turns are never drowned out.
 		if cat != nil && len(cat.Sessions) > 0 && opts.Layer != "grain" && !peerForbidsSessions {
-			candEntries, _, cErr := candidateSessionsWithCatalog(s, h, cfg, cat, q, SessionSearchOptions{
+			rawCandEntries, _, cErr := candidateSessionsWithCatalog(s, h, cfg, cat, q, SessionSearchOptions{
 				Query:     pc.lexicalPhrase,
 				Scope:     opts.Scope,
 				Model:     opts.Model,
@@ -1577,6 +1857,7 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 			if cErr != nil {
 				return AssociateResult{}, cErr
 			}
+			candEntries, _, _ := prioritizeSessionCandidates(q, nil, rawCandEntries, 24)
 			var turnRefs []string
 			var turnLocs []sessionTurnLoc
 			var sessDocs []SearchDocument
@@ -1939,6 +2220,9 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 		return strings.Compare(a.ref, b.ref)
 	})
 	maxSessionMaterialize := max(limit*6, 40)
+	if opts.Scope != "" || opts.Model != "" || opts.Role != "" {
+		maxSessionMaterialize = max(limit*20, 128)
+	}
 	if len(sessionFieldEntries) > maxSessionMaterialize {
 		sessionFieldEntries = sessionFieldEntries[:maxSessionMaterialize]
 	}

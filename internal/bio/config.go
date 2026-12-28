@@ -572,7 +572,8 @@ func entriesTreeFinger(h *store.Home) entriesFinger {
 }
 
 // ResetRuntimeCaches clears process-local read caches (entry catalog, hydration,
-// quantize caches) for deterministic cold-start testing.
+// quantize, world/splat graph, verified session, and recall index caches) for
+// deterministic cold-start testing.
 func ResetRuntimeCaches() {
 	entryCatMemMu.Lock()
 	clear(entryCatMem)
@@ -585,6 +586,30 @@ func ResetRuntimeCaches() {
 	quantizeMemMu.Lock()
 	clear(quantizeMem)
 	quantizeMemMu.Unlock()
+
+	worldIdxMemMu.Lock()
+	clear(worldIdxMem)
+	worldIdxMemMu.Unlock()
+
+	splatGraphMemMu.Lock()
+	clear(splatGraphMem)
+	splatGraphMemMu.Unlock()
+
+	verifiedSessMemMu.Lock()
+	clear(verifiedSessMem)
+	verifiedSessMemMu.Unlock()
+
+	recallIdxCacheMu.Lock()
+	clear(recallIdxCache)
+	recallIdxCacheMu.Unlock()
+
+	recallCardsCacheMu.Lock()
+	clear(recallCardsCache)
+	recallCardsCacheMu.Unlock()
+
+	sessMetaMemMu.Lock()
+	clear(sessMetaMem)
+	sessMetaMemMu.Unlock()
 }
 
 // HydrateConfigLoaded loads the ledger read-only once (never writing to disk),

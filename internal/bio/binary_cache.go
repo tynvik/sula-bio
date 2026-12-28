@@ -458,6 +458,47 @@ func readCachedWorldIndexBin(root *os.Root) (WorldIndex, error) {
 	return decodeWorldIndexBin(raw, jSize, jMtime, checkJSON)
 }
 
+// peekCachedWorldIndexBinHeader reads ONLY the <=4 KiB header prefix of world_index.bin
+// (zero 15 MiB payload read) so callers can reject mismatched LedgerHead / SessionsDigest /
+// GovDigest before reading or decoding the full binary graph.
+func peekCachedWorldIndexBinHeader(h *store.Home) (WorldIndex, bool) {
+	if h == nil || h.CachePath() == "" {
+		return WorldIndex{}, false
+	}
+	root, err := store.OpenDirPinned(h.CachePath())
+	if err != nil {
+		return WorldIndex{}, false
+	}
+	defer root.Close()
+	checkJSON := false
+	var jSize, jMtime int64
+	if jInfo, err := root.Lstat(worldIndexFileName); err == nil && jInfo.Mode().IsRegular() {
+		checkJSON = true
+		jSize = jInfo.Size()
+		jMtime = jInfo.ModTime().UnixNano()
+	}
+	f, err := root.Open(worldIndexBinFileName)
+	if err != nil {
+		return WorldIndex{}, false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() < int64(len(worldIndexBinMagic)+16+binChecksumBytes) || st.Size() > maxWorldIndexBytes {
+		return WorldIndex{}, false
+	}
+	bodyLen := st.Size() - binChecksumBytes
+	hdrLen := min(int64(4096), bodyLen)
+	hdrBuf := make([]byte, hdrLen)
+	if _, err := io.ReadFull(f, hdrBuf); err != nil {
+		return WorldIndex{}, false
+	}
+	idx, err := decodeWorldIndexBinHeaderPrefix(hdrBuf, jSize, jMtime, checkJSON)
+	if err != nil {
+		return WorldIndex{}, false
+	}
+	return idx, true
+}
+
 func writeCachedWorldIndexBinWithWriter(cachePath string, idx WorldIndex, writeFn func(string, []byte) error) error {
 	var jSize, jMtime int64
 	if jInfo, err := os.Lstat(filepath.Join(cachePath, worldIndexFileName)); err == nil && jInfo.Mode().IsRegular() {
