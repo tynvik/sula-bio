@@ -9,6 +9,8 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -1112,12 +1114,43 @@ func (s *Service) loadOrBuildWorldIndexFast(
 	return idx, rebuilt, cat, err
 }
 
+func (s *Service) rebuildRecallAfterCompact(h *store.Home, cfg ConfigV3, idx WorldIndex) error {
+	if RecallV1Dir(h) == "" {
+		return nil
+	}
+	if idx.Stats.IndexedSessions >= 256 || idx.Stats.IndexedEntries >= 1000 {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
+	_, err := s.BuildRecallIndex(context.Background(), h, cfg)
+	if err == nil {
+		return nil
+	}
+	code := ErrorPayload(err).Code
+	if code == ErrSnapshotDrift {
+		// A concurrent purge committed between compactIndexLocked and BuildRecallIndex;
+		// retry once against the post-purge snapshot.
+		_, err = s.BuildRecallIndex(context.Background(), h, cfg)
+		if err == nil || ErrorPayload(err).Code == ErrSnapshotDrift || ErrorPayload(err).Code == ErrPurgeIncomplete {
+			return nil
+		}
+		return err
+	}
+	if code == ErrPurgeIncomplete {
+		// compactIndexLocked already verified no pre-existing crash marker under h.Update,
+		// so ErrPurgeIncomplete here means a concurrent Purge started after compact and
+		// owns the post-purge recall-v1 rebuild.
+		return nil
+	}
+	return err
+}
+
 // RebuildWorldIndex acquires the ledger write lock (h.Update) and rebuilds both
 // the session catalog and world index under an active fenced transaction (B1).
 func (s *Service) RebuildWorldIndex(h *store.Home, cfg ConfigV3) (WorldIndex, error) {
 	idx, err := s.compactIndexLocked(context.Background(), h, cfg, false)
 	if err == nil {
-		_, _ = s.BuildRecallIndex(context.Background(), h, cfg)
+		err = s.rebuildRecallAfterCompact(h, cfg, idx)
 	}
 	return idx, err
 }
@@ -1127,7 +1160,7 @@ func (s *Service) RebuildWorldIndex(h *store.Home, cfg ConfigV3) (WorldIndex, er
 func (s *Service) RebuildWorldIndexFromTruth(h *store.Home, cfg ConfigV3) (WorldIndex, error) {
 	idx, err := s.compactIndexLocked(context.Background(), h, cfg, true)
 	if err == nil {
-		_, _ = s.BuildRecallIndex(context.Background(), h, cfg)
+		err = s.rebuildRecallAfterCompact(h, cfg, idx)
 	}
 	return idx, err
 }

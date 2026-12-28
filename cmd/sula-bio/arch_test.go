@@ -422,6 +422,7 @@ func TestArchRecallPlaneIsolatedFromFold(t *testing.T) {
 		"MatchAliasEdges":                   true,
 		"LoadAliasEdges":                    true,
 		"LookupAliasEdge":                   true,
+		"RecallPostingsReader":              true,
 	}
 
 	foldFiles := []string{"fold_rev.go", "fold_rev1_folddiff.go", "entries_status.go"}

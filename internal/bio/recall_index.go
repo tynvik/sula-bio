@@ -14,6 +14,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -23,14 +25,19 @@ import (
 )
 
 const (
-	RecallIndexFormat   = "sula-bio/local-recall@1"
-	RecallIndexDirName  = "recall-v1"
-	RecallCurrentFile   = "CURRENT"
-	RecallManifestFile  = "manifest.json"
-	RecallCardsFile     = "cards.jsonl"
-	RecallPostingsFile  = "postings.bin"
-	RecallVoiceHints    = "voice-hints.jsonl"
-	RecallPostingsMagic = "LCRPOST1"
+	RecallIndexFormat          = "sula-bio/local-recall@1"
+	RecallIndexDirName         = "recall-v1"
+	RecallCurrentFile          = "CURRENT"
+	RecallManifestFile         = "manifest.json"
+	RecallCardsFile            = "cards.jsonl"
+	RecallPostingsFile         = "postings.bin"
+	RecallVoiceHints           = "voice-hints.jsonl"
+	RecallPostingsMagic        = "LCRPOST2"
+	RecallPostingsBlockTerms   = 64
+	recallPostingsFooterSize   = 32
+	maxRecallBlockCacheEntries = 64
+	maxAssistantAnchorsPerTurn = 256
+	maxPasteAnchorsPerTurn     = 64
 )
 
 // FileMark captures the exact validated byte prefix of one sessions/ JSONL file (P2.1).
@@ -46,6 +53,7 @@ type FileMark struct {
 // RecallManifest describes one immutable recall-v1 generation (P2.1).
 type RecallManifest struct {
 	Format           string     `json:"format"` // "sula-bio/local-recall@1"
+	PostingsFormat   string     `json:"postings_format,omitempty"`
 	Classifier       string     `json:"classifier"`
 	Tokenizer        string     `json:"tokenizer"` // "recall-tok@1"
 	BuiltAt          string     `json:"built_at,omitempty"`
@@ -73,14 +81,87 @@ type RecallPosting struct {
 	TF    int
 }
 
+type compactPosting struct {
+	docID uint32
+	tf    uint32
+}
+
+type postingsBlockDirEntry struct {
+	firstTerm string
+	off       int64
+	length    uint32
+}
+
+// RecallPostingsReader serves O(log V) on-disk ReadAt lookups over an LCRPOST2
+// sparse-directory postings.bin without materializing the corpus postings map in heap.
+type RecallPostingsReader struct {
+	path       string
+	fileSize   int64
+	maxDocs    int
+	numTerms   uint32
+	dir        []postingsBlockDirEntry
+	cacheMu    sync.RWMutex
+	blockCache map[int]map[string][]RecallPosting
+}
+
 // RecallIndex is the in-memory representation of a validated recall-v1 generation.
 type RecallIndex struct {
-	GenName  string
-	Manifest RecallManifest
-	Cards    []SessionCard
-	BySID    map[string]int
-	Postings map[string][]RecallPosting // prefixed term ("o:", "a:", "x:") -> sorted postings
-	FileSIDs map[string][]string        // file relpath -> sorted SIDs contributed by that file
+	GenName        string
+	Manifest       RecallManifest
+	Cards          []SessionCard
+	BySID          map[string]int
+	Postings       map[string][]RecallPosting // nil for disk-backed LCRPOST2; use LookupBasePostings / BaseDocFreq
+	PostingsReader *RecallPostingsReader      // sparse on-disk LCRPOST2 reader
+	FileSIDs       map[string][]string        // file relpath -> sorted SIDs contributed by that file
+}
+
+// LookupBasePostings returns the sorted base postings slice for term via O(log V)
+// sparse block ReadAt (or in-memory Postings if populated).
+func (ri *RecallIndex) LookupBasePostings(term string) []RecallPosting {
+	if ri == nil {
+		return nil
+	}
+	if ri.PostingsReader != nil {
+		return ri.PostingsReader.Lookup(term)
+	}
+	if ri.Postings != nil {
+		return ri.Postings[term]
+	}
+	return nil
+}
+
+// BaseDocFreq returns the document frequency of term in the base index.
+func (ri *RecallIndex) BaseDocFreq(term string) int {
+	if ri == nil {
+		return 0
+	}
+	if ri.PostingsReader != nil {
+		return len(ri.PostingsReader.Lookup(term))
+	}
+	if ri.Postings != nil {
+		return len(ri.Postings[term])
+	}
+	return 0
+}
+
+// ForEachTerm streams every term in the base index (for diagnostics/tests) without
+// keeping the entire postings map in heap.
+func (ri *RecallIndex) ForEachTerm(fn func(term string) bool) error {
+	if ri == nil || fn == nil {
+		return nil
+	}
+	if ri.Postings != nil {
+		for term := range ri.Postings {
+			if !fn(term) {
+				return nil
+			}
+		}
+		return nil
+	}
+	if ri.PostingsReader == nil {
+		return nil
+	}
+	return ri.PostingsReader.ForEachTerm(fn)
 }
 
 // testHookRecallGenStep is a package-internal test seam (nil in production) for
@@ -380,6 +461,38 @@ func sha256HexBytes(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
+func mergeTopPlaneAnchors(prefix string, planeTF map[string]int, capN int, dst map[string]int) {
+	if len(planeTF) == 0 {
+		return
+	}
+	if capN <= 0 || len(planeTF) <= capN {
+		for tok, n := range planeTF {
+			dst[prefix+tok] += n
+		}
+		return
+	}
+	type kv struct {
+		tok string
+		n   int
+	}
+	list := make([]kv, 0, len(planeTF))
+	for tok, n := range planeTF {
+		list = append(list, kv{tok: tok, n: n})
+	}
+	slices.SortFunc(list, func(a, b kv) int {
+		if a.n != b.n {
+			if a.n > b.n {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.tok, b.tok)
+	})
+	for i := 0; i < capN; i++ {
+		dst[prefix+list[i].tok] += list[i].n
+	}
+}
+
 func extractTurnPlanePostings(turn *SessionTurn, spans []Span, dst map[string]int, redactFn func(string) string) {
 	if turn == nil || turn.Erased || turn.Damaged {
 		return
@@ -387,6 +500,8 @@ func extractTurnPlanePostings(turn *SessionTurn, spans []Span, dst map[string]in
 	if redactFn == nil {
 		redactFn = func(s string) string { return s }
 	}
+	var asstTF map[string]int
+	var pasteTF map[string]int
 	if strings.TrimSpace(turn.Title) != "" {
 		// Title tokens live on the owner plane if the turn has any owner span,
 		// else on the assistant plane for assistant turns (redacted first per P1-2).
@@ -397,12 +512,15 @@ func extractTurnPlanePostings(turn *SessionTurn, spans []Span, dst map[string]in
 				break
 			}
 		}
-		prefix := "a:"
-		if hasOwner {
-			prefix = "o:"
-		}
 		for _, tok := range TokenizeRecall(redactFn(turn.Title)) {
-			dst[prefix+tok]++
+			if hasOwner {
+				dst["o:"+tok]++
+			} else {
+				if asstTF == nil {
+					asstTF = map[string]int{}
+				}
+				asstTF[tok]++
+			}
 		}
 	}
 	for _, sp := range spans {
@@ -411,19 +529,32 @@ func extractTurnPlanePostings(turn *SessionTurn, spans []Span, dst map[string]in
 			continue
 		}
 		txt = redactFn(txt)
-		var prefix string
 		switch sp.Class {
 		case SpanOwner:
-			prefix = "o:"
+			// Owner plane ("o:") stays 100% uncapped and lossless.
+			for _, tok := range TokenizeRecall(txt) {
+				dst["o:"+tok]++
+			}
 		case SpanAssistant:
-			prefix = "a:"
+			if asstTF == nil {
+				asstTF = map[string]int{}
+			}
+			for _, tok := range TokenizeRecall(txt) {
+				asstTF[tok]++
+			}
 		default:
-			prefix = "x:"
-		}
-		for _, tok := range TokenizeRecall(txt) {
-			dst[prefix+tok]++
+			if pasteTF == nil {
+				pasteTF = map[string]int{}
+			}
+			for _, tok := range TokenizeRecall(txt) {
+				pasteTF[tok]++
+			}
 		}
 	}
+	// Bound non-owner planes per turn (a: <= 256, x: <= 64 highest-TF anchors) so huge tool
+	// outputs/logs never bloat postings.bin or rebuild RSS.
+	mergeTopPlaneAnchors("a:", asstTF, maxAssistantAnchorsPerTurn, dst)
+	mergeTopPlaneAnchors("x:", pasteTF, maxPasteAnchorsPerTurn, dst)
 }
 
 // parseSessionFileRangeForRecall reads [startOff, endBound) from fullPath stopping
@@ -556,8 +687,10 @@ func probeSIDAndEntityFromLine(line []byte) (sid, eid string) {
 	return sid, probe.Env.EntityID
 }
 
-// encodeRecallPostings encodes postings in the exact LCRPOST1 binary format (P2.1).
-func encodeRecallPostings(postings map[string][]RecallPosting) []byte {
+// writeRecallPostingsV2File streams compact postings directly to disk in LCRPOST2
+// 64-term sparse-block format with a fixed 32-byte footer, computing SHA-256 on the fly
+// without materializing the entire postings.bin in heap.
+func writeRecallPostingsV2File(path string, postings map[string][]compactPosting) (string, error) {
 	terms := make([]string, 0, len(postings))
 	for t, list := range postings {
 		if len(list) > 0 {
@@ -566,44 +699,114 @@ func encodeRecallPostings(postings map[string][]RecallPosting) []byte {
 	}
 	slices.Sort(terms)
 
-	var buf bytes.Buffer
-	buf.WriteString(RecallPostingsMagic)
-	var tmp [binary.MaxVarintLen64]byte
-	writeUV := func(v uint64) {
-		n := binary.PutUvarint(tmp[:], v)
-		buf.Write(tmp[:n])
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", err
 	}
-	writeUV(uint64(len(terms)))
-	for _, term := range terms {
-		list := postings[term]
-		slices.SortFunc(list, func(a, b RecallPosting) int { return a.DocID - b.DocID })
-		writeUV(uint64(len(term)))
-		buf.WriteString(term)
-		writeUV(uint64(len(list)))
-		prevDoc := 0
-		for i, p := range list {
-			delta := p.DocID
-			if i > 0 {
-				delta = p.DocID - prevDoc
+	hasher := sha256.New()
+	bw := bufio.NewWriterSize(io.MultiWriter(f, hasher), 64*1024)
+	var written int64
+	writeRaw := func(p []byte) error {
+		n, wErr := bw.Write(p)
+		written += int64(n)
+		return wErr
+	}
+	if err := writeRaw([]byte(RecallPostingsMagic)); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+
+	var dir []postingsBlockDirEntry
+	var blkBuf bytes.Buffer
+	var uvTmp [binary.MaxVarintLen64]byte
+	putUV := func(dst *bytes.Buffer, v uint64) {
+		n := binary.PutUvarint(uvTmp[:], v)
+		dst.Write(uvTmp[:n])
+	}
+
+	for start := 0; start < len(terms); start += RecallPostingsBlockTerms {
+		end := min(start+RecallPostingsBlockTerms, len(terms))
+		blkBuf.Reset()
+		putUV(&blkBuf, uint64(end-start))
+		for _, term := range terms[start:end] {
+			list := postings[term]
+			putUV(&blkBuf, uint64(len(term)))
+			blkBuf.WriteString(term)
+			putUV(&blkBuf, uint64(len(list)))
+			var prevDoc uint32
+			for i, p := range list {
+				delta := p.docID
+				if i > 0 {
+					delta = p.docID - prevDoc
+				}
+				prevDoc = p.docID
+				putUV(&blkBuf, uint64(delta))
+				putUV(&blkBuf, uint64(p.tf))
 			}
-			prevDoc = p.DocID
-			writeUV(uint64(delta))
-			writeUV(uint64(p.TF))
 		}
+		blkOff := written
+		blkBytes := blkBuf.Bytes()
+		if err := writeRaw(blkBytes); err != nil {
+			_ = f.Close()
+			return "", err
+		}
+		dir = append(dir, postingsBlockDirEntry{
+			firstTerm: terms[start],
+			off:       blkOff,
+			length:    uint32(len(blkBytes)),
+		})
 	}
-	return buf.Bytes()
+
+	dirOff := written
+	var dirBuf bytes.Buffer
+	var le8 [8]byte
+	var le4 [4]byte
+	for _, de := range dir {
+		putUV(&dirBuf, uint64(len(de.firstTerm)))
+		dirBuf.WriteString(de.firstTerm)
+		binary.LittleEndian.PutUint64(le8[:], uint64(de.off))
+		dirBuf.Write(le8[:])
+		binary.LittleEndian.PutUint32(le4[:], de.length)
+		dirBuf.Write(le4[:])
+	}
+	dirBytes := dirBuf.Bytes()
+	if err := writeRaw(dirBytes); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+
+	var footer [recallPostingsFooterSize]byte
+	binary.LittleEndian.PutUint64(footer[0:8], uint64(dirOff))
+	binary.LittleEndian.PutUint32(footer[8:12], uint32(len(dirBytes)))
+	binary.LittleEndian.PutUint32(footer[12:16], uint32(len(terms)))
+	binary.LittleEndian.PutUint32(footer[16:20], uint32(len(dir)))
+	binary.LittleEndian.PutUint32(footer[20:24], 0)
+	copy(footer[24:32], RecallPostingsMagic)
+	if err := writeRaw(footer[:]); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := bw.Flush(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// decodeRecallPostings decodes an LCRPOST1 binary buffer with strict uint64
+// decodeRecallPostingsBlock decodes one LCRPOST2 64-term block with strict uint64
 // bounds, monotonic docID delta validation, and safe allocation caps (Lock 3 P2-1).
-func decodeRecallPostings(data []byte, maxDocs int) (map[string][]RecallPosting, error) {
-	if len(data) < len(RecallPostingsMagic) || string(data[:len(RecallPostingsMagic)]) != RecallPostingsMagic {
-		return nil, errors.New("invalid postings.bin magic")
-	}
+func decodeRecallPostingsBlock(data []byte, maxDocs int) (map[string][]RecallPosting, error) {
 	if maxDocs < 0 {
 		return nil, errors.New("invalid maxDocs")
 	}
-	pos := len(RecallPostingsMagic)
+	pos := 0
 	readUV := func() (uint64, error) {
 		v, n := binary.Uvarint(data[pos:])
 		if n <= 0 {
@@ -616,14 +819,11 @@ func decodeRecallPostings(data []byte, maxDocs int) (map[string][]RecallPosting,
 	if err != nil {
 		return nil, err
 	}
-	if termCount > uint64(len(data)-pos) {
-		return nil, errors.New("postings.bin term count exceeds payload")
+	if termCount == 0 || termCount > RecallPostingsBlockTerms || termCount > uint64(len(data)-pos) {
+		return nil, errors.New("postings.bin block term count out of range")
 	}
-	outCap := int(termCount)
-	if outCap > 65536 {
-		outCap = 65536
-	}
-	out := make(map[string][]RecallPosting, outCap)
+	out := make(map[string][]RecallPosting, int(termCount))
+	prevTerm := ""
 	for i := uint64(0); i < termCount; i++ {
 		tLen, err := readUV()
 		if err != nil || tLen > uint64(len(data)-pos) {
@@ -631,6 +831,10 @@ func decodeRecallPostings(data []byte, maxDocs int) (map[string][]RecallPosting,
 		}
 		term := string(data[pos : pos+int(tLen)])
 		pos += int(tLen)
+		if i > 0 && term <= prevTerm {
+			return nil, errors.New("postings.bin block terms out of order")
+		}
+		prevTerm = term
 		df, err := readUV()
 		if err != nil {
 			return nil, err
@@ -675,9 +879,212 @@ func decodeRecallPostings(data []byte, maxDocs int) (map[string][]RecallPosting,
 		out[term] = list
 	}
 	if pos != len(data) {
-		return nil, errors.New("trailing bytes in postings.bin")
+		return nil, errors.New("trailing bytes in postings.bin block")
 	}
 	return out, nil
+}
+
+// openRecallPostingsReader verifies postings.bin via streaming SHA-256 (32 KB buffer,
+// zero heap bloat), validates the LCRPOST2 header/footer, and loads ONLY the compact
+// sparse block directory into memory. The file is closed before returning (0 leaked fds).
+func openRecallPostingsReader(path, expectedSHA256 string, maxDocs int) (*RecallPostingsReader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	fileSize := st.Size()
+	if fileSize < int64(len(RecallPostingsMagic)+recallPostingsFooterSize) {
+		return nil, errors.New("postings.bin too small")
+	}
+	if expectedSHA256 != "" {
+		hasher := sha256.New()
+		buf := make([]byte, 32*1024)
+		if _, err := io.CopyBuffer(hasher, f, buf); err != nil {
+			return nil, err
+		}
+		if hex.EncodeToString(hasher.Sum(nil)) != expectedSHA256 {
+			return nil, errors.New("postings.bin sha256 mismatch")
+		}
+	}
+
+	var hdr [8]byte
+	if _, err := io.ReadFull(io.NewSectionReader(f, 0, 8), hdr[:]); err != nil {
+		return nil, err
+	}
+	if string(hdr[:]) != RecallPostingsMagic {
+		return nil, errors.New("invalid postings.bin header magic")
+	}
+
+	var foot [recallPostingsFooterSize]byte
+	if _, err := io.ReadFull(io.NewSectionReader(f, fileSize-recallPostingsFooterSize, recallPostingsFooterSize), foot[:]); err != nil {
+		return nil, err
+	}
+	if string(foot[24:32]) != RecallPostingsMagic {
+		return nil, errors.New("invalid postings.bin footer magic")
+	}
+	dirOff := binary.LittleEndian.Uint64(foot[0:8])
+	dirLen := binary.LittleEndian.Uint32(foot[8:12])
+	numTerms := binary.LittleEndian.Uint32(foot[12:16])
+	numBlocks := binary.LittleEndian.Uint32(foot[16:20])
+	footerStart := uint64(fileSize - recallPostingsFooterSize)
+	if dirOff < 8 || dirOff > footerStart || uint64(dirLen) != footerStart-dirOff {
+		return nil, errors.New("postings.bin directory bounds invalid")
+	}
+	if numBlocks > 0 && dirLen == 0 {
+		return nil, errors.New("postings.bin empty directory for non-zero blocks")
+	}
+	if uint64(numBlocks) > uint64(dirLen)/12+1 {
+		return nil, errors.New("postings.bin block count exceeds directory")
+	}
+
+	dirRaw := make([]byte, dirLen)
+	if dirLen > 0 {
+		if _, err := io.ReadFull(io.NewSectionReader(f, int64(dirOff), int64(dirLen)), dirRaw); err != nil {
+			return nil, err
+		}
+	}
+	dir := make([]postingsBlockDirEntry, 0, numBlocks)
+	pos := 0
+	for b := uint32(0); b < numBlocks; b++ {
+		tLen, n := binary.Uvarint(dirRaw[pos:])
+		if n <= 0 {
+			return nil, errors.New("truncated postings.bin directory varint")
+		}
+		pos += n
+		if tLen > uint64(len(dirRaw)-pos) {
+			return nil, errors.New("truncated postings.bin directory term")
+		}
+		firstTerm := string(dirRaw[pos : pos+int(tLen)])
+		pos += int(tLen)
+		if pos+12 > len(dirRaw) {
+			return nil, errors.New("truncated postings.bin directory offset")
+		}
+		bOff := binary.LittleEndian.Uint64(dirRaw[pos : pos+8])
+		bLen := binary.LittleEndian.Uint32(dirRaw[pos+8 : pos+12])
+		pos += 12
+		if bOff < 8 || bLen == 0 || bOff > dirOff || uint64(bLen) > dirOff-bOff {
+			return nil, errors.New("postings.bin block range invalid")
+		}
+		if b > 0 && firstTerm <= dir[b-1].firstTerm {
+			return nil, errors.New("postings.bin directory out of order")
+		}
+		dir = append(dir, postingsBlockDirEntry{
+			firstTerm: firstTerm,
+			off:       int64(bOff),
+			length:    bLen,
+		})
+	}
+	if pos != len(dirRaw) {
+		return nil, errors.New("trailing bytes in postings.bin directory")
+	}
+	return &RecallPostingsReader{
+		path:       path,
+		fileSize:   fileSize,
+		maxDocs:    maxDocs,
+		numTerms:   numTerms,
+		dir:        dir,
+		blockCache: make(map[int]map[string][]RecallPosting, 16),
+	}, nil
+}
+
+func (r *RecallPostingsReader) readBlock(bi int) (map[string][]RecallPosting, error) {
+	if r == nil || bi < 0 || bi >= len(r.dir) {
+		return nil, nil
+	}
+	r.cacheMu.RLock()
+	if blk, ok := r.blockCache[bi]; ok {
+		r.cacheMu.RUnlock()
+		return blk, nil
+	}
+	r.cacheMu.RUnlock()
+
+	de := r.dir[bi]
+	f, err := os.Open(r.path)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, de.length)
+	_, err = io.ReadFull(io.NewSectionReader(f, de.off, int64(de.length)), buf)
+	_ = f.Close()
+	if err != nil {
+		return nil, err
+	}
+	blk, err := decodeRecallPostingsBlock(buf, r.maxDocs)
+	if err != nil {
+		return nil, err
+	}
+
+	r.cacheMu.Lock()
+	if len(r.blockCache) >= maxRecallBlockCacheEntries {
+		clear(r.blockCache)
+	}
+	r.blockCache[bi] = blk
+	r.cacheMu.Unlock()
+	return blk, nil
+}
+
+// Lookup binary-searches the sparse directory and preads ONLY the single 64-term block
+// that may contain term.
+func (r *RecallPostingsReader) Lookup(term string) []RecallPosting {
+	if r == nil || len(r.dir) == 0 || term == "" {
+		return nil
+	}
+	if term < r.dir[0].firstTerm {
+		return nil
+	}
+	// Find largest bi with r.dir[bi].firstTerm <= term.
+	lo, hi := 0, len(r.dir)-1
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		if r.dir[mid].firstTerm <= term {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	blk, err := r.readBlock(lo)
+	if err != nil || blk == nil {
+		return nil
+	}
+	return blk[term]
+}
+
+// ForEachTerm streams all blocks sequentially without holding the whole index in heap.
+func (r *RecallPostingsReader) ForEachTerm(fn func(term string) bool) error {
+	if r == nil || fn == nil || len(r.dir) == 0 {
+		return nil
+	}
+	f, err := os.Open(r.path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var buf []byte
+	for _, de := range r.dir {
+		if cap(buf) < int(de.length) {
+			buf = make([]byte, de.length)
+		} else {
+			buf = buf[:de.length]
+		}
+		if _, err := io.ReadFull(io.NewSectionReader(f, de.off, int64(de.length)), buf); err != nil {
+			return err
+		}
+		blk, err := decodeRecallPostingsBlock(buf, r.maxDocs)
+		if err != nil {
+			return err
+		}
+		for term := range blk {
+			if !fn(term) {
+				return nil
+			}
+		}
+	}
+	return nil
 }
 
 func fsyncFile(path string) error {
@@ -799,9 +1206,9 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 	}
 
 	cardBySID := make(map[string]SessionCard, len(rels))
-	tmpSIDToID := make(map[string]int, len(rels))
+	tmpSIDToID := make(map[string]uint32, len(rels))
 	tmpIDToSID := make([]string, 0, len(rels))
-	rawPostings := map[string][]RecallPosting{}
+	rawPostings := map[string][]compactPosting{}
 	fileSIDs := map[string][]string{}
 	baseBadLines := 0
 
@@ -837,7 +1244,7 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 		if htErr != nil {
 			continue
 		}
-		// Stream per-file: build cards and accumulate postings for this file ONLY,
+		// Stream per-file: build cards and accumulate compact uint32 postings for this file ONLY,
 		// then immediately drop raw turns + ContentObj + Spans so memory stays bounded!
 		fileTurnsBySID := map[string][]IndexedTurn{}
 		filePostingsBySID := map[string]map[string]int{}
@@ -872,13 +1279,13 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 				}
 				tmpID, ok := tmpSIDToID[sid]
 				if !ok {
-					tmpID = len(tmpIDToSID)
+					tmpID = uint32(len(tmpIDToSID))
 					tmpSIDToID[sid] = tmpID
 					tmpIDToSID = append(tmpIDToSID, sid)
 				}
 				for term, tf := range filePostingsBySID[sid] {
 					if tf > 0 {
-						rawPostings[term] = append(rawPostings[term], RecallPosting{DocID: tmpID, TF: tf})
+						rawPostings[term] = append(rawPostings[term], compactPosting{docID: tmpID, tf: uint32(min(tf, 1<<30))})
 					}
 				}
 			}
@@ -904,71 +1311,7 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 
 	cards := make([]SessionCard, 0, len(sids))
 	bySID := make(map[string]int, len(sids))
-	tmpToFinal := make([]int, len(tmpIDToSID))
-	var cardsBuf bytes.Buffer
-
-	for docID, sid := range sids {
-		card := cardBySID[sid]
-		card.anchorTF = nil
-		card.spanTok = nil
-		bySID[sid] = docID
-		if tmpID, ok := tmpSIDToID[sid]; ok {
-			tmpToFinal[tmpID] = docID
-		}
-		cards = append(cards, card)
-		rawCard, mErr := json.Marshal(card)
-		if mErr != nil {
-			return nil, mErr
-		}
-		cardsBuf.Write(rawCard)
-		cardsBuf.WriteByte('\n')
-	}
-
-	// Remap DocIDs in-place from temporary file-scan order to final sorted SID order,
-	// coalescing duplicate DocIDs if a session spanned multiple files.
-	for term, list := range rawPostings {
-		for i := range list {
-			list[i].DocID = tmpToFinal[list[i].DocID]
-		}
-		if len(list) > 1 {
-			slices.SortFunc(list, func(a, b RecallPosting) int { return a.DocID - b.DocID })
-			w := 0
-			for r := 1; r < len(list); r++ {
-				if list[r].DocID == list[w].DocID {
-					list[w].TF += list[r].TF
-				} else {
-					w++
-					list[w] = list[r]
-				}
-			}
-			list = list[:w+1]
-		}
-		rawPostings[term] = list
-	}
-	allPostings := rawPostings
-
-	cardsBytes := cardsBuf.Bytes()
-	postingsBytes := encodeRecallPostings(allPostings)
-
-	manifest := RecallManifest{
-		Format:           RecallIndexFormat,
-		Classifier:       SpanClassifierVersion,
-		Tokenizer:        RecallTokenizerVersion,
-		BuiltAt:          time.Now().UTC().Format(time.RFC3339Nano),
-		ErasuresDigest:   erasuresBefore,
-		PolicyDigest:     policyDigest,
-		VoiceHintsDigest: voiceHintsDigest,
-		BaseBadLines:     baseBadLines,
-		Files:            marks,
-		Docs:             len(cards),
-		CardsSHA256:      sha256HexBytes(cardsBytes),
-		PostingsSHA256:   sha256HexBytes(postingsBytes),
-	}
-	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	manifestBytes = append(manifestBytes, '\n')
+	tmpToFinal := make([]uint32, len(tmpIDToSID))
 
 	genName := newRecallGenName()
 	genDir := filepath.Join(recallDir, genName)
@@ -985,20 +1328,131 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 			return nil, err
 		}
 	}
-	if err := writeFileFsync(filepath.Join(stagingDir, RecallCardsFile), cardsBytes); err != nil {
+	// Stream cards.jsonl directly to disk while computing SHA-256 (zero giant buffer).
+	cardsPath := filepath.Join(stagingDir, RecallCardsFile)
+	cf, err := os.OpenFile(cardsPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
 		cleanupStaging()
 		return nil, err
 	}
+	cardsHasher := sha256.New()
+	cardsBW := bufio.NewWriterSize(io.MultiWriter(cf, cardsHasher), 64*1024)
+	for docID, sid := range sids {
+		card := cardBySID[sid]
+		card.anchorTF = nil
+		card.spanTok = nil
+		bySID[sid] = docID
+		if tmpID, ok := tmpSIDToID[sid]; ok {
+			tmpToFinal[tmpID] = uint32(docID)
+		}
+		cards = append(cards, card)
+		rawCard, mErr := json.Marshal(card)
+		if mErr != nil {
+			_ = cf.Close()
+			cleanupStaging()
+			return nil, mErr
+		}
+		if _, wErr := cardsBW.Write(rawCard); wErr != nil {
+			_ = cf.Close()
+			cleanupStaging()
+			return nil, wErr
+		}
+		if wErr := cardsBW.WriteByte('\n'); wErr != nil {
+			_ = cf.Close()
+			cleanupStaging()
+			return nil, wErr
+		}
+	}
+	if err := cardsBW.Flush(); err != nil {
+		_ = cf.Close()
+		cleanupStaging()
+		return nil, err
+	}
+	if err := cf.Sync(); err != nil {
+		_ = cf.Close()
+		cleanupStaging()
+		return nil, err
+	}
+	if err := cf.Close(); err != nil {
+		cleanupStaging()
+		return nil, err
+	}
+	cardsSHA := hex.EncodeToString(cardsHasher.Sum(nil))
+	cardBySID = nil
+	tmpSIDToID = nil
+	tmpIDToSID = nil
+
+	// Remap compact DocIDs in-place from temporary file-scan order to final sorted SID order,
+	// coalescing duplicate DocIDs if a session spanned multiple files.
+	for term, list := range rawPostings {
+		for i := range list {
+			list[i].docID = tmpToFinal[list[i].docID]
+		}
+		if len(list) > 1 {
+			slices.SortFunc(list, func(a, b compactPosting) int {
+				if a.docID < b.docID {
+					return -1
+				}
+				if a.docID > b.docID {
+					return 1
+				}
+				return 0
+			})
+			w := 0
+			for r := 1; r < len(list); r++ {
+				if list[r].docID == list[w].docID {
+					sum := uint64(list[w].tf) + uint64(list[r].tf)
+					if sum > 1<<30 {
+						sum = 1 << 30
+					}
+					list[w].tf = uint32(sum)
+				} else {
+					w++
+					list[w] = list[r]
+				}
+			}
+			list = list[:w+1]
+		}
+		rawPostings[term] = list
+	}
+	tmpToFinal = nil
+
 	if testHookRecallGenStep != nil {
 		if err := testHookRecallGenStep("postings"); err != nil {
 			cleanupStaging()
 			return nil, err
 		}
 	}
-	if err := writeFileFsync(filepath.Join(stagingDir, RecallPostingsFile), postingsBytes); err != nil {
+	postingsSHA, err := writeRecallPostingsV2File(filepath.Join(stagingDir, RecallPostingsFile), rawPostings)
+	// Immediately release rawPostings map before manifest write & lock commit!
+	rawPostings = nil
+	if err != nil {
 		cleanupStaging()
 		return nil, err
 	}
+
+	manifest := RecallManifest{
+		Format:           RecallIndexFormat,
+		PostingsFormat:   RecallPostingsMagic,
+		Classifier:       SpanClassifierVersion,
+		Tokenizer:        RecallTokenizerVersion,
+		BuiltAt:          time.Now().UTC().Format(time.RFC3339Nano),
+		ErasuresDigest:   erasuresBefore,
+		PolicyDigest:     policyDigest,
+		VoiceHintsDigest: voiceHintsDigest,
+		BaseBadLines:     baseBadLines,
+		Files:            marks,
+		Docs:             len(cards),
+		CardsSHA256:      cardsSHA,
+		PostingsSHA256:   postingsSHA,
+	}
+	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		cleanupStaging()
+		return nil, err
+	}
+	manifestBytes = append(manifestBytes, '\n')
+
 	if testHookRecallGenStep != nil {
 		if err := testHookRecallGenStep("manifest"); err != nil {
 			cleanupStaging()
@@ -1084,17 +1538,26 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 		return nil, commitErr
 	}
 
+	// Open compact sparse LCRPOST2 reader on the committed postings.bin (SHA already verified on write).
+	pReader, prErr := openRecallPostingsReader(filepath.Join(genDir, RecallPostingsFile), "", len(cards))
+	if prErr != nil {
+		return nil, prErr
+	}
 	ri := &RecallIndex{
-		GenName:  genName,
-		Manifest: manifest,
-		Cards:    cards,
-		BySID:    bySID,
-		Postings: allPostings,
-		FileSIDs: fileSIDs,
+		GenName:        genName,
+		Manifest:       manifest,
+		Cards:          cards,
+		BySID:          bySID,
+		PostingsReader: pReader,
+		FileSIDs:       fileSIDs,
 	}
 	cacheKey := h.PrivatePath() + "|" + erasuresBefore + "|" + policyDigest + "|" + voiceHintsDigest + "|" + genName
 	putRecallIdxCache(h.PrivatePath(), cacheKey, ri)
 	putRecallCardsCache(h.PrivatePath(), cacheKey, ri)
+	if len(cards) >= 256 {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
 	return ri, nil
 }
 
@@ -1172,6 +1635,7 @@ func loadRecallIndexInternal(h *store.Home, expectedPolicyID string, loadPosting
 			return nil, nil
 		}
 		if manifest.Format != RecallIndexFormat ||
+			manifest.PostingsFormat != RecallPostingsMagic ||
 			manifest.Classifier != SpanClassifierVersion ||
 			manifest.Tokenizer != RecallTokenizerVersion ||
 			manifest.ErasuresDigest != liveDigest ||
@@ -1188,19 +1652,6 @@ func loadRecallIndexInternal(h *store.Home, expectedPolicyID string, loadPosting
 		}
 		if sha256HexBytes(cardsRaw) != manifest.CardsSHA256 {
 			return nil, nil
-		}
-		var postingsRaw []byte
-		if loadPostings {
-			postingsRaw, err = os.ReadFile(filepath.Join(genDir, RecallPostingsFile))
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) && attempt == 0 {
-					continue
-				}
-				return nil, nil
-			}
-			if sha256HexBytes(postingsRaw) != manifest.PostingsSHA256 {
-				return nil, nil
-			}
 		}
 
 		cards := make([]SessionCard, 0, manifest.Docs)
@@ -1263,21 +1714,24 @@ func loadRecallIndexInternal(h *store.Home, expectedPolicyID string, loadPosting
 			fileSIDs[f] = sids
 		}
 
-		var postings map[string][]RecallPosting
+		var pReader *RecallPostingsReader
 		if loadPostings {
-			postings, err = decodeRecallPostings(postingsRaw, len(cards))
+			pReader, err = openRecallPostingsReader(filepath.Join(genDir, RecallPostingsFile), manifest.PostingsSHA256, len(cards))
 			if err != nil {
+				if errors.Is(err, os.ErrNotExist) && attempt == 0 {
+					continue
+				}
 				return nil, nil
 			}
 		}
 
 		ri := &RecallIndex{
-			GenName:  genName,
-			Manifest: manifest,
-			Cards:    cards,
-			BySID:    bySID,
-			Postings: postings,
-			FileSIDs: fileSIDs,
+			GenName:        genName,
+			Manifest:       manifest,
+			Cards:          cards,
+			BySID:          bySID,
+			PostingsReader: pReader,
+			FileSIDs:       fileSIDs,
 		}
 		if loadPostings {
 			putRecallIdxCache(h.PrivatePath(), cacheKey, ri)

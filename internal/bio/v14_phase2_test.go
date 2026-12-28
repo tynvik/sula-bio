@@ -512,7 +512,7 @@ func TestPurgeRacesHarvest(t *testing.T) {
 		if loaded.Manifest.ErasuresDigest != ComputeErasuresDigest(h) {
 			t.Fatalf("stale generation became CURRENT! manifest=%s live=%s", loaded.Manifest.ErasuresDigest, ComputeErasuresDigest(h))
 		}
-		if len(loaded.Postings["o:"+strings.ToLower(secret)]) > 0 {
+		if len(loaded.LookupBasePostings("o:"+strings.ToLower(secret))) > 0 {
 			t.Fatalf("purged token present in active recall-v1 postings after race!")
 		}
 	}

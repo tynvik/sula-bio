@@ -93,6 +93,7 @@ func readSessionDeltaInternal(
 	var manifestBuiltAt time.Time
 	if m == nil ||
 		m.Format != RecallIndexFormat ||
+		m.PostingsFormat != RecallPostingsMagic ||
 		m.Classifier != SpanClassifierVersion ||
 		m.Tokenizer != RecallTokenizerVersion {
 		stats.BaseAbsent = true
@@ -429,7 +430,7 @@ func (v *EffectiveRecallView) LookupPostings(term string) []RecallPosting {
 	if v.base == nil {
 		return v.Postings[term]
 	}
-	baseList := v.base.Postings[term]
+	baseList := v.base.LookupBasePostings(term)
 	deltaList := v.deltaPostings[term]
 	if len(deltaList) == 0 {
 		if len(baseList) == 0 {
@@ -500,7 +501,7 @@ func (v *EffectiveRecallView) DocFreq(term string) int {
 	if v.base == nil {
 		return len(v.Postings[term])
 	}
-	baseList := v.base.Postings[term]
+	baseList := v.base.LookupBasePostings(term)
 	deltaList := v.deltaPostings[term]
 	if len(deltaList) == 0 {
 		if !v.baseHasDropped {
@@ -627,17 +628,20 @@ func loadEffectiveRecallViewInternal(h *store.Home, cfg ConfigV3, maxDeltaBytes 
 }
 
 func mergeBaseAndDelta(base *RecallIndex, ov *DeltaOverlay, stats DeltaStats, skipPostings bool) *EffectiveRecallView {
-	// Fast path: valid base and zero delta changes -> reuse base slices read-only!
+	// Fast path: valid base and zero delta changes -> reuse base slices + sparse LCRPOST2 reader!
 	if base != nil && len(ov.DroppedFiles) == 0 && len(ov.ReplacedSIDs) == 0 && len(ov.AppendedCards) == 0 {
-		var post map[string][]RecallPosting
-		if !skipPostings {
-			post = base.Postings
+		if skipPostings {
+			return &EffectiveRecallView{
+				Cards: base.Cards,
+				BySID: base.BySID,
+				Delta: stats,
+			}
 		}
 		return &EffectiveRecallView{
-			Cards:    base.Cards,
-			BySID:    base.BySID,
-			Postings: post,
-			Delta:    stats,
+			Cards: base.Cards,
+			BySID: base.BySID,
+			Delta: stats,
+			base:  base,
 		}
 	}
 

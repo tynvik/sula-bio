@@ -21,7 +21,7 @@ const (
 )
 
 // SpanClassifierVersion identifies the deterministic span classifier ruleset.
-const SpanClassifierVersion = "span-class@1.1"
+const SpanClassifierVersion = "span-class@1.2"
 
 // String returns the canonical ASCII label for a SpanClass.
 func (c SpanClass) String() string {
@@ -520,6 +520,7 @@ type byteRange struct {
 
 var harnessTagNames = []string{
 	"system-reminder",
+	"system_message",
 	"pasted_content",
 	"command-message",
 	"local-command-stdout",
@@ -530,6 +531,7 @@ var harnessTagNames = []string{
 // untrustedContentHarnessTags carry arbitrary untrusted payloads that may contain forged
 // closing tags; match with strings.LastIndex so a forged early closer cannot escape (P1-1).
 var untrustedContentHarnessTags = map[string]bool{
+	"system_message":       true,
 	"pasted_content":       true,
 	"tool_result":          true,
 	"function_results":     true,
@@ -565,8 +567,208 @@ func extractEnvelopeNonce(header string) string {
 	return rest[:end]
 }
 
-// findHarnessRegions locates all spotlighting envelopes and harness tag regions
-// in s in O(N) time with byte-offset-safe ASCII folding (P0-1, P1-1, P2).
+// extendSystemMessageLeadIn extends a <SYSTEM_MESSAGE> region start backward to
+// include an inline or immediately preceding "The following is a <SYSTEM_MESSAGE>..." lead-in line.
+func extendSystemMessageLeadIn(low string, regionStart, minStart int) int {
+	// Case 1: <SYSTEM_MESSAGE> matched inline inside the lead-in line itself
+	// ("The following is a <SYSTEM_MESSAGE> not actually sent by the user.").
+	sameLineStart := minStart
+	if prevNL := strings.LastIndexByte(low[minStart:regionStart], '\n'); prevNL >= 0 {
+		sameLineStart = minStart + prevNL + 1
+	}
+	sameLineEnd := len(low)
+	if nextNL := strings.IndexByte(low[regionStart:], '\n'); nextNL >= 0 {
+		sameLineEnd = regionStart + nextNL
+	}
+	if strings.HasPrefix(strings.TrimSpace(low[sameLineStart:sameLineEnd]), "the following is a <system_message>") {
+		return sameLineStart
+	}
+
+	// Case 2: <SYSTEM_MESSAGE> is on its own line; scan immediately preceding non-blank line.
+	cur := sameLineStart
+	if cur > minStart && low[cur-1] == '\n' {
+		cur--
+	}
+	for cur > minStart {
+		prevNL := strings.LastIndexByte(low[minStart:cur], '\n')
+		var lineStart int
+		if prevNL < 0 {
+			lineStart = minStart
+		} else {
+			lineStart = minStart + prevNL + 1
+		}
+		trimmed := strings.TrimSpace(low[lineStart:cur])
+		if trimmed == "" {
+			if prevNL < 0 {
+				break
+			}
+			cur = minStart + prevNL
+			continue
+		}
+		if strings.HasPrefix(trimmed, "the following is a <system_message>") {
+			return lineStart
+		}
+		break
+	}
+	return regionStart
+}
+
+// findNextLineHarness scans forward from `from` (O(N) amortized) for line-start harness
+// blocks: bracketed client headers (`[<Client>: ...]` / `[Notice ...]` / `[System ...]`
+// / `[Your SOUL.md ...]`, matching clientHeaderBracketRe, with optional `<<<`..`>>>`
+// fenced body) and `──── From:` / `---- From:` agent-mail headers.
+func findNextLineHarness(s, low string, from int) (start, end int, found bool) {
+	n := len(s)
+	pos := from
+	// Align to start of current or next line.
+	if pos > 0 && s[pos-1] != '\n' {
+		if nl := strings.IndexByte(s[pos:], '\n'); nl >= 0 {
+			pos += nl + 1
+		} else {
+			return -1, -1, false
+		}
+	}
+	const boxDash4 = "────" // 4x U+2500 (12 UTF-8 bytes)
+	for pos < n {
+		lineStart := pos
+		nl := strings.IndexByte(s[pos:], '\n')
+		var lineEnd, nextPos int
+		if nl >= 0 {
+			lineEnd = pos + nl
+			nextPos = lineEnd + 1
+		} else {
+			lineEnd = n
+			nextPos = n
+		}
+		lineLow := strings.TrimLeft(low[lineStart:lineEnd], " \t")
+		lineRaw := strings.TrimLeft(s[lineStart:lineEnd], " \t")
+
+		// 1. Bracketed client system header blocks ([<Client>: ...] / [Notice ...] / [System ...] / [Your SOUL.md ...]),
+		// matching the exact clientHeaderBracketRe whitelist used by CleanHumanUtterance (preserving user [TODO] and [link](...)).
+		if clientHeaderBracketRe.MatchString(lineRaw) {
+			regEnd := nextPos
+			// If bracket is unclosed on this line, scan until closing ']' line or blank line.
+			if !strings.HasSuffix(strings.TrimRight(lineRaw, " \t\r"), "]") {
+				scan := nextPos
+				for scan < n {
+					snl := strings.IndexByte(s[scan:], '\n')
+					var sEnd, sNext int
+					if snl >= 0 {
+						sEnd = scan + snl
+						sNext = sEnd + 1
+					} else {
+						sEnd = n
+						sNext = n
+					}
+					st := strings.TrimSpace(s[scan:sEnd])
+					if st == "" {
+						break
+					}
+					regEnd = sNext
+					if strings.HasSuffix(st, "]") {
+						break
+					}
+					scan = sNext
+				}
+			}
+			// Check whether a fenced `<<<` ... `>>>` payload immediately follows.
+			fenceScan := regEnd
+			for fenceScan < n {
+				fnl := strings.IndexByte(s[fenceScan:], '\n')
+				var fEnd, fNext int
+				if fnl >= 0 {
+					fEnd = fenceScan + fnl
+					fNext = fEnd + 1
+				} else {
+					fEnd = n
+					fNext = n
+				}
+				ft := strings.TrimSpace(s[fenceScan:fEnd])
+				if ft == "" {
+					fenceScan = fNext
+					continue
+				}
+				if ft == "<<<" {
+					// Scan through matching `>>>` on its own line (or EOF if unclosed).
+					regEnd = n
+					closeScan := fNext
+					for closeScan < n {
+						cnl := strings.IndexByte(s[closeScan:], '\n')
+						var cEnd, cNext int
+						if cnl >= 0 {
+							cEnd = closeScan + cnl
+							cNext = cEnd + 1
+						} else {
+							cEnd = n
+							cNext = n
+						}
+						if strings.TrimSpace(s[closeScan:cEnd]) == ">>>" {
+							regEnd = cNext
+							break
+						}
+						closeScan = cNext
+					}
+				}
+				break
+			}
+			return lineStart, regEnd, true
+		}
+
+		// 2. Agent-mail header: `──── From:` or `---- From:`
+		if strings.HasPrefix(lineRaw, boxDash4+" From:") || strings.HasPrefix(lineLow, "---- from:") {
+			regEnd := nextPos
+			scan := nextPos
+			foundRule := false
+			for scan < n {
+				snl := strings.IndexByte(s[scan:], '\n')
+				var sEnd, sNext int
+				if snl >= 0 {
+					sEnd = scan + snl
+					sNext = sEnd + 1
+				} else {
+					sEnd = n
+					sNext = n
+				}
+				st := strings.TrimSpace(s[scan:sEnd])
+				if strings.HasPrefix(st, boxDash4+boxDash4) || strings.HasPrefix(st, "--------") {
+					regEnd = sNext
+					foundRule = true
+					break
+				}
+				scan = sNext
+			}
+			if !foundRule {
+				// No closing rule: consume through the first blank line (paragraph).
+				scan = nextPos
+				for scan < n {
+					snl := strings.IndexByte(s[scan:], '\n')
+					var sEnd, sNext int
+					if snl >= 0 {
+						sEnd = scan + snl
+						sNext = sEnd + 1
+					} else {
+						sEnd = n
+						sNext = n
+					}
+					if strings.TrimSpace(s[scan:sEnd]) == "" {
+						regEnd = sNext
+						break
+					}
+					regEnd = sNext
+					scan = sNext
+				}
+			}
+			return lineStart, regEnd, true
+		}
+
+		pos = nextPos
+	}
+	return -1, -1, false
+}
+
+// findHarnessRegions locates all spotlighting envelopes, harness tag regions
+// (including <SYSTEM_MESSAGE> with lead-in), bracketed client headers, and
+// agent-mail headers in s in O(N) time with byte-offset-safe ASCII folding (P0-1, P1-1, P2).
 // Unclosed regions extend to len(s).
 func findHarnessRegions(s string) []byteRange {
 	var out []byteRange
@@ -576,6 +778,7 @@ func findHarnessRegions(s string) []byteRange {
 
 	// Per-tag next-match cache avoids O(N*K) quadratic rescans on tag-heavy inputs.
 	nextEnv := -2
+	nextLineStart, nextLineEnd := -2, -2
 	nextTag := make([]int, len(harnessTagNames))
 	for i := range nextTag {
 		nextTag[i] = -2
@@ -618,6 +821,17 @@ func findHarnessRegions(s string) []byteRange {
 			bestStart = nextEnv
 			bestKind = "envelope"
 		}
+		if nextLineStart == -2 || (nextLineStart >= 0 && nextLineStart < pos) {
+			if ls, le, ok := findNextLineHarness(s, low, pos); ok {
+				nextLineStart, nextLineEnd = ls, le
+			} else {
+				nextLineStart, nextLineEnd = -1, -1
+			}
+		}
+		if nextLineStart >= 0 && (bestStart < 0 || nextLineStart < bestStart) {
+			bestStart = nextLineStart
+			bestKind = "line_harness"
+		}
 		for ti, tag := range harnessTagNames {
 			if nextTag[ti] == -2 || (nextTag[ti] >= 0 && nextTag[ti] < pos) {
 				nextTag[ti] = findNextTag(ti, pos)
@@ -632,6 +846,7 @@ func findHarnessRegions(s string) []byteRange {
 			break
 		}
 
+		regionStart := bestStart
 		var regionEnd int
 		if bestKind == "envelope" {
 			// P1-1: Require closer's nonce to match opener's nonce (when opener carries one).
@@ -660,7 +875,12 @@ func findHarnessRegions(s string) []byteRange {
 				}
 				searchFrom = closeEnd
 			}
+		} else if bestKind == "line_harness" {
+			regionEnd = nextLineEnd
 		} else {
+			if bestTag == "system_message" {
+				regionStart = extendSystemMessageLeadIn(low, bestStart, pos)
+			}
 			closeTag := "</" + bestTag + ">"
 			if gtRel := strings.IndexByte(s[bestStart:], '>'); gtRel >= 0 {
 				bodyStart := bestStart + gtRel + 1
@@ -681,7 +901,7 @@ func findHarnessRegions(s string) []byteRange {
 			}
 		}
 
-		out = append(out, byteRange{start: bestStart, end: regionEnd, reason: "harness"})
+		out = append(out, byteRange{start: regionStart, end: regionEnd, reason: "harness"})
 		pos = regionEnd
 	}
 	return out

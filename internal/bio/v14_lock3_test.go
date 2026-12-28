@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -230,11 +231,12 @@ func TestLock3Shard2P12SecretShapedAnchorRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for term := range ri.Postings {
+	ri.ForEachTerm(func(term string) bool {
 		if strings.Contains(term, "ghp_") || strings.Contains(term, "supersecretcodename42") {
 			t.Fatalf("secret leaked into postings.bin term: %q", term)
 		}
-	}
+		return true
+	})
 	for _, a := range ri.Cards[0].Anchors {
 		if strings.Contains(a.Term, "ghp_") || strings.Contains(a.Term, "supersecretcodename42") {
 			t.Fatalf("secret leaked into SessionCard.Anchors: %q", a.Term)
@@ -1190,5 +1192,248 @@ func TestLock3R3Compose3PassRankOrderPreserved(t *testing.T) {
 		if shown[unwanted] {
 			t.Fatalf("R3 3-pass breadth wrongly placed lower-ranked %s ahead of g2/g3; got shown=%v", unwanted, shown)
 		}
+	}
+}
+
+// TestSpanHarnessSystemMessageClientHeaderAndAgentMail verifies that real harness/system injections
+// (<SYSTEM_MESSAGE> with lead-in, bracketed client headers with optional <<<...>>> fences, and
+// ──── From: agent mail) classify as SpanPaste while genuine owner prose immediately following
+// them stays SpanOwner (and user [TODO] brackets are preserved as SpanOwner).
+func TestSpanHarnessSystemMessageClientHeaderAndAgentMail(t *testing.T) {
+	cases := []struct {
+		name      string
+		content   string
+		wantOwner string
+		forbidOwn []string
+	}{
+		{
+			name: "system_message_with_leadin_and_owner_prose",
+			content: "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n" +
+				"<SYSTEM_MESSAGE>\nBackground task completed with token ZZZSystemInternalToken.\n</SYSTEM_MESSAGE>\n\n" +
+				"Please ship the LCRPOST2 sparse pread index today.",
+			wantOwner: "Please ship the LCRPOST2 sparse pread index today.",
+			forbidOwn: []string{"The following is a", "SYSTEM_MESSAGE", "ZZZSystemInternalToken", "not actually sent by the user"},
+		},
+		{
+			name: "client_header_fenced_block_and_owner_prose",
+			content: "[ClientHost: agent mail from coordinator]\n<<<\nDispatch payload HarnessInternalNoiseToken\n>>>\n" +
+				"Keep owner anchors 100% lossless during rebuild.",
+			wantOwner: "Keep owner anchors 100% lossless during rebuild.",
+			forbidOwn: []string{"[ClientHost:", "HarnessInternalNoiseToken"},
+		},
+		{
+			name:      "client_header_single_line_notice_and_owner_prose",
+			content:   "[ClientHost: worktree synced to HEAD]\nNow run the full race suite.",
+			wantOwner: "Now run the full race suite.",
+			forbidOwn: []string{"[ClientHost:", "worktree synced"},
+		},
+		{
+			name: "agent_mail_header_and_owner_prose",
+			content: "──── From: RUN:RUN_1234 (status) ────\n" +
+				"Subject: Status\nAutomated mail body AgentMailNoiseToken\n" +
+				"────────────────────────────────────────\n" +
+				"Actually let us verify cold CLI RSS stays below 100MB.",
+			wantOwner: "Actually let us verify cold CLI RSS stays below 100MB.",
+			forbidOwn: []string{"From: RUN", "AgentMailNoiseToken"},
+		},
+		{
+			name:      "system_message_only_has_no_owner",
+			content:   "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\nPure harness notice OnlyHarnessToken\n</SYSTEM_MESSAGE>",
+			wantOwner: "",
+			forbidOwn: []string{"OnlyHarnessToken", "SYSTEM_MESSAGE"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := SessionTurn{Role: "user", Content: tc.content}
+			spans := ClassifyTurn(&turn, nil)
+			ownerJoined := OwnerText(&turn, spans)
+			var pasteParts []string
+			for _, sp := range spans {
+				if sp.Class == SpanPaste && sp.Part == -1 && sp.Start >= 0 && sp.End <= len(tc.content) && sp.Start < sp.End {
+					pasteParts = append(pasteParts, tc.content[sp.Start:sp.End])
+				}
+			}
+			pasteJoined := strings.Join(pasteParts, "\n")
+			if len(pasteParts) == 0 {
+				t.Fatalf("expected harness injection to be classified as SpanPaste; spans=%+v", spans)
+			}
+			if tc.wantOwner == "" {
+				if strings.TrimSpace(ownerJoined) != "" {
+					t.Fatalf("expected zero SpanOwner text, got %q", ownerJoined)
+				}
+			} else if !strings.Contains(ownerJoined, tc.wantOwner) {
+				t.Fatalf("expected genuine owner prose %q in SpanOwner, got owner=%q paste=%q", tc.wantOwner, ownerJoined, pasteJoined)
+			}
+			for _, bad := range tc.forbidOwn {
+				if strings.Contains(ownerJoined, bad) {
+					t.Fatalf("harness text %q leaked into SpanOwner: %q", bad, ownerJoined)
+				}
+			}
+		})
+	}
+}
+
+// TestRecallPostingsV2SparsePreadAndPlaneCaps verifies:
+//  1. Multi-block (>200 terms) LCRPOST2 sparse directory + ReadAt returns exact postings while leaving RecallIndex.Postings == nil.
+//  2. Corrupt footer/magic in postings.bin is rejected cleanly.
+//  3. Plane anchor caps: x: <= 64, a: <= 256, and o: 100% uncapped lossless retention.
+func TestRecallPostingsV2SparsePreadAndPlaneCaps(t *testing.T) {
+	now := time.Now().UTC()
+	svc, h, cfg, _ := initPhase2Ledger(t, now)
+	ctx := context.Background()
+
+	// Helper generating pure lowercase alphabetic 3-letter suffixes ("aaa".."zzp") so
+	// TokenizeRecall emits exactly 1 token per word with no digit-boundary sub-tokens.
+	alpha3 := func(i int) string {
+		return string([]byte{
+			'a' + byte((i/676)%26),
+			'a' + byte((i/26)%26),
+			'a' + byte(i%26),
+		})
+	}
+
+	// Build 320 unique owner terms split across 4 normal paragraphs (<2000 runes each so
+	// they remain SpanOwner and verify o: is 100% uncapped), 320 unique assistant terms
+	// (capped at 256), and 120 unique tool/paste terms (capped at 64).
+	var ownerParas []string
+	for p := 0; p < 4; p++ {
+		var chunk []string
+		for i := p * 80; i < (p+1)*80; i++ {
+			chunk = append(chunk, "ownerword"+alpha3(i))
+		}
+		ownerParas = append(ownerParas, strings.Join(chunk, " "))
+	}
+	var asstWords, pasteWords []string
+	for i := 0; i < 320; i++ {
+		// Give indices 0..255 TF=2 and 256..319 TF=1 so top-256 selection is deterministic.
+		tok := "asstword" + alpha3(i)
+		asstWords = append(asstWords, tok)
+		if i < 256 {
+			asstWords = append(asstWords, tok)
+		}
+	}
+	for i := 0; i < 120; i++ {
+		// Give indices 0..63 TF=3 (beating the wrapper tag tokens TF=2) and 64..119 TF=1.
+		tok := "pasteword" + alpha3(i)
+		pasteWords = append(pasteWords, tok)
+		if i < 64 {
+			pasteWords = append(pasteWords, tok, tok)
+		}
+	}
+
+	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+		SessionID: "sess-v2-caps", Role: "user", Client: "codex",
+		Content:        strings.Join(ownerParas, "\n\n"),
+		Provenance:     "told:agent",
+		Timestamp:      now.Add(-3 * time.Minute).Format(time.RFC3339),
+		IdempotencyKey: "v2-cap-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+		SessionID: "sess-v2-caps", Role: "assistant", Client: "codex",
+		Content:        strings.Join(asstWords, " "),
+		Provenance:     "told:agent",
+		Timestamp:      now.Add(-2 * time.Minute).Format(time.RFC3339),
+		IdempotencyKey: "v2-cap-2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+		SessionID: "sess-v2-caps", Role: "user", Client: "codex",
+		Content:        "<SYSTEM_MESSAGE>\n" + strings.Join(pasteWords, " ") + "\n</SYSTEM_MESSAGE>",
+		Provenance:     "told:agent",
+		Timestamp:      now.Add(-1 * time.Minute).Format(time.RFC3339),
+		IdempotencyKey: "v2-cap-3",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ri, err := svc.BuildRecallIndex(ctx, h, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ri.Manifest.PostingsFormat != RecallPostingsMagic {
+		t.Fatalf("expected PostingsFormat=%q, got %q", RecallPostingsMagic, ri.Manifest.PostingsFormat)
+	}
+	if ri.Postings != nil {
+		t.Fatalf("expected sparse LCRPOST2 index to keep Postings==nil, got %d materialized terms", len(ri.Postings))
+	}
+	if ri.PostingsReader == nil || len(ri.PostingsReader.dir) < 5 {
+		t.Fatalf("expected multi-block sparse directory (>=5 blocks for >320 terms), got %v", ri.PostingsReader)
+	}
+
+	// Reload from disk and verify sparse pread lookup parity across all blocks.
+	loaded, err := LoadRecallIndexWithPolicy(h, ri.Manifest.PolicyDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded == nil || loaded.Postings != nil || loaded.PostingsReader == nil {
+		t.Fatalf("expected loaded LCRPOST2 index with Postings==nil and non-nil PostingsReader")
+	}
+
+	// 1. Owner plane: 100% lossless (all 320 terms present).
+	for i := 0; i < 320; i++ {
+		term := "o:ownerword" + alpha3(i)
+		if got := loaded.LookupBasePostings(term); len(got) != 1 {
+			t.Fatalf("owner term %q missing from LCRPOST2 (got %v)", term, got)
+		}
+	}
+	// 2. Assistant plane: capped at 256 (0..255 retained, 256..319 dropped).
+	asstCount := 0
+	loaded.ForEachTerm(func(term string) bool {
+		if strings.HasPrefix(term, "a:asstword") {
+			asstCount++
+		}
+		return true
+	})
+	if asstCount != maxAssistantAnchorsPerTurn {
+		t.Fatalf("expected assistant plane capped at %d terms, got %d", maxAssistantAnchorsPerTurn, asstCount)
+	}
+	if len(loaded.LookupBasePostings("a:asstword"+alpha3(0))) != 1 || len(loaded.LookupBasePostings("a:asstword"+alpha3(255))) != 1 {
+		t.Fatalf("expected high-TF assistant anchors to be retained")
+	}
+	if len(loaded.LookupBasePostings("a:asstword"+alpha3(319))) != 0 {
+		t.Fatalf("expected low-TF assistant anchor past cap 256 to be dropped")
+	}
+	// 3. Paste/tool plane: capped at 64 (0..63 retained, 64..119 dropped).
+	pasteCount := 0
+	loaded.ForEachTerm(func(term string) bool {
+		if strings.HasPrefix(term, "x:pasteword") {
+			pasteCount++
+		}
+		return true
+	})
+	if pasteCount != maxPasteAnchorsPerTurn {
+		t.Fatalf("expected paste plane capped at %d terms, got %d", maxPasteAnchorsPerTurn, pasteCount)
+	}
+	if len(loaded.LookupBasePostings("x:pasteword"+alpha3(0))) != 1 || len(loaded.LookupBasePostings("x:pasteword"+alpha3(63))) != 1 {
+		t.Fatalf("expected high-TF paste anchors to be retained")
+	}
+	if len(loaded.LookupBasePostings("x:pasteword"+alpha3(119))) != 0 {
+		t.Fatalf("expected low-TF paste anchor past cap 64 to be dropped")
+	}
+
+	// 4. Corrupt footer magic must be rejected cleanly.
+	rDir := RecallV1Dir(h)
+	curGen, err := os.ReadFile(filepath.Join(rDir, "CURRENT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postingsPath := filepath.Join(rDir, strings.TrimSpace(string(curGen)), "postings.bin")
+	rawPostings, err := os.ReadFile(postingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptPath := filepath.Join(t.TempDir(), "corrupt_postings.bin")
+	badBytes := slices.Clone(rawPostings)
+	badBytes[len(badBytes)-1] ^= 0xFF
+	if err := os.WriteFile(corruptPath, badBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openRecallPostingsReader(corruptPath, "", len(loaded.Cards)); err == nil {
+		t.Fatalf("expected corrupt LCRPOST2 footer magic to fail cleanly")
 	}
 }
