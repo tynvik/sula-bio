@@ -1568,10 +1568,15 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 		return rep, changed, nil
 	}
 
-	recs, err := loadSpoolRecordsByRefs(sp, toLoad)
-	if err != nil {
-		return rep, false, err
-	}
+	const attribLoadBatchSize = 256
+	slices.SortFunc(toLoad, func(a, b string) int {
+		ea := idx.Entries[a]
+		eb := idx.Entries[b]
+		if n := strings.Compare(ea.SpooledAt, eb.SpooledAt); n != 0 {
+			return n
+		}
+		return strings.Compare(a, b)
+	})
 
 	idxChanged := false
 	defer func() {
@@ -1615,7 +1620,7 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 					_, _ = svc.EnsureTurnIndexFresh(ctx, h, cfg)
 				}
 				if ctx == nil || ctx.Err() == nil {
-					_, _ = svc.BuildRecallIndex(ctx, h, cfg)
+					_, _ = svc.EnsureRecallIndexFresh(ctx, h, cfg)
 				}
 				// v1.1.1: O(Δ new turns) incremental ore prospecting + Portrait v2 cache refresh.
 				if ctx == nil || ctx.Err() == nil {
@@ -1632,7 +1637,24 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 	}()
 	projCtx := bio.WithDeferredIndexRefresh(ctx)
 
-	for _, rec := range recs {
+	for batchStart := 0; batchStart < len(toLoad); {
+		if ctx != nil && ctx.Err() != nil {
+			return rep, idxChanged, ctx.Err()
+		}
+		batchEnd := min(len(toLoad), batchStart+attribLoadBatchSize)
+		if batchEnd < len(toLoad) {
+			boundaryTS := idx.Entries[toLoad[batchEnd-1]].SpooledAt
+			for batchEnd < len(toLoad) && idx.Entries[toLoad[batchEnd]].SpooledAt == boundaryTS {
+				batchEnd++
+			}
+		}
+		recs, err := loadSpoolRecordsByRefs(sp, toLoad[batchStart:batchEnd])
+		if err != nil {
+			return rep, idxChanged, err
+		}
+		batchStart = batchEnd
+
+		for _, rec := range recs {
 		if ctx != nil && ctx.Err() != nil {
 			return rep, idxChanged, ctx.Err()
 		}
@@ -1865,6 +1887,7 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 				_ = saveSpoolIndex(sp, idx)
 				projectedSinceCheckpoint = 0
 			}
+		}
 		}
 	}
 

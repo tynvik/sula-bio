@@ -604,7 +604,7 @@ func extractSessionIndexTokens(turns []SessionTurn) []string {
 	}
 	out := make([]string, 0, len(tokSet))
 	for tok := range tokSet {
-		out = append(out, tok)
+		out = append(out, strings.Clone(tok))
 	}
 	slices.Sort(out)
 	return out

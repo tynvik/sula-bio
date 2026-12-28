@@ -492,7 +492,7 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 						return rep, attrCtx.Err()
 					}
 					if attrCtx.Err() == nil {
-						if _, rErr := svc.BuildRecallIndex(attrCtx, h, cfg); rErr != nil && attrCtx.Err() != nil {
+						if _, rErr := svc.EnsureRecallIndexFresh(attrCtx, h, cfg); rErr != nil && attrCtx.Err() != nil {
 							h.Close()
 							return rep, attrCtx.Err()
 						}
@@ -709,10 +709,15 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 	if err != nil {
 		return HarvestReport{}, err
 	}
-	added, dupes, redCount, err := EnqueueTurnsWithHome(sp, turns, "tier-b", desc.Name, tPath, opts.UserHome, pol, now, opts.DryRun)
+	idx, err := loadOrBuildSpoolIndex(sp, !opts.DryRun)
 	if err != nil {
 		return HarvestReport{}, err
 	}
+	added, dupes, redCount, err := enqueueTurnsWithIndex(sp, turns, "tier-b", desc.Name, tPath, opts.UserHome, pol, now, opts.DryRun, idx)
+	if err != nil {
+		return HarvestReport{}, err
+	}
+	idxDirty := len(added) > 0
 
 	if !opts.DryRun {
 		storeAdapterCursor(&cursors, tPath, nextCur, pol)
@@ -784,10 +789,14 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 			}
 		}
 	} else {
-		aRep, aErr := AttributeSpool(ctx, svc, sp, cat, now, false)
+		aRep, aChanged, aErr := attributeSpoolWithScope(ctx, svc, sp, cat, now, false, true, idx, opts.ScopeEntityID)
+		if idxDirty || aChanged {
+			_ = saveSpoolIndex(sp, idx)
+		}
 		if aErr != nil {
 			return rep, aErr
 		}
+		RefreshHealthResidueFromIndex(sp, idx)
 		rep.Attribution = aRep
 		if len(aRep.EntityIDs) > 0 {
 			hs := LoadHealthState(sp)
@@ -855,10 +864,15 @@ func IngestStream(ctx context.Context, svc *bio.Service, r io.Reader, opts Harve
 		return HarvestReport{}, err
 	}
 
-	added, _, redCount, err := EnqueueTurnsWithHome(sp, turns, "tier-b", kind, "stdin", opts.UserHome, pol, now, opts.DryRun)
+	idx, err := loadOrBuildSpoolIndex(sp, !opts.DryRun)
 	if err != nil {
 		return HarvestReport{}, err
 	}
+	added, _, redCount, err := enqueueTurnsWithIndex(sp, turns, "tier-b", kind, "stdin", opts.UserHome, pol, now, opts.DryRun, idx)
+	if err != nil {
+		return HarvestReport{}, err
+	}
+	idxDirty := len(added) > 0
 
 	cat := DiscoverEntities(DiscoverOptions{
 		UserHome:       opts.UserHome,
@@ -901,10 +915,14 @@ func IngestStream(ctx context.Context, svc *bio.Service, r io.Reader, opts Harve
 			}
 		}
 	} else {
-		aRep, aErr := AttributeSpool(ctx, svc, sp, cat, now, false)
+		aRep, aChanged, aErr := attributeSpoolWithScope(ctx, svc, sp, cat, now, false, true, idx, opts.ScopeEntityID)
+		if idxDirty || aChanged {
+			_ = saveSpoolIndex(sp, idx)
+		}
 		if aErr != nil {
 			return rep, aErr
 		}
+		RefreshHealthResidueFromIndex(sp, idx)
 		rep.Attribution = aRep
 		if len(aRep.EntityIDs) > 0 {
 			hs := LoadHealthState(sp)
@@ -1178,10 +1196,15 @@ func ingestTurnsDirectly(ctx context.Context, svc *bio.Service, turns []TurnV1, 
 	if err != nil {
 		return HarvestReport{}, err
 	}
-	added, _, redCount, err := EnqueueTurnsWithHome(sp, turns, "tier-b", sourceName, sourceFile, opts.UserHome, opts.Policy, now, opts.DryRun)
+	idx, err := loadOrBuildSpoolIndex(sp, !opts.DryRun)
 	if err != nil {
 		return HarvestReport{}, err
 	}
+	added, _, redCount, err := enqueueTurnsWithIndex(sp, turns, "tier-b", sourceName, sourceFile, opts.UserHome, opts.Policy, now, opts.DryRun, idx)
+	if err != nil {
+		return HarvestReport{}, err
+	}
+	idxDirty := len(added) > 0
 	cat := DiscoverEntities(DiscoverOptions{
 		UserHome:       opts.UserHome,
 		UserConfig:     opts.UserConfig,
@@ -1221,10 +1244,14 @@ func ingestTurnsDirectly(ctx context.Context, svc *bio.Service, turns []TurnV1, 
 			}
 		}
 	} else {
-		aRep, aErr := AttributeSpool(ctx, svc, sp, cat, now, false)
+		aRep, aChanged, aErr := attributeSpoolWithScope(ctx, svc, sp, cat, now, false, true, idx, opts.ScopeEntityID)
+		if idxDirty || aChanged {
+			_ = saveSpoolIndex(sp, idx)
+		}
 		if aErr != nil {
 			return rep, aErr
 		}
+		RefreshHealthResidueFromIndex(sp, idx)
 		rep.Attribution = aRep
 		if len(aRep.EntityIDs) > 0 {
 			hs := LoadHealthState(sp)

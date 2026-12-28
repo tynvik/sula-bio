@@ -18,7 +18,6 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -400,6 +399,7 @@ func buildTurnIndexFromPostings(meta TurnIndexMeta, files []TurnFileRec, docRecs
 	var blkBuf bytes.Buffer
 	for ti, tok := range terms {
 		plist := postingsByTerm[tok]
+		delete(postingsByTerm, tok)
 		df := len(plist)
 		idf := math.Log(1.0 + (nDocsF-float64(df)+0.5)/(float64(df)+0.5))
 		if idf < 0.05 {
@@ -1510,6 +1510,60 @@ func buildTurnIndexFromDisk(h *store.Home, cfg ConfigV3, metaCat *SessionCatalog
 	return buildTurnIndexFromDiskCtx(context.Background(), h, cfg, metaCat, govDigest, now)
 }
 
+const (
+	maxTurnIndexAssistantBodyTerms = 512
+	maxTurnIndexPasteBodyTerms     = 128
+)
+
+func appendBoundedBodyTerms(seen map[string]uint16, body map[string]int, capN int) {
+	if len(body) == 0 {
+		return
+	}
+	if capN <= 0 {
+		for tok, c := range body {
+			if !shouldIndexCatalogToken(tok) {
+				continue
+			}
+			w := int(seen[tok]) + c
+			if w > 255 {
+				w = 255
+			}
+			seen[tok] = uint16(w)
+		}
+		return
+	}
+	type tfPair struct {
+		tok string
+		tf  int
+	}
+	var cands []tfPair
+	for tok, c := range body {
+		if !shouldIndexCatalogToken(tok) || c <= 0 {
+			continue
+		}
+		cands = append(cands, tfPair{tok: tok, tf: c})
+	}
+	if len(cands) > capN {
+		slices.SortFunc(cands, func(a, b tfPair) int {
+			if a.tf != b.tf {
+				if a.tf > b.tf {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.tok, b.tok)
+		})
+		cands = cands[:capN]
+	}
+	for _, kv := range cands {
+		w := int(seen[kv.tok]) + kv.tf
+		if w > 255 {
+			w = 255
+		}
+		seen[kv.tok] = uint16(w)
+	}
+}
+
 func buildTurnIndexFromDiskCtx(ctx context.Context, h *store.Home, cfg ConfigV3, metaCat *SessionCatalog, govDigest string, now time.Time) ([]byte, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -1521,12 +1575,6 @@ func buildTurnIndexFromDiskCtx(ctx context.Context, h *store.Home, cfg ConfigV3,
 		now = time.Now().UTC()
 	}
 	nFiles := len(metaCat.Sessions)
-	type fileParseOut struct {
-		frec TurnFileRec
-		docs []TurnIndexInputDoc
-		err  error
-	}
-	results := make([]fileParseOut, nFiles)
 	strictCtrl := len(cfg.ActiveControllers()) > 0
 	var vOpts VerifySessionV2Options
 	if strictCtrl {
@@ -1537,10 +1585,37 @@ func buildTurnIndexFromDiskCtx(ctx context.Context, h *store.Home, cfg ConfigV3,
 		}
 	}
 
-	parseOne := func(fi int) fileParseOut {
-		se := metaCat.Sessions[fi]
-		var out fileParseOut
-		out.frec = TurnFileRec{
+	estTurns := 0
+	for _, se := range metaCat.Sessions {
+		if se.TurnCount > 0 {
+			estTurns += se.TurnCount
+		} else {
+			estTurns += 4
+		}
+	}
+
+	// Stream one session file at a time (bounded RAM, zero multi-goroutine file stampede,
+	// zero 74k-turn []TurnIndexInputDoc map retention, and string-cloned interned dictionary
+	// keys so substring tokens never pin raw turn buffers in heap).
+	files := make([]TurnFileRec, nFiles)
+	docRecs := make([]TurnDocRec, 0, estTurns)
+	postingsByTerm := make(map[string][]turnPosting, min(65536, estTurns*2+64))
+	internTerm := make(map[string]string, min(65536, estTurns*2+64))
+	intern := func(tok string) string {
+		if s, ok := internTerm[tok]; ok {
+			return s
+		}
+		c := strings.Clone(tok)
+		internTerm[c] = c
+		return c
+	}
+
+	var sumDocLen float64
+	for fi, se := range metaCat.Sessions {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		frec := TurnFileRec{
 			SessionID: se.SessionID,
 			Month:     se.Month,
 			RelPath:   se.RelPath,
@@ -1555,103 +1630,132 @@ func buildTurnIndexFromDiskCtx(ctx context.Context, h *store.Home, cfg ConfigV3,
 		}
 		raw, err := store.ReadRegularBounded(h.SessionsRoot(), se.RelPath, MaxSessionFileBytes+1)
 		if err != nil {
-			out.err = fmt.Errorf("read session %s: %w", se.RelPath, err)
-			return out
+			return nil, fmt.Errorf("read session %s: %w", se.RelPath, err)
 		}
 		if strictCtrl {
 			if _, vErr := ParseSessionFileWithOptions(raw, cfg.EntityID, se.SessionID, vOpts); vErr != nil {
-				out.err = fmt.Errorf("verify session %s: %w", se.RelPath, vErr)
-				return out
+				return nil, fmt.Errorf("verify session %s: %w", se.RelPath, vErr)
 			}
 		}
 		docs, effTitle, effTopic, effScope, models, firstTS, lastTS, pErr := scanSessionRawForTurnIndex(raw, cfg.EntityID, se.SessionID, uint32(fi))
+		raw = nil
 		if pErr != nil {
-			out.err = fmt.Errorf("parse session %s: %w", se.RelPath, pErr)
-			return out
+			return nil, fmt.Errorf("parse session %s: %w", se.RelPath, pErr)
 		}
-		if out.frec.Title == "" {
-			out.frec.Title = effTitle
+		if frec.Title == "" && effTitle != "" {
+			frec.Title = strings.Clone(effTitle)
 		}
-		if out.frec.Topic == "" {
-			out.frec.Topic = effTopic
+		if frec.Topic == "" && effTopic != "" {
+			frec.Topic = strings.Clone(effTopic)
 		}
-		if out.frec.Scope == "" {
-			out.frec.Scope = effScope
+		if frec.Scope == "" && effScope != "" {
+			frec.Scope = strings.Clone(effScope)
 		}
-		if len(out.frec.Models) == 0 {
-			out.frec.Models = models
-		}
-		if out.frec.FirstTS == "" {
-			out.frec.FirstTS = firstTS
-		}
-		if out.frec.LastTS == "" {
-			out.frec.LastTS = lastTS
-		}
-		out.frec.TurnCount = uint32(len(docs))
-		out.docs = docs
-		return out
-	}
-
-	if nFiles < 16 {
-		for i := 0; i < nFiles; i++ {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, ctx.Err()
+		if len(frec.Models) == 0 && len(models) > 0 {
+			clonedModels := make([]string, len(models))
+			for mi, mv := range models {
+				clonedModels[mi] = strings.Clone(mv)
 			}
-			results[i] = parseOne(i)
+			frec.Models = clonedModels
 		}
-	} else {
-		workers := min(max(runtime.GOMAXPROCS(0), 2), 8)
-		ch := make(chan int, nFiles)
-		for i := 0; i < nFiles; i++ {
-			ch <- i
+		if frec.FirstTS == "" && firstTS != "" {
+			frec.FirstTS = strings.Clone(firstTS)
 		}
-		close(ch)
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() {
-				defer wg.Done()
-				for i := range ch {
-					if ctx != nil && ctx.Err() != nil {
-						return
-					}
-					results[i] = parseOne(i)
+		if frec.LastTS == "" && lastTS != "" {
+			frec.LastTS = strings.Clone(lastTS)
+		}
+		frec.FirstDocID = uint32(len(docRecs))
+		frec.TurnCount = uint32(len(docs))
+		files[fi] = frec
+
+		for di := range docs {
+			d := &docs[di]
+			docID := uint32(len(docRecs))
+			tokLen := 0
+			for _, c := range d.HeaderTokens {
+				tokLen += c
+			}
+			for _, c := range d.BodyTokens {
+				tokLen += c
+			}
+			if tokLen < 1 {
+				tokLen = 1
+			}
+			if tokLen > 65535 {
+				tokLen = 65535
+			}
+			dl := uint16(tokLen)
+			sumDocLen += float64(dl)
+			docRecs = append(docRecs, TurnDocRec{
+				FileID:     d.FileID,
+				TurnSeq:    d.TurnSeq,
+				ByteOffset: d.ByteOffset,
+				ByteLen:    d.ByteLen,
+				TSUnix:     d.TSUnix,
+				Flags:      d.Flags,
+				DocLen:     dl,
+			})
+			if d.Flags&turnFlagErased != 0 {
+				d.HeaderTokens = nil
+				d.BodyTokens = nil
+				continue
+			}
+			seen := make(map[string]uint16, min(256, len(d.HeaderTokens)+len(d.BodyTokens)))
+			for tok, c := range d.HeaderTokens {
+				if !shouldIndexCatalogToken(tok) {
+					continue
 				}
-			}()
+				w := c * 3
+				if w > 255 {
+					w = 255
+				}
+				seen[tok] = uint16(w)
+			}
+			bodyCap := 0 // SpanOwner stays 100% uncapped and lossless.
+			switch decodeTurnSpanClass(d.Flags) {
+			case SpanAssistant:
+				bodyCap = maxTurnIndexAssistantBodyTerms
+			case SpanTool, SpanPaste:
+				bodyCap = maxTurnIndexPasteBodyTerms
+			}
+			appendBoundedBodyTerms(seen, d.BodyTokens, bodyCap)
+			d.HeaderTokens = nil
+			d.BodyTokens = nil
+			for tok, wtf := range seen {
+				itok := intern(tok)
+				postingsByTerm[itok] = append(postingsByTerm[itok], turnPosting{
+					docID:      docID,
+					weightedTF: wtf,
+					docLen:     dl,
+				})
+			}
 		}
-		wg.Wait()
-		if ctx != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
+		docs = nil
 	}
 
-	totalDocs := 0
-	for _, r := range results {
-		if r.err != nil {
-			return nil, r.err
-		}
-		totalDocs += len(r.docs)
+	internTerm = nil
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	files := make([]TurnFileRec, nFiles)
-	allDocs := make([]TurnIndexInputDoc, 0, totalDocs)
-	for i, r := range results {
-		frec := r.frec
-		frec.FirstDocID = uint32(len(allDocs))
-		files[i] = frec
-		allDocs = append(allDocs, r.docs...)
+	numDocs := len(docRecs)
+	avgDocLen := 10.0
+	if numDocs > 0 {
+		avgDocLen = max(10.0, sumDocLen/float64(numDocs))
 	}
-
 	meta := TurnIndexMeta{
 		EntityID:       cfg.EntityID,
 		SessionsDigest: metaCat.SessionsDigest,
 		GovDigest:      govDigest,
 		BuiltAt:        now.UTC().Format(time.RFC3339Nano),
 	}
-	results = nil
-	binData, err := BuildTurnIndexBytes(meta, files, allDocs)
+	binData, err := buildTurnIndexFromPostings(meta, files, docRecs, postingsByTerm, avgDocLen)
 	files = nil
-	allDocs = nil
-	debug.FreeOSMemory()
+	docRecs = nil
+	postingsByTerm = nil
+	if nFiles >= 128 || numDocs >= 2048 {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
 	return binData, err
 }
 

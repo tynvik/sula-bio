@@ -1567,6 +1567,94 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 	return ri, nil
 }
 
+// EnsureRecallIndexFresh checks whether PrivateRoot/local/recall-v1/ already matches
+// the current sessions directory, erasure state, redaction policy, and voice hints.
+// When already fresh (or when 0 session files exist and no recall-v1 generation exists),
+// it returns (false, nil) in O(N_stat) without re-parsing thousands of JSONL files;
+// otherwise it delegates to BuildRecallIndex once.
+func (s *Service) EnsureRecallIndexFresh(ctx context.Context, h *store.Home, cfg ConfigV3) (bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if h == nil || h.SessionsRoot() == nil || !cfg.FormatAccess.CanWrite() || h.CachePath() == "" || !h.PotentiallyWritable() || cfg.RoleKind == "backup_readonly" {
+		return false, nil
+	}
+	if hasPurgeInProgressMarker(h) {
+		return false, fail(ErrPurgeIncomplete, "unfinished purge in progress")
+	}
+	sessionsDir := sessionsDirPath(h)
+	if sessionsDir == "" {
+		return false, nil
+	}
+	rels, err := discoverSessionRelFiles(sessionsDir)
+	if err != nil {
+		return false, err
+	}
+	policy, pErr := s.PolicyFor(h)
+	if pErr != nil {
+		return false, pErr
+	}
+	base, _ := LoadRecallCardsOnlyWithPolicy(h, policy.ID())
+	if base == nil {
+		if len(rels) == 0 {
+			return false, nil
+		}
+		_, bErr := s.BuildRecallIndex(ctx, h, cfg)
+		return bErr == nil, bErr
+	}
+	if base.GenName != "" && len(rels) == len(base.Manifest.Files) {
+		pPath := filepath.Join(RecallV1Dir(h), base.GenName, RecallPostingsFile)
+		if _, prErr := openRecallPostingsReader(pPath, "", len(base.Cards)); prErr == nil {
+			var builtAt time.Time
+			if base.Manifest.BuiltAt != "" {
+				builtAt, _ = time.Parse(time.RFC3339Nano, base.Manifest.BuiltAt)
+			}
+			now := s.now()
+			if now.IsZero() {
+				now = time.Now().UTC()
+			}
+			privCaps := h.PrivateCaps()
+			allMatch := true
+			for i, rel := range rels {
+				if ctx != nil && ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				fm := base.Manifest.Files[i]
+				if fm.Path != rel {
+					allMatch = false
+					break
+				}
+				full := filepath.Join(sessionsDir, filepath.FromSlash(rel))
+				st, sErr := os.Lstat(full)
+				if sErr != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 || st.Size() != fm.Offset {
+					allMatch = false
+					break
+				}
+				if fm.MtimeNano != 0 && st.ModTime().UTC().UnixNano() == fm.MtimeNano && !isRacyMtimeForCaps(now, builtAt, fm.MtimeNano, privCaps) {
+					continue
+				}
+				// Racy-mtime window or legacy 0-mtime manifest: verify 64 KiB head/tail SHA-256.
+				f, oErr := os.Open(full)
+				if oErr != nil {
+					allMatch = false
+					break
+				}
+				headHex, tailHex, _, htErr := computeFileHeadTail(f, fm.Offset)
+				_ = f.Close()
+				if htErr != nil || headHex != fm.HeadSHA256 || tailHex != fm.TailSHA256 {
+					allMatch = false
+					break
+				}
+			}
+			if allMatch {
+				return false, nil
+			}
+		}
+	}
+	_, bErr := s.BuildRecallIndex(ctx, h, cfg)
+	return bErr == nil, bErr
+}
+
 // LoadRecallIndex loads and verifies the active recall-v1 generation strictly read-only.
 // Returns (nil, nil) if absent, corrupt, version-mismatched, or ErasuresDigest-mismatched
 // (P2.3 step 1: treat base as absent). Never writes to disk.

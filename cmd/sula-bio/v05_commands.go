@@ -24,21 +24,23 @@ func (r *repeatFlag) Set(v string) error {
 	return nil
 }
 
-func (c *cli) collectCaptureLedgers() ([]string, []string, string, string, error) {
+func (c *cli) collectCaptureLedgers() ([]string, []string, string, string, string, error) {
 	s, err := c.session(route.Full)
 	if err != nil {
-		return nil, nil, "", "", err
+		return nil, nil, "", "", "", err
 	}
-	// If the caller explicitly targeted an entity (e.g. a readonly peer), verify write access.
+	scopeEntityID := ""
+	// If the caller explicitly targeted an entity (e.g. a readonly peer or scoped ledger), verify write access and bind scope.
 	if c.g.entity != "" || c.g.here || c.g.home != "" {
 		target, err := s.CliWriteTarget(c.g.entity)
 		if err != nil {
-			return nil, nil, "", "", err
+			return nil, nil, "", "", "", err
 		}
-		h, _, err := s.BindWrite(target)
+		h, cfg, err := s.BindWrite(target)
 		if err != nil {
-			return nil, nil, "", "", err
+			return nil, nil, "", "", "", err
 		}
+		scopeEntityID = cfg.EntityID
 		h.Close()
 	}
 	var ledgers []string
@@ -52,7 +54,7 @@ func (c *cli) collectCaptureLedgers() ([]string, []string, string, string, error
 		workspaces = append(workspaces, wd)
 	}
 	opts := s.Options()
-	return ledgers, workspaces, opts.UserHome, opts.UserConfig, nil
+	return ledgers, workspaces, opts.UserHome, opts.UserConfig, scopeEntityID, nil
 }
 
 func collectLedgerTrustPaths(ledgers []string, userHome, cfgDir, dataDir string) []string {
@@ -102,7 +104,7 @@ func (c *cli) cmdHarvest(args []string) (any, error) {
 	if *discover && *adopt {
 		return nil, usage("--discover conflicts with --adopt")
 	}
-	ledgers, workspaces, userHome, userConfig, err := c.collectCaptureLedgers()
+	ledgers, workspaces, userHome, userConfig, scopeEntityID, err := c.collectCaptureLedgers()
 	if err != nil {
 		return nil, err
 	}
@@ -138,6 +140,7 @@ func (c *cli) cmdHarvest(args []string) (any, error) {
 		ExtraLedgers:   ledgers,
 		ExtraWorkspace: workspaces,
 		ExtraTrust:     extraTrust,
+		ScopeEntityID:  scopeEntityID,
 	}
 	if *adopt {
 		aRep, aErr := capture.AdoptDiscoveredSources(ctx, c.svc, hOpts)

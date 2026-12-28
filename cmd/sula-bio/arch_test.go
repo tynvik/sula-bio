@@ -382,6 +382,7 @@ func TestArchRecallPlaneIsolatedFromFold(t *testing.T) {
 		"RecallIndex":                       true,
 		"RecallManifest":                    true,
 		"BuildRecallIndex":                  true,
+		"EnsureRecallIndexFresh":            true,
 		"LoadRecallIndex":                   true,
 		"LoadRecallIndexWithPolicy":         true,
 		"LoadRecallCardsOnlyWithPolicy":     true,

@@ -38,7 +38,7 @@ func (c *cli) cmdIngest(args []string) (any, error) {
 		reader = f
 	}
 
-	ledgers, workspaces, userHome, userConfig, err := c.collectCaptureLedgers()
+	ledgers, workspaces, userHome, userConfig, scopeEntityID, err := c.collectCaptureLedgers()
 	if err != nil {
 		if *quiet && strings.TrimSpace(*hookAdapter) != "" {
 			return exitResult{code: 0}, nil
@@ -65,6 +65,7 @@ func (c *cli) cmdIngest(args []string) (any, error) {
 		ExtraLedgers:   ledgers,
 		ExtraWorkspace: workspaces,
 		ExtraTrust:     collectLedgerTrustPaths(ledgers, userHome, cfgDir, dDir),
+		ScopeEntityID:  scopeEntityID,
 	}
 
 	var rep capture.HarvestReport
@@ -94,7 +95,7 @@ func (c *cli) cmdReattribute(args []string) (any, error) {
 	if err := c.parse(fs, args); err != nil {
 		return nil, err
 	}
-	ledgers, workspaces, userHome, userConfig, err := c.collectCaptureLedgers()
+	ledgers, workspaces, userHome, userConfig, _, err := c.collectCaptureLedgers()
 	if err != nil {
 		return nil, err
 	}
