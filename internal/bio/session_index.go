@@ -1519,6 +1519,13 @@ func (c *SessionCatalog) CandidateSessions(
 		if n := strings.Compare(b.last, a.last); n != 0 {
 			return n
 		}
+		ma, mb := c.Sessions[a.idx].MtimeNano, c.Sessions[b.idx].MtimeNano
+		if ma != mb {
+			if ma > mb {
+				return -1
+			}
+			return 1
+		}
 		return strings.Compare(c.Sessions[a.idx].SessionID, c.Sessions[b.idx].SessionID)
 	})
 	totalMatched := len(ranked)

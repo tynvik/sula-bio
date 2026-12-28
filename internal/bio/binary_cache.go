@@ -867,6 +867,13 @@ func (v *binaryPostingsView) candidateSessions(
 		if n := strings.Compare(b.last, a.last); n != 0 {
 			return n
 		}
+		ma, mb := sessions[a.idx].MtimeNano, sessions[b.idx].MtimeNano
+		if ma != mb {
+			if ma > mb {
+				return -1
+			}
+			return 1
+		}
 		return strings.Compare(sessions[a.idx].SessionID, sessions[b.idx].SessionID)
 	})
 	totalMatched := len(ranked)
