@@ -210,11 +210,11 @@ func TestDeltaTruncated(t *testing.T) {
 	if len(view.Cards) != 1 || view.Cards[0].Turns != 1 {
 		t.Fatalf("expected 1 card with 1 turn (no duplicates), got %+v", view.Cards)
 	}
-	if len(view.Postings["o:obsoletestaleanchor"]) != 0 {
-		t.Fatalf("stale posting survived truncation: %+v", view.Postings["o:obsoletestaleanchor"])
+	if len(view.LookupPostings("o:obsoletestaleanchor")) != 0 {
+		t.Fatalf("stale posting survived truncation: %+v", view.LookupPostings("o:obsoletestaleanchor"))
 	}
-	if len(view.Postings["o:topazkeepanchor"]) != 1 {
-		t.Fatalf("expected TopazKeepAnchor posting once, got %+v", view.Postings["o:topazkeepanchor"])
+	if len(view.LookupPostings("o:topazkeepanchor")) != 1 {
+		t.Fatalf("expected TopazKeepAnchor posting once, got %+v", view.LookupPostings("o:topazkeepanchor"))
 	}
 }
 
@@ -271,11 +271,11 @@ func TestDeltaRewritten(t *testing.T) {
 	if view.Delta.Rewritten < 1 {
 		t.Fatalf("expected Rewritten>=1, got %+v", view.Delta)
 	}
-	if len(view.Postings["o:oldghostsymbol"]) != 0 {
-		t.Fatalf("stale OldGhostSymbol survived rewrite: %+v", view.Postings["o:oldghostsymbol"])
+	if len(view.LookupPostings("o:oldghostsymbol")) != 0 {
+		t.Fatalf("stale OldGhostSymbol survived rewrite: %+v", view.LookupPostings("o:oldghostsymbol"))
 	}
-	if len(view.Postings["o:freshphoenixsymbol"]) != 1 {
-		t.Fatalf("expected FreshPhoenixSymbol once after rewrite, got %+v", view.Postings["o:freshphoenixsymbol"])
+	if len(view.LookupPostings("o:freshphoenixsymbol")) != 1 {
+		t.Fatalf("expected FreshPhoenixSymbol once after rewrite, got %+v", view.LookupPostings("o:freshphoenixsymbol"))
 	}
 }
 
@@ -822,5 +822,274 @@ func BenchmarkRecall6700Sessions(b *testing.B) {
 		}
 	}
 	b.ReportMetric(float64(coldDur.Microseconds())/1000.0, "cold_ms")
+	b.ReportMetric(float64(totalWarm.Microseconds())/float64(max(1, b.N))/1000.0, "warm_ms")
+}
+
+// TestRecallDeltaZeroCopyParityAndLatency builds a 6,700-session base recall-v1 index,
+// appends 1 live turn to an existing session and 1 brand-new session (forcing the live
+// delta overlay path), and asserts:
+//  1. Zero-copy overlay never clones base.Postings (view.Postings == nil on delta path).
+//  2. Exact LookupPostings, DocFreq, and ScoreRecallCards parity against full rebuild.
+//  3. Warm delta merge + query runs in < 250 ms (and CardsOnly skips postings.bin completely).
+func TestRecallDeltaZeroCopyParityAndLatency(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	svc, h, cfg, _ := initPhase2Ledger(t, now)
+	ctx := context.Background()
+
+	const numSessions = 6700
+	bulk := make([]SessionBulkGroup, 0, numSessions)
+	for i := 0; i < numSessions; i++ {
+		sid := fmt.Sprintf("zc-s-%05d", i)
+		content := fmt.Sprintf("Routine session %d reviewing storage shard_%d latency budget.", i, i%97)
+		if i == 3333 {
+			content = "Needle session discussing HyperionQuorum failover lease calibration."
+		}
+		bulk = append(bulk, SessionBulkGroup{
+			SessionID: sid,
+			Turns: []SessionAppendInput{{
+				SessionID:      sid,
+				Role:           "user",
+				Client:         "codex",
+				Content:        content,
+				Provenance:     "told:agent",
+				Timestamp:      now.Add(-time.Duration(i+10) * time.Minute).Format(time.RFC3339),
+				IdempotencyKey: fmt.Sprintf("zc-%05d", i),
+			}},
+		})
+	}
+	if _, err := svc.SessionImportBulk(ctx, h, cfg.EntityID, bulk); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.BuildRecallIndex(ctx, h, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Backdate session files slightly so unchanged files sit outside the racy-mtime window,
+	// matching real production ledgers where historical sessions are older than the manifest.
+	oldMtime := time.Now().Add(-5 * time.Minute)
+	sDir := sessionsDirPath(h)
+	rels, err := discoverSessionRelFiles(sDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range rels {
+		_ = os.Chtimes(filepath.Join(sDir, filepath.FromSlash(rel)), oldMtime, oldMtime)
+	}
+	if _, err := svc.BuildRecallIndex(ctx, h, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append 1 live turn to existing needle session AND 1 new session (live delta!).
+	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+		SessionID: "zc-s-03333", Role: "user", Client: "codex",
+		Content:    "Follow-up on HyperionQuorum adding EmeraldDeltaToken live verification.",
+		Provenance: "told:agent", Timestamp: now.Format(time.RFC3339), IdempotencyKey: "zc-delta-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+		SessionID: "zc-s-live-new", Role: "user", Client: "claude",
+		Content:    "Brand new live session discussing ObsidianLiveDelta and HyperionQuorum.",
+		Provenance: "told:agent", Timestamp: now.Add(time.Minute).Format(time.RFC3339), IdempotencyKey: "zc-delta-2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pol, err := svc.PolicyFor(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	facets := [][]string{{"HyperionQuorum", "failover"}, {"EmeraldDeltaToken", "ObsidianLiveDelta"}}
+
+	// Warm delta query (base already in recallIdxCache from BuildRecallIndex).
+	t0 := time.Now()
+	deltaView, err := LoadEffectiveRecallViewWithPolicy(h, cfg, DefaultDeltaMaxBytes, pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deltaRes := ScoreRecallCards(deltaView, facets, true)
+	warmDur := time.Since(t0)
+
+	if deltaView.Postings != nil {
+		t.Fatalf("expected zero-copy delta overlay (view.Postings == nil), got materialized map of %d terms", len(deltaView.Postings))
+	}
+	if len(deltaView.Cards) != numSessions+1 {
+		t.Fatalf("expected %d merged cards, got %d", numSessions+1, len(deltaView.Cards))
+	}
+
+	// Verify cards-only fast path skips postings.bin completely even on cold cache.
+	InvalidateRecallIndexCache(h)
+	tCards := time.Now()
+	cardsOnly, err := LoadEffectiveRecallCardsOnly(h, cfg, DefaultDeltaMaxBytes, pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cardsOnlyDur := time.Since(tCards)
+	if len(cardsOnly.Cards) != numSessions+1 || cardsOnly.Postings != nil || cardsOnly.base != nil {
+		t.Fatalf("cards-only view mismatch: cards=%d postings=%v base=%v", len(cardsOnly.Cards), cardsOnly.Postings != nil, cardsOnly.base != nil)
+	}
+
+	// Capture delta postings & docfreqs BEFORE full rebuild to assert 100% exact parity.
+	checkTerms := []string{"o:hyperionquorum", "o:emeralddeltatoken", "o:obsidianlivedelta", "o:latency", "o:shard_42"}
+	gotPostings := make(map[string][]RecallPosting, len(checkTerms))
+	gotDF := make(map[string]int, len(checkTerms))
+	for _, term := range checkTerms {
+		gotPostings[term] = deltaView.LookupPostings(term)
+		gotDF[term] = deltaView.DocFreq(term)
+	}
+
+	// Full rebuild and verify exact parity!
+	if _, err := svc.BuildRecallIndex(ctx, h, cfg); err != nil {
+		t.Fatal(err)
+	}
+	fullView, err := LoadEffectiveRecallViewWithPolicy(h, cfg, DefaultDeltaMaxBytes, pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullRes := ScoreRecallCards(fullView, facets, true)
+
+	for _, term := range checkTerms {
+		wantP := fullView.LookupPostings(term)
+		wantDF := fullView.DocFreq(term)
+		if !reflect.DeepEqual(gotPostings[term], wantP) {
+			t.Fatalf("LookupPostings(%q) mismatch:\ndelta: %+v\nfull:  %+v", term, gotPostings[term], wantP)
+		}
+		if gotDF[term] != wantDF {
+			t.Fatalf("DocFreq(%q) mismatch: delta=%d full=%d", term, gotDF[term], wantDF)
+		}
+	}
+	if len(deltaRes.Cards) != len(fullRes.Cards) || len(deltaRes.Cards) < 2 {
+		t.Fatalf("ScoreRecallCards count mismatch: delta=%d full=%d", len(deltaRes.Cards), len(fullRes.Cards))
+	}
+	for i := range deltaRes.Cards {
+		if deltaRes.Cards[i].Card.SID != fullRes.Cards[i].Card.SID ||
+			quantizeScore(deltaRes.Cards[i].Score) != quantizeScore(fullRes.Cards[i].Score) {
+			t.Fatalf("ScoreRecallCards[%d] parity mismatch: delta=(%s, %.6f) full=(%s, %.6f)",
+				i, deltaRes.Cards[i].Card.SID, deltaRes.Cards[i].Score, fullRes.Cards[i].Card.SID, fullRes.Cards[i].Score)
+		}
+	}
+	t.Logf("6700-session zero-copy delta warm=%v cards_only=%v (limit <250ms)", warmDur, cardsOnlyDur)
+	if warmDur > 250*time.Millisecond {
+		t.Fatalf("warm 6700-session delta merge + query exceeded 250ms budget: %v", warmDur)
+	}
+}
+
+// BenchmarkRecall6700SessionsWithDelta measures cold, warm-delta, and cards-only
+// latency + allocations on 6,700 sessions with 1 live appended turn (production hot path).
+func BenchmarkRecall6700SessionsWithDelta(b *testing.B) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	base := b.TempDir()
+	svc := &Service{
+		BlocklistPath: filepath.Join(base, "absent"),
+		Clock:         func() time.Time { return now },
+	}
+	dir := filepath.Join(base, "proj", ".sula-bio")
+	_ = os.MkdirAll(filepath.Dir(dir), 0o700)
+	cfg, err := svc.InitializeV3WithOptions(context.Background(), dir, ConfigV3{
+		DisplayName: "bench-6700-delta",
+		EntityKind:  "project",
+		AttachedTo:  Attachment{Type: "directory", Path: ".."},
+	}, InitV3Options{NoGit: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	h, err := store.OpenHome(dir, true, filepath.Join(base, "home"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer h.Close()
+
+	const numSessions = 6700
+	bulk := make([]SessionBulkGroup, 0, numSessions)
+	for i := 0; i < numSessions; i++ {
+		sid := fmt.Sprintf("bd-s-%05d", i)
+		content := fmt.Sprintf("Routine session %d reviewing storage shard_%d latency budget.", i, i%97)
+		if i == 3333 {
+			content = "Needle session discussing HyperionQuorum failover lease calibration."
+		}
+		bulk = append(bulk, SessionBulkGroup{
+			SessionID: sid,
+			Turns: []SessionAppendInput{{
+				SessionID:      sid,
+				Role:           "user",
+				Client:         "codex",
+				Content:        content,
+				Provenance:     "told:agent",
+				Timestamp:      now.Add(-time.Duration(i+10) * time.Minute).Format(time.RFC3339),
+				IdempotencyKey: fmt.Sprintf("bd-%05d", i),
+			}},
+		})
+	}
+	if _, err := svc.SessionImportBulk(context.Background(), h, cfg.EntityID, bulk); err != nil {
+		b.Fatal(err)
+	}
+	oldMtime := time.Now().Add(-5 * time.Minute)
+	sDir := sessionsDirPath(h)
+	rels, _ := discoverSessionRelFiles(sDir)
+	for _, rel := range rels {
+		_ = os.Chtimes(filepath.Join(sDir, filepath.FromSlash(rel)), oldMtime, oldMtime)
+	}
+	if _, err := svc.BuildRecallIndex(context.Background(), h, cfg); err != nil {
+		b.Fatal(err)
+	}
+
+	// Append 1 live turn to trigger the non-empty delta overlay path on every iteration.
+	if _, err := svc.SessionAppend(context.Background(), h, cfg.EntityID, SessionAppendInput{
+		SessionID: "bd-s-03333", Role: "user", Client: "codex",
+		Content:    "Live appended turn referencing HyperionQuorum and EmeraldBenchNeedle.",
+		Provenance: "told:agent", Timestamp: now.Format(time.RFC3339), IdempotencyKey: "bd-live-1",
+	}); err != nil {
+		b.Fatal(err)
+	}
+
+	pol, _ := svc.PolicyFor(h)
+	facets := [][]string{{"HyperionQuorum", "failover"}, {"EmeraldBenchNeedle"}}
+
+	// Measure cold load (empty cache -> reads cards.jsonl + postings.bin + 1 live delta turn).
+	InvalidateRecallIndexCache(h)
+	tCold := time.Now()
+	coldView, err := LoadEffectiveRecallViewWithPolicy(h, cfg, DefaultDeltaMaxBytes, pol)
+	if err != nil {
+		b.Fatal(err)
+	}
+	coldRes := ScoreRecallCards(coldView, facets, true)
+	coldDur := time.Since(tCold)
+	if len(coldRes.Cards) == 0 || coldRes.Cards[0].Card.SID != "bd-s-03333" {
+		b.Fatalf("cold delta search missed needle: %+v", coldRes.Cards)
+	}
+
+	// Measure cold cards-only load (Portrait v2 Thread Map fast path -> skips postings.bin).
+	InvalidateRecallIndexCache(h)
+	tCards := time.Now()
+	cardsView, err := LoadEffectiveRecallCardsOnly(h, cfg, DefaultDeltaMaxBytes, pol)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cardsDur := time.Since(tCards)
+	if len(cardsView.Cards) != numSessions {
+		b.Fatalf("cards-only count mismatch: %d", len(cardsView.Cards))
+	}
+
+	// Prime full index cache once, then benchmark warm delta merge + query.
+	if _, err := LoadEffectiveRecallViewWithPolicy(h, cfg, DefaultDeltaMaxBytes, pol); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var totalWarm time.Duration
+	for i := 0; i < b.N; i++ {
+		t0 := time.Now()
+		v, err := LoadEffectiveRecallViewWithPolicy(h, cfg, DefaultDeltaMaxBytes, pol)
+		if err != nil {
+			b.Fatal(err)
+		}
+		r := ScoreRecallCards(v, facets, true)
+		totalWarm += time.Since(t0)
+		if len(r.Cards) == 0 || r.Cards[0].Card.SID != "bd-s-03333" {
+			b.Fatalf("warm delta search missed needle")
+		}
+	}
+	b.ReportMetric(float64(coldDur.Microseconds())/1000.0, "cold_ms")
+	b.ReportMetric(float64(cardsDur.Microseconds())/1000.0, "cards_only_cold_ms")
 	b.ReportMetric(float64(totalWarm.Microseconds())/float64(max(1, b.N))/1000.0, "warm_ms")
 }

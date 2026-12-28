@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/tynvik/sula-bio/internal/redact"
 	"github.com/tynvik/sula-bio/internal/store"
@@ -52,7 +53,7 @@ type DeltaOverlay struct {
 // root is the sessions directory (containing *.jsonl files).
 func ReadSessionDelta(root string, m *RecallManifest, maxBytes int64) (*DeltaOverlay, DeltaStats, error) {
 	defaultRedact := func(v string) string { return redact.Redact(v).Text }
-	return readSessionDeltaInternal(root, "", m, maxBytes, VerifySessionV2Options{}, nil, nil, defaultRedact)
+	return readSessionDeltaInternal(root, "", m, maxBytes, VerifySessionV2Options{}, nil, nil, defaultRedact, false, store.FSCaps{}, time.Time{})
 }
 
 func readSessionDeltaInternal(
@@ -63,6 +64,9 @@ func readSessionDeltaInternal(
 	hints map[string]map[int]string,
 	fileSIDs map[string][]string,
 	redactFn func(string) string,
+	skipPostings bool,
+	privCaps store.FSCaps,
+	now time.Time,
 ) (*DeltaOverlay, DeltaStats, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultDeltaMaxBytes
@@ -86,6 +90,7 @@ func readSessionDeltaInternal(
 	for k, v := range fileSIDs {
 		mergedFileSIDs[k] = slices.Clone(v)
 	}
+	var manifestBuiltAt time.Time
 	if m == nil ||
 		m.Format != RecallIndexFormat ||
 		m.Classifier != SpanClassifierVersion ||
@@ -93,6 +98,9 @@ func readSessionDeltaInternal(
 		stats.BaseAbsent = true
 	} else {
 		stats.BadLines += m.BaseBadLines
+		if m.BuiltAt != "" {
+			manifestBuiltAt, _ = time.Parse(time.RFC3339Nano, m.BuiltAt)
+		}
 		for _, fm := range m.Files {
 			baseMarks[fm.Path] = fm
 			if len(fm.SIDs) > 0 {
@@ -156,10 +164,16 @@ func readSessionDeltaInternal(
 			})
 			continue
 		}
-		// Existing base file: single-fd stat + head/tail verification (P2-10).
+		// Existing base file: fast skip when size & mtime are strictly unchanged outside
+		// the racy-mtime window; otherwise single-fd stat + head/tail verification (P2-10).
 		rewritten := false
 		snapSize := lst.Size()
 		mtime := lst.ModTime().UTC().UnixNano()
+		if snapSize == fm.Offset && fm.MtimeNano != 0 && mtime == fm.MtimeNano &&
+			!now.IsZero() && !manifestBuiltAt.IsZero() &&
+			!isRacyMtimeForCaps(now, manifestBuiltAt, mtime, privCaps) {
+			continue
+		}
 		if snapSize < fm.Offset {
 			rewritten = true
 		} else if fm.Offset > 0 {
@@ -371,12 +385,14 @@ func readSessionDeltaInternal(
 				ov.ReplacedSIDs[sid] = true
 			}
 			turnsBySID[sid] = append(turnsBySID[sid], it)
-			pm := ov.DeltaPostings[sid]
-			if pm == nil {
-				pm = map[string]int{}
-				ov.DeltaPostings[sid] = pm
+			if !skipPostings {
+				pm := ov.DeltaPostings[sid]
+				if pm == nil {
+					pm = map[string]int{}
+					ov.DeltaPostings[sid] = pm
+				}
+				extractTurnPlanePostings(&it.Turn, it.Spans, pm, redactFn)
 			}
-			extractTurnPlanePostings(&it.Turn, it.Spans, pm, redactFn)
 		}
 	}
 
@@ -387,11 +403,157 @@ func readSessionDeltaInternal(
 }
 
 // EffectiveRecallView represents the read-only merged base + delta view for one query.
+// When a base generation exists and a delta overlay is present, postings are served via
+// a zero-copy two-layer overlay (LookupPostings / DocFreq) without ever cloning or
+// iterating base.Postings.
 type EffectiveRecallView struct {
 	Cards    []SessionCard
 	BySID    map[string]int
-	Postings map[string][]RecallPosting
+	Postings map[string][]RecallPosting // populated on zero-delta fast path or pure-delta; use LookupPostings/DocFreq
 	Delta    DeltaStats
+
+	base             *RecallIndex
+	baseDocToMerged  []int
+	baseHasDropped   bool
+	baseOrderChanged bool
+	deltaPostings    map[string][]RecallPosting
+}
+
+// LookupPostings returns the exact merged postings list for term (sorted ascending by
+// merged DocID) in O(1) for untouched terms or O(len(base)+len(delta)) via two-pointer
+// merge with zero cloning of base.Postings.
+func (v *EffectiveRecallView) LookupPostings(term string) []RecallPosting {
+	if v == nil {
+		return nil
+	}
+	if v.base == nil {
+		return v.Postings[term]
+	}
+	baseList := v.base.Postings[term]
+	deltaList := v.deltaPostings[term]
+	if len(deltaList) == 0 {
+		if len(baseList) == 0 {
+			return nil
+		}
+		if !v.baseHasDropped && !v.baseOrderChanged {
+			return baseList
+		}
+		out := make([]RecallPosting, 0, len(baseList))
+		for _, p := range baseList {
+			if p.DocID >= 0 && p.DocID < len(v.baseDocToMerged) {
+				if mID := v.baseDocToMerged[p.DocID]; mID >= 0 {
+					out = append(out, RecallPosting{DocID: mID, TF: p.TF})
+				}
+			}
+		}
+		return out
+	}
+	if len(baseList) == 0 {
+		return deltaList
+	}
+	// Two-pointer sorted merge: both baseDocToMerged (for surviving base docs) and
+	// deltaList are strictly increasing in mergedDocID because both Cards slices are sorted by SID.
+	out := make([]RecallPosting, 0, len(baseList)+len(deltaList))
+	bi, di := 0, 0
+	for bi < len(baseList) || di < len(deltaList) {
+		bmID := -1
+		for bi < len(baseList) {
+			p := baseList[bi]
+			if p.DocID >= 0 && p.DocID < len(v.baseDocToMerged) {
+				if mID := v.baseDocToMerged[p.DocID]; mID >= 0 {
+					bmID = mID
+					break
+				}
+			}
+			bi++
+		}
+		if bi >= len(baseList) {
+			out = append(out, deltaList[di:]...)
+			break
+		}
+		if di >= len(deltaList) {
+			out = append(out, RecallPosting{DocID: bmID, TF: baseList[bi].TF})
+			bi++
+			continue
+		}
+		dmID := deltaList[di].DocID
+		if bmID < dmID {
+			out = append(out, RecallPosting{DocID: bmID, TF: baseList[bi].TF})
+			bi++
+		} else if dmID < bmID {
+			out = append(out, deltaList[di])
+			di++
+		} else {
+			out = append(out, RecallPosting{DocID: bmID, TF: baseList[bi].TF + deltaList[di].TF})
+			bi++
+			di++
+		}
+	}
+	return out
+}
+
+// DocFreq returns the exact merged document frequency for term with zero heap allocations.
+func (v *EffectiveRecallView) DocFreq(term string) int {
+	if v == nil {
+		return 0
+	}
+	if v.base == nil {
+		return len(v.Postings[term])
+	}
+	baseList := v.base.Postings[term]
+	deltaList := v.deltaPostings[term]
+	if len(deltaList) == 0 {
+		if !v.baseHasDropped {
+			return len(baseList)
+		}
+		cnt := 0
+		for _, p := range baseList {
+			if p.DocID >= 0 && p.DocID < len(v.baseDocToMerged) && v.baseDocToMerged[p.DocID] >= 0 {
+				cnt++
+			}
+		}
+		return cnt
+	}
+	if len(baseList) == 0 {
+		return len(deltaList)
+	}
+	cnt := 0
+	bi, di := 0, 0
+	for bi < len(baseList) || di < len(deltaList) {
+		bmID := -1
+		for bi < len(baseList) {
+			p := baseList[bi]
+			if p.DocID >= 0 && p.DocID < len(v.baseDocToMerged) {
+				if mID := v.baseDocToMerged[p.DocID]; mID >= 0 {
+					bmID = mID
+					break
+				}
+			}
+			bi++
+		}
+		if bi >= len(baseList) {
+			cnt += len(deltaList) - di
+			break
+		}
+		if di >= len(deltaList) {
+			cnt++
+			bi++
+			continue
+		}
+		dmID := deltaList[di].DocID
+		if bmID < dmID {
+			cnt++
+			bi++
+		} else if dmID < bmID {
+			cnt++
+			di++
+		} else {
+			cnt++
+			bi++
+			di++
+		}
+	}
+	return cnt
 }
 
 // LoadEffectiveRecallView loads the base recall-v1 generation (if valid) and merges
@@ -401,10 +563,21 @@ func LoadEffectiveRecallView(h *store.Home, cfg ConfigV3, maxDeltaBytes int64) (
 	return LoadEffectiveRecallViewWithPolicy(h, cfg, maxDeltaBytes, redact.Policy{})
 }
 
+// LoadEffectiveRecallCardsOnly loads ONLY SessionCards + BySID + DeltaStats (never reading
+// or decoding postings.bin and skipping delta posting extraction) for Portrait v2 Thread Map
+// and session card drill-down.
+func LoadEffectiveRecallCardsOnly(h *store.Home, cfg ConfigV3, maxDeltaBytes int64, policy redact.Policy) (*EffectiveRecallView, error) {
+	return loadEffectiveRecallViewInternal(h, cfg, maxDeltaBytes, policy, false)
+}
+
 // LoadEffectiveRecallViewWithPolicy loads the base recall-v1 generation (validating
 // ErasuresDigest, PolicyDigest, and VoiceHintsDigest) and merges the read-only
 // byte-offset delta overlay in memory under policy (P1-2, P2-11).
 func LoadEffectiveRecallViewWithPolicy(h *store.Home, cfg ConfigV3, maxDeltaBytes int64, policy redact.Policy) (*EffectiveRecallView, error) {
+	return loadEffectiveRecallViewInternal(h, cfg, maxDeltaBytes, policy, true)
+}
+
+func loadEffectiveRecallViewInternal(h *store.Home, cfg ConfigV3, maxDeltaBytes int64, policy redact.Policy, loadPostings bool) (*EffectiveRecallView, error) {
 	if h == nil {
 		return &EffectiveRecallView{BySID: map[string]int{}, Postings: map[string][]RecallPosting{}}, nil
 	}
@@ -414,12 +587,18 @@ func LoadEffectiveRecallViewWithPolicy(h *store.Home, cfg ConfigV3, maxDeltaByte
 	}
 	policyID := policy.ID()
 	redactFn := func(v string) string { return policy.Redact(v).Text }
+	privCaps := h.PrivateCaps()
 	for attempt := 0; attempt < 2; attempt++ {
 		if hasPurgeInProgressMarker(h) {
 			return nil, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading")
 		}
 		digestStart := ComputeErasuresDigest(h)
-		base, _ := LoadRecallIndexWithPolicy(h, policyID)
+		var base *RecallIndex
+		if loadPostings {
+			base, _ = LoadRecallIndexWithPolicy(h, policyID)
+		} else {
+			base, _ = LoadRecallCardsOnlyWithPolicy(h, policyID)
+		}
 		var man *RecallManifest
 		var fileSIDs map[string][]string
 		if base != nil && base.Manifest.ErasuresDigest == digestStart {
@@ -430,7 +609,10 @@ func LoadEffectiveRecallViewWithPolicy(h *store.Home, cfg ConfigV3, maxDeltaByte
 			base = nil
 		}
 		hints := LoadVoiceHints(RecallV1Dir(h))
-		ov, dStats, err := readSessionDeltaInternal(sessionsDirPath(h), cfg.EntityID, man, maxDeltaBytes, vOpts, hints, fileSIDs, redactFn)
+		ov, dStats, err := readSessionDeltaInternal(
+			sessionsDirPath(h), cfg.EntityID, man, maxDeltaBytes,
+			vOpts, hints, fileSIDs, redactFn, !loadPostings, privCaps, time.Now().UTC(),
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -439,67 +621,44 @@ func LoadEffectiveRecallViewWithPolicy(h *store.Home, cfg ConfigV3, maxDeltaByte
 			InvalidateRecallIndexCache(h)
 			continue
 		}
-		return mergeBaseAndDelta(base, ov, dStats), nil
+		return mergeBaseAndDelta(base, ov, dStats, !loadPostings), nil
 	}
 	return nil, fail(ErrSnapshotDrift, "erasures_digest changed concurrently during recall query")
 }
 
-func mergeBaseAndDelta(base *RecallIndex, ov *DeltaOverlay, stats DeltaStats) *EffectiveRecallView {
+func mergeBaseAndDelta(base *RecallIndex, ov *DeltaOverlay, stats DeltaStats, skipPostings bool) *EffectiveRecallView {
 	// Fast path: valid base and zero delta changes -> reuse base slices read-only!
 	if base != nil && len(ov.DroppedFiles) == 0 && len(ov.ReplacedSIDs) == 0 && len(ov.AppendedCards) == 0 {
+		var post map[string][]RecallPosting
+		if !skipPostings {
+			post = base.Postings
+		}
 		return &EffectiveRecallView{
 			Cards:    base.Cards,
 			BySID:    base.BySID,
-			Postings: base.Postings,
+			Postings: post,
 			Delta:    stats,
 		}
 	}
 
-	cardBySID := map[string]SessionCard{}
-	postBySID := map[string]map[string]int{}
-
+	baseCap := 0
 	if base != nil {
-		for docID, c := range base.Cards {
+		baseCap = len(base.Cards)
+	}
+	cardBySID := make(map[string]SessionCard, baseCap+len(ov.AppendedCards))
+	if base != nil {
+		for _, c := range base.Cards {
 			if ov.ReplacedSIDs[c.SID] || ov.DroppedSIDHint[c.SID] {
 				continue
 			}
 			cardBySID[c.SID] = c
-			_ = docID
-		}
-		for term, list := range base.Postings {
-			for _, p := range list {
-				if p.DocID < 0 || p.DocID >= len(base.Cards) {
-					continue
-				}
-				sid := base.Cards[p.DocID].SID
-				if ov.ReplacedSIDs[sid] || ov.DroppedSIDHint[sid] {
-					continue
-				}
-				pm := postBySID[sid]
-				if pm == nil {
-					pm = map[string]int{}
-					postBySID[sid] = pm
-				}
-				pm[term] += p.TF
-			}
 		}
 	}
-
 	for sid, dc := range ov.AppendedCards {
 		if existing, ok := cardBySID[sid]; ok && !ov.ReplacedSIDs[sid] {
 			cardBySID[sid] = MergeCard(existing, dc)
 		} else {
 			cardBySID[sid] = dc
-		}
-		if dpm := ov.DeltaPostings[sid]; len(dpm) > 0 {
-			pm := postBySID[sid]
-			if pm == nil || ov.ReplacedSIDs[sid] {
-				pm = make(map[string]int, len(dpm))
-				postBySID[sid] = pm
-			}
-			for term, tf := range dpm {
-				pm[term] += tf
-			}
 		}
 	}
 
@@ -509,22 +668,88 @@ func mergeBaseAndDelta(base *RecallIndex, ov *DeltaOverlay, stats DeltaStats) *E
 	}
 	slices.Sort(sids)
 
-	cards := make([]SessionCard, 0, len(sids))
+	cards := make([]SessionCard, len(sids))
 	bySID := make(map[string]int, len(sids))
-	postings := map[string][]RecallPosting{}
 	for docID, sid := range sids {
 		bySID[sid] = docID
-		cards = append(cards, cardBySID[sid])
-		for term, tf := range postBySID[sid] {
+		cards[docID] = cardBySID[sid]
+	}
+
+	if skipPostings {
+		return &EffectiveRecallView{
+			Cards: cards,
+			BySID: bySID,
+			Delta: stats,
+		}
+	}
+
+	// Pure-delta path (no valid base generation): build Postings directly from ov.DeltaPostings.
+	if base == nil {
+		postings := map[string][]RecallPosting{}
+		for docID, sid := range sids {
+			for term, tf := range ov.DeltaPostings[sid] {
+				if tf > 0 {
+					postings[term] = append(postings[term], RecallPosting{DocID: docID, TF: tf})
+				}
+			}
+		}
+		return &EffectiveRecallView{
+			Cards:    cards,
+			BySID:    bySID,
+			Postings: postings,
+			Delta:    stats,
+		}
+	}
+
+	// Zero-copy two-layer overlay: map surviving baseDocID -> mergedDocID in O(N_sessions)
+	// and invert ONLY delta sessions' postings in O(delta) — NEVER cloning base.Postings!
+	baseDocToMerged := make([]int, len(base.Cards))
+	baseHasDropped := false
+	baseOrderChanged := false
+	for baseDocID, bc := range base.Cards {
+		if ov.ReplacedSIDs[bc.SID] || ov.DroppedSIDHint[bc.SID] {
+			baseDocToMerged[baseDocID] = -1
+			baseHasDropped = true
+			continue
+		}
+		mID, ok := bySID[bc.SID]
+		if !ok {
+			baseDocToMerged[baseDocID] = -1
+			baseHasDropped = true
+			continue
+		}
+		baseDocToMerged[baseDocID] = mID
+		if mID != baseDocID {
+			baseOrderChanged = true
+		}
+	}
+
+	// Invert ONLY delta sessions in sorted mergedDocID order so deltaPostings[term] is already sorted!
+	deltaSIDs := make([]string, 0, len(ov.DeltaPostings))
+	for sid := range ov.DeltaPostings {
+		if _, ok := bySID[sid]; ok {
+			deltaSIDs = append(deltaSIDs, sid)
+		}
+	}
+	slices.SortFunc(deltaSIDs, func(a, b string) int { return bySID[a] - bySID[b] })
+	deltaPostings := make(map[string][]RecallPosting)
+	for _, sid := range deltaSIDs {
+		mID := bySID[sid]
+		for term, tf := range ov.DeltaPostings[sid] {
 			if tf > 0 {
-				postings[term] = append(postings[term], RecallPosting{DocID: docID, TF: tf})
+				deltaPostings[term] = append(deltaPostings[term], RecallPosting{DocID: mID, TF: tf})
 			}
 		}
 	}
+
 	return &EffectiveRecallView{
-		Cards:    cards,
-		BySID:    bySID,
-		Postings: postings,
-		Delta:    stats,
+		Cards:            cards,
+		BySID:            bySID,
+		Delta:            stats,
+		base:             base,
+		baseDocToMerged:  baseDocToMerged,
+		baseHasDropped:   baseHasDropped,
+		baseOrderChanged: baseOrderChanged,
+		deltaPostings:    deltaPostings,
 	}
 }

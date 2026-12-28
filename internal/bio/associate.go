@@ -2706,16 +2706,19 @@ func (s *Service) Associate(ctx context.Context, h *store.Home, cfg ConfigV3, op
 				// Minimum df across tokens of this alternative (intersection upper bound).
 				altDF := -1
 				for _, tok := range toks {
-					seen := map[int]struct{}{}
-					for _, p := range recallView.Postings["o:"+tok] {
-						seen[p.DocID] = struct{}{}
-					}
-					if !excludeLowTrust {
-						for _, p := range recallView.Postings["a:"+tok] {
+					var d int
+					if excludeLowTrust {
+						d = recallView.DocFreq("o:" + tok)
+					} else {
+						seen := map[int]struct{}{}
+						for _, p := range recallView.LookupPostings("o:" + tok) {
 							seen[p.DocID] = struct{}{}
 						}
+						for _, p := range recallView.LookupPostings("a:" + tok) {
+							seen[p.DocID] = struct{}{}
+						}
+						d = len(seen)
 					}
-					d := len(seen)
 					if altDF < 0 || d < altDF {
 						altDF = d
 					}

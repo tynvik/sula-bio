@@ -445,9 +445,9 @@ func (s *Service) BuildPortraitV2WithNear(
 		Fingerprint:              nearProbe.Fingerprint,
 	}
 
-	// Load read-only recall-v1 + delta cards for P3.2 Thread Map (zero disk writes).
+	// Load read-only recall-v1 + delta cards ONLY (never decoding postings.bin) for P3.2 Thread Map.
 	var threadCards []SessionCard
-	rv, rvErr := LoadEffectiveRecallViewWithPolicy(h, cfg, DefaultDeltaMaxBytes, policy)
+	rv, rvErr := LoadEffectiveRecallCardsOnly(h, cfg, DefaultDeltaMaxBytes, policy)
 	if rvErr == nil && rv != nil {
 		threadCards = rv.Cards
 	} else if rvErr != nil {

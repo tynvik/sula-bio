@@ -36,7 +36,8 @@ const (
 // FileMark captures the exact validated byte prefix of one sessions/ JSONL file (P2.1).
 type FileMark struct {
 	Path       string   `json:"path"`
-	Offset     int64    `json:"offset"`      // always just after '\n'
+	Offset     int64    `json:"offset"` // always just after '\n'
+	MtimeNano  int64    `json:"mtime_nano,omitempty"`
 	HeadSHA256 string   `json:"head_sha256"` // first min(4096, Offset) bytes
 	TailSHA256 string   `json:"tail_sha256"` // last min(4096, Offset) bytes before Offset
 	SIDs       []string `json:"sids,omitempty"`
@@ -47,6 +48,7 @@ type RecallManifest struct {
 	Format           string     `json:"format"` // "sula-bio/local-recall@1"
 	Classifier       string     `json:"classifier"`
 	Tokenizer        string     `json:"tokenizer"` // "recall-tok@1"
+	BuiltAt          string     `json:"built_at,omitempty"`
 	ErasuresDigest   string     `json:"erasures_digest"`
 	PolicyDigest     string     `json:"policy_digest,omitempty"`
 	VoiceHintsDigest string     `json:"voice_hints_digest,omitempty"`
@@ -90,10 +92,42 @@ var testHookRecallGenStep func(step string) error
 // so TestPurgeRacesHarvest can deterministically interleave a Purge.
 var testHookRecallBeforeCommit func()
 
+const maxRecallIdxCacheEntries = 4
+
 var (
-	recallIdxCacheMu sync.RWMutex
-	recallIdxCache   = map[string]*RecallIndex{}
+	recallIdxCacheMu   sync.RWMutex
+	recallIdxCache     = map[string]*RecallIndex{}
+	recallCardsCacheMu sync.RWMutex
+	recallCardsCache   = map[string]*RecallIndex{}
 )
+
+func putRecallIdxCache(privPath, cacheKey string, ri *RecallIndex) {
+	recallIdxCacheMu.Lock()
+	for k := range recallIdxCache {
+		if strings.HasPrefix(k, privPath+"|") {
+			delete(recallIdxCache, k)
+		}
+	}
+	if len(recallIdxCache) >= maxRecallIdxCacheEntries {
+		clear(recallIdxCache)
+	}
+	recallIdxCache[cacheKey] = ri
+	recallIdxCacheMu.Unlock()
+}
+
+func putRecallCardsCache(privPath, cacheKey string, ri *RecallIndex) {
+	recallCardsCacheMu.Lock()
+	for k := range recallCardsCache {
+		if strings.HasPrefix(k, privPath+"|") {
+			delete(recallCardsCache, k)
+		}
+	}
+	if len(recallCardsCache) >= maxRecallIdxCacheEntries {
+		clear(recallCardsCache)
+	}
+	recallCardsCache[cacheKey] = ri
+	recallCardsCacheMu.Unlock()
+}
 
 // sessionsDirPath returns the absolute sessions/ directory matching h.SessionsRoot().
 func sessionsDirPath(h *store.Home) string {
@@ -143,6 +177,13 @@ func InvalidateRecallIndexCache(h *store.Home) {
 		}
 	}
 	recallIdxCacheMu.Unlock()
+	recallCardsCacheMu.Lock()
+	for k := range recallCardsCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(recallCardsCache, k)
+		}
+	}
+	recallCardsCacheMu.Unlock()
 }
 
 // ComputeErasuresDigest computes a deterministic SHA-256 digest covering all
@@ -750,8 +791,17 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 	}
 
 	marks := make([]FileMark, 0, len(rels))
-	turnsBySID := map[string][]IndexedTurn{}
-	postingsBySID := map[string]map[string]int{}
+	// Pre-count files per filename-SID so single-file sessions release temporary
+	// anchorTF/spanTok maps immediately after each file finishes (streaming memory discipline).
+	sidFileCount := make(map[string]int, len(rels))
+	for _, rel := range rels {
+		sidFileCount[sessionIDFromRelPath(rel)]++
+	}
+
+	cardBySID := make(map[string]SessionCard, len(rels))
+	tmpSIDToID := make(map[string]int, len(rels))
+	tmpIDToSID := make([]string, 0, len(rels))
+	rawPostings := map[string][]RecallPosting{}
 	fileSIDs := map[string][]string{}
 	baseBadLines := 0
 
@@ -775,6 +825,7 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 			continue
 		}
 		snapSize := st.Size()
+		snapMtime := st.ModTime().UTC().UnixNano()
 		turns, effEnd, badLines, parseErr := parseSessionFileFromFile(f, rel, cfg.EntityID, 0, snapSize, vOpts, hints, nil)
 		baseBadLines += badLines
 		if parseErr != nil {
@@ -786,26 +837,50 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 		if htErr != nil {
 			continue
 		}
-		seenInFile := map[string]struct{}{}
+		// Stream per-file: build cards and accumulate postings for this file ONLY,
+		// then immediately drop raw turns + ContentObj + Spans so memory stays bounded!
+		fileTurnsBySID := map[string][]IndexedTurn{}
+		filePostingsBySID := map[string]map[string]int{}
 		for _, it := range turns {
 			sid := it.Turn.SessionID
 			if sid == "" {
 				continue
 			}
-			seenInFile[sid] = struct{}{}
-			turnsBySID[sid] = append(turnsBySID[sid], it)
-			pm := postingsBySID[sid]
+			fileTurnsBySID[sid] = append(fileTurnsBySID[sid], it)
+			pm := filePostingsBySID[sid]
 			if pm == nil {
 				pm = map[string]int{}
-				postingsBySID[sid] = pm
+				filePostingsBySID[sid] = pm
 			}
 			extractTurnPlanePostings(&it.Turn, it.Spans, pm, redactFn)
 		}
 		var sidsInFile []string
-		if len(seenInFile) > 0 {
-			sidsInFile = make([]string, 0, len(seenInFile))
-			for sid := range seenInFile {
+		if len(fileTurnsBySID) > 0 {
+			sidsInFile = make([]string, 0, len(fileTurnsBySID))
+			for sid, fTurns := range fileTurnsBySID {
 				sidsInFile = append(sidsInFile, sid)
+				dc := BuildCardWithRedact(fTurns, redactFn)
+				if prev, exists := cardBySID[sid]; exists {
+					cardBySID[sid] = MergeCard(prev, dc)
+				} else {
+					if sidFileCount[sid] <= 1 {
+						// Single-file session: release temporary maps immediately.
+						dc.anchorTF = nil
+						dc.spanTok = nil
+					}
+					cardBySID[sid] = dc
+				}
+				tmpID, ok := tmpSIDToID[sid]
+				if !ok {
+					tmpID = len(tmpIDToSID)
+					tmpSIDToID[sid] = tmpID
+					tmpIDToSID = append(tmpIDToSID, sid)
+				}
+				for term, tf := range filePostingsBySID[sid] {
+					if tf > 0 {
+						rawPostings[term] = append(rawPostings[term], RecallPosting{DocID: tmpID, TF: tf})
+					}
+				}
 			}
 			slices.Sort(sidsInFile)
 			fileSIDs[rel] = sidsInFile
@@ -813,6 +888,7 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 		marks = append(marks, FileMark{
 			Path:       rel,
 			Offset:     effEnd,
+			MtimeNano:  snapMtime,
 			HeadSHA256: headHex,
 			TailSHA256: tailHex,
 			SIDs:       sidsInFile,
@@ -820,20 +896,25 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 	}
 
 	slices.SortFunc(marks, func(a, b FileMark) int { return strings.Compare(a.Path, b.Path) })
-	sids := make([]string, 0, len(turnsBySID))
-	for sid := range turnsBySID {
+	sids := make([]string, 0, len(cardBySID))
+	for sid := range cardBySID {
 		sids = append(sids, sid)
 	}
 	slices.Sort(sids)
 
 	cards := make([]SessionCard, 0, len(sids))
 	bySID := make(map[string]int, len(sids))
-	allPostings := map[string][]RecallPosting{}
+	tmpToFinal := make([]int, len(tmpIDToSID))
 	var cardsBuf bytes.Buffer
 
 	for docID, sid := range sids {
-		card := BuildCardWithRedact(turnsBySID[sid], redactFn)
+		card := cardBySID[sid]
+		card.anchorTF = nil
+		card.spanTok = nil
 		bySID[sid] = docID
+		if tmpID, ok := tmpSIDToID[sid]; ok {
+			tmpToFinal[tmpID] = docID
+		}
 		cards = append(cards, card)
 		rawCard, mErr := json.Marshal(card)
 		if mErr != nil {
@@ -841,12 +922,30 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 		}
 		cardsBuf.Write(rawCard)
 		cardsBuf.WriteByte('\n')
-		for term, tf := range postingsBySID[sid] {
-			if tf > 0 {
-				allPostings[term] = append(allPostings[term], RecallPosting{DocID: docID, TF: tf})
-			}
-		}
 	}
+
+	// Remap DocIDs in-place from temporary file-scan order to final sorted SID order,
+	// coalescing duplicate DocIDs if a session spanned multiple files.
+	for term, list := range rawPostings {
+		for i := range list {
+			list[i].DocID = tmpToFinal[list[i].DocID]
+		}
+		if len(list) > 1 {
+			slices.SortFunc(list, func(a, b RecallPosting) int { return a.DocID - b.DocID })
+			w := 0
+			for r := 1; r < len(list); r++ {
+				if list[r].DocID == list[w].DocID {
+					list[w].TF += list[r].TF
+				} else {
+					w++
+					list[w] = list[r]
+				}
+			}
+			list = list[:w+1]
+		}
+		rawPostings[term] = list
+	}
+	allPostings := rawPostings
 
 	cardsBytes := cardsBuf.Bytes()
 	postingsBytes := encodeRecallPostings(allPostings)
@@ -855,6 +954,7 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 		Format:           RecallIndexFormat,
 		Classifier:       SpanClassifierVersion,
 		Tokenizer:        RecallTokenizerVersion,
+		BuiltAt:          time.Now().UTC().Format(time.RFC3339Nano),
 		ErasuresDigest:   erasuresBefore,
 		PolicyDigest:     policyDigest,
 		VoiceHintsDigest: voiceHintsDigest,
@@ -993,14 +1093,8 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 		FileSIDs: fileSIDs,
 	}
 	cacheKey := h.PrivatePath() + "|" + erasuresBefore + "|" + policyDigest + "|" + voiceHintsDigest + "|" + genName
-	recallIdxCacheMu.Lock()
-	for k := range recallIdxCache {
-		if strings.HasPrefix(k, h.PrivatePath()+"|") {
-			delete(recallIdxCache, k)
-		}
-	}
-	recallIdxCache[cacheKey] = ri
-	recallIdxCacheMu.Unlock()
+	putRecallIdxCache(h.PrivatePath(), cacheKey, ri)
+	putRecallCardsCache(h.PrivatePath(), cacheKey, ri)
 	return ri, nil
 }
 
@@ -1011,11 +1105,22 @@ func LoadRecallIndex(h *store.Home) (*RecallIndex, error) {
 	return LoadRecallIndexWithPolicy(h, "")
 }
 
+// LoadRecallCardsOnlyWithPolicy loads ONLY manifest.json + cards.jsonl (never reading
+// or decoding postings.bin) for callers such as Portrait v2 Thread Map and card drill-down.
+// If the full RecallIndex is already cached in memory, it reuses it with 0 disk I/O.
+func LoadRecallCardsOnlyWithPolicy(h *store.Home, expectedPolicyID string) (*RecallIndex, error) {
+	return loadRecallIndexInternal(h, expectedPolicyID, false)
+}
+
 // LoadRecallIndexWithPolicy loads and verifies the active recall-v1 generation,
 // additionally enforcing redaction policy digest (when expectedPolicyID != "") and
 // voice-hints digest parity, with a single retry if a concurrent commit swept the
 // previously pointed generation right after CURRENT was read (P1-2, P2-11, P2-16).
 func LoadRecallIndexWithPolicy(h *store.Home, expectedPolicyID string) (*RecallIndex, error) {
+	return loadRecallIndexInternal(h, expectedPolicyID, true)
+}
+
+func loadRecallIndexInternal(h *store.Home, expectedPolicyID string, loadPostings bool) (*RecallIndex, error) {
 	if h == nil {
 		return nil, nil
 	}
@@ -1044,6 +1149,15 @@ func LoadRecallIndexWithPolicy(h *store.Home, expectedPolicyID string) (*RecallI
 			return cached, nil
 		}
 		recallIdxCacheMu.RUnlock()
+
+		if !loadPostings {
+			recallCardsCacheMu.RLock()
+			if cached, ok := recallCardsCache[cacheKey]; ok {
+				recallCardsCacheMu.RUnlock()
+				return cached, nil
+			}
+			recallCardsCacheMu.RUnlock()
+		}
 
 		genDir := filepath.Join(recallDir, genName)
 		manRaw, err := os.ReadFile(filepath.Join(genDir, RecallManifestFile))
@@ -1075,15 +1189,18 @@ func LoadRecallIndexWithPolicy(h *store.Home, expectedPolicyID string) (*RecallI
 		if sha256HexBytes(cardsRaw) != manifest.CardsSHA256 {
 			return nil, nil
 		}
-		postingsRaw, err := os.ReadFile(filepath.Join(genDir, RecallPostingsFile))
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) && attempt == 0 {
-				continue
+		var postingsRaw []byte
+		if loadPostings {
+			postingsRaw, err = os.ReadFile(filepath.Join(genDir, RecallPostingsFile))
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) && attempt == 0 {
+					continue
+				}
+				return nil, nil
 			}
-			return nil, nil
-		}
-		if sha256HexBytes(postingsRaw) != manifest.PostingsSHA256 {
-			return nil, nil
+			if sha256HexBytes(postingsRaw) != manifest.PostingsSHA256 {
+				return nil, nil
+			}
 		}
 
 		cards := make([]SessionCard, 0, manifest.Docs)
@@ -1146,22 +1263,11 @@ func LoadRecallIndexWithPolicy(h *store.Home, expectedPolicyID string) (*RecallI
 			fileSIDs[f] = sids
 		}
 
-		postings, err := decodeRecallPostings(postingsRaw, len(cards))
-		if err != nil {
-			return nil, nil
-		}
-		// Reconstruct owner anchorTF per card from postings.bin ("o:" prefix) so MergeCard
-		// during delta overlay merges full term frequencies without losing rank-#33+ terms.
-		for term, list := range postings {
-			if bare, ok := strings.CutPrefix(term, "o:"); ok {
-				for _, p := range list {
-					if p.DocID >= 0 && p.DocID < len(cards) {
-						if cards[p.DocID].anchorTF == nil {
-							cards[p.DocID].anchorTF = make(map[string]int, 32)
-						}
-						cards[p.DocID].anchorTF[bare] += p.TF
-					}
-				}
+		var postings map[string][]RecallPosting
+		if loadPostings {
+			postings, err = decodeRecallPostings(postingsRaw, len(cards))
+			if err != nil {
+				return nil, nil
 			}
 		}
 
@@ -1173,14 +1279,12 @@ func LoadRecallIndexWithPolicy(h *store.Home, expectedPolicyID string) (*RecallI
 			Postings: postings,
 			FileSIDs: fileSIDs,
 		}
-		recallIdxCacheMu.Lock()
-		for k := range recallIdxCache {
-			if strings.HasPrefix(k, h.PrivatePath()+"|") {
-				delete(recallIdxCache, k)
-			}
+		if loadPostings {
+			putRecallIdxCache(h.PrivatePath(), cacheKey, ri)
+			putRecallCardsCache(h.PrivatePath(), cacheKey, ri)
+		} else {
+			putRecallCardsCache(h.PrivatePath(), cacheKey, ri)
 		}
-		recallIdxCache[cacheKey] = ri
-		recallIdxCacheMu.Unlock()
 		return ri, nil
 	}
 	return nil, nil

@@ -1864,7 +1864,7 @@ func (s *Service) recallSessionDrill(h *store.Home, cfg ConfigV3, query RecallOp
 	redactFn := func(v string) string { return policy.Redact(v).Text }
 
 	if mode == "card" {
-		view, vErr := LoadEffectiveRecallViewWithPolicy(h, cfg, DefaultDeltaMaxBytes, policy)
+		view, vErr := LoadEffectiveRecallCardsOnly(h, cfg, DefaultDeltaMaxBytes, policy)
 		if vErr != nil {
 			return RecallPage{}, vErr
 		}

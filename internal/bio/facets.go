@@ -155,13 +155,18 @@ func ScoreRecallCards(view *EffectiveRecallView, facets [][]string, excludeLowTr
 	termDF := make(map[string]int, len(queryTermSet))
 	termIDF := make(map[string]float64, len(queryTermSet))
 	for tok := range queryTermSet {
-		seenDocs := map[int]struct{}{}
-		for _, ps := range planes {
-			for _, p := range view.Postings[ps.prefix+tok] {
-				seenDocs[p.DocID] = struct{}{}
+		var df int
+		if len(planes) == 1 {
+			df = view.DocFreq(planes[0].prefix + tok)
+		} else {
+			seenDocs := map[int]struct{}{}
+			for _, ps := range planes {
+				for _, p := range view.LookupPostings(ps.prefix + tok) {
+					seenDocs[p.DocID] = struct{}{}
+				}
 			}
+			df = len(seenDocs)
 		}
-		df := len(seenDocs)
 		termDF[tok] = df
 		termIDF[tok] = idf(df)
 		res.IDF[tok] = termIDF[tok]
@@ -195,7 +200,7 @@ func ScoreRecallCards(view *EffectiveRecallView, facets [][]string, excludeLowTr
 				}
 				docBestWeighted := map[int]float64{}
 				for _, ps := range planes {
-					for _, p := range view.Postings[ps.prefix+tok] {
+					for _, p := range view.LookupPostings(ps.prefix + tok) {
 						tf := float64(p.TF)
 						s := tIDF * tf * 2.2 / (tf + 1.2) * ps.weight
 						if s > docBestWeighted[p.DocID] {
@@ -313,7 +318,7 @@ func ScoreRecallCards(view *EffectiveRecallView, facets [][]string, excludeLowTr
 	var rels []relTerm
 	candCount := float64(len(scored))
 	for term, cDF := range candDF {
-		oDF := len(view.Postings["o:"+term])
+		oDF := view.DocFreq("o:" + term)
 		tIDF := idf(oDF)
 		res.IDF[term] = tIDF
 		// P2.5 / Lock 3 S8: related terms must actually exist in owner-plane postings (oDF > 0)

@@ -381,8 +381,9 @@ func TestLock3Shard2P14MultiFileRewriteAndAppendReload(t *testing.T) {
 		t.Fatalf("expected sess-multi in delta view after multi-file rewrite+append")
 	}
 	// Both BetaShardTwo (from offset 0 of File B) AND GammaShardThree (appended to File B) must be present!
-	if len(view.Postings["o:betashardtwo"]) == 0 || len(view.Postings["o:gammashardthree"]) == 0 {
-		t.Fatalf("fixpoint closure failed to rebuild File B from offset 0; card=%+v postings=%v", view.Cards[docID], view.Postings)
+	if len(view.LookupPostings("o:betashardtwo")) == 0 || len(view.LookupPostings("o:gammashardthree")) == 0 {
+		t.Fatalf("fixpoint closure failed to rebuild File B from offset 0; card=%+v beta=%v gamma=%v",
+			view.Cards[docID], view.LookupPostings("o:betashardtwo"), view.LookupPostings("o:gammashardthree"))
 	}
 }
 
