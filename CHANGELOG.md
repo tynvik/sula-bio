@@ -2,7 +2,14 @@
 
 All notable changes to **Sula Bio** (`sula-bio`) are documented in this file.
 
-## [v1.4.0] (Standard Edition 1.0, `release_seq=16`) — 2026-12-28
+## [v1.4.1] (Standard Edition 1.0, `release_seq=16`) — 2026-12-28
+
+Published stable cut superseding the unpublished `v1.4.0` tag (`c442698`). Carries all `v1.4.0` transmittance splatting (`Phase 0–3`), sparse `LCRPOST2` pread postings, large-ledger lazy redaction / `O(E)` index & associate scaling, spool/harvest lock & memory governance, and polish fixes, plus two test-only CI portability fixes (`d30ed00`). The data format (`sula-bio/standard@1`) is unchanged.
+
+- **CI `-race` wall-clock ceilings & Windows CLI home isolation (`internal/bio/associate_round2_perf_test.go`, `internal/bio/v14_phase2_test.go`, `cmd/sula-bio/v14_init_entity_test.go`)**: Uses the existing `raceDetectorEnabled` build-tag flag to keep strict non-race latency ceilings (`< 2s` in `TestAssociateHeavyTurnAndEntryRedactionTokenizeSpeed`, `< 250ms` in `TestRecallZeroCopyDeltaMerge6700ParityAndLatency`) while giving 2-core CI `-race` runners race-aware ceilings (`15s` / `2s`) with all correctness, conservation, and redaction assertions unchanged; sets `USERPROFILE` (and `HOMEDRIVE`/`HOMEPATH` when a volume prefix is present) alongside `HOME` in `TestV14CLIInitWithEntityPathAndErrorPaths` so `os.UserHomeDir()` isolates the fake home directory identically on Windows and Unix.
+- **Release metadata (`scripts/release-seq.json`, `Makefile`, `internal/harness/adapter.go`, `internal/harness/harness_test.go`, `README.md`, `README.zh-CN.md`)**: Aligns all release channels, reproducible build defaults (`1.4.1`, `release_seq=16`, `previous_release_seq=15`), Harness `plugin.json` (`1.4.1`), and documentation lineage ranges.
+
+## [v1.4.0] (Standard Edition 1.0, unpublished tag — superseded by `v1.4.1`) — 2026-12-28
 
 Zero-silent-omission transmittance splatting (`Phase 0–3`), on-disk sparse `LCRPOST2` pread postings with zero-copy delta overlay, large-ledger lazy redaction and `O(E)` index/associate performance scaling, spool/harvest lock & memory governance, and final CLI/MCP polish. The data format (`sula-bio/standard@1`) is unchanged.
 
