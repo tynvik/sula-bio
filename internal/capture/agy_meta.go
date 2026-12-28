@@ -105,6 +105,9 @@ func hydrateAgyMetadataBatch(ctx context.Context, files []string, sqliteAvailabl
 
 	out := make(map[string]ExtractContext)
 	for appDir, refs := range byAppDir {
+		if ctx.Err() != nil {
+			return out
+		}
 		byConv := make(map[string]ExtractContext, len(refs))
 		uniqueIDs := make([]string, 0, len(refs))
 		seenID := make(map[string]bool, len(refs))
@@ -148,6 +151,9 @@ func hydrateAgyMetadataBatch(ctx context.Context, files []string, sqliteAvailabl
 		// 2. Fallback to annotations/<conv_id>.pbtxt for missing workspace_uris or title.
 		missing := make(map[string]bool)
 		for _, cid := range uniqueIDs {
+			if ctx.Err() != nil {
+				return out
+			}
 			cur := byConv[cid]
 			if len(cur.WorkspaceURIs) == 0 || cur.Title == "" {
 				if pbCtx, ok := readAgyPbtxtSidecar(metaDir, cid); ok {
@@ -162,7 +168,7 @@ func hydrateAgyMetadataBatch(ctx context.Context, files []string, sqliteAvailabl
 
 		// 3. Fallback to <app_data_dir>/history.jsonl for any still-unmatched conversations.
 		if len(missing) > 0 {
-			histMap := readAgyHistoryJSONL(metaDir, missing)
+			histMap := readAgyHistoryJSONL(ctx, metaDir, missing)
 			for cid, hctx := range histMap {
 				cur := byConv[cid]
 				mergeExtractContext(&cur, hctx)
@@ -366,7 +372,7 @@ func readAgyPbtxtSidecar(appDir, convID string) (ExtractContext, bool) {
 	return ec, ec.Title != "" || len(ec.WorkspaceURIs) > 0
 }
 
-func readAgyHistoryJSONL(appDir string, want map[string]bool) map[string]ExtractContext {
+func readAgyHistoryJSONL(ctx context.Context, appDir string, want map[string]bool) map[string]ExtractContext {
 	root, err := store.OpenDirPinned(appDir)
 	if err != nil {
 		return nil
@@ -396,7 +402,12 @@ func readAgyHistoryJSONL(appDir string, want map[string]bool) map[string]Extract
 		return false
 	}
 	br := bufio.NewReaderSize(io.LimitReader(f, maxHistoryScanBytes), 64*1024)
+	lineStep := 0
 	for {
+		lineStep++
+		if lineStep&255 == 0 && ctx != nil && ctx.Err() != nil {
+			return out
+		}
 		line, rErr := br.ReadBytes('\n')
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)

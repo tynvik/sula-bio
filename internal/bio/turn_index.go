@@ -1507,6 +1507,13 @@ func openFreshTurnIndex(h *store.Home, entityID, sessionsDigest, govDigest strin
 // buildTurnIndexFromDisk builds local/turn_index.bin in parallel across session JSONL files
 // with exact raw-file (byteOffset, byteLen) per turn line.
 func buildTurnIndexFromDisk(h *store.Home, cfg ConfigV3, metaCat *SessionCatalog, govDigest string, now time.Time) ([]byte, error) {
+	return buildTurnIndexFromDiskCtx(context.Background(), h, cfg, metaCat, govDigest, now)
+}
+
+func buildTurnIndexFromDiskCtx(ctx context.Context, h *store.Home, cfg ConfigV3, metaCat *SessionCatalog, govDigest string, now time.Time) ([]byte, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if h == nil || h.SessionsRoot() == nil || metaCat == nil || len(metaCat.Sessions) == 0 {
 		return nil, errors.New("no sessions to index")
 	}
@@ -1587,6 +1594,9 @@ func buildTurnIndexFromDisk(h *store.Home, cfg ConfigV3, metaCat *SessionCatalog
 
 	if nFiles < 16 {
 		for i := 0; i < nFiles; i++ {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			results[i] = parseOne(i)
 		}
 	} else {
@@ -1602,11 +1612,17 @@ func buildTurnIndexFromDisk(h *store.Home, cfg ConfigV3, metaCat *SessionCatalog
 			go func() {
 				defer wg.Done()
 				for i := range ch {
+					if ctx != nil && ctx.Err() != nil {
+						return
+					}
 					results[i] = parseOne(i)
 				}
 			}()
 		}
 		wg.Wait()
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 	}
 
 	totalDocs := 0
@@ -1665,7 +1681,7 @@ func (s *Service) EnsureTurnIndexFresh(ctx context.Context, h *store.Home, cfg C
 		_ = r.Close()
 		return false, nil
 	}
-	binData, bErr := buildTurnIndexFromDisk(h, cfg, metaCat, metaCat.GovDigest, s.now())
+	binData, bErr := buildTurnIndexFromDiskCtx(ctx, h, cfg, metaCat, metaCat.GovDigest, s.now())
 	if bErr != nil {
 		return false, bErr
 	}

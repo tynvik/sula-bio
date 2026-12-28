@@ -1384,7 +1384,13 @@ func (s *Service) BuildRecallIndex(ctx context.Context, h *store.Home, cfg Confi
 
 	// Remap compact DocIDs in-place from temporary file-scan order to final sorted SID order,
 	// coalescing duplicate DocIDs if a session spanned multiple files.
+	termStep := 0
 	for term, list := range rawPostings {
+		termStep++
+		if termStep&1023 == 0 && ctx != nil && ctx.Err() != nil {
+			cleanupStaging()
+			return nil, ctx.Err()
+		}
 		for i := range list {
 			list[i].docID = tmpToFinal[list[i].docID]
 		}

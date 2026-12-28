@@ -2,6 +2,7 @@ package bio
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -778,6 +779,13 @@ func (s *Service) LoadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, allowWr
 }
 
 func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allowWriteCache bool) (*SessionCatalog, error) {
+	return loadOrBuildSessionCatalogCtx(context.Background(), h, cfg, now, allowWriteCache)
+}
+
+func loadOrBuildSessionCatalogCtx(ctx context.Context, h *store.Home, cfg ConfigV3, now time.Time, allowWriteCache bool) (*SessionCatalog, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -886,6 +894,9 @@ func loadOrBuildSessionCatalog(h *store.Home, cfg ConfigV3, now time.Time, allow
 	changedTokens := map[int][]string{}
 
 	for newIdx, df := range diskFiles {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if oldIdx, ok := oldByID[df.SessionID]; ok {
 			oldEntry := cached.Sessions[oldIdx]
 			if oldEntry.RelPath == df.RelPath && oldEntry.Size == df.Size && oldEntry.MtimeNano == df.MtimeNano && !isRacyMtimeForCaps(now, cachedBuiltAt, df.MtimeNano, privCaps) {

@@ -1587,12 +1587,18 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 		if dryRun || len(touchedEntities) == 0 {
 			return
 		}
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
 		ids := make([]string, 0, len(touchedEntities))
 		for id := range touchedEntities {
 			ids = append(ids, id)
 		}
 		slices.Sort(ids)
 		for _, id := range ids {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
 			ent := touchedEntities[id]
 			h, oErr := store.OpenHomeWithOptions(ent.LedgerPath, store.OpenHomeOptions{
 				ForWrite:      true,
@@ -1605,13 +1611,21 @@ func attributeSpoolWithScope(ctx context.Context, svc *bio.Service, sp SpoolPath
 			}
 			if cfg, cErr := bio.OpenConfig(h); cErr == nil && cfg.EntityID == ent.EntityID {
 				_ = svc.CompactOrRefreshIndex(ctx, h, cfg)
-				_, _ = svc.EnsureTurnIndexFresh(ctx, h, cfg)
-				_, _ = svc.BuildRecallIndex(ctx, h, cfg)
+				if ctx == nil || ctx.Err() == nil {
+					_, _ = svc.EnsureTurnIndexFresh(ctx, h, cfg)
+				}
+				if ctx == nil || ctx.Err() == nil {
+					_, _ = svc.BuildRecallIndex(ctx, h, cfg)
+				}
 				// v1.1.1: O(Δ new turns) incremental ore prospecting + Portrait v2 cache refresh.
-				ents, _ := bio.LoadEntriesCataloged(h, cfg, true)
-				lws, _ := bio.ReadLawsTolerant(h, cfg)
-				_, _, _ = svc.UpdateOreIncrementalFromDisk(h, cfg, ents, lws, true, 0)
-				svc.PrecomputePortraitBestEffort(h, cfg)
+				if ctx == nil || ctx.Err() == nil {
+					ents, _ := bio.LoadEntriesCataloged(h, cfg, true)
+					lws, _ := bio.ReadLawsTolerant(h, cfg)
+					_, _, _ = svc.UpdateOreIncrementalFromDisk(h, cfg, ents, lws, true, 0)
+				}
+				if ctx == nil || ctx.Err() == nil {
+					svc.PrecomputePortraitBestEffort(h, cfg)
+				}
 			}
 			h.Close()
 		}

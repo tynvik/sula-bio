@@ -175,6 +175,15 @@ func runWithTTY(args []string, stdin io.Reader, stdout, stderr io.Writer, isTTY 
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
 	defer stop()
+	sigWatchDone := make(chan struct{})
+	defer close(sigWatchDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			stop()
+		case <-sigWatchDone:
+		}
+	}()
 	c := &cli{g: g, stdin: stdin, stdout: stdout, stderr: stderr, svc: &bio.Service{}, ctx: ctx, stdinIsTTY: isTTY}
 	sub, subArgs := rest[0], rest[1:]
 	if !g.timeoutSet {

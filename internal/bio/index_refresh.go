@@ -584,7 +584,7 @@ func (s *Service) compactIndexLocked(ctx context.Context, h *store.Home, cfg Con
 		if curCfg.RoleKind == "backup_readonly" {
 			return fail(ErrFSReadOnly, "backup_readonly ledger cannot persist world index")
 		}
-		idx, err := s.compactIndexWithTx(h, tx, curCfg, forceRaw)
+		idx, err := s.compactIndexWithTxCtx(ctx, h, tx, curCfg, forceRaw)
 		if err != nil {
 			return err
 		}
@@ -600,6 +600,19 @@ func (s *Service) compactIndexWithTx(
 	cfg ConfigV3,
 	forceRaw bool,
 ) (WorldIndex, error) {
+	return s.compactIndexWithTxCtx(context.Background(), h, tx, cfg, forceRaw)
+}
+
+func (s *Service) compactIndexWithTxCtx(
+	ctx context.Context,
+	h *store.Home,
+	tx *store.Tx,
+	cfg ConfigV3,
+	forceRaw bool,
+) (WorldIndex, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return WorldIndex{}, ctx.Err()
+	}
 	if tx == nil {
 		return WorldIndex{}, errors.New("compactIndexWithTx requires an active transaction")
 	}
@@ -657,8 +670,11 @@ func (s *Service) compactIndexWithTx(
 			return WorldIndex{}, err
 		}
 	} else {
-		cat, err = loadOrBuildSessionCatalogWithWriter(h, cfg, sessGovDig, s.now(), true, tx.WriteCacheFile)
+		cat, err = loadOrBuildSessionCatalogWithContext(ctx, h, cfg, sessGovDig, s.now(), true, tx.WriteCacheFile)
 		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return WorldIndex{}, ctx.Err()
+			}
 			sessions, sErr := EnumerateSessionFilesWithOptions(h.SessionsRoot(), cfg, verifyOpts)
 			if sErr != nil {
 				return WorldIndex{}, err
@@ -674,10 +690,12 @@ func (s *Service) compactIndexWithTx(
 	}
 
 	if cat != nil && len(cat.Sessions) > 0 {
-		if binData, bErr := buildTurnIndexFromDisk(h, cfg, cat, sessGovDig, s.now()); bErr == nil && len(binData) > 0 {
+		if binData, bErr := buildTurnIndexFromDiskCtx(ctx, h, cfg, cat, sessGovDig, s.now()); bErr == nil && len(binData) > 0 {
 			_ = tx.WriteCacheFile(turnIndexBinFileName, binData)
 			binData = nil
 			debug.FreeOSMemory()
+		} else if ctx != nil && ctx.Err() != nil {
+			return WorldIndex{}, ctx.Err()
 		}
 	}
 
@@ -1494,13 +1512,28 @@ func loadOrBuildSessionCatalogWithWriter(
 	allowWriteCache bool,
 	writeFn func(string, []byte) error,
 ) (*SessionCatalog, error) {
+	return loadOrBuildSessionCatalogWithContext(context.Background(), h, cfg, govDig, now, allowWriteCache, writeFn)
+}
+
+func loadOrBuildSessionCatalogWithContext(
+	ctx context.Context,
+	h *store.Home,
+	cfg ConfigV3,
+	govDig string,
+	now time.Time,
+	allowWriteCache bool,
+	writeFn func(string, []byte) error,
+) (*SessionCatalog, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	var existingDigest, existingGov, existingErasedDig string
 	if prev, err := readCachedSessionCatalog(h); err == nil && prev.EntityID == cfg.EntityID && prev.CatalogVersion == SessionCatalogVersion {
 		existingDigest = prev.SessionsDigest
 		existingGov = prev.GovDigest
 		existingErasedDig = sessionCatalogErasedDigest(prev.Sessions)
 	}
-	cat, err := loadOrBuildSessionCatalog(h, cfg, now, false)
+	cat, err := loadOrBuildSessionCatalogCtx(ctx, h, cfg, now, false)
 	if err != nil {
 		return nil, err
 	}

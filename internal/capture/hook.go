@@ -21,7 +21,10 @@ import (
 	"github.com/tynvik/sula-bio/internal/store"
 )
 
-const maxIngestStdinBytes = 16 << 20
+const (
+	maxIngestStdinBytes    = 16 << 20
+	harvestDueLockFileName = ".harvest_due.lock"
+)
 
 // HookPayload is the generic Tier B lifecycle hook stdin JSON (SPEC-1.0 §7.3).
 type HookPayload struct {
@@ -78,6 +81,7 @@ type HarvestReport struct {
 	Source          string                      `json:"source"`
 	DryRun          bool                        `json:"dry_run"`
 	DueOnly         bool                        `json:"due_only,omitempty"`
+	SkippedLocked   bool                        `json:"skipped_locked,omitempty"`
 	TimedOut        bool                        `json:"timed_out,omitempty"`
 	Inbox           InboxReport                 `json:"inbox"`
 	Adapters        map[string]AdapterRunReport `json:"adapters,omitempty"`
@@ -100,6 +104,12 @@ type HarvestReport struct {
 //  3. attrib@1: Score and multi-project spooled turns across discovered entities,
 //  4. Retention pruning (7d projected, 90d unattributed) & health.json update.
 func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (HarvestReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil && !opts.GracefulTimeout {
+		return HarvestReport{}, err
+	}
 	now := time.Now().UTC()
 	if opts.Now != nil {
 		now = opts.Now().UTC()
@@ -129,6 +139,24 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		Adapters: make(map[string]AdapterRunReport),
 	}
 
+	// Non-blocking OS single-instance flock for `harvest --due` so overlapping periodic
+	// timers and hook-triggered background runs skip cleanly without stampeding CPU/RAM.
+	if opts.DueOnly && !opts.DryRun && !opts.GracefulTimeout {
+		unlockDue, acquired, lErr := store.LockFile(ctx, filepath.Join(sp.Root, harvestDueLockFileName), 0o600, true)
+		if lErr != nil {
+			return rep, lErr
+		}
+		if !acquired {
+			rep.Status = "skipped_locked"
+			rep.SkippedLocked = true
+			return rep, nil
+		}
+		defer unlockDue()
+	}
+
+	if err := ctx.Err(); err != nil && !opts.GracefulTimeout {
+		return rep, err
+	}
 	if !opts.DryRun {
 		_ = route.EnsureDefaultHostLinks(opts.HostConfigDir, opts.UserHome)
 	}
@@ -172,6 +200,15 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		if timedOut {
 			break
 		}
+		if ctx.Err() != nil {
+			if opts.GracefulTimeout {
+				rep.TimedOut = true
+				rep.Status = "partial"
+				timedOut = true
+				break
+			}
+			return rep, ctx.Err()
+		}
 		if desc.Disabled {
 			delete(hs.Adapters, desc.Name)
 			continue
@@ -193,10 +230,39 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		if opts.GracefulTimeout || len(scopeNeedles) > 0 {
 			files = sortFilesByMtimeDesc(files)
 		}
+		cursors := loadAdapterCursors(sp, desc.Name)
+		// Pre-filter unchanged files under --due BEFORE SQLite/pbtxt batch hydration so
+		// incremental runs never query metadata across thousands of idle transcripts.
+		hydrateTargets := files
+		if opts.DueOnly && !opts.Backfill && len(files) > 0 {
+			hydrateTargets = make([]string, 0, min(len(files), 32))
+			for _, fp := range files {
+				if ctx.Err() != nil {
+					if opts.GracefulTimeout {
+						rep.TimedOut = true
+						rep.Status = "partial"
+						timedOut = true
+						break
+					}
+					return rep, ctx.Err()
+				}
+				prev, _ := lookupAdapterCursor(cursors, fp)
+				if prev.Size > 0 {
+					if st, sErr := os.Stat(fp); sErr == nil {
+						if st.Size() == prev.Size && st.ModTime().UTC().Unix() == prev.MtimeUnix && prev.Offset >= st.Size() {
+							continue
+						}
+					}
+				}
+				hydrateTargets = append(hydrateTargets, fp)
+			}
+			if timedOut {
+				break
+			}
+		}
 		// Batch-hydrate Agy brain/<conv_id> metadata once per adapter via read-only
 		// SQLite (ro -> immutable fallback) with .pbtxt & history.jsonl degradation.
-		agySeeds := hydrateAgyMetadataBatch(ctx, files, !dep.Degraded, opts.Runner)
-		cursors := loadAdapterCursors(sp, desc.Name)
+		agySeeds := hydrateAgyMetadataBatch(ctx, hydrateTargets, !dep.Degraded, opts.Runner)
 		cursorsDirty := false
 		capturedAny := false
 		cleanFiles := 0
@@ -293,6 +359,9 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 	if !opts.DryRun {
 		_ = SaveHealthState(sp, hs)
 	}
+	if err := ctx.Err(); err != nil && !opts.GracefulTimeout {
+		return rep, err
+	}
 
 	// 3. Discover entities, fold temporal Witness + scan surviving sibling worktrees,
 	//    and run per-turn attrib@1 projection.
@@ -310,17 +379,22 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 			knownGitDirs = append(knownGitDirs, ent.GitCommonDir)
 		}
 	}
+	if err := ctx.Err(); err != nil && !opts.GracefulTimeout {
+		return rep, err
+	}
 	if foldedIdx, _, wErr := FoldAndRotateWitness(sp, knownGitDirs, now, opts.DryRun); wErr == nil && foldedIdx != nil {
 		cat.WitnessIdx = foldedIdx
 	}
 
 	attrCtx := ctx
 	var attrCancel context.CancelFunc
-	if timedOut || attrCtx.Err() != nil {
+	if opts.GracefulTimeout && (timedOut || attrCtx.Err() != nil) {
 		// Give partial onboard harvests a bounded projection window so already-spooled
 		// turns are still attributed and indexed cleanly.
 		attrCtx, attrCancel = context.WithTimeout(context.Background(), 5*time.Second)
 		defer attrCancel()
+	} else if err := attrCtx.Err(); err != nil {
+		return rep, err
 	}
 
 	if opts.DryRun {
@@ -394,6 +468,9 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 		// long-lived `sula-bio mcp` servers never need to rebuild across thousands of sessions.
 		if cat != nil && attrCtx.Err() == nil {
 			for _, ent := range cat.List {
+				if attrCtx.Err() != nil {
+					return rep, attrCtx.Err()
+				}
 				if !ent.Writable || ent.LedgerPath == "" {
 					continue
 				}
@@ -410,8 +487,16 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 					continue
 				}
 				if cfg, cErr := bio.OpenConfig(h); cErr == nil && cfg.EntityID == ent.EntityID {
-					_, _ = svc.EnsureTurnIndexFresh(attrCtx, h, cfg)
-					_, _ = svc.BuildRecallIndex(attrCtx, h, cfg)
+					if _, tErr := svc.EnsureTurnIndexFresh(attrCtx, h, cfg); tErr != nil && attrCtx.Err() != nil {
+						h.Close()
+						return rep, attrCtx.Err()
+					}
+					if attrCtx.Err() == nil {
+						if _, rErr := svc.BuildRecallIndex(attrCtx, h, cfg); rErr != nil && attrCtx.Err() != nil {
+							h.Close()
+							return rep, attrCtx.Err()
+						}
+					}
 				}
 				h.Close()
 			}
@@ -421,6 +506,13 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 	rep.TurnsAppended = rep.Attribution.ProjectedTurns
 	rep.TurnsReplayed = rep.Attribution.ReplayedTurns
 	rep.Sessions = rep.Attribution.Sessions
+
+	if err := ctx.Err(); err != nil && !opts.GracefulTimeout {
+		if !opts.DryRun && idxDirty {
+			_ = saveSpoolIndex(sp, idx)
+		}
+		return rep, err
+	}
 
 	// 4. Two-clock spool retention pruning (7d projected/ownerless, 90d unowned/unresolved/conflict)
 	//    and health.json derived residue refresh. Skip global pruning on scoped onboard runs.
@@ -450,6 +542,12 @@ func Harvest(ctx context.Context, svc *bio.Service, opts HarvestOptions) (Harves
 // hook JSON from r (transcript_path, cwd, session_id, workspace_uris), validates
 // the adapter via trust@1, incrementally extracts into host spool, and runs attrib@1.
 func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.Reader, opts HarvestOptions) (HarvestReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return HarvestReport{}, err
+	}
 	now := time.Now().UTC()
 	if opts.Now != nil {
 		now = opts.Now().UTC()
@@ -712,6 +810,12 @@ func IngestHook(ctx context.Context, svc *bio.Service, adapterName string, r io.
 // IngestStream ingests direct sula-bio/turn@1 JSON/JSONL or OTLP-JSON from r
 // into host spool and runs attrib@1 projection.
 func IngestStream(ctx context.Context, svc *bio.Service, r io.Reader, opts HarvestOptions) (HarvestReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return HarvestReport{}, err
+	}
 	now := time.Now().UTC()
 	if opts.Now != nil {
 		now = opts.Now().UTC()
