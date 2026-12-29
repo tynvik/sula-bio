@@ -649,6 +649,7 @@ func TestV13NearProbePrunesNoisySubtreesWithoutMissingTranscripts(t *testing.T) 
 		HostConfigDir: cfgDir,
 		HostDataDir:   dataDir,
 		Now:           now,
+		Timeout:       10 * time.Second,
 		ScanCache:     scanCache,
 	})
 	probeDur := time.Since(tProbe0)

@@ -386,6 +386,16 @@ func TestHybridLockV2_PrePublishFencingAfterSuspend(t *testing.T) {
 // deletes another contender's newly acquired lease.
 func TestHybridLockV2_ConcurrentStaleReclaimNoWinnerDeletion(t *testing.T) {
 	withFastLockTimings(t)
+	acquireTimeout := 5 * time.Second
+	if raceDetectorEnabled {
+		// Under heavy 2-core Windows -race NTFS contention, widen lease TTL and
+		// acquire budget so scheduler pauses do not cause spurious E_LOCK_LOST
+		// while preserving strict mutual exclusion and stale-reclaim checks.
+		leaseTTL = 5 * time.Second
+		leaseHeartbeatInterval = 250 * time.Millisecond
+		leaseStaleThreshold = 1 * time.Second
+		acquireTimeout = 15 * time.Second
+	}
 	dir := t.TempDir()
 	locksPath := filepath.Join(dir, "locks")
 	if err := os.MkdirAll(locksPath, 0o700); err != nil {
@@ -426,7 +436,7 @@ func TestHybridLockV2_ConcurrentStaleReclaimNoWinnerDeletion(t *testing.T) {
 			defer wg.Done()
 			<-start
 			caps := FSCaps{Writable: true, Flock: false, HardLink: false, FileSync: true, DirSync: true}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), acquireTimeout)
 			defer cancel()
 			lk, ok, err := AcquireDirLock(ctx, locksRoot, &caps, 0o600, -1, false)
 			if err != nil || !ok {

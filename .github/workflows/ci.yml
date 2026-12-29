@@ -79,7 +79,7 @@ jobs:
           $env:SULA_BIO_PYTHON = Join-Path $pyDstDir (Split-Path -Leaf $py)
           & $env:SULA_BIO_PYTHON --version
           if ($LASTEXITCODE -ne 0) { throw "provisioned SULA_BIO_PYTHON failed smoke check ($LASTEXITCODE)" }
-          go test -count=1 -race -timeout 30m ./...
+          go test -count=1 -race -p 2 -timeout 30m ./...
 
       - name: Verify golden vectors (>=349) with independent Python Reader-L1 verifier
         shell: bash
