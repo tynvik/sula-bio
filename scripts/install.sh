@@ -154,23 +154,27 @@ download() {
   if command -v curl >/dev/null 2>&1; then
     case "$url" in
       https://*)
-        curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$out"
+        curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 180 -fsSL "$url" -o "$out"
         ;;
       *)
-        curl --proto '=http,https' -fsSL "$url" -o "$out"
+        curl --proto '=http,https' --connect-timeout 15 --max-time 180 -fsSL "$url" -o "$out"
         ;;
     esac
   elif command -v wget >/dev/null 2>&1; then
     case "$url" in
       https://*)
         if wget --help 2>&1 | grep -q -- '--https-only'; then
-          wget --https-only --secure-protocol=TLSv1_2 -qO "$out" "$url"
+          wget --https-only --secure-protocol=TLSv1_2 --timeout=20 --tries=1 -qO "$out" "$url"
         else
-          wget -qO "$out" "$url"
+          wget -T 20 -qO "$out" "$url"
         fi
         ;;
       *)
-        wget -qO "$out" "$url"
+        if wget --help 2>&1 | grep -q -- '--timeout'; then
+          wget --timeout=20 --tries=1 -qO "$out" "$url"
+        else
+          wget -T 20 -qO "$out" "$url"
+        fi
         ;;
     esac
   else
@@ -224,7 +228,7 @@ META_FILE="${WORKDIR}/manifest.meta"
 echo "Fetching sula-bio/release@1 manifest from ${MANIFEST_URL}..."
 download "$MANIFEST_URL" "$MANIFEST_FILE"
 
-python3 - "$MANIFEST_FILE" "$PLATFORM" "$PUBKEY" "$INSECURE_SKIP_SIG" "$DIGEST_FILE" "$SIG_FILE" "$META_FILE" <<'PYEOF'
+python3 - "$MANIFEST_FILE" "$PLATFORM" "$PUBKEY" "$INSECURE_SKIP_SIG" "$DIGEST_FILE" "$SIG_FILE" "$META_FILE" "$MANIFEST_URL" <<'PYEOF'
 import base64
 import datetime
 import hashlib
@@ -232,8 +236,9 @@ import json
 import re
 import struct
 import sys
+import urllib.parse
 
-manifest_path, platform, pubkey_line, insecure_flag, digest_path, sig_path, meta_path = sys.argv[1:8]
+manifest_path, platform, pubkey_line, insecure_flag, digest_path, sig_path, meta_path, manifest_url = sys.argv[1:9]
 insecure = insecure_flag == "1"
 
 def fail(msg):
@@ -361,8 +366,84 @@ if isinstance(sig, str) and sig.strip():
     with open(sig_path, "wb") as f:
         f.write(sig.encode("utf-8"))
 
+def is_safe_segment(s):
+    return isinstance(s, str) and bool(s) and s != "." and ".." not in s and bool(re.fullmatch(r"[A-Za-z0-9._-]+", s))
+
+def derive_official_fallback(primary_url, man_url, tag_val, filename_val):
+    raw = (primary_url or "").strip()
+    if not raw or ".." in raw or "%" in raw or "\\" in raw:
+        return ""
+    m_raw = (man_url or "").strip()
+    if m_raw:
+        if ".." in m_raw or "%" in m_raw or "\\" in m_raw:
+            return ""
+        try:
+            mu = urllib.parse.urlsplit(m_raw)
+            m_port = mu.port
+        except ValueError:
+            return ""
+        if mu.scheme.lower() != "https" or mu.username is not None or mu.password is not None or m_port is not None:
+            return ""
+        m_host = (mu.hostname or "").lower()
+        if m_host != "bio.sula.page" and not (m_host == "github.com" and mu.path.startswith("/tynvik/sula-bio/")):
+            return ""
+    try:
+        u = urllib.parse.urlsplit(raw)
+        u_port = u.port
+    except ValueError:
+        return ""
+    if u.scheme.lower() != "https" or u.username is not None or u.password is not None or u_port is not None or u.query or u.fragment:
+        return ""
+    t = tag_val.strip() if isinstance(tag_val, str) else ""
+    fn = filename_val.strip() if isinstance(filename_val, str) else ""
+    if t and not is_safe_segment(t):
+        return ""
+    if fn and not is_safe_segment(fn):
+        return ""
+    host = (u.hostname or "").lower()
+    if host == "github.com":
+        prefix = "/tynvik/sula-bio/releases/download/"
+        if not u.path.startswith(prefix):
+            return ""
+        parts = u.path[len(prefix):].split("/")
+        if len(parts) != 2:
+            return ""
+        url_tag, url_file = parts
+        if not is_safe_segment(url_tag) or not is_safe_segment(url_file):
+            return ""
+        if t and t != url_tag:
+            return ""
+        if fn and fn != url_file:
+            return ""
+        fb = f"https://bio.sula.page/releases/{url_tag}/{url_file}"
+        return fb if fb != raw else ""
+    if host == "bio.sula.page":
+        prefix = "/releases/"
+        if not u.path.startswith(prefix):
+            return ""
+        parts = u.path[len(prefix):].split("/")
+        if not parts or not all(is_safe_segment(p) for p in parts):
+            return ""
+        url_file = parts[-1]
+        if fn and fn != url_file:
+            return ""
+        eff_tag = ""
+        if len(parts) == 2 and parts[0] != "latest":
+            if t and t != parts[0]:
+                return ""
+            eff_tag = parts[0]
+        elif t:
+            eff_tag = t
+        else:
+            return ""
+        fb = f"https://github.com/tynvik/sula-bio/releases/download/{eff_tag}/{url_file}"
+        return fb if fb != raw else ""
+    return ""
+
+fallback_url = derive_official_fallback(art_url, manifest_url, tag, art_filename)
+
 with open(meta_path, "w", encoding="utf-8") as f:
-    f.write(f"{art_filename}\n{art_url}\n{art_sha256.split(':', 1)[1]}\n{art_size}\n{version}\n")
+    f.write(f"{art_filename}\n{art_url}\n{art_sha256.split(':', 1)[1]}\n{art_size}\n{version}\n{fallback_url}\n")
 PYEOF
 
 if [ "$INSECURE_SKIP_SIG" -eq 0 ]; then
@@ -394,12 +475,23 @@ ART_URL=$(sed -n '2p' "$META_FILE")
 EXPECTED_SHA256=$(sed -n '3p' "$META_FILE")
 EXPECTED_SIZE=$(sed -n '4p' "$META_FILE")
 RELEASE_VERSION=$(sed -n '5p' "$META_FILE")
+FALLBACK_URL=$(sed -n '6p' "$META_FILE")
 
 validate_url "$ART_URL"
 
 echo "Downloading ${ART_FILENAME} (v${RELEASE_VERSION}, ${PLATFORM})..."
 DOWNLOAD_PATH="${WORKDIR}/${ART_FILENAME}"
-download "$ART_URL" "$DOWNLOAD_PATH"
+if ! download "$ART_URL" "$DOWNLOAD_PATH"; then
+  rm -f "$DOWNLOAD_PATH"
+  if [ -n "$FALLBACK_URL" ]; then
+    validate_url "$FALLBACK_URL"
+    echo "sula-bio install: primary download failed; falling back to official mirror ${FALLBACK_URL}..." >&2
+    download "$FALLBACK_URL" "$DOWNLOAD_PATH"
+  else
+    echo "sula-bio install: download failed for ${ART_URL}" >&2
+    exit 1
+  fi
+fi
 
 ACTUAL_SHA256=$(sha256_file "$DOWNLOAD_PATH")
 if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then

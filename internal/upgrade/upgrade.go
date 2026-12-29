@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,17 +26,164 @@ const (
 	// DefaultTLSHandshakeTimeout caps TLS negotiation.
 	DefaultTLSHandshakeTimeout = 15 * time.Second
 	// DefaultResponseHeaderTimeout caps time-to-first-header while allowing large body streams.
-	DefaultResponseHeaderTimeout = 30 * time.Second
+	DefaultResponseHeaderTimeout = 20 * time.Second
 	// DefaultManifestTimeout keeps release manifest fetch + verification fast.
 	DefaultManifestTimeout = 15 * time.Second
 	// DefaultDownloadTimeout relaxes binary stream download to 180s for high-latency cross-border links.
 	DefaultDownloadTimeout = 180 * time.Second
+
+	officialBioSiteHost    = "bio.sula.page"
+	officialGitHubHost     = "github.com"
+	officialGitHubRepoPath = "/tynvik/sula-bio/releases/download/"
+	officialBioSitePrefix  = "/releases/"
 )
 
 var (
 	manifestTimeoutOverride time.Duration
 	downloadTimeoutOverride time.Duration
+	fallbackURLsOverride    func(primaryURL, manifestURL, tag, filename string) []string
 )
+
+func isSafeReleaseSegment(s string) bool {
+	if s == "" || s == "." || strings.Contains(s, "..") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isOfficialManifestOrigin(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	if strings.Contains(trimmed, "..") || strings.Contains(trimmed, "%") || strings.Contains(trimmed, `\`) {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Port() != "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case officialBioSiteHost:
+		return true
+	case officialGitHubHost:
+		return strings.HasPrefix(u.Path, "/tynvik/sula-bio/")
+	default:
+		return false
+	}
+}
+
+// OfficialMirrorFallbackURLs derives a fail-closed official HTTPS mirror fallback URL
+// strictly between the two official Sula Bio distribution origins:
+//   - https://github.com/tynvik/sula-bio/releases/download/<tag>/<filename>
+//   - https://bio.sula.page/releases/<tag>/<filename>
+//
+// For localhost/loopback/custom URLs, non-official manifest origins, non-HTTPS URLs,
+// or unsafe path segments (/, \, .., %, query, fragment, port, userinfo), it returns nil
+// so tests and private mirrors never leak requests to external hosts.
+func OfficialMirrorFallbackURLs(primaryURL, manifestURL, tag, filename string) []string {
+	raw := strings.TrimSpace(primaryURL)
+	if raw == "" || strings.Contains(raw, "..") || strings.Contains(raw, "%") || strings.Contains(raw, `\`) {
+		return nil
+	}
+	if !isOfficialManifestOrigin(manifestURL) {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Port() != "" || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" {
+		return nil
+	}
+
+	tag = strings.TrimSpace(tag)
+	filename = strings.TrimSpace(filename)
+	if tag != "" && !isSafeReleaseSegment(tag) {
+		return nil
+	}
+	if filename != "" && !isSafeReleaseSegment(filename) {
+		return nil
+	}
+
+	var fallback string
+	switch strings.ToLower(u.Hostname()) {
+	case officialGitHubHost:
+		if !strings.HasPrefix(u.Path, officialGitHubRepoPath) {
+			return nil
+		}
+		rest := strings.TrimPrefix(u.Path, officialGitHubRepoPath)
+		parts := strings.Split(rest, "/")
+		if len(parts) != 2 {
+			return nil
+		}
+		urlTag, urlFile := parts[0], parts[1]
+		if !isSafeReleaseSegment(urlTag) || !isSafeReleaseSegment(urlFile) {
+			return nil
+		}
+		if tag != "" && tag != urlTag {
+			return nil
+		}
+		if filename != "" && filename != urlFile {
+			return nil
+		}
+		fallback = "https://" + officialBioSiteHost + officialBioSitePrefix + urlTag + "/" + urlFile
+
+	case officialBioSiteHost:
+		if !strings.HasPrefix(u.Path, officialBioSitePrefix) {
+			return nil
+		}
+		rest := strings.TrimPrefix(u.Path, officialBioSitePrefix)
+		parts := strings.Split(rest, "/")
+		if len(parts) == 0 {
+			return nil
+		}
+		for _, seg := range parts {
+			if !isSafeReleaseSegment(seg) {
+				return nil
+			}
+		}
+		urlFile := parts[len(parts)-1]
+		if filename != "" && filename != urlFile {
+			return nil
+		}
+		effTag := ""
+		if len(parts) == 2 && parts[0] != "latest" {
+			if tag != "" && tag != parts[0] {
+				return nil
+			}
+			effTag = parts[0]
+		} else if tag != "" {
+			effTag = tag
+		} else {
+			return nil
+		}
+		fallback = "https://" + officialGitHubHost + officialGitHubRepoPath + effTag + "/" + urlFile
+
+	default:
+		return nil
+	}
+
+	if fallback == "" || fallback == raw || ValidateURL(fallback) != nil {
+		return nil
+	}
+	return []string{fallback}
+}
+
+func resolveDownloadFallbackURLs(primaryURL, manifestURL, tag, filename string) []string {
+	if fallbackURLsOverride != nil {
+		return fallbackURLsOverride(primaryURL, manifestURL, tag, filename)
+	}
+	return OfficialMirrorFallbackURLs(primaryURL, manifestURL, tag, filename)
+}
 
 func effectiveManifestTimeout() time.Duration {
 	if manifestTimeoutOverride > 0 {
@@ -246,10 +394,12 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	res.TargetPath = targetPath
 
 	// Step 2: Bounded streaming download into same-directory temp file with exact size + SHA-256 verification.
-	tmpPath, err := downloadAndStage(ctx, client, art, filepath.Dir(targetPath))
+	fallbackURLs := resolveDownloadFallbackURLs(art.URL, manifestURL, manifest.Tag, art.Filename)
+	tmpPath, downloadedURL, err := downloadAndStageWithFallbacks(ctx, client, art, fallbackURLs, filepath.Dir(targetPath), opts.Stderr)
 	if err != nil {
 		return Result{}, err
 	}
+	res.ArtifactURL = downloadedURL
 	committed := false
 	defer func() {
 		if !committed {
@@ -343,6 +493,71 @@ func randomUpgradeTempName() (string, error) {
 }
 
 func downloadAndStage(ctx context.Context, client *http.Client, art PlatformArtifact, targetDir string) (string, error) {
+	tmpPath, _, err := downloadAndStageWithFallbacks(ctx, client, art, nil, targetDir, nil)
+	return tmpPath, err
+}
+
+func downloadAndStageWithFallbacks(ctx context.Context, client *http.Client, art PlatformArtifact, fallbackURLs []string, targetDir string, stderr io.Writer) (string, string, error) {
+	candidates := make([]string, 0, 1+len(fallbackURLs))
+	seen := make(map[string]struct{}, 1+len(fallbackURLs))
+	addCandidate := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			return
+		}
+		if _, exists := seen[u]; exists {
+			return
+		}
+		seen[u] = struct{}{}
+		candidates = append(candidates, u)
+	}
+	addCandidate(art.URL)
+	for _, fb := range fallbackURLs {
+		addCandidate(fb)
+	}
+	if len(candidates) == 0 {
+		return "", "", upgradeError(bio.ErrInsecureUpgradeURL, "upgrade URL is empty")
+	}
+
+	errOut := stderr
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+
+	var firstIntegrityErr error
+	var lastErr error
+	for i, candURL := range candidates {
+		if i > 0 && ctx.Err() != nil {
+			break
+		}
+		if err := ValidateURL(candURL); err != nil {
+			lastErr = err
+			if i == 0 {
+				return "", "", err
+			}
+			continue
+		}
+		candArt := art
+		candArt.URL = candURL
+		tmpPath, err := downloadSingleAndStage(ctx, client, candArt, targetDir)
+		if err == nil {
+			return tmpPath, candURL, nil
+		}
+		lastErr = err
+		if firstIntegrityErr == nil && bio.ErrorPayload(err).Code == bio.ErrChecksumMismatch {
+			firstIntegrityErr = err
+		}
+		if i+1 < len(candidates) && ctx.Err() == nil {
+			fmt.Fprintf(errOut, "sula-bio upgrade: download from %s failed (%v); falling back to official mirror %s\n", candURL, err, candidates[i+1])
+		}
+	}
+	if firstIntegrityErr != nil {
+		return "", "", firstIntegrityErr
+	}
+	return "", "", lastErr
+}
+
+func downloadSingleAndStage(ctx context.Context, client *http.Client, art PlatformArtifact, targetDir string) (string, error) {
 	dlCtx, cancel := context.WithTimeout(ctx, effectiveDownloadTimeout())
 	defer cancel()
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, art.URL, nil)

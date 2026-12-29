@@ -34,6 +34,45 @@ func TestInstallScriptPinnedKeyMatchesEmbedded(t *testing.T) {
 	}
 }
 
+func TestInstallScriptsOfficialMirrorFallbackWiring(t *testing.T) {
+	_, testFile, _, _ := runtime.Caller(0)
+	repoRoot := filepath.Join(filepath.Dir(testFile), "..", "..")
+
+	shRaw, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := string(shRaw)
+	for _, want := range []string{
+		"--connect-timeout 15",
+		"derive_official_fallback",
+		"https://bio.sula.page/releases/",
+		"https://github.com/tynvik/sula-bio/releases/download/",
+		`validate_url "$FALLBACK_URL"`,
+	} {
+		if !strings.Contains(sh, want) {
+			t.Errorf("scripts/install.sh missing official mirror fallback invariant %q", want)
+		}
+	}
+
+	ps1Raw, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "install.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps1 := string(ps1Raw)
+	for _, want := range []string{
+		"Get-OfficialMirrorFallbackUrl",
+		"https://bio.sula.page/releases/",
+		"https://github.com/tynvik/sula-bio/releases/download/",
+		"Assert-SafeUrl $fallbackUrl",
+		"-TimeoutSec",
+	} {
+		if !strings.Contains(ps1, want) {
+			t.Errorf("scripts/install.ps1 missing official mirror fallback invariant %q", want)
+		}
+	}
+}
+
 func TestInstallScriptEndToEndSSHSIG(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX install.sh end-to-end test runs on Unix platforms")

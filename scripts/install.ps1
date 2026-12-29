@@ -59,6 +59,92 @@ function Assert-SafeUrl {
   throw "sula-bio install: unsupported URL scheme '$($uri.Scheme)': $Url"
 }
 
+function Test-SafeReleaseSegment {
+  param([string]$Segment)
+  if ([string]::IsNullOrEmpty($Segment) -or $Segment -eq "." -or $Segment.Contains("..")) {
+    return $false
+  }
+  return ($Segment -match '^[A-Za-z0-9._-]+$')
+}
+
+function Get-OfficialMirrorFallbackUrl {
+  param(
+    [string]$PrimaryUrl,
+    [string]$ManifestUrl,
+    [string]$Tag,
+    [string]$Filename
+  )
+  if ([string]::IsNullOrWhiteSpace($PrimaryUrl)) { return $null }
+  $raw = $PrimaryUrl.Trim()
+  if ($raw.Contains("..") -or $raw.Contains("%") -or $raw.Contains("\")) { return $null }
+
+  if (-not [string]::IsNullOrWhiteSpace($ManifestUrl)) {
+    $mRaw = $ManifestUrl.Trim()
+    if ($mRaw.Contains("..") -or $mRaw.Contains("%") -or $mRaw.Contains("\")) { return $null }
+    $mUri = $null
+    if (-not [System.Uri]::TryCreate($mRaw, [System.UriKind]::Absolute, [ref]$mUri)) { return $null }
+    if ($mUri.Scheme -ne "https" -or -not $mUri.IsDefaultPort -or -not [string]::IsNullOrEmpty($mUri.UserInfo)) { return $null }
+    $mHost = $mUri.Host.ToLowerInvariant()
+    $isOfficialManifest = ($mHost -eq "bio.sula.page") -or ($mHost -eq "github.com" -and $mUri.AbsolutePath.StartsWith("/tynvik/sula-bio/"))
+    if (-not $isOfficialManifest) { return $null }
+  }
+
+  $uri = $null
+  if (-not [System.Uri]::TryCreate($raw, [System.UriKind]::Absolute, [ref]$uri)) { return $null }
+  if ($uri.Scheme -ne "https" -or -not $uri.IsDefaultPort -or -not [string]::IsNullOrEmpty($uri.UserInfo) -or -not [string]::IsNullOrEmpty($uri.Query) -or -not [string]::IsNullOrEmpty($uri.Fragment)) {
+    return $null
+  }
+
+  $t = if ($null -ne $Tag) { $Tag.Trim() } else { "" }
+  $fn = if ($null -ne $Filename) { $Filename.Trim() } else { "" }
+  if (-not [string]::IsNullOrEmpty($t) -and -not (Test-SafeReleaseSegment $t)) { return $null }
+  if (-not [string]::IsNullOrEmpty($fn) -and -not (Test-SafeReleaseSegment $fn)) { return $null }
+
+  $hostLower = $uri.Host.ToLowerInvariant()
+  $path = $uri.AbsolutePath
+  $fallback = $null
+
+  if ($hostLower -eq "github.com") {
+    $prefix = "/tynvik/sula-bio/releases/download/"
+    if (-not $path.StartsWith($prefix)) { return $null }
+    $rest = $path.Substring($prefix.Length)
+    $parts = $rest.Split("/")
+    if ($parts.Length -ne 2) { return $null }
+    $urlTag = $parts[0]
+    $urlFile = $parts[1]
+    if (-not (Test-SafeReleaseSegment $urlTag) -or -not (Test-SafeReleaseSegment $urlFile)) { return $null }
+    if (-not [string]::IsNullOrEmpty($t) -and $t -cne $urlTag) { return $null }
+    if (-not [string]::IsNullOrEmpty($fn) -and $fn -cne $urlFile) { return $null }
+    $fallback = "https://bio.sula.page/releases/$urlTag/$urlFile"
+  } elseif ($hostLower -eq "bio.sula.page") {
+    $prefix = "/releases/"
+    if (-not $path.StartsWith($prefix)) { return $null }
+    $rest = $path.Substring($prefix.Length)
+    $parts = $rest.Split("/")
+    if ($parts.Length -lt 1) { return $null }
+    foreach ($seg in $parts) {
+      if (-not (Test-SafeReleaseSegment $seg)) { return $null }
+    }
+    $urlFile = $parts[$parts.Length - 1]
+    if (-not [string]::IsNullOrEmpty($fn) -and $fn -cne $urlFile) { return $null }
+    $effTag = $null
+    if ($parts.Length -eq 2 -and $parts[0] -cne "latest") {
+      if (-not [string]::IsNullOrEmpty($t) -and $t -cne $parts[0]) { return $null }
+      $effTag = $parts[0]
+    } elseif (-not [string]::IsNullOrEmpty($t)) {
+      $effTag = $t
+    } else {
+      return $null
+    }
+    $fallback = "https://github.com/tynvik/sula-bio/releases/download/$effTag/$urlFile"
+  } else {
+    return $null
+  }
+
+  if ([string]::IsNullOrWhiteSpace($fallback) -or $fallback -eq $raw) { return $null }
+  return $fallback
+}
+
 function Escape-JcsString {
   param([string]$Value)
   $sb = New-Object System.Text.StringBuilder
@@ -196,7 +282,7 @@ $staged = $null
 try {
   $manifestPath = Join-Path $workDir "latest.json"
   Write-Host "Fetching sula-bio/release@1 manifest from $ManifestUrl..."
-  Invoke-WebRequest -Uri $ManifestUrl -OutFile $manifestPath -UseBasicParsing
+  Invoke-WebRequest -Uri $ManifestUrl -OutFile $manifestPath -TimeoutSec 15 -UseBasicParsing
 
   $manifestRaw = [System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)
   $manifest = $manifestRaw | ConvertFrom-Json
@@ -306,9 +392,29 @@ try {
     }
   }
 
+  $manifestTag = ""
+  if ($manifest.PSObject.Properties.Name -contains "tag" -and -not [string]::IsNullOrWhiteSpace($manifest.tag)) {
+    $manifestTag = [string]$manifest.tag
+  }
+  $fallbackUrl = Get-OfficialMirrorFallbackUrl -PrimaryUrl ([string]$art.url) -ManifestUrl $ManifestUrl -Tag $manifestTag -Filename $artFilename
+  $primaryTimeoutSec = if ($fallbackUrl) { 20 } else { 180 }
+
   $downloadPath = Join-Path $workDir $artFilename
   Write-Host "Downloading $artFilename (v$($manifest.version), $platform)..."
-  Invoke-WebRequest -Uri ([string]$art.url) -OutFile $downloadPath -UseBasicParsing
+  try {
+    Invoke-WebRequest -Uri ([string]$art.url) -OutFile $downloadPath -TimeoutSec $primaryTimeoutSec -UseBasicParsing
+  } catch {
+    if (Test-Path -LiteralPath $downloadPath) {
+      Remove-Item -LiteralPath $downloadPath -Force -ErrorAction SilentlyContinue
+    }
+    if (-not [string]::IsNullOrWhiteSpace($fallbackUrl)) {
+      Assert-SafeUrl $fallbackUrl
+      [Console]::Error.WriteLine("sula-bio install: primary download failed ($($_.Exception.Message)); falling back to official mirror $fallbackUrl...")
+      Invoke-WebRequest -Uri $fallbackUrl -OutFile $downloadPath -TimeoutSec 180 -UseBasicParsing
+    } else {
+      throw
+    }
+  }
 
   $dlItem = Get-Item -LiteralPath $downloadPath -Force
   if ($dlItem.PSIsContainer -or ($dlItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
