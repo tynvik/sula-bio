@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -189,8 +190,62 @@ func orePath(h *store.Home) string {
 	return filepath.Join(h.CachePath(), OreFileName)
 }
 
+func cloneOreState(st OreState) OreState {
+	out := st
+	if st.ScannedTurns != nil {
+		out.ScannedTurns = maps.Clone(st.ScannedTurns)
+	} else {
+		out.ScannedTurns = make(map[string]int)
+	}
+	if st.ScannedSizes != nil {
+		out.ScannedSizes = maps.Clone(st.ScannedSizes)
+	} else {
+		out.ScannedSizes = make(map[string]int64)
+	}
+	if len(st.OrphanDirectives) > 0 {
+		out.OrphanDirectives = make([]OreDirective, len(st.OrphanDirectives))
+		for i, d := range st.OrphanDirectives {
+			d.Anchors = slices.Clone(d.Anchors)
+			if d.Loc != nil {
+				locCopy := *d.Loc
+				d.Loc = &locCopy
+			}
+			out.OrphanDirectives[i] = d
+		}
+	} else if st.OrphanDirectives != nil {
+		out.OrphanDirectives = []OreDirective{}
+	}
+	if len(st.VisitorTraps) > 0 {
+		out.VisitorTraps = make([]VisitorTrap, len(st.VisitorTraps))
+		for i, tr := range st.VisitorTraps {
+			tr.Sessions = slices.Clone(tr.Sessions)
+			tr.Models = slices.Clone(tr.Models)
+			tr.Anchors = slices.Clone(tr.Anchors)
+			tr.TurnRefs = slices.Clone(tr.TurnRefs)
+			out.VisitorTraps[i] = tr
+		}
+	} else if st.VisitorTraps != nil {
+		out.VisitorTraps = []VisitorTrap{}
+	}
+	if len(st.Veins) > 0 {
+		out.Veins = make([]OreVein, len(st.Veins))
+		for i, v := range st.Veins {
+			v.Anchors = slices.Clone(v.Anchors)
+			v.Sessions = slices.Clone(v.Sessions)
+			v.TurnRefs = slices.Clone(v.TurnRefs)
+			v.TurnLocs = slices.Clone(v.TurnLocs)
+			v.SampleTexts = slices.Clone(v.SampleTexts)
+			out.Veins[i] = v
+		}
+	} else if st.Veins != nil {
+		out.Veins = []OreVein{}
+	}
+	return out
+}
+
 // LoadOreState loads the cached incremental ore state read-only (zero disk writes),
 // using an in-process fileFinger cache so warm O(1) reads avoid re-parsing JSON.
+// Always returns a deep copy so callers never race on shared cached maps or slices.
 func LoadOreState(h *store.Home, entityID string) (OreState, bool) {
 	p := orePath(h)
 	if p == "" {
@@ -202,11 +257,11 @@ func LoadOreState(h *store.Home, entityID string) (OreState, bool) {
 			st := hit.st
 			oreStateMemMu.RUnlock()
 			if entityID == "" || st.EntityID == entityID {
-				return st, true
+				return cloneOreState(st), true
 			}
-		} else {
-			oreStateMemMu.RUnlock()
+			return OreState{}, false
 		}
+		oreStateMemMu.RUnlock()
 	}
 	dirRoot, err := store.OpenDirPinned(filepath.Dir(p))
 	if err != nil {
@@ -231,6 +286,7 @@ func LoadOreState(h *store.Home, entityID string) (OreState, bool) {
 		st.ScannedSizes = make(map[string]int64)
 	}
 	if ff, ok := statFileFinger(p); ok {
+		cached := cloneOreState(st)
 		oreStateMemMu.Lock()
 		if len(oreStateMem) >= 4 {
 			clear(oreStateMem)
@@ -238,7 +294,7 @@ func LoadOreState(h *store.Home, entityID string) (OreState, bool) {
 		oreStateMem[p] = struct {
 			ff fileFinger
 			st OreState
-		}{ff: ff, st: st}
+		}{ff: ff, st: cached}
 		oreStateMemMu.Unlock()
 	}
 	return st, true
