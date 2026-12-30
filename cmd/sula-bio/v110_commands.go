@@ -116,11 +116,14 @@ func (c *cli) cmdDistill(args []string) (any, error) {
 		if err := bio.ValidateOreCandidateID(dID); err != nil {
 			return nil, err
 		}
-		h, _, err := c.bindWrite()
+		h, bound, err := c.bindWrite()
 		if err != nil {
 			return nil, err
 		}
 		defer h.Close()
+		if bound.RoleKind == "peer" || bound.PeerScope != nil || bound.CrossEntity {
+			return nil, &bio.Error{Code: bio.ErrPeerScopeDenied, Message: "local ore dismissal is restricted to the local entity"}
+		}
 		cfg, err := bio.OpenConfig(h)
 		if err != nil {
 			return nil, err
@@ -140,11 +143,14 @@ func (c *cli) cmdDistill(args []string) (any, error) {
 		if err := bio.ValidateOreCandidateID(uID); err != nil {
 			return nil, err
 		}
-		h, _, err := c.bindWrite()
+		h, bound, err := c.bindWrite()
 		if err != nil {
 			return nil, err
 		}
 		defer h.Close()
+		if bound.RoleKind == "peer" || bound.PeerScope != nil || bound.CrossEntity {
+			return nil, &bio.Error{Code: bio.ErrPeerScopeDenied, Message: "local ore undismissal is restricted to the local entity"}
+		}
 		cfg, err := bio.OpenConfig(h)
 		if err != nil {
 			return nil, err
@@ -161,11 +167,14 @@ func (c *cli) cmdDistill(args []string) (any, error) {
 	}
 
 	if *ackHygiene {
-		h, _, err := c.bindWrite()
+		h, bound, err := c.bindWrite()
 		if err != nil {
 			return nil, err
 		}
 		defer h.Close()
+		if bound.RoleKind == "peer" || bound.PeerScope != nil || bound.CrossEntity {
+			return nil, &bio.Error{Code: bio.ErrPeerScopeDenied, Message: "hygiene watermark acknowledgement is restricted to the local entity"}
+		}
 		cfg, err := bio.OpenConfig(h)
 		if err != nil {
 			return nil, err
@@ -188,6 +197,12 @@ func (c *cli) cmdDistill(args []string) (any, error) {
 		return nil, err
 	}
 	defer h.Close()
+	if bound.PeerScope != nil && (!bound.PeerScope.SessionsAllowed() || bound.PeerScope.IsRestricted()) {
+		return nil, &bio.Error{Code: bio.ErrPeerScopeDenied, Message: "peer scope forbids ore session distillation"}
+	}
+	if len(carriers) > 0 && (bound.RoleKind == "peer" || bound.CrossEntity || bound.PeerScope != nil) {
+		return nil, &bio.Error{Code: bio.ErrPeerScopeDenied, Message: "cross-entity --carrier citation checks are forbidden"}
+	}
 	cfg, err := bio.OpenConfig(h)
 	if err != nil {
 		return nil, err

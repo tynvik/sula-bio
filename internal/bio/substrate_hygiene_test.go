@@ -2,10 +2,13 @@ package bio
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -663,5 +666,360 @@ func TestHygieneWatermarkShortCircuitAndCarrierAudit(t *testing.T) {
 	})
 	if err != nil || pktChanged.Clean {
 		t.Fatalf("modified carrier SHA-256 should break clean short-circuit, got %+v err=%v", pktChanged, err)
+	}
+}
+
+// TestDistillAndHygieneFailClosedOnPurgeInProgress verifies P0-2:
+// every ore/hygiene read and cache write entrypoint fails closed with E_PURGE_INCOMPLETE
+// whenever purge_in_progress.json is present.
+func TestDistillAndHygieneFailClosedOnPurgeInProgress(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	svc, h, cfg, _ := initSubstrateTestLedger(t, now)
+
+	if _, err := h.EnsurePrivateRoot(); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(h.PrivatePath(), purgeInProgressFileName)
+	if err := os.WriteFile(markerPath, []byte(`{"version":1,"entity_id":"`+cfg.EntityID+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !hasPurgeInProgressMarker(h) {
+		t.Fatalf("expected hasPurgeInProgressMarker to be true")
+	}
+
+	assertPurgeErr := func(name string, err error) {
+		t.Helper()
+		if err == nil || ErrorPayload(err).Code != ErrPurgeIncomplete {
+			t.Fatalf("%s expected E_PURGE_INCOMPLETE, got %v", name, err)
+		}
+	}
+
+	_, err := svc.BuildDistillPacketWithOptions(h, cfg, DistillOptions{Ore: "top", AllowWriteCache: true})
+	assertPurgeErr("distill top", err)
+	_, err = svc.BuildDistillPacketWithOptions(h, cfg, DistillOptions{Ore: "traps", AllowWriteCache: true})
+	assertPurgeErr("distill traps", err)
+	_, err = svc.BuildDistillPacketWithOptions(h, cfg, DistillOptions{Ore: "hygiene", AllowWriteCache: true})
+	assertPurgeErr("distill hygiene", err)
+	_, err = svc.BuildDistillPacketWithOptions(h, cfg, DistillOptions{Ore: "T-abc123", AllowWriteCache: true})
+	assertPurgeErr("distill exact id", err)
+	_, err = svc.RecallV3Cached(h, cfg, RecallOptions{Ore: "top"}, true)
+	assertPurgeErr("RecallV3Cached ore=top", err)
+	_, err = svc.RecallV3Cached(h, cfg, RecallOptions{Ore: "hygiene"}, true)
+	assertPurgeErr("RecallV3Cached ore=hygiene", err)
+	_, err = svc.DismissOreCandidate(h, cfg, "T-abc123", "guard")
+	assertPurgeErr("DismissOreCandidate", err)
+	_, err = svc.UndismissOreCandidate(h, cfg, "T-abc123")
+	assertPurgeErr("UndismissOreCandidate", err)
+	_, err = svc.AckHygieneWatermark(h, cfg, nil)
+	assertPurgeErr("AckHygieneWatermark", err)
+	err = SaveOreStateStrict(h, cfg, OreState{EntityID: cfg.EntityID})
+	assertPurgeErr("SaveOreStateStrict", err)
+}
+
+// TestOreConcurrentLockMergeAndV1ToV2Hydration verifies P1-4:
+//   - Concurrent UpdateOreIncrementalFromDisk + DismissOreCandidate + AckHygieneWatermark
+//     lose zero dismissals and zero HygieneWatermark writes under -race.
+//   - Legacy sula-bio/ore@1 snapshots missing ScannedSizes/TurnLocs are cleanly hydrated
+//     to ore@2 on --dismiss / --ack-hygiene without losing incremental watermarks.
+func TestOreConcurrentLockMergeAndV1ToV2Hydration(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	svc, h, cfg, _ := initSubstrateTestLedger(t, now)
+
+	// 1. Seed 2 sessions and craft a legacy sula-bio/ore@1 snapshot on disk (empty ScannedSizes, missing TurnLocs).
+	for i, sid := range []string{"v1-s1", "v1-s2"} {
+		if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+			SessionID:      sid,
+			Role:           "assistant",
+			Model:          "model-a",
+			Content:        "Editing internal/pkg/cache.go directly.",
+			IdempotencyKey: sid + "-a1",
+			Timestamp:      now.Add(time.Duration(i) * time.Hour).Format(time.RFC3339),
+			Channel:        "cli",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+			SessionID:      sid,
+			Role:           "user",
+			Content:        "Wrong! Never bypass lock in internal/pkg/cache.go when updating cache.",
+			IdempotencyKey: sid + "-u1",
+			Timestamp:      now.Add(time.Duration(i)*time.Hour + time.Minute).Format(time.RFC3339),
+			Channel:        "cli",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	legacy := OreState{
+		Version:      OreStateVersionV1,
+		EntityID:     cfg.EntityID,
+		UpdatedAt:    now.Format(time.RFC3339),
+		ScannedTurns: map[string]int{"v1-s1": 2, "v1-s2": 2},
+		VisitorTraps: []VisitorTrap{{
+			ID:         "T-legacy1",
+			ClusterKey: "path:internal/pkg/cache.go",
+			Quote:      "Wrong! Never bypass lock in internal/pkg/cache.go",
+			Count:      2,
+			Sessions:   []string{"v1-s1", "v1-s2"},
+			TurnRefs:   []string{"session:v1-s1#turn:2", "session:v1-s2#turn:2"},
+		}},
+	}
+	rawV1, _ := json.Marshal(legacy)
+	if err := os.MkdirAll(h.CachePath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.WriteCacheFile(OreFileName, append(rawV1, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	invalidateOreStateMem(h)
+
+	// Dismissing another ID on an ore@1 snapshot MUST hydrate ScannedSizes and TurnLocs cleanly before saving ore@2.
+	if _, err := svc.DismissOreCandidate(h, cfg, "D-other01", "ephemeral"); err != nil {
+		t.Fatalf("DismissOreCandidate on ore@1: %v", err)
+	}
+	stHyd, ok := LoadOreState(h, cfg.EntityID)
+	if !ok {
+		t.Fatalf("expected hydrated ore.json")
+	}
+	if stHyd.Version != OreStateVersion {
+		t.Fatalf("expected version %s after hydration, got %s", OreStateVersion, stHyd.Version)
+	}
+	if stHyd.ScannedSizes["v1-s1"] <= 0 || stHyd.ScannedSizes["v1-s2"] <= 0 {
+		t.Fatalf("expected ScannedSizes populated during ore@1 hydration, got %+v", stHyd.ScannedSizes)
+	}
+	if len(stHyd.VisitorTraps) == 0 || len(stHyd.VisitorTraps[0].TurnLocs) != 2 {
+		t.Fatalf("expected TurnLocs backfilled during ore@1 hydration, got %+v", stHyd.VisitorTraps)
+	}
+
+	// 2. Concurrent stress: background UpdateOreIncrementalFromDisk vs concurrent DismissOreCandidate & AckHygieneWatermark.
+	for i := 0; i < 6; i++ {
+		sid := fmt.Sprintf("race-s%d", i)
+		if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+			SessionID:      sid,
+			Role:           "user",
+			Content:        fmt.Sprintf("Always validate config_%d.yaml before deploy.", i),
+			IdempotencyKey: sid + "-u1",
+			Timestamp:      now.Add(time.Duration(i+3) * time.Hour).Format(time.RFC3339),
+			Channel:        "cli",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	// Writer goroutines: 6 distinct dismissals.
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := fmt.Sprintf("D-conc%02d", idx)
+			if _, err := svc.DismissOreCandidate(h, cfg, id, "guard"); err != nil {
+				errCh <- fmt.Errorf("dismiss %s: %w", id, err)
+			}
+		}(i)
+	}
+	// AckHygieneWatermark goroutines.
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := svc.AckHygieneWatermark(h, cfg, nil); err != nil {
+				errCh <- fmt.Errorf("ack hygiene: %w", err)
+			}
+		}()
+	}
+	// Concurrent incremental disk prospectors.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := svc.UpdateOreIncrementalFromDisk(h, cfg, nil, LawLedger{}, true, 0); err != nil {
+				errCh <- fmt.Errorf("incremental ore: %w", err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	finalSt, ok := LoadOreState(h, cfg.EntityID)
+	if !ok {
+		t.Fatalf("final ore.json unreadable")
+	}
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("D-conc%02d", i)
+		if finalSt.Dismissed[id].Route != "guard" {
+			t.Fatalf("lost concurrent dismissal %s: %+v", id, finalSt.Dismissed)
+		}
+	}
+	if finalSt.HygieneWatermark == nil || finalSt.HygieneWatermark.AckedAt == "" {
+		t.Fatalf("lost concurrent HygieneWatermark: %+v", finalSt.HygieneWatermark)
+	}
+}
+
+// TestKeysetCursorSurvivesDismissalAndPortraitZeroGhostCounts verifies P1-5:
+//   - Taking next_cursor from page 1, immediately dismissing page 1's candidate, and
+//     requesting page 2 with next_cursor yields the exact immediate successor (zero skips).
+//   - Crystallizing a trap/directive via Record immediately removes ghost counts from
+//     Portrait v2 and blocks direct ore:<id> lookups without requiring a new harvest.
+//   - Single-session traps (len(Sessions) < 2) are never leaked via direct ore:T-<id>.
+func TestKeysetCursorSurvivesDismissalAndPortraitZeroGhostCounts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
+	svc, h, cfg, _ := initSubstrateTestLedger(t, now)
+
+	// Seed 2 recurring traps + 1 single-session trap + 2 orphan directives.
+	for i, sid := range []string{"ks-s1", "ks-s2"} {
+		if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+			SessionID:      sid,
+			Role:           "assistant",
+			Model:          fmtModel(i),
+			Content:        "Editing internal/auth/token.go directly.",
+			IdempotencyKey: sid + "-a1",
+			Timestamp:      now.Add(time.Duration(i) * time.Hour).Format(time.RFC3339),
+			Channel:        "cli",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+			SessionID:      sid,
+			Role:           "user",
+			Content:        "Wrong! Never disable expiry checks in internal/auth/token.go when testing. Always verify exp.",
+			IdempotencyKey: sid + "-u1",
+			Timestamp:      now.Add(time.Duration(i)*time.Hour + time.Minute).Format(time.RFC3339),
+			Channel:        "cli",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Single-session trap (must NOT appear in top, traps, or direct T-<id>).
+	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+		SessionID:      "ks-single",
+		Role:           "assistant",
+		Model:          "model-a",
+		Content:        "Updating internal/once/solo.go now.",
+		IdempotencyKey: "ks-single-a1",
+		Timestamp:      now.Add(4 * time.Hour).Format(time.RFC3339),
+		Channel:        "cli",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SessionAppend(ctx, h, cfg.EntityID, SessionAppendInput{
+		SessionID:      "ks-single",
+		Role:           "user",
+		Content:        "Wrong! Do not touch internal/once/solo.go here.",
+		IdempotencyKey: "ks-single-u1",
+		Timestamp:      now.Add(4*time.Hour + time.Minute).Format(time.RFC3339),
+		Channel:        "cli",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, _, err := svc.UpdateOreIncrementalFromDisk(h, cfg, nil, LawLedger{}, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Find the single-session trap ID and verify direct lookup refuses it.
+	var singleTrapID string
+	for _, tr := range st.VisitorTraps {
+		if len(tr.Sessions) == 1 {
+			singleTrapID = tr.ID
+			break
+		}
+	}
+	if singleTrapID == "" {
+		t.Fatalf("expected a single-session trap in raw OreState, got %+v", st.VisitorTraps)
+	}
+	pktSingle, err := svc.BuildDistillPacket(h, cfg, singleTrapID, true)
+	if err != nil || pktSingle.Kind != "empty" {
+		t.Fatalf("single-session trap %s must not be returned by direct lookup, got %+v err=%v", singleTrapID, pktSingle, err)
+	}
+
+	// Capture expected full queue order before mutating.
+	var baselineIDs []string
+	cur := ""
+	for i := 0; i < 16; i++ {
+		p, pErr := svc.BuildDistillPacketWithOptions(h, cfg, DistillOptions{Ore: "top", Cursor: cur, AllowWriteCache: true})
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		if p.Kind == "empty" {
+			break
+		}
+		baselineIDs = append(baselineIDs, p.TargetID)
+		if p.NextCursor == "" {
+			break
+		}
+		cur = p.NextCursor
+	}
+	if len(baselineIDs) < 3 {
+		t.Fatalf("expected >=3 baseline candidates, got %v", baselineIDs)
+	}
+
+	// Now fetch page 1 -> immediately dismiss page 1's TargetID -> fetch page 2 using page 1's NextCursor!
+	p1, err := svc.BuildDistillPacketWithOptions(h, cfg, DistillOptions{Ore: "top", AllowWriteCache: true})
+	if err != nil || p1.TargetID != baselineIDs[0] || !strings.HasPrefix(p1.NextCursor, "ore2.") {
+		t.Fatalf("page 1 unexpected: %+v err=%v", p1, err)
+	}
+	if _, err := svc.DismissOreCandidate(h, cfg, p1.TargetID, "guard"); err != nil {
+		t.Fatal(err)
+	}
+	p2, err := svc.BuildDistillPacketWithOptions(h, cfg, DistillOptions{Ore: "top", Cursor: p1.NextCursor, AllowWriteCache: true})
+	if err != nil || p2.TargetID != baselineIDs[1] {
+		t.Fatalf("keyset cursor skipped item after dismiss: got %q (kind=%s), want %q (baseline=%v) err=%v",
+			p2.TargetID, p2.Kind, baselineIDs[1], baselineIDs, err)
+	}
+	// Undismiss page 1 so we can test crystallization ghost-count elimination.
+	if _, err := svc.UndismissOreCandidate(h, cfg, p1.TargetID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify Portrait v2 currently shows ⚠ Traps and ☰ Ore before crystallization.
+	pvBefore, err := svc.BuildPortraitV2(h, cfg, "", "", 800, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasTrapBefore := false
+	for _, ln := range pvBefore.Lines {
+		if ln.Section == "⚠ Traps" {
+			hasTrapBefore = true
+		}
+	}
+	if !hasTrapBefore {
+		t.Fatalf("expected ⚠ Traps in Portrait v2 before crystallization, got %+v", pvBefore.Lines)
+	}
+
+	// Crystallize the session turns via Record (WITHOUT re-running UpdateOreIncrementalFromDisk!).
+	if _, err := svc.Record(ctx, h, cfg.EntityID, RecordInput{
+		Kind:         "boundary",
+		Topic:        "security",
+		Title:        "Keep token expiry checks enabled",
+		Body:         "Never disable expiry checks in internal/auth/token.go; always verify exp.",
+		EvidenceRefs: []string{"session:ks-s1#turn:2", "session:ks-s2#turn:2"},
+		SourceType:   "told:human",
+		IdempotencyKey: "cryst-ks-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	InvalidatePortraitCache(h)
+
+	// Portrait v2 MUST show zero ghost counts for crystallized traps/directives/veins!
+	pvAfter, err := svc.BuildPortraitV2(h, cfg, "", "", 800, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ln := range pvAfter.Lines {
+		if ln.Section == "⚠ Traps" || strings.Contains(ln.Text, "☰ Ore") {
+			t.Fatalf("Portrait v2 leaked ghost count after crystallization: %+v", ln)
+		}
+	}
+	// Direct lookup by crystallized trap ID MUST return empty!
+	pktAfterDirect, err := svc.BuildDistillPacket(h, cfg, p1.TargetID, true)
+	if err != nil || pktAfterDirect.Kind != "empty" {
+		t.Fatalf("crystallized trap %s should not be returned by direct lookup, got %+v err=%v", p1.TargetID, pktAfterDirect, err)
 	}
 }

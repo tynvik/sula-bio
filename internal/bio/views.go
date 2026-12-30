@@ -753,6 +753,9 @@ func (s *Service) RecallV3Cached(h *store.Home, cfg ConfigV3, query RecallOption
 		return s.recallSessionDrill(h, cfg, query)
 	}
 	if strings.TrimSpace(query.Ore) != "" {
+		if hasPurgeInProgressMarker(h) {
+			return RecallPage{}, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading")
+		}
 		if query.PeerScope != nil && (!query.PeerScope.SessionsAllowed() || query.PeerScope.IsRestricted()) {
 			return RecallPage{}, fail(ErrPeerScopeDenied, "peer scope forbids ore session distillation")
 		}

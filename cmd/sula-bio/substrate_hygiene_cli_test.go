@@ -121,3 +121,71 @@ func TestCLIDistillDismissCursorAndHygiene(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIDistillPeerScopeAndCrossEntityDenied(t *testing.T) {
+	base := isolate(t)
+	projA := filepath.Join(base, "proj-a")
+	projB := filepath.Join(base, "proj-b")
+	projC := filepath.Join(base, "proj-c")
+	for _, d := range []string{projA, projB, projC} {
+		_ = os.MkdirAll(d, 0o700)
+	}
+
+	// Initialize A, B, and C.
+	t.Chdir(projB)
+	if _, e, c := cliRun(t, "", "--here", "init", "--name", "peer-restricted", "--no-git", "--no-archaeology"); c != 0 {
+		t.Fatalf("init B: %s", e)
+	}
+	_ = os.WriteFile(filepath.Join(projB, "peerdoc.md"), []byte("# Peer Doc\nL-zzzzzzzzzz\n"), 0o600)
+
+	t.Chdir(projC)
+	if _, e, c := cliRun(t, "", "--here", "init", "--name", "peer-full", "--no-git", "--no-archaeology"); c != 0 {
+		t.Fatalf("init C: %s", e)
+	}
+	_ = os.WriteFile(filepath.Join(projC, "peerdoc.md"), []byte("# Peer Doc\nL-zzzzzzzzzz\n"), 0o600)
+
+	t.Chdir(projA)
+	if _, e, c := cliRun(t, "", "--here", "init", "--name", "caller-a", "--no-git", "--no-archaeology"); c != 0 {
+		t.Fatalf("init A: %s", e)
+	}
+
+	ledgerA := filepath.Join(projA, ".sula-bio")
+	ledgerB := filepath.Join(projB, ".sula-bio")
+	ledgerC := filepath.Join(projC, ".sula-bio")
+
+	// Link B as restricted readwrite peer (state-only, sessions forbidden) and C as unrestricted readwrite peer (full + allow-sessions).
+	if _, e, c := cliRun(t, "", "peer", "link", "--from", ledgerA, "--as", "scopedb", "--to", ledgerB, "--access", "readwrite", "--scope", "state-only"); c != 0 {
+		t.Fatalf("peer link scopedb: %s", e)
+	}
+	if _, e, c := cliRun(t, "", "peer", "link", "--from", ledgerA, "--as", "fullc", "--to", ledgerC, "--access", "readwrite", "--scope", "full", "--allow-sessions"); c != 0 {
+		t.Fatalf("peer link fullc: %s", e)
+	}
+
+	// 1. Restricted peer: distill --ore top and --ore hygiene MUST fail with E_PEER_SCOPE_DENIED.
+	for _, args := range [][]string{
+		{"--entity", "scopedb", "distill", "--ore", "top"},
+		{"--entity", "scopedb", "distill", "--ore", "hygiene"},
+		{"--entity", "scopedb", "distill", "--ore", "hygiene", "--carrier", "peerdoc.md"},
+		{"--entity", "scopedb", "distill", "--dismiss", "T-abc123", "--route", "guard"},
+		{"--entity", "scopedb", "distill", "--undismiss", "T-abc123"},
+		{"--entity", "scopedb", "distill", "--ack-hygiene"},
+	} {
+		out, errText, c := cliRun(t, "", args...)
+		if c == 0 || !strings.Contains(errText, "E_PEER_SCOPE_DENIED") {
+			t.Fatalf("%v expected E_PEER_SCOPE_DENIED, got code=%d out=%q err=%q", args, c, out, errText)
+		}
+	}
+
+	// 2. Even an unrestricted peer MUST be denied cross-entity --carrier and local ore.json mutations (--dismiss/--undismiss/--ack-hygiene).
+	for _, args := range [][]string{
+		{"--entity", "fullc", "distill", "--ore", "hygiene", "--carrier", "peerdoc.md"},
+		{"--entity", "fullc", "distill", "--dismiss", "T-abc123", "--route", "guard"},
+		{"--entity", "fullc", "distill", "--undismiss", "T-abc123"},
+		{"--entity", "fullc", "distill", "--ack-hygiene"},
+	} {
+		out, errText, c := cliRun(t, "", args...)
+		if c == 0 || !strings.Contains(errText, "E_PEER_SCOPE_DENIED") {
+			t.Fatalf("fullc %v expected E_PEER_SCOPE_DENIED, got code=%d out=%q err=%q", args, c, out, errText)
+		}
+	}
+}

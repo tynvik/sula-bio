@@ -645,29 +645,12 @@ func AssemblePortraitV2WithNearAndCards(
 		}
 	}
 
+	eligibleTraps, eligibleDirs, eligibleVeins := filterEligibleOre(ore, entries, laws)
 	var hookLine string
-	activeVeins := 0
-	for _, v := range ore.Veins {
-		if !isOreDismissed(ore, v.ID) {
-			activeVeins++
-		}
-	}
-	activeDirs := 0
-	for _, d := range ore.OrphanDirectives {
-		if !isOreDismissed(ore, d.ID) {
-			activeDirs++
-		}
-	}
-	activeTraps := 0
-	for _, tr := range ore.VisitorTraps {
-		if len(tr.Sessions) >= 2 && !isOreDismissed(ore, tr.ID) {
-			activeTraps++
-		}
-	}
-	if activeVeins > 0 || activeDirs > 0 {
-		hookLine = fmt.Sprintf("☰ Ore: %d veins (%d directives) -> bio_recall{ore:\"top\"}", activeVeins, activeDirs)
-	} else if activeTraps > 0 {
-		hookLine = fmt.Sprintf("☰ Ore: %d traps -> bio_recall{ore:\"traps\"}", activeTraps)
+	if len(eligibleVeins) > 0 || len(eligibleDirs) > 0 {
+		hookLine = fmt.Sprintf("☰ Ore: %d veins (%d directives) -> bio_recall{ore:\"top\"}", len(eligibleVeins), len(eligibleDirs))
+	} else if len(eligibleTraps) > 0 {
+		hookLine = fmt.Sprintf("☰ Ore: %d traps -> bio_recall{ore:\"traps\"}", len(eligibleTraps))
 	}
 	hookTokens := 0
 	if hookLine != "" {
@@ -821,10 +804,7 @@ func AssemblePortraitV2WithNearAndCards(
 	var lawCands []portraitCandidate
 	// Precompute trap anchor set to boost laws overlapping with visitor traps.
 	trapAnchors := map[string]bool{}
-	for _, tr := range ore.VisitorTraps {
-		if isOreDismissed(ore, tr.ID) {
-			continue
-		}
+	for _, tr := range eligibleTraps {
 		for _, a := range tr.Anchors {
 			trapAnchors[a] = true
 		}
@@ -1397,10 +1377,7 @@ func AssemblePortraitV2WithNearAndCards(
 	var trapCands []portraitCandidate
 	opsTrapCount := 0
 	trapIdx := 0
-	for _, tr := range ore.VisitorTraps {
-		if len(tr.Sessions) < 2 || isOreDismissed(ore, tr.ID) {
-			continue
-		}
+	for _, tr := range eligibleTraps {
 		trapIdx++
 		isOpsTrap := false
 		for _, a := range tr.Anchors {

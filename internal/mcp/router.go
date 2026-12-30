@@ -1916,7 +1916,14 @@ func (e *Engine) Call(ctx context.Context, name string, raw json.RawMessage) (_ 
 			return map[string]any{"session_drill": &drillCopy, "text": wrapped, "refresh": refresh}, nil
 		}
 		if page.Distill != nil {
-			return map[string]any{"distill": page.Distill, "text": WrapSpotlighting(nonce, "sessions/", cfg.EntityID, page.Distill.Text), "refresh": refresh}, nil
+			prov := sessionProvenance(bound.RoleKind)
+			wrapped := WrapSpotlighting(nonce, prov, cfg.EntityID, prefixEnvelopeLines(page.Distill.Text))
+			distillCopy := *page.Distill
+			distillCopy.Text = wrapped
+			if strings.TrimSpace(distillCopy.Label) != "" {
+				distillCopy.Label = WrapSpotlighting(nonce, prov, cfg.EntityID, prefixEnvelopeLines(distillCopy.Label))
+			}
+			return map[string]any{"distill": &distillCopy, "text": wrapped, "refresh": refresh}, nil
 		}
 		spotlightRecallPage(nonce, cfg.EntityID, bound.RoleKind, hasCtrl, &page)
 		applyPostSpotlightingRecallBudget(&page, refresh, cfg.EntityID, filter, origSeals, effectiveBudget)

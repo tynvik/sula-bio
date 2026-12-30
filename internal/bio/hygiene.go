@@ -500,6 +500,9 @@ func allCarriersMatchWatermark(wm *HygieneWatermark, carrierHashes map[string]st
 // carrier-neutral explicit citation checks, short-circuiting in <1ms to a
 // compact clean status when watermark fingerprints match with 0 anomalies.
 func (s *Service) BuildHygienePacket(h *store.Home, cfg ConfigV3, opts DistillOptions) (DistillPacket, error) {
+	if hasPurgeInProgressMarker(h) {
+		return DistillPacket{}, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before reading")
+	}
 	if strings.TrimSpace(opts.Cursor) != "" {
 		return DistillPacket{}, fail(ErrCursorMismatch, "cursor is not supported for ore=\"hygiene\"")
 	}
@@ -573,28 +576,31 @@ func (s *Service) BuildHygienePacket(h *store.Home, cfg ConfigV3, opts DistillOp
 	}
 
 	var findingLines []string
+	cleanFinding := func(x string) string {
+		return collapseWhitespace(NeutralizePromptInjectionLine(redactStr(x)))
+	}
 	for _, x := range ev.LawsCitingReplaced {
-		findingLines = append(findingLines, "- law-citing-replaced: "+redactStr(x))
+		findingLines = append(findingLines, "- law-citing-replaced: "+cleanFinding(x))
 	}
 	for _, x := range ev.ContestedItems {
-		findingLines = append(findingLines, "- contested: "+redactStr(x))
+		findingLines = append(findingLines, "- contested: "+cleanFinding(x))
 	}
 	for _, x := range ev.SlotSplits {
-		findingLines = append(findingLines, "- slot-split: "+redactStr(x))
+		findingLines = append(findingLines, "- slot-split: "+cleanFinding(x))
 	}
 	for _, x := range ev.EchoInflations {
-		findingLines = append(findingLines, "- echo-inflation: "+redactStr(x))
+		findingLines = append(findingLines, "- echo-inflation: "+cleanFinding(x))
 	}
 	for _, x := range ev.LawsUnverified180d {
-		findingLines = append(findingLines, "- law-unverified-180d: "+redactStr(x))
+		findingLines = append(findingLines, "- law-unverified-180d: "+cleanFinding(x))
 	}
 	for _, ci := range ev.CarrierIssues {
 		if ci.ReplacedBy != "" {
-			findingLines = append(findingLines, fmt.Sprintf("- carrier-stale [%s]: %s (%s -> %s)",
-				ci.Carrier, ci.ID, ci.Status, ci.ReplacedBy))
+			findingLines = append(findingLines, cleanFinding(fmt.Sprintf("- carrier-stale [%s]: %s (%s -> %s)",
+				ci.Carrier, ci.ID, ci.Status, ci.ReplacedBy)))
 		} else {
-			findingLines = append(findingLines, fmt.Sprintf("- carrier-stale [%s]: %s (%s)",
-				ci.Carrier, ci.ID, ci.Status))
+			findingLines = append(findingLines, cleanFinding(fmt.Sprintf("- carrier-stale [%s]: %s (%s)",
+				ci.Carrier, ci.ID, ci.Status)))
 		}
 	}
 
@@ -689,8 +695,11 @@ func (s *Service) BuildHygienePacket(h *store.Home, cfg ConfigV3, opts DistillOp
 }
 
 // AckHygieneWatermark evaluates the current ledger + explicit carrier hashes and
-// persists HygieneWatermark into local/ore.json for subsequent <1ms clean short-circuits.
+// persists HygieneWatermark into local/ore.json inside the serialized cache lock.
 func (s *Service) AckHygieneWatermark(h *store.Home, cfg ConfigV3, carrierPaths []string) (HygieneAckResult, error) {
+	if hasPurgeInProgressMarker(h) {
+		return HygieneAckResult{}, fail(ErrPurgeIncomplete, "unfinished purge in progress; complete purge recovery before updating cache")
+	}
 	carriers, carrierHashes, err := readCarriersBounded(h, cfg, carrierPaths)
 	if err != nil {
 		return HygieneAckResult{}, err
@@ -702,15 +711,6 @@ func (s *Service) AckHygieneWatermark(h *store.Home, cfg ConfigV3, carrierPaths 
 	laws, _ := ReadLawsTolerant(h, cfg)
 	ev := s.evaluateHygiene(h, cfg, entries, laws, carriers)
 
-	st, ok := LoadOreState(h, cfg.EntityID)
-	if !ok {
-		st = OreState{
-			Version:      OreStateVersion,
-			EntityID:     cfg.EntityID,
-			ScannedTurns: make(map[string]int),
-			ScannedSizes: make(map[string]int64),
-		}
-	}
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	wm := &HygieneWatermark{
 		LedgerHead:    ev.LedgerHead,
@@ -721,9 +721,23 @@ func (s *Service) AckHygieneWatermark(h *store.Home, cfg ConfigV3, carrierPaths 
 		CarrierHashes: maps.Clone(carrierHashes),
 		AckedAt:       nowStr,
 	}
-	st.HygieneWatermark = wm
-	st.UpdatedAt = nowStr
-	if err := SaveOreStateStrict(h, cfg, st); err != nil {
+	err = withOreCacheLock(h, cfg, true, func() error {
+		st, ok := loadOreStateFromDiskNoCache(h, cfg.EntityID)
+		if !ok {
+			st = OreState{
+				Version:      OreStateVersion,
+				EntityID:     cfg.EntityID,
+				ScannedTurns: make(map[string]int),
+				ScannedSizes: make(map[string]int64),
+			}
+		} else if needsOreV2Hydration(st) {
+			st, _ = hydrateOreV1ToV2(h, cfg, st, 256)
+		}
+		st.HygieneWatermark = wm
+		st.UpdatedAt = nowStr
+		return writeOreStateLocked(h, st, true)
+	})
+	if err != nil {
 		return HygieneAckResult{}, err
 	}
 	return HygieneAckResult{

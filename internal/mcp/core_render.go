@@ -385,7 +385,7 @@ func renderCoreRecall(nonce, defaultEntityID, roleKind string, hasCtrl bool, pag
 		return WrapSpotlighting(nonce, sessionProvenance(roleKind), defaultEntityID, prefixEnvelopeLines(page.SessionDrill.Text)) + "\n"
 	}
 	if page.Distill != nil {
-		return WrapSpotlighting(nonce, "sessions/", defaultEntityID, page.Distill.Text) + "\n"
+		return WrapSpotlighting(nonce, sessionProvenance(roleKind), defaultEntityID, prefixEnvelopeLines(page.Distill.Text)) + "\n"
 	}
 	if budget <= 0 {
 		budget = DefaultMCPCoreRecallBudgetBytes
