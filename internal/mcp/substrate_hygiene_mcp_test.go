@@ -71,7 +71,7 @@ func TestMCPCoreOreTrapsCursorHygieneAndSchemaBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := &Engine{Session: sess, Bio: svc, Guard: &guard.Engine{Bio: svc}, Version: "1.4.2"}
+	eng := &Engine{Session: sess, Bio: svc, Guard: &guard.Engine{Bio: svc}, Version: "1.4.3"}
 
 	// 1. Enforce exact 6 core tools and <= 4300 bytes tools/list budget.
 	tlResp := roundTrip(t, eng, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
@@ -234,7 +234,7 @@ func TestMCPFullDistillSpotlightingLabelRedactionAndPeerProvenance(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	engFullB := &Engine{Session: sessFullB, Bio: svc, Guard: &guard.Engine{Bio: svc}, Version: "1.4.2"}
+	engFullB := &Engine{Session: sessFullB, Bio: svc, Guard: &guard.Engine{Bio: svc}, Version: "1.4.3"}
 
 	respFull := roundTrip(t, engFullB, call(10, "bio_recall", map[string]any{"ore": "top"}))
 	rawTxt, isErr := text(t, respFull[0])
@@ -284,7 +284,7 @@ func TestMCPFullDistillSpotlightingLabelRedactionAndPeerProvenance(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		engA := &Engine{Session: sessA, Bio: svc, Guard: &guard.Engine{Bio: svc}, Version: "1.4.2"}
+		engA := &Engine{Session: sessA, Bio: svc, Guard: &guard.Engine{Bio: svc}, Version: "1.4.3"}
 		respPeer := roundTrip(t, engA, call(20, "bio_recall", map[string]any{"entity": "peerb", "ore": "top"}))
 		peerTxt, isErr := text(t, respPeer[0])
 		if isErr {
