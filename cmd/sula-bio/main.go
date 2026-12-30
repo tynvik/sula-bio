@@ -59,6 +59,7 @@ type globals struct {
 
 type cli struct {
 	g          globals
+	subcmd     string
 	stdin      io.Reader
 	stdout     io.Writer
 	stderr     io.Writer
@@ -188,6 +189,7 @@ func runWithTTY(args []string, stdin io.Reader, stdout, stderr io.Writer, isTTY 
 	}()
 	c := &cli{g: g, stdin: stdin, stdout: stdout, stderr: stderr, svc: &bio.Service{}, ctx: ctx, stdinIsTTY: isTTY}
 	sub, subArgs := rest[0], rest[1:]
+	c.subcmd = sub
 	if !g.timeoutSet {
 		g.timeout = defaultTimeoutForCommand(sub)
 		c.g.timeout = g.timeout
@@ -367,6 +369,43 @@ func exitCode(code string) int {
 	return 1
 }
 
+type cliErrorEnvelope struct {
+	OK       bool           `json:"ok"`
+	Code     string         `json:"code"`
+	Message  string         `json:"message"`
+	Detail   map[string]any `json:"detail,omitempty"`
+	NextStep string         `json:"next_step,omitempty"`
+}
+
+// cliNextStepHint returns a deterministic static recovery command template ONLY
+// for an explicit whitelist of recoverable error codes. Existence, cross-tenant,
+// scope, and erasure errors (E_ERASED, E_ENTITY_NOT_FOUND, E_TENANT_ISOLATION,
+// E_PEER_SCOPE_DENIED, etc.) ALWAYS return "" to preserve zero-oracle
+// indistinguishability. Unsanitized detail or user paths are NEVER interpolated.
+func cliNextStepHint(code, subcmd string) string {
+	_ = subcmd
+	switch code {
+	case bio.ErrEntityRequired:
+		return "sula-bio context"
+	case bio.ErrHereAmbiguous:
+		return "sula-bio --entity <id-or-dir> status"
+	case bio.ErrExpectRev:
+		return "sula-bio status --json"
+	case bio.ErrLawsContested:
+		return "sula-bio laws show"
+	case bio.ErrDetachedHead:
+		return "sula-bio journal status"
+	case bio.ErrTrustUnapproved:
+		return "sula-bio trust list"
+	case bio.ErrFormatTooOld:
+		return "sula-bio migrate --dry-run"
+	case bio.ErrFSReadOnly:
+		return "sula-bio doctor"
+	default:
+		return ""
+	}
+}
+
 func (c *cli) exit(err error) int {
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -382,14 +421,23 @@ func (c *cli) exit(err error) int {
 	}
 	payload := bio.ErrorPayload(err)
 	payload.Message = redact.Redact(payload.Message).Text
+	hint := cliNextStepHint(payload.Code, c.subcmd)
 	if c.g.json {
-		payload.OK = false
-		c.emit(payload)
+		c.emit(cliErrorEnvelope{
+			OK:       false,
+			Code:     payload.Code,
+			Message:  payload.Message,
+			Detail:   payload.Detail,
+			NextStep: hint,
+		})
 	} else {
 		fmt.Fprintf(c.stderr, "sula-bio: %s: %s\n", payload.Code, payload.Message)
 		if len(payload.Detail) > 0 {
 			raw, _ := json.Marshal(payload.Detail)
 			fmt.Fprintf(c.stderr, "  detail: %s\n", raw)
+		}
+		if hint != "" {
+			fmt.Fprintf(c.stderr, "  Next step: %s\n", hint)
 		}
 	}
 	return exitCode(payload.Code)

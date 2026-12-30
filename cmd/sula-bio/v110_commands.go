@@ -77,11 +77,112 @@ func (c *cli) cmdAmend(args []string) (any, error) {
 
 func (c *cli) cmdDistill(args []string) (any, error) {
 	fs := c.flags("distill")
-	ore := fs.String("ore", "top", "top | <ore-id> | <label>")
+	ore := fs.String("ore", "top", "top | traps | hygiene | <ore-id> | <label>")
+	cursor := fs.String("cursor", "", "deterministic pagination cursor (ore1:...)")
 	packetOnly := fs.Bool("packet", false, "emit raw <=600-token distillation packet for piping")
+	dismissID := fs.String("dismiss", "", "dismiss ore candidate ID (T-..., D-..., V-..., od-..., ore-...) in local/ore.json")
+	routeVal := fs.String("route", "ephemeral", "epistemic triage route for --dismiss: guard | carrier | ephemeral")
+	undismissID := fs.String("undismiss", "", "restore a dismissed ore candidate ID in local/ore.json")
+	ackHygiene := fs.Bool("ack-hygiene", false, "acknowledge current ledger/carrier HygieneWatermark in local/ore.json")
+	var carriers repeatFlag
+	fs.Var(&carriers, "carrier", "entity-root-relative file to check for stale ledger citations (repeatable; with --ore hygiene or --ack-hygiene)")
 	if err := c.parse(fs, args); err != nil {
 		return nil, err
 	}
+
+	dID := strings.TrimSpace(*dismissID)
+	uID := strings.TrimSpace(*undismissID)
+	mutations := 0
+	if dID != "" {
+		mutations++
+	}
+	if uID != "" {
+		mutations++
+	}
+	if *ackHygiene {
+		mutations++
+	}
+	if mutations > 1 {
+		return nil, usage("--dismiss, --undismiss, and --ack-hygiene are mutually exclusive")
+	}
+	if _, err := bio.ValidateOreDismissRoute(*routeVal); err != nil {
+		return nil, err
+	}
+	if len(carriers) > 0 && (dID != "" || uID != "") {
+		return nil, usage("--carrier cannot be combined with --dismiss or --undismiss")
+	}
+
+	if dID != "" {
+		if err := bio.ValidateOreCandidateID(dID); err != nil {
+			return nil, err
+		}
+		h, _, err := c.bindWrite()
+		if err != nil {
+			return nil, err
+		}
+		defer h.Close()
+		cfg, err := bio.OpenConfig(h)
+		if err != nil {
+			return nil, err
+		}
+		res, err := c.svc.DismissOreCandidate(h, cfg, dID, *routeVal)
+		if err != nil {
+			return nil, err
+		}
+		msg := fmt.Sprintf("dismissed %s (route=%s)\n", res.ID, res.Route)
+		if !res.Changed {
+			msg = fmt.Sprintf("already dismissed %s (route=%s)\n", res.ID, res.Route)
+		}
+		return humanText{msg, res}, nil
+	}
+
+	if uID != "" {
+		if err := bio.ValidateOreCandidateID(uID); err != nil {
+			return nil, err
+		}
+		h, _, err := c.bindWrite()
+		if err != nil {
+			return nil, err
+		}
+		defer h.Close()
+		cfg, err := bio.OpenConfig(h)
+		if err != nil {
+			return nil, err
+		}
+		res, err := c.svc.UndismissOreCandidate(h, cfg, uID)
+		if err != nil {
+			return nil, err
+		}
+		msg := fmt.Sprintf("undismissed %s\n", res.ID)
+		if !res.Changed {
+			msg = fmt.Sprintf("not dismissed: %s\n", res.ID)
+		}
+		return humanText{msg, res}, nil
+	}
+
+	if *ackHygiene {
+		h, _, err := c.bindWrite()
+		if err != nil {
+			return nil, err
+		}
+		defer h.Close()
+		cfg, err := bio.OpenConfig(h)
+		if err != nil {
+			return nil, err
+		}
+		res, err := c.svc.AckHygieneWatermark(h, cfg, []string(carriers))
+		if err != nil {
+			return nil, err
+		}
+		msg := fmt.Sprintf("hygiene watermark updated (actionable=%d, carriers=%d, rev=%d)\n",
+			res.Actionable, len(res.CarrierHashes), res.LedgerRev)
+		return humanText{msg, res}, nil
+	}
+
+	if len(carriers) > 0 && !strings.EqualFold(strings.TrimSpace(*ore), "hygiene") {
+		return nil, usage("--carrier requires --ore hygiene or --ack-hygiene")
+	}
+
 	h, bound, _, err := c.bindRead()
 	if err != nil {
 		return nil, err
@@ -92,7 +193,12 @@ func (c *cli) cmdDistill(args []string) (any, error) {
 		return nil, err
 	}
 	allowCache := bound.Writable && bound.RoleKind != "peer" && !bound.CrossEntity && os.Getenv("SULA_BIO_READONLY_CACHE") != "1"
-	pkt, err := c.svc.BuildDistillPacket(h, cfg, *ore, allowCache)
+	pkt, err := c.svc.BuildDistillPacketWithOptions(h, cfg, bio.DistillOptions{
+		Ore:             *ore,
+		Cursor:          strings.TrimSpace(*cursor),
+		Carriers:        []string(carriers),
+		AllowWriteCache: allowCache,
+	})
 	if err != nil {
 		return nil, err
 	}

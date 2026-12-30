@@ -756,11 +756,15 @@ func (s *Service) RecallV3Cached(h *store.Home, cfg ConfigV3, query RecallOption
 		if query.PeerScope != nil && (!query.PeerScope.SessionsAllowed() || query.PeerScope.IsRestricted()) {
 			return RecallPage{}, fail(ErrPeerScopeDenied, "peer scope forbids ore session distillation")
 		}
-		pkt, err := s.BuildDistillPacket(h, cfg, query.Ore, allowWriteCache)
+		pkt, err := s.BuildDistillPacketWithOptions(h, cfg, DistillOptions{
+			Ore:             query.Ore,
+			Cursor:          query.Cursor,
+			AllowWriteCache: allowWriteCache,
+		})
 		if err != nil {
 			return RecallPage{}, err
 		}
-		return RecallPage{Entries: []RecallHit{}, Distill: &pkt}, nil
+		return RecallPage{Entries: []RecallHit{}, Cursor: pkt.NextCursor, Distill: &pkt}, nil
 	}
 	entries, err := LoadEntriesCataloged(h, cfg, allowWriteCache)
 	if err != nil {

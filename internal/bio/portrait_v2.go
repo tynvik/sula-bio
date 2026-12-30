@@ -646,8 +646,28 @@ func AssemblePortraitV2WithNearAndCards(
 	}
 
 	var hookLine string
-	if len(ore.Veins) > 0 || len(ore.OrphanDirectives) > 0 {
-		hookLine = fmt.Sprintf("☰ Ore: %d veins (%d directives) -> bio_recall{ore:\"top\"}", len(ore.Veins), len(ore.OrphanDirectives))
+	activeVeins := 0
+	for _, v := range ore.Veins {
+		if !isOreDismissed(ore, v.ID) {
+			activeVeins++
+		}
+	}
+	activeDirs := 0
+	for _, d := range ore.OrphanDirectives {
+		if !isOreDismissed(ore, d.ID) {
+			activeDirs++
+		}
+	}
+	activeTraps := 0
+	for _, tr := range ore.VisitorTraps {
+		if len(tr.Sessions) >= 2 && !isOreDismissed(ore, tr.ID) {
+			activeTraps++
+		}
+	}
+	if activeVeins > 0 || activeDirs > 0 {
+		hookLine = fmt.Sprintf("☰ Ore: %d veins (%d directives) -> bio_recall{ore:\"top\"}", activeVeins, activeDirs)
+	} else if activeTraps > 0 {
+		hookLine = fmt.Sprintf("☰ Ore: %d traps -> bio_recall{ore:\"traps\"}", activeTraps)
 	}
 	hookTokens := 0
 	if hookLine != "" {
@@ -802,6 +822,9 @@ func AssemblePortraitV2WithNearAndCards(
 	// Precompute trap anchor set to boost laws overlapping with visitor traps.
 	trapAnchors := map[string]bool{}
 	for _, tr := range ore.VisitorTraps {
+		if isOreDismissed(ore, tr.ID) {
+			continue
+		}
 		for _, a := range tr.Anchors {
 			trapAnchors[a] = true
 		}
@@ -1373,10 +1396,12 @@ func AssemblePortraitV2WithNearAndCards(
 	// 4. ⚠ 访客陷阱 (budget <= 100 tokens; <= 3 traps with >= 2 sessions; ops traps capped at 1)
 	var trapCands []portraitCandidate
 	opsTrapCount := 0
-	for i, tr := range ore.VisitorTraps {
-		if len(tr.Sessions) < 2 {
+	trapIdx := 0
+	for _, tr := range ore.VisitorTraps {
+		if len(tr.Sessions) < 2 || isOreDismissed(ore, tr.ID) {
 			continue
 		}
+		trapIdx++
 		isOpsTrap := false
 		for _, a := range tr.Anchors {
 			if a == "topic:ops" || strings.HasPrefix(a, "path:") || strings.HasPrefix(a, "error:") {
@@ -1394,7 +1419,7 @@ func AssemblePortraitV2WithNearAndCards(
 		if len(tr.Models) > 0 {
 			modInfo = fmt.Sprintf("/%dm", len(tr.Models))
 		}
-		txt := fmt.Sprintf(" T%d %q %dx%s", i+1, truncateTokensConservative(red(tr.Quote), 20), tr.Count, modInfo)
+		txt := fmt.Sprintf(" T%d %q %dx%s", trapIdx, truncateTokensConservative(red(tr.Quote), 20), tr.Count, modInfo)
 		trapCands = append(trapCands, portraitCandidate{
 			id:         "trap:" + tr.ID,
 			section:    "⚠ Traps",

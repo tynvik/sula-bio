@@ -579,3 +579,115 @@ func TestUsageBannerUsesDynamicVersion(t *testing.T) {
 		t.Fatalf("unexpected help --all banner (code=%d): %q", code, outAll)
 	}
 }
+
+func TestCLIZeroOracleErrorRemediation(t *testing.T) {
+	// 1. Exact recoverable whitelist mapping.
+	wantHints := map[string]string{
+		bio.ErrEntityRequired:  "sula-bio context",
+		bio.ErrHereAmbiguous:   "sula-bio --entity <id-or-dir> status",
+		bio.ErrExpectRev:       "sula-bio status --json",
+		bio.ErrLawsContested:   "sula-bio laws show",
+		bio.ErrDetachedHead:    "sula-bio journal status",
+		bio.ErrTrustUnapproved: "sula-bio trust list",
+		bio.ErrFormatTooOld:    "sula-bio migrate --dry-run",
+		bio.ErrFSReadOnly:      "sula-bio doctor",
+	}
+	for code, want := range wantHints {
+		if got := cliNextStepHint(code, "tell"); got != want {
+			t.Fatalf("cliNextStepHint(%s) = %q, want %q", code, got, want)
+		}
+		// Human stderr includes "  Next step: <hint>" and never interpolates unsanitized detail/paths.
+		var outBuf, errBuf bytes.Buffer
+		c := &cli{stdout: &outBuf, stderr: &errBuf, subcmd: "tell"}
+		err := &bio.Error{
+			Code:    code,
+			Message: "simulated error",
+			Detail:  map[string]any{"path": "/secret/path/should/not/be/interpolated"},
+		}
+		rc := c.exit(err)
+		if rc != exitCode(code) {
+			t.Fatalf("exit(%s) code = %d, want %d", code, rc, exitCode(code))
+		}
+		errStr := errBuf.String()
+		if !strings.Contains(errStr, "sula-bio: "+code+": ") {
+			t.Fatalf("human stderr missing code prefix for %s: %q", code, errStr)
+		}
+		nextLine := "  Next step: " + want + "\n"
+		if !strings.Contains(errStr, nextLine) {
+			t.Fatalf("human stderr missing %q for %s: %q", nextLine, code, errStr)
+		}
+		// Extract the Next step line specifically and verify no detail interpolation.
+		for _, ln := range strings.Split(errStr, "\n") {
+			if strings.HasPrefix(ln, "  Next step:") && strings.Contains(ln, "/secret/path") {
+				t.Fatalf("next step interpolated unsanitized path: %q", ln)
+			}
+		}
+
+		// JSON output includes "next_step" alongside ok/code/message/detail.
+		outBuf.Reset()
+		errBuf.Reset()
+		cJSON := &cli{g: globals{json: true}, stdout: &outBuf, stderr: &errBuf, subcmd: "tell"}
+		if rc := cJSON.exit(err); rc != exitCode(code) {
+			t.Fatalf("json exit(%s) code = %d, want %d", code, rc, exitCode(code))
+		}
+		var env map[string]any
+		if uErr := json.Unmarshal(outBuf.Bytes(), &env); uErr != nil {
+			t.Fatalf("invalid json error output for %s: %v (%s)", code, uErr, outBuf.String())
+		}
+		if env["ok"] != false || env["code"] != code || env["next_step"] != want {
+			t.Fatalf("unexpected json error envelope for %s: %+v", code, env)
+		}
+	}
+
+	// 2. Zero-oracle redline: existence/tenant/scope/erasure codes MUST NEVER emit Next step / next_step.
+	zeroOracleCodes := []string{
+		bio.ErrErased,
+		bio.ErrEntityNotFound,
+		bio.ErrTenantIsolation,
+		bio.ErrPeerScopeDenied,
+		bio.ErrUnauthorizedPurge,
+		bio.ErrPeerUnauthorized,
+	}
+	for _, code := range zeroOracleCodes {
+		if got := cliNextStepHint(code, "recall"); got != "" {
+			t.Fatalf("zero-oracle violation: cliNextStepHint(%s) = %q, want empty", code, got)
+		}
+		var outBuf, errBuf bytes.Buffer
+		c := &cli{stdout: &outBuf, stderr: &errBuf, subcmd: "recall"}
+		c.exit(&bio.Error{Code: code, Message: "denied"})
+		if strings.Contains(errBuf.String(), "Next step:") {
+			t.Fatalf("zero-oracle human stderr leaked Next step for %s: %q", code, errBuf.String())
+		}
+		outBuf.Reset()
+		errBuf.Reset()
+		cJSON := &cli{g: globals{json: true}, stdout: &outBuf, stderr: &errBuf, subcmd: "recall"}
+		cJSON.exit(&bio.Error{Code: code, Message: "denied"})
+		if strings.Contains(outBuf.String(), "next_step") {
+			t.Fatalf("zero-oracle json leaked next_step key for %s: %s", code, outBuf.String())
+		}
+	}
+
+	// 3. End-to-end CLI check: real E_ENTITY_REQUIRED emits Next step; real E_ENTITY_NOT_FOUND does not.
+	base := isolate(t)
+	proj := filepath.Join(base, "proj-remed")
+	_ = os.MkdirAll(proj, 0o700)
+	if _, e, c := cliRun(t, "", "init", "--kind", "machine", "--name", "host-r", "--no-archaeology", "--no-git"); c != 0 {
+		t.Fatalf("host init: %s", e)
+	}
+	t.Chdir(proj)
+	if _, e, c := cliRun(t, "", "--here", "init", "--no-git"); c != 0 {
+		t.Fatalf("here init: %s", e)
+	}
+	_, errText, code := cliRun(t, "", "tell", "--source", "human", "--title", "t", "--text", "body")
+	if code != 2 || !strings.Contains(errText, "E_ENTITY_REQUIRED") || !strings.Contains(errText, "  Next step: sula-bio context\n") {
+		t.Fatalf("expected E_ENTITY_REQUIRED with Next step, got code=%d stderr=%q", code, errText)
+	}
+	jsonOut, _, code := cliRun(t, "", "--json", "tell", "--source", "human", "--title", "t", "--text", "body")
+	if code != 2 || !strings.Contains(jsonOut, `"next_step":"sula-bio context"`) {
+		t.Fatalf("expected json next_step for E_ENTITY_REQUIRED, got code=%d stdout=%q", code, jsonOut)
+	}
+	jsonNF, errNF, code := cliRun(t, "", "--json", "--entity", "does-not-exist-entity", "status")
+	if code != 2 || strings.Contains(jsonNF, "next_step") || strings.Contains(errNF, "Next step:") {
+		t.Fatalf("zero-oracle E_ENTITY_NOT_FOUND leaked hint: code=%d out=%q err=%q", code, jsonNF, errNF)
+	}
+}
